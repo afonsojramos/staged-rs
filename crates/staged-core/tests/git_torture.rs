@@ -1048,3 +1048,108 @@ fn review_regressions_no_revert_literal_pathspecs_no_stash_and_binary() {
     assert!(rec.patch_path.unwrap().exists());
     assert_eq!(bin_repo.read_bytes("blob.bin"), vec![0, 1, 9, 3, 8]);
 }
+
+// ---------------------------------------------------------------------------
+// 14. Hardened Git invariants:
+//     - `git add -N` (intent-to-add) survives rollback intact
+//     - Unstaged `chmod +x` on a partially-staged file survives 3-way merge
+//     - Targeted rollback leaves unrelated tracked file mtimes untouched
+// ---------------------------------------------------------------------------
+#[cfg(unix)]
+#[test]
+fn intent_to_add_exec_bit_and_targeted_rollback_invariants() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TempRepo::new("hardened-invariants");
+    let base = make_numbered_lines(20);
+    repo.write("script.sh", &base);
+    repo.write("untouched.txt", "do not rewrite me\n");
+    repo.commit_all("init");
+
+    // Record mtime of an unrelated tracked file (wait briefly so a rewrite would show up).
+    let untouched_path = repo.path().join("untouched.txt");
+    let orig_mtime = fs::metadata(&untouched_path).unwrap().modified().unwrap();
+    thread::sleep(Duration::from_millis(50));
+
+    // Add an intent-to-add file (`git add -N`).
+    repo.write("intent.txt", "intent content\n");
+    repo.git(&["add", "-N", "intent.txt"]);
+
+    // Partially stage script.sh AND apply an unstaged `chmod +x` in the working tree.
+    let staged = base.replace("line 02: original", "line 02: staged");
+    repo.write("script.sh", &staged);
+    repo.git(&["add", "script.sh"]);
+    let worktree = staged.replace("line 18: original", "line 18: unstaged");
+    repo.write("script.sh", &worktree);
+    let mut perms = fs::metadata(repo.path().join("script.sh"))
+        .unwrap()
+        .permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(repo.path().join("script.sh"), perms).unwrap();
+
+    // Part A: Failing run rolls back without rewriting untouched.txt and preserves `git add -N`.
+    let fail_rules = StaticRules::new(vec![StaticRule::new(
+        "*.sh",
+        vec![sh_cmd(r#"echo "dirty" > script.sh; exit 1"#)],
+    )]);
+    let failed = staged_core::run(
+        &repo.options(),
+        &fail_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(failed.status, RunStatus::TaskFailed);
+    assert_eq!(
+        fs::metadata(&untouched_path).unwrap().modified().unwrap(),
+        orig_mtime,
+        "targeted rollback should not rewrite untouched tracked files"
+    );
+    let status = repo.git(&["status", "--porcelain=v1"]);
+    assert!(
+        status.lines().any(|l| l == " A intent.txt"),
+        "intent-to-add status lost on rollback: {status}"
+    );
+    assert_eq!(repo.read("intent.txt"), "intent content\n");
+    assert_ne!(
+        fs::metadata(repo.path().join("script.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0,
+        "unstaged +x lost on rollback"
+    );
+
+    // Part B: Clean 3-way merge preserves unstaged +x on disk while keeping index 100644.
+    let fmt_rules = StaticRules::new(vec![StaticRule::new(
+        "*.sh",
+        vec![sh_cmd(
+            r#"for f in "$@"; do sed 's/line 02: staged/line 02: FIXED/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
+        )],
+    )]);
+    let ok = staged_core::run(
+        &repo.options(),
+        &fmt_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(ok.status, RunStatus::Success);
+    assert!(repo.read("script.sh").contains("line 02: FIXED"));
+    assert!(repo.read("script.sh").contains("line 18: unstaged"));
+    assert_ne!(
+        fs::metadata(repo.path().join("script.sh"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111,
+        0,
+        "unstaged +x lost after 3-way merge"
+    );
+    let idx_mode = repo.git(&["ls-files", "--stage", "script.sh"]);
+    assert!(
+        idx_mode.starts_with("100644 "),
+        "index mode unexpectedly changed: {idx_mode}"
+    );
+}

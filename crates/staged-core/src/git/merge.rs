@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use super::{Git, GitError};
 
 pub(crate) enum MergeFileResult {
-    Clean(Vec<u8>),
+    Clean { bytes: Vec<u8>, executable: bool },
     Conflict,
 }
 
@@ -19,15 +19,21 @@ pub(crate) fn cat_filtered(
     git.run(&["cat-file", "--filters", &spec])
 }
 
-/// Returns `true` only for regular (`100644`) or executable (`100755`) blobs;
-/// excludes symlinks (`120000`) and submodules/gitlinks (`160000`).
-pub(crate) fn is_regular_blob(
+/// Returns `Some(true)` for executable blobs (`100755`), `Some(false)` for regular blobs
+/// (`100644`), and `None` for symlinks (`120000`), submodules (`160000`), or missing entries.
+pub(crate) fn regular_blob_executable(
     git: &Git,
     tree_oid: &str,
     repo_path: &str,
-) -> Result<bool, GitError> {
+) -> Result<Option<bool>, GitError> {
     let out = git.run_string(&["ls-tree", tree_oid, "--", repo_path])?;
-    Ok(out.starts_with("100644 ") || out.starts_with("100755 "))
+    if out.starts_with("100755 ") {
+        Ok(Some(true))
+    } else if out.starts_with("100644 ") {
+        Ok(Some(false))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Run a 3-way blob merge between:
@@ -50,11 +56,12 @@ pub(crate) fn merge_partial_file(
     // cannot be text-merged safely.
     let is_regular_on_disk =
         fs::symlink_metadata(&ours_abs).is_ok_and(|meta| meta.file_type().is_file());
-    if worktree_deleted
-        || !is_regular_on_disk
-        || !is_regular_blob(git, orig_index_tree, repo_path)?
-        || !is_regular_blob(git, orig_worktree_tree, repo_path)?
-    {
+    let base_exec = regular_blob_executable(git, orig_index_tree, repo_path)?;
+    let theirs_exec = regular_blob_executable(git, orig_worktree_tree, repo_path)?;
+    let (Some(_), Some(worktree_executable)) = (base_exec, theirs_exec) else {
+        return Ok(MergeFileResult::Conflict);
+    };
+    if worktree_deleted || !is_regular_on_disk {
         return Ok(MergeFileResult::Conflict);
     }
 
@@ -78,7 +85,10 @@ pub(crate) fn merge_partial_file(
     )?;
 
     match merge_out.status.code() {
-        Some(0) => Ok(MergeFileResult::Clean(merge_out.stdout)),
+        Some(0) => Ok(MergeFileResult::Clean {
+            bytes: merge_out.stdout,
+            executable: worktree_executable,
+        }),
         Some(1..=127) => Ok(MergeFileResult::Conflict),
         // `git merge-file` exits with -1 (255 on Unix) for unmergeable binary files.
         Some(255 | -1)

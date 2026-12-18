@@ -200,7 +200,7 @@ pub fn run(
                 backup_ref: &backup_ref,
             });
         }
-        let hidden_count = session.hide_unstaged()?;
+        let hidden_count = session.hide_unstaged(true, true)?;
         sink.on_event(Event::UnstagedHidden {
             file_count: hidden_count,
         });

@@ -50,6 +50,8 @@ pub struct GitSession {
     /// Pre-task disk fingerprints used in `--no-stash` mode so pre-existing unstaged edits on
     /// partially-staged files are not mistaken for task mutations.
     pre_task_fingerprints: Option<HashMap<String, Option<(u64, u64)>>>,
+    /// Exact repo-relative paths hidden during `hide_unstaged()` (tracked for targeted restore).
+    hidden_paths: Vec<String>,
     hidden: bool,
     finalized: bool,
 }
@@ -67,6 +69,7 @@ impl GitSession {
             stash_enabled,
             backup: None,
             pre_task_fingerprints: None,
+            hidden_paths: Vec::new(),
             hidden: false,
             finalized: false,
         }
@@ -181,20 +184,41 @@ impl GitSession {
     }
 
     /// Phase 3: Check out exact staged snapshots for tracked files that have unstaged changes.
-    pub fn hide_unstaged(&mut self) -> Result<usize, GitError> {
+    /// When `hide_all_unstaged` is `true`, hides all `unstaged_tracked` files; when `false` and
+    /// `hide_partially_staged` is `true`, hides only partially-staged files.
+    pub fn hide_unstaged(
+        &mut self,
+        hide_partially_staged: bool,
+        hide_all_unstaged: bool,
+    ) -> Result<usize, GitError> {
         if !self.stash_enabled || self.hidden {
+            return Ok(0);
+        }
+        if !hide_partially_staged && !hide_all_unstaged {
             return Ok(0);
         }
         if self.backup.is_none() {
             self.create_backup()?;
         }
 
-        let count = self.snapshot.unstaged_tracked.len();
+        let paths_to_hide: Vec<String> = if hide_all_unstaged {
+            self.snapshot.unstaged_tracked.clone()
+        } else {
+            self.snapshot
+                .staged_files
+                .iter()
+                .filter(|f| f.state == StagedState::PartiallyStaged)
+                .map(|f| f.repo_path.clone())
+                .collect()
+        };
+
+        let count = paths_to_hide.len();
+        self.hidden_paths.clone_from(&paths_to_hide);
         // Mark hidden BEFORE mutating the working tree so a midway checkout-index error still
         // triggers atomic rollback in Drop instead of deleting the backup.
         self.hidden = true;
         if count > 0 {
-            let stdin = encode_nul_paths(self.snapshot.unstaged_tracked.iter().map(String::as_str));
+            let stdin = encode_nul_paths(paths_to_hide.iter().map(String::as_str));
             self.git
                 .run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
         }
@@ -285,7 +309,7 @@ impl GitSession {
         let merge_dir = backup.run_dir.join("merge");
         fs::create_dir_all(&merge_dir)?;
 
-        let mut merged_outputs: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut merged_outputs: Vec<(String, Vec<u8>, bool)> = Vec::new();
         let mut conflicted_files: Vec<String> = Vec::new();
 
         for path in &modified_targeted {
@@ -301,7 +325,9 @@ impl GitSession {
                 path,
                 deleted_set.contains(path.as_str()),
             )? {
-                MergeFileResult::Clean(bytes) => merged_outputs.push((path.clone(), bytes)),
+                MergeFileResult::Clean { bytes, executable } => {
+                    merged_outputs.push((path.clone(), bytes, executable));
+                }
                 MergeFileResult::Conflict => conflicted_files.push(path.clone()),
             }
         }
@@ -342,16 +368,18 @@ impl GitSession {
             )?;
         }
 
-        // 2. Write 3-way merged bytes back to working tree so unstaged edits return cleanly.
-        for (path, bytes) in merged_outputs {
-            fs::write(self.snapshot.repo_root.join(&path), bytes)?;
+        // 2. Write 3-way merged bytes back to working tree so unstaged edits return cleanly,
+        // preserving any unstaged executable-bit change from Theirs (B).
+        for (path, bytes, executable) in merged_outputs {
+            let abs = self.snapshot.repo_root.join(&path);
+            fs::write(&abs, bytes)?;
+            apply_executable_bit(&abs, executable);
         }
 
-        // 3. Restore all untouched unstaged tracked files directly from backup.index (B).
+        // 3. Restore all hidden unstaged tracked files NOT modified by tasks from backup.index (B).
         let modified_set: HashSet<&str> = modified_targeted.iter().map(String::as_str).collect();
         let untouched_restore: Vec<&str> = self
-            .snapshot
-            .unstaged_tracked
+            .hidden_paths
             .iter()
             .map(String::as_str)
             .filter(|p| !modified_set.contains(p) && !deleted_set.contains(p))
@@ -363,8 +391,9 @@ impl GitSession {
             backup_git.run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
         }
 
+        let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         for del in &self.snapshot.worktree_deleted {
-            if !modified_set.contains(del.as_str()) {
+            if hidden_set.contains(del.as_str()) && !modified_set.contains(del.as_str()) {
                 let _ = fs::remove_file(self.snapshot.repo_root.join(del));
             }
         }
@@ -444,8 +473,7 @@ impl GitSession {
             .map(String::as_str)
             .collect();
         let to_restore: Vec<&str> = self
-            .snapshot
-            .unstaged_tracked
+            .hidden_paths
             .iter()
             .map(String::as_str)
             .filter(|p| !skip.contains(p) && !deleted_set.contains(p))
@@ -457,8 +485,9 @@ impl GitSession {
             backup_git.run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
         }
 
+        let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         for del in &self.snapshot.worktree_deleted {
-            if !skip.contains(del.as_str()) {
+            if hidden_set.contains(del.as_str()) && !skip.contains(del.as_str()) {
                 let _ = fs::remove_file(self.snapshot.repo_root.join(del));
             }
         }
@@ -477,13 +506,65 @@ impl GitSession {
 
     /// Phase 6: Atomically restore exact pre-run index (O) and tracked worktree (B).
     /// Never calls `git reset --hard`, preserving `MERGE_HEAD`, `REBASE_HEAD`, and untracked files.
+    /// Only checks out tracked paths that were hidden or actually differ from `B`, leaving
+    /// unrelated mtimes and `--assume-unchanged` files untouched.
     pub fn rollback(&mut self, preserve_recovery: bool) -> Result<(), GitError> {
         if let Some(ref backup) = self.backup {
+            // Compute the exact set of tracked paths currently diverging from Theirs (B)
+            // before resetting the index.
+            let deleted_set: HashSet<&str> = self
+                .snapshot
+                .worktree_deleted
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let intent_set: HashSet<&str> = self
+                .snapshot
+                .intent_to_add
+                .iter()
+                .map(String::as_str)
+                .collect();
+
+            let mut to_restore: BTreeSet<String> = self
+                .hidden_paths
+                .iter()
+                .filter(|p| !deleted_set.contains(p.as_str()) && !intent_set.contains(p.as_str()))
+                .cloned()
+                .collect();
+
+            if let Ok(raw_diff) =
+                self.git
+                    .run(&["diff", "--name-only", "-z", &backup.orig_worktree_tree])
+            {
+                for path in raw_diff
+                    .split(|&b| b == 0)
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|s| String::from_utf8(s.to_vec()).ok())
+                {
+                    if !deleted_set.contains(path.as_str()) && !intent_set.contains(path.as_str()) {
+                        to_restore.insert(path);
+                    }
+                }
+            }
+
             self.git
                 .run(&["read-tree", "--reset", &backup.orig_index_tree])?;
 
-            let backup_git = self.git.with_index(&backup.backup_index);
-            backup_git.run(&["checkout-index", "-f", "-a"])?;
+            if !self.snapshot.intent_to_add.is_empty() {
+                let stdin =
+                    encode_nul_paths(self.snapshot.intent_to_add.iter().map(String::as_str));
+                let _ = self.git.run_with_stdin(
+                    &["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                    Some(&stdin),
+                );
+            }
+
+            if !to_restore.is_empty() {
+                let backup_git = self.git.with_index(&backup.backup_index);
+                let stdin = encode_nul_paths(to_restore.iter().map(String::as_str));
+                backup_git
+                    .run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
+            }
 
             for del in &self.snapshot.worktree_deleted {
                 let _ = fs::remove_file(self.snapshot.repo_root.join(del));
@@ -491,6 +572,7 @@ impl GitSession {
         }
 
         self.hidden = false;
+        self.hidden_paths.clear();
         self.cleanup_artifacts(preserve_recovery);
         Ok(())
     }
@@ -517,6 +599,27 @@ impl Drop for GitSession {
         }
     }
 }
+
+#[cfg(unix)]
+fn apply_executable_bit(path: &std::path::Path, executable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        let mode = perms.mode();
+        let new_mode = if executable {
+            mode | 0o111
+        } else {
+            mode & !0o111
+        };
+        if new_mode != mode {
+            perms.set_mode(new_mode);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn apply_executable_bit(_path: &std::path::Path, _executable: bool) {}
 
 /// Lightweight deterministic fingerprint (`(len, fnv1a_64)`) of a file or symlink on disk.
 /// Returns `None` if the path does not exist.

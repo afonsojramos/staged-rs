@@ -73,7 +73,29 @@ fn build_overlap_dag(tasks: &[ResolvedTask]) -> Vec<DagNode> {
     nodes
 }
 
-/// Map each task's repo-relative file paths into `cwd`-relative paths for command invocation.
+struct InFlightGuard<'a> {
+    state: &'a Mutex<SchedulerState>,
+    cv: &'a Condvar,
+    abort: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.abort.store(true, Ordering::Release);
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.in_flight = guard.in_flight.saturating_sub(1);
+            guard.failed = true;
+            self.cv.notify_all();
+        }
+    }
+}
+
+/// Map each task's repo-relative file paths into command arguments and run the overlap DAG.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_tasks(
     tasks: &[ResolvedTask],
@@ -156,6 +178,13 @@ pub(crate) fn run_tasks(
                         }
                     };
 
+                    let mut in_flight_guard = InFlightGuard {
+                        state: state_ref,
+                        cv: cv_ref,
+                        abort: abort_ref,
+                        armed: true,
+                    };
+
                     let task = &tasks[task_index];
                     let mut seen_files = BTreeSet::new();
                     let cmd_files: Vec<String> = task
@@ -236,6 +265,7 @@ pub(crate) fn run_tasks(
                         duration,
                     };
 
+                    in_flight_guard.armed = false;
                     let mut guard = state_ref
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);

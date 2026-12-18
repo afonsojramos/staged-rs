@@ -40,6 +40,8 @@ pub struct RepoSnapshot {
     pub unstaged_tracked: Vec<String>,
     /// Tracked files currently deleted in the working tree (`AD`, `MD`, ` D`).
     pub worktree_deleted: Vec<String>,
+    /// Intent-to-add files (`git add -N`, porcelain ` A`) that `read-tree --reset` would strip.
+    pub intent_to_add: Vec<String>,
 }
 
 /// RAII exclusive lockfile at `<git_dir>/staged.lock` with stale-PID recovery.
@@ -62,7 +64,16 @@ impl RepoLock {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     if attempt == 0 && is_stale_lock(&path) {
-                        let _ = fs::remove_file(&path);
+                        // Claim the stale lock atomically via rename before unlinking so two
+                        // concurrent processes can never delete each other's newly created lock.
+                        let nonce = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_nanos());
+                        let claimed = git_dir
+                            .join(format!("staged.lock.stale.{}-{nonce}", std::process::id()));
+                        if fs::rename(&path, &claimed).is_ok() {
+                            let _ = fs::remove_file(&claimed);
+                        }
                         continue;
                     }
                     return Err(GitError::AlreadyLocked(path));
@@ -211,6 +222,7 @@ pub fn inspect_repo_locked(
         staged_files: parsed.staged_files,
         unstaged_tracked: parsed.unstaged_tracked,
         worktree_deleted: parsed.worktree_deleted,
+        intent_to_add: parsed.intent_to_add,
     })
 }
 
@@ -243,6 +255,7 @@ struct ParsedStatus {
     staged_files: Vec<StagedFile>,
     unstaged_tracked: Vec<String>,
     worktree_deleted: Vec<String>,
+    intent_to_add: Vec<String>,
 }
 
 fn parse_porcelain_z(
@@ -254,6 +267,7 @@ fn parse_porcelain_z(
     let mut staged_files = Vec::new();
     let mut unstaged_tracked = Vec::new();
     let mut worktree_deleted = Vec::new();
+    let mut intent_to_add = Vec::new();
     let mut unmerged = Vec::new();
 
     let mut iter = raw.split(|&b| b == 0).filter(|entry| !entry.is_empty());
@@ -279,6 +293,12 @@ fn parse_porcelain_z(
         // Unmerged index states block `git write-tree`; fail cleanly before mutating anything.
         if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D') {
             unmerged.push(repo_path);
+            continue;
+        }
+
+        // Intent-to-add (`git add -N`): empty index placeholder with untracked worktree content.
+        if x == b' ' && y == b'A' {
+            intent_to_add.push(repo_path);
             continue;
         }
 
@@ -319,6 +339,7 @@ fn parse_porcelain_z(
         staged_files,
         unstaged_tracked,
         worktree_deleted,
+        intent_to_add,
     })
 }
 

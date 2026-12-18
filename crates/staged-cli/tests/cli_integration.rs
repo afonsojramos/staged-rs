@@ -115,3 +115,82 @@ fn monorepo_subpackage_config_discovery_and_toml_order() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[cfg(unix)]
+fn write_executable(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+/// Each staged file uses its closest config (lint-staged multi-config behavior); commands run in
+/// that config's directory and resolve bare binaries from the nearest `node_modules/.bin`.
+#[cfg(unix)]
+#[test]
+fn nested_configs_yaml_and_node_modules_bin_resolution() {
+    let repo = temp_repo("nested-yaml");
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    // Root config (YAML) appends "root" via a root-level node_modules binary.
+    fs::write(repo.join(".lintstagedrc.yml"), "'*.txt': tag-file\n").unwrap();
+    write_executable(
+        &repo.join("node_modules/.bin/tag-file"),
+        "#!/bin/sh\nfor f in \"$@\"; do echo \"root:$(basename \"$PWD\")\" >> \"$f\"; done\n",
+    );
+    // Package config (extensionless YAML) shadows the root config for files under packages/app,
+    // and its own node_modules/.bin wins over the root one.
+    fs::create_dir_all(repo.join("packages/app")).unwrap();
+    fs::write(
+        repo.join("packages/app/.lintstagedrc"),
+        "\"*.txt\":\n  - tag-file\n",
+    )
+    .unwrap();
+    write_executable(
+        &repo.join("packages/app/node_modules/.bin/tag-file"),
+        "#!/bin/sh\nfor f in \"$@\"; do echo \"app:$(basename \"$PWD\")\" >> \"$f\"; done\n",
+    );
+    fs::write(repo.join(".gitignore"), "node_modules\n").unwrap();
+    fs::write(repo.join("top.txt"), "top\n").unwrap();
+    fs::write(repo.join("packages/app/inner.txt"), "inner\n").unwrap();
+    run_git(&repo, &["add", "-A"]);
+
+    let out = Command::new(bin).current_dir(&repo).output().unwrap();
+    assert!(
+        out.status.success(),
+        "staged failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let repo_name = repo.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(
+        run_git(&repo, &["show", ":top.txt"]),
+        format!("top\nroot:{repo_name}\n")
+    );
+    assert_eq!(
+        run_git(&repo, &["show", ":packages/app/inner.txt"]),
+        "inner\napp:app\n"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+/// A repo with staged files but no config anywhere exits non-zero with a clear message.
+#[test]
+fn missing_config_fails_clearly() {
+    let repo = temp_repo("no-config");
+    let bin = env!("CARGO_BIN_EXE_staged");
+    fs::write(repo.join("a.txt"), "a\n").unwrap();
+    run_git(&repo, &["add", "-A"]);
+
+    let out = Command::new(bin).current_dir(&repo).output().unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no staged configuration found"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&repo);
+}

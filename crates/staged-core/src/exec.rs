@@ -1,5 +1,6 @@
+use std::ffi::OsString;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -77,6 +78,7 @@ pub(crate) fn chunk_files(
 pub(crate) fn execute_command_spec(
     spec: &CommandSpec,
     files: &[String],
+    repo_root: &Path,
     default_cwd: &Path,
     max_arg_length: usize,
     cancel: &CancelToken,
@@ -116,7 +118,7 @@ pub(crate) fn execute_command_spec(
         });
 
         let started = Instant::now();
-        let run_res = spawn_and_wait_cancellable(spec, chunk, cwd, cancel, abort);
+        let run_res = spawn_and_wait_cancellable(spec, chunk, repo_root, cwd, cancel, abort);
         let duration = started.elapsed();
 
         match run_res {
@@ -190,17 +192,25 @@ enum SpawnWaitResult {
 fn spawn_and_wait_cancellable(
     spec: &CommandSpec,
     extra_files: &[String],
+    repo_root: &Path,
     cwd: &Path,
     cancel: &CancelToken,
     abort: &AtomicBool,
 ) -> std::io::Result<SpawnWaitResult> {
-    let mut cmd = Command::new(&spec.program);
+    let bin_dirs = collect_node_modules_bins(cwd, repo_root);
+    let (resolved_program, augmented_path) = resolve_program_and_path(&spec.program, &bin_dirs);
+
+    let mut cmd = Command::new(&resolved_program);
     cmd.current_dir(cwd)
         .args(&spec.args)
         .args(extra_files)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    if let Some(path_val) = augmented_path {
+        cmd.env("PATH", path_val);
+    }
 
     configure_process_group(&mut cmd);
 
@@ -403,6 +413,97 @@ fn attach_windows_job(child: &Child) -> Option<WindowsJobGuard> {
 #[cfg(not(windows))]
 fn attach_windows_job(_child: &Child) -> Option<()> {
     None
+}
+
+/// Collect existing `node_modules/.bin` directories walking upward from `cwd` through `repo_root`
+/// (nearest first), matching npm/pnpm/yarn and `lint-staged` executable discovery.
+fn collect_node_modules_bins(cwd: &Path, repo_root: &Path) -> Vec<PathBuf> {
+    let mut bins = Vec::new();
+    let canonical_root = std::fs::canonicalize(repo_root).ok();
+    let mut cur = Some(cwd);
+    while let Some(dir) = cur {
+        let candidate = dir.join("node_modules").join(".bin");
+        if candidate.is_dir() {
+            bins.push(candidate);
+        }
+        if dir == repo_root
+            || canonical_root
+                .as_ref()
+                .is_some_and(|root| std::fs::canonicalize(dir).ok().as_ref() == Some(root))
+        {
+            break;
+        }
+        cur = dir.parent();
+    }
+    bins
+}
+
+/// Resolve bare program names against `node_modules/.bin` first (avoiding `posix_spawnp` ignoring
+/// the child's modified `PATH` on Unix, and handling `.cmd`/`.exe` on Windows) while also
+/// returning an augmented `PATH` for child sub-processes.
+fn resolve_program_and_path(program: &str, bin_dirs: &[PathBuf]) -> (OsString, Option<OsString>) {
+    let augmented_path = if bin_dirs.is_empty() {
+        None
+    } else {
+        let mut entries: Vec<PathBuf> = bin_dirs.to_vec();
+        if let Some(existing) = std::env::var_os("PATH") {
+            entries.extend(std::env::split_paths(&existing));
+        }
+        std::env::join_paths(entries).ok()
+    };
+
+    let has_separator = program.contains('/') || program.contains('\\');
+    if !has_separator {
+        for dir in bin_dirs {
+            if let Some(found) = find_executable_in_dir(dir, program) {
+                return (found.into_os_string(), augmented_path);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(existing) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&existing) {
+                if let Some(found) = find_executable_in_dir(&dir, program) {
+                    return (found.into_os_string(), augmented_path);
+                }
+            }
+        }
+    }
+
+    (OsString::from(program), augmented_path)
+}
+
+#[cfg(unix)]
+fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let candidate = dir.join(program);
+    let meta = std::fs::metadata(&candidate).ok()?;
+    if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+    let direct = dir.join(program);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
+    for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+        let candidate = dir.join(format!("{program}{ext}"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(unix, windows)))]
+fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+    let candidate = dir.join(program);
+    candidate.is_file().then_some(candidate)
 }
 
 #[cfg(test)]

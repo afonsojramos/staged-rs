@@ -1,10 +1,15 @@
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
-use staged_core::{CommandSpec, StaticRule, StaticRules};
+use staged_core::{
+    CommandResolver, CommandSpec, ResolveContext, ResolveError, ResolvedTask, StaticRule,
+    StaticRules,
+};
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -24,7 +29,7 @@ impl fmt::Display for ConfigError {
         match self {
             Self::NotFound => write!(
                 f,
-                "no staged configuration found (looked for .stagedrc.json, staged.json, .stagedrc.toml, staged.toml, .lintstagedrc.json, package.json)"
+                "no staged configuration found (looked for .stagedrc*, staged.{{json,toml,yaml,yml}}, .lintstagedrc*, package.json)"
             ),
             Self::Io { path, source } => {
                 write!(f, "failed to read config `{}`: {source}", path.display())
@@ -40,6 +45,7 @@ impl std::error::Error for ConfigError {}
 
 pub struct LoadedConfig {
     pub path: PathBuf,
+    pub dir: PathBuf,
     pub rules: StaticRules,
 }
 
@@ -62,7 +68,7 @@ impl CommandList {
     }
 }
 
-/// Custom ordered map wrapper so JSON/TOML rule declaration order is preserved without
+/// Custom ordered map wrapper so JSON/YAML/TOML rule declaration order is preserved without
 /// needing extra crate features (declaration order controls overlap serialization).
 struct OrderedRules(Vec<StaticRule>);
 
@@ -111,41 +117,176 @@ const CANDIDATE_FILES: &[&str] = &[
     "staged.json",
     ".stagedrc.toml",
     "staged.toml",
+    ".stagedrc.yaml",
+    ".stagedrc.yml",
+    "staged.yaml",
+    "staged.yml",
+    ".stagedrc",
     ".lintstagedrc.json",
+    ".lintstagedrc.yaml",
+    ".lintstagedrc.yml",
+    ".lintstagedrc",
     "package.json",
 ];
 
-pub fn load_config(
-    explicit_path: Option<&Path>,
-    start_dir: &Path,
-) -> Result<LoadedConfig, ConfigError> {
-    if let Some(path) = explicit_path {
-        return parse_file(path);
-    }
+pub fn load_explicit_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
+    parse_file(path)
+}
 
-    let mut dir = Some(start_dir);
-    while let Some(current) = dir {
-        for name in CANDIDATE_FILES {
-            let candidate = current.join(name);
-            if !candidate.is_file() {
-                continue;
+/// Discover a single config walking up from `start_dir` to `stop_dir` (or `.git` boundary).
+pub fn find_config_in_dir(dir: &Path) -> Result<Option<LoadedConfig>, ConfigError> {
+    for name in CANDIDATE_FILES {
+        let candidate = dir.join(name);
+        if !candidate.is_file() {
+            continue;
+        }
+        if *name == "package.json" {
+            if let Some(cfg) = parse_package_json(&candidate)? {
+                return Ok(Some(cfg));
             }
-            if *name == "package.json" {
-                match parse_package_json(&candidate)? {
-                    Some(cfg) => return Ok(cfg),
-                    None => continue,
+            continue;
+        }
+        return parse_file(&candidate).map(Some);
+    }
+    Ok(None)
+}
+
+/// Multi-directory monorepo config resolver (matching `lint-staged` 17):
+/// each staged file is matched against its closest ancestor config directory up to `repo_root`,
+/// with commands executed in that config's directory.
+pub struct MultiDirConfigResolver;
+
+/// A loaded config plus `(repo_path, path_relative_to_config_dir)` pairs in its scope.
+type ConfigScope = (Arc<LoadedConfig>, Vec<(String, String)>);
+
+impl CommandResolver for MultiDirConfigResolver {
+    fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+        let canonical_root =
+            fs::canonicalize(ctx.repo_root).unwrap_or_else(|_| ctx.repo_root.to_path_buf());
+
+        // Cache per-directory lookup results so thousands of files in the same dir hit disk once.
+        let mut dir_cache: HashMap<PathBuf, Option<Arc<LoadedConfig>>> = HashMap::new();
+        // Map config file path -> (LoadedConfig, matched files in that config's scope).
+        let mut grouped: BTreeMap<PathBuf, ConfigScope> = BTreeMap::new();
+
+        for file in ctx.staged_files {
+            let abs = fs::canonicalize(&file.abs_path).unwrap_or_else(|_| file.abs_path.clone());
+            let start_dir = abs.parent().unwrap_or(&canonical_root);
+
+            let config = find_closest_config(start_dir, &canonical_root, &mut dir_cache)
+                .map_err(|e| ResolveError::Custom(e.to_string()))?;
+
+            if let Some(cfg) = config {
+                let rel_to_cfg = relative_slash_path(&abs, &cfg.dir);
+                grouped
+                    .entry(cfg.path.clone())
+                    .or_insert_with(|| (Arc::clone(&cfg), Vec::new()))
+                    .1
+                    .push((file.repo_path.clone(), rel_to_cfg));
+            }
+        }
+
+        if grouped.is_empty() {
+            // If no config exists even at cwd/repo_root, surface ConfigError::NotFound cleanly
+            // (matching lint-staged exiting non-zero when no config exists in the repo).
+            let fallback = find_closest_config(ctx.cwd, &canonical_root, &mut dir_cache)
+                .map_err(|e| ResolveError::Custom(e.to_string()))?;
+            if fallback.is_none() {
+                return Err(ResolveError::Custom(ConfigError::NotFound.to_string()));
+            }
+            return Ok(Vec::new());
+        }
+
+        let mut tasks = Vec::new();
+        let multiple_configs = grouped.len() > 1;
+
+        for (_cfg_path, (cfg, files)) in grouped {
+            let cfg_rel_prefix = if multiple_configs {
+                let rel = relative_slash_path(&cfg.dir, &canonical_root);
+                if rel == "." {
+                    String::new()
+                } else {
+                    format!("{rel}: ")
+                }
+            } else {
+                String::new()
+            };
+
+            for rule in &cfg.rules.rules {
+                let compiled = ctx.matcher.compile(&rule.pattern).map_err(|source| {
+                    ResolveError::InvalidGlob {
+                        pattern: rule.pattern.clone(),
+                        source,
+                    }
+                })?;
+
+                let allow_outside = rule.pattern.starts_with("..");
+                let matched_repo_paths: Vec<String> = files
+                    .iter()
+                    .filter(|(_, rel)| {
+                        if !allow_outside && (rel.starts_with("../") || rel == "..") {
+                            return false;
+                        }
+                        compiled.is_match(rel)
+                    })
+                    .map(|(repo_path, _)| repo_path.clone())
+                    .collect();
+
+                if !matched_repo_paths.is_empty() {
+                    let commands: Vec<CommandSpec> = rule
+                        .commands
+                        .iter()
+                        .map(|cmd| {
+                            let mut c = cmd.clone();
+                            c.cwd = Some(cfg.dir.clone());
+                            c
+                        })
+                        .collect();
+
+                    tasks.push(ResolvedTask {
+                        label: format!("{cfg_rel_prefix}{}", rule.pattern),
+                        commands,
+                        files: matched_repo_paths,
+                    });
                 }
             }
-            return parse_file(&candidate);
         }
-        // Stop searching once we reach the repository root (`.git` file or dir).
-        if current.join(".git").exists() {
+
+        Ok(tasks)
+    }
+}
+
+fn find_closest_config(
+    start_dir: &Path,
+    repo_root: &Path,
+    cache: &mut HashMap<PathBuf, Option<Arc<LoadedConfig>>>,
+) -> Result<Option<Arc<LoadedConfig>>, ConfigError> {
+    let mut visited = Vec::new();
+    let mut cur = Some(start_dir);
+    let mut found: Option<Arc<LoadedConfig>> = None;
+
+    while let Some(dir) = cur {
+        if let Some(cached) = cache.get(dir) {
+            found.clone_from(cached);
             break;
         }
-        dir = current.parent();
+        if let Some(cfg) = find_config_in_dir(dir)? {
+            let arc = Arc::new(cfg);
+            cache.insert(dir.to_path_buf(), Some(Arc::clone(&arc)));
+            found = Some(arc);
+            break;
+        }
+        visited.push(dir.to_path_buf());
+        if dir == repo_root {
+            break;
+        }
+        cur = dir.parent();
     }
 
-    Err(ConfigError::NotFound)
+    for dir in visited {
+        cache.insert(dir, found.clone());
+    }
+    Ok(found)
 }
 
 fn parse_file(path: &Path) -> Result<LoadedConfig, ConfigError> {
@@ -165,24 +306,49 @@ fn parse_file(path: &Path) -> Result<LoadedConfig, ConfigError> {
         });
     }
 
-    let is_toml = path
+    let ext = path
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("toml"));
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
 
-    let ordered: OrderedRules = if is_toml {
-        toml::from_str(&contents).map_err(|e| ConfigError::Parse {
+    let ordered: OrderedRules = match ext.as_deref() {
+        Some("toml") => toml::from_str(&contents).map_err(|e| ConfigError::Parse {
             path: path.to_path_buf(),
             message: e.to_string(),
-        })?
-    } else {
-        serde_json::from_str(&contents).map_err(|e| ConfigError::Parse {
+        })?,
+        Some("json") => serde_json::from_str(&contents).map_err(|e| ConfigError::Parse {
             path: path.to_path_buf(),
             message: e.to_string(),
-        })?
+        })?,
+        Some("yaml" | "yml") => {
+            serde_yaml_ng::from_str(&contents).map_err(|e| ConfigError::Parse {
+                path: path.to_path_buf(),
+                message: e.to_string(),
+            })?
+        }
+        _ => {
+            // Extensionless files (`.stagedrc`, `.lintstagedrc`): try JSON first, then YAML.
+            if contents.trim_start().starts_with('{') {
+                serde_json::from_str(&contents).map_err(|e| ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    message: e.to_string(),
+                })?
+            } else {
+                serde_yaml_ng::from_str(&contents).map_err(|e| ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    message: e.to_string(),
+                })?
+            }
+        }
     };
 
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = canonical
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+
     Ok(LoadedConfig {
-        path: path.to_path_buf(),
+        path: canonical,
+        dir,
         rules: StaticRules::new(ordered.0),
     })
 }
@@ -200,8 +366,46 @@ fn parse_package_json(path: &Path) -> Result<Option<LoadedConfig>, ConfigError> 
     let Some(ordered) = pkg.staged.or(pkg.lint_staged) else {
         return Ok(None);
     };
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = canonical
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     Ok(Some(LoadedConfig {
-        path: path.to_path_buf(),
+        path: canonical,
+        dir,
         rules: StaticRules::new(ordered.0),
     }))
+}
+
+fn relative_slash_path(target: &Path, base: &Path) -> String {
+    let target_comps: Vec<Component<'_>> = target.components().collect();
+    let base_comps: Vec<Component<'_>> = base.components().collect();
+
+    let mut common = 0;
+    while common < target_comps.len()
+        && common < base_comps.len()
+        && target_comps[common] == base_comps[common]
+    {
+        common += 1;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in &base_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            parts.push("..".to_owned());
+        }
+    }
+    for comp in &target_comps[common..] {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::ParentDir => parts.push("..".to_owned()),
+            _ => {}
+        }
+    }
+
+    if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
 }

@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use staged_core::{CancelToken, RunOptions, RunStatus};
+use staged_core::{CancelToken, CommandResolver, RunOptions, RunStatus};
 
-use crate::config::load_config;
+use crate::config::{MultiDirConfigResolver, load_explicit_config};
 use crate::reporter::TerminalReporter;
 
 #[derive(Debug, Clone)]
@@ -146,23 +146,20 @@ fn main() -> ExitCode {
         },
     };
 
-    let loaded = match load_config(cli.config.as_deref(), &cwd) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            if !cli.quiet {
-                eprintln!("staged: {err}");
+    let explicit_cfg = match cli.config.as_deref() {
+        Some(path) => match load_explicit_config(path) {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                if !cli.quiet {
+                    eprintln!("staged: {err}");
+                }
+                return ExitCode::from(1);
             }
-            return ExitCode::from(1);
-        }
+        },
+        None => None,
     };
 
-    // Anchor relative paths to the config directory when config was discovered automatically
-    // in an ancestor (such as workspace-root config from a monorepo sub-package).
-    let effective_cwd = if cli.config.is_some() {
-        cwd
-    } else {
-        loaded.path.parent().map_or(cwd, PathBuf::from)
-    };
+    let effective_cwd = cwd;
 
     let hide_partially_staged = if cli.no_hide_partially_staged {
         false
@@ -214,7 +211,12 @@ fn main() -> ExitCode {
 
     let reporter = TerminalReporter::new(options.verbose, cli.quiet, cli.debug);
 
-    match staged_core::run(&options, &loaded.rules, &reporter, &cancel) {
+    let resolver: &dyn CommandResolver = match explicit_cfg.as_ref() {
+        Some(cfg) => &cfg.rules,
+        None => &MultiDirConfigResolver,
+    };
+
+    match staged_core::run(&options, resolver, &reporter, &cancel) {
         Ok(outcome) => match outcome.status {
             RunStatus::Success | RunStatus::NoStagedFiles | RunStatus::NoMatchingTasks => {
                 ExitCode::SUCCESS

@@ -223,6 +223,7 @@ pub(crate) fn run_tasks(
                         match execute_command_spec(
                             cmd,
                             &cmd_files,
+                            repo_root,
                             default_cwd,
                             max_arg_length,
                             cancel,

@@ -21,6 +21,14 @@ pub struct RecoveryInfo {
     pub conflicted_files: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ApplyOptions {
+    pub fail_on_changes: bool,
+    pub allow_empty: bool,
+    pub revert_on_error: bool,
+    pub stage_changes: bool,
+}
+
 #[derive(Debug)]
 pub enum ApplyOutcome {
     Clean { modified_files: Vec<String> },
@@ -75,10 +83,11 @@ impl GitSession {
         }
     }
 
-    /// Snapshot current disk contents of `targeted_files` before tasks run when `--no-stash` is
-    /// active, so we only treat actual post-task mutations as modified.
+    /// Snapshot current disk contents of `targeted_files` before tasks run whenever unstaged
+    /// edits are not hidden (e.g. `--no-stash`, `--no-hide-partially-staged`, or `--diff`), so we
+    /// only treat actual post-task mutations as modified.
     pub fn snapshot_pre_task_worktree(&mut self, targeted_files: &BTreeSet<String>) {
-        if self.stash_enabled {
+        if self.hidden {
             return;
         }
         let mut map = HashMap::with_capacity(targeted_files.len());
@@ -226,16 +235,21 @@ impl GitSession {
     }
 
     /// Phase 5: Re-stage targeted edits, 3-way merge modified partially-staged files, and restore
-    /// untouched unstaged edits.
+    /// untouched hidden edits. When `opts.stage_changes` is `false` (e.g. `--diff` mode), checks
+    /// `--fail-on-changes` without mutating the Git index.
     pub fn apply_and_merge(
         &mut self,
         targeted_files: &BTreeSet<String>,
-        fail_on_changes: bool,
-        allow_empty: bool,
-        revert_on_error: bool,
+        opts: ApplyOptions,
     ) -> Result<ApplyOutcome, GitError> {
+        let ApplyOptions {
+            fail_on_changes,
+            allow_empty,
+            revert_on_error,
+            stage_changes,
+        } = opts;
         // Discover targeted files mutated on disk during task execution.
-        let modified_targeted: Vec<String> = if !self.stash_enabled
+        let modified_targeted: Vec<String> = if !self.hidden
             && let Some(ref pre_map) = self.pre_task_fingerprints
         {
             targeted_files
@@ -258,7 +272,7 @@ impl GitSession {
         };
 
         if fail_on_changes && !modified_targeted.is_empty() {
-            if revert_on_error {
+            if revert_on_error && self.stash_enabled {
                 self.rollback(false)?;
             } else {
                 self.restore_hidden_preserving_task_edits()?;
@@ -268,8 +282,17 @@ impl GitSession {
             });
         }
 
-        // `--no-stash` mode: skip 3-way merge and only re-stage targeted modified files.
-        if !self.stash_enabled {
+        // `--diff` mode: never mutate the index or stash.
+        if !stage_changes {
+            self.cleanup_artifacts(false);
+            return Ok(ApplyOutcome::Clean {
+                modified_files: modified_targeted,
+            });
+        }
+
+        // `--no-stash` or `--no-hide-partially-staged` (without `--hide-unstaged`): skip 3-way
+        // merge and re-stage targeted modified files directly.
+        if !self.stash_enabled || !self.hidden {
             if !modified_targeted.is_empty() {
                 let stdin = encode_nul_paths(modified_targeted.iter().map(String::as_str));
                 self.git.run_with_stdin(
@@ -278,10 +301,14 @@ impl GitSession {
                 )?;
             }
             if !allow_empty && self.is_staged_diff_empty()? {
-                self.finalized = true;
+                if revert_on_error && self.stash_enabled {
+                    self.rollback(false)?;
+                } else {
+                    self.cleanup_artifacts(false);
+                }
                 return Ok(ApplyOutcome::EmptyCommit);
             }
-            self.finalized = true;
+            self.cleanup_artifacts(false);
             return Ok(ApplyOutcome::Clean {
                 modified_files: modified_targeted,
             });

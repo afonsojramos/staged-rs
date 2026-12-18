@@ -17,7 +17,7 @@ pub use crate::events::{Event, EventSink, NoopEventSink, RollbackReason};
 pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH};
 pub use crate::git::GitError;
 pub use crate::git::inspect::{RepoSnapshot, StagedFile, StagedState, inspect_repo};
-pub use crate::git::state::{ApplyOutcome, GitSession, RecoveryInfo};
+pub use crate::git::state::{ApplyOptions, ApplyOutcome, GitSession, RecoveryInfo};
 pub use crate::glob::{GlobError, GlobMatcher, GlobPattern};
 pub use crate::resolver::{
     CommandResolver, CommandSpec, ResolveContext, ResolveError, ResolvedTask, StaticRule,
@@ -49,14 +49,27 @@ pub struct RunOptions {
     pub cwd: PathBuf,
     /// Optional explicit repo root (for monorepo sub-package invocations, e.g. vite-plus#2177).
     pub repo_root: Option<PathBuf>,
-    /// Create backup & hide unstaged hunks before running tasks (`false` for `--no-stash`).
+    /// Create backup snapshot before running tasks (`false` for `--no-stash`).
     pub stash: bool,
+    /// Hide unstaged changes of partially-staged files before running tasks (`true` by default).
+    pub hide_partially_staged: bool,
+    /// Hide ALL unstaged tracked changes before running tasks (`--hide-unstaged`, `false` by default).
+    pub hide_unstaged: bool,
     /// Roll back to pre-run snapshot on task failure, conflict, or SIGINT.
     pub revert: bool,
     /// Fail the run if any task modifies a targeted staged file (`--fail-on-changes`).
     pub fail_on_changes: bool,
     /// Allow tasks to produce an empty staged diff without failing.
     pub allow_empty: bool,
+    /// Pass file paths relative to each command's cwd instead of absolute paths (`--relative`).
+    pub relative: bool,
+    /// Run all tasks to completion even if one fails before rolling back (`--continue-on-error`).
+    pub continue_on_error: bool,
+    /// Optional Git diff range (e.g. `"origin/main...HEAD"`) to run against instead of staged files.
+    /// Implies `stash = false` and skips re-staging, matching `lint-staged --diff`.
+    pub diff: Option<String>,
+    /// Optional `--diff-filter` for `--diff` mode (defaults to `"ACMR"`).
+    pub diff_filter: Option<String>,
     /// Max parallel tasks for disjoint file sets (defaults to available parallelism).
     pub concurrency: usize,
     /// Max command-line length before chunking file arguments (24KB Win / 128KB Unix).
@@ -73,9 +86,15 @@ impl Default for RunOptions {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             repo_root: None,
             stash: true,
+            hide_partially_staged: true,
+            hide_unstaged: false,
             revert: true,
             fail_on_changes: false,
             allow_empty: false,
+            relative: false,
+            continue_on_error: false,
+            diff: None,
+            diff_filter: None,
             concurrency,
             max_arg_length: None,
             verbose: false,
@@ -133,7 +152,16 @@ pub fn run(
     // Phase 1: Resolve repo topology, acquire exclusive lock, and inspect status.
     let (repo_root, git_dir) = git::inspect::resolve_repo_paths(search_dir)?;
     let lock = git::inspect::RepoLock::acquire(&git_dir)?;
-    let snapshot = git::inspect::inspect_repo_locked(repo_root, git_dir, &options.cwd)?;
+    let is_diff_mode = options.diff.is_some();
+    let effective_stash = options.stash && !is_diff_mode;
+
+    let snapshot = if let Some(ref diff_spec) = options.diff {
+        let diff_args = resolver::split_shell_words(diff_spec);
+        let filter = options.diff_filter.as_deref().unwrap_or("ACMR");
+        git::inspect::inspect_diff_locked(repo_root, git_dir, &options.cwd, &diff_args, filter)?
+    } else {
+        git::inspect::inspect_repo_locked(repo_root, git_dir, &options.cwd)?
+    };
 
     let partial_count = snapshot
         .staged_files
@@ -146,7 +174,7 @@ pub fn run(
         partial_count,
     });
 
-    let mut session = GitSession::begin(snapshot, lock, options.stash);
+    let mut session = GitSession::begin(snapshot, lock, effective_stash);
 
     if session.snapshot().staged_files.is_empty() {
         session.mark_finalized();
@@ -194,13 +222,14 @@ pub fn run(
     }
 
     // Phase 2 & 3: Backup O + B and hide unstaged working-tree edits.
-    if options.stash {
+    if effective_stash {
         if let Some(backup_ref) = session.create_backup()? {
             sink.on_event(Event::BackupCreated {
                 backup_ref: &backup_ref,
             });
         }
-        let hidden_count = session.hide_unstaged(true, true)?;
+        let hidden_count =
+            session.hide_unstaged(options.hide_partially_staged, options.hide_unstaged)?;
         sink.on_event(Event::UnstagedHidden {
             file_count: hidden_count,
         });
@@ -219,7 +248,7 @@ pub fn run(
         };
         match resolver.resolve(&ctx) {
             Ok(tasks) if tasks.is_empty() => {
-                if options.stash {
+                if effective_stash {
                     session.rollback(false)?;
                 } else {
                     session.mark_finalized();
@@ -238,7 +267,7 @@ pub fn run(
             }
             Ok(tasks) => tasks,
             Err(err) => {
-                if options.stash && options.revert {
+                if effective_stash && options.revert {
                     sink.on_event(Event::RollbackStarted {
                         reason: RollbackReason::ResolveFailed,
                     });
@@ -259,18 +288,21 @@ pub fn run(
         tasks.iter().flat_map(|t| t.files.iter().cloned()).collect();
     session.snapshot_pre_task_worktree(&targeted_files);
 
-    let repo_to_cwd_rel: HashMap<&str, &str> = session
+    let repo_to_file: HashMap<&str, &StagedFile> = session
         .snapshot()
         .staged_files
         .iter()
-        .map(|f| (f.repo_path.as_str(), f.cwd_rel_path.as_str()))
+        .map(|f| (f.repo_path.as_str(), f))
         .collect();
 
     let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
     let sched = scheduler::run_tasks(
         &tasks,
-        &repo_to_cwd_rel,
+        &repo_to_file,
+        &session.snapshot().repo_root,
         &options.cwd,
+        options.relative,
+        options.continue_on_error,
         options.concurrency,
         max_arg_length,
         cancel,
@@ -278,7 +310,7 @@ pub fn run(
     );
 
     if sched.cancelled {
-        if options.stash && options.revert {
+        if effective_stash && options.revert {
             sink.on_event(Event::RollbackStarted {
                 reason: RollbackReason::Cancelled,
             });
@@ -302,7 +334,7 @@ pub fn run(
     }
 
     if sched.any_failed {
-        if options.stash && options.revert {
+        if effective_stash && options.revert {
             sink.on_event(Event::RollbackStarted {
                 reason: RollbackReason::TaskFailed,
             });
@@ -332,9 +364,12 @@ pub fn run(
 
     let apply_outcome = session.apply_and_merge(
         &targeted_files,
-        options.fail_on_changes,
-        options.allow_empty,
-        options.revert,
+        ApplyOptions {
+            fail_on_changes: options.fail_on_changes,
+            allow_empty: options.allow_empty,
+            revert_on_error: options.revert,
+            stage_changes: !is_diff_mode,
+        },
     )?;
 
     let outcome = match apply_outcome {

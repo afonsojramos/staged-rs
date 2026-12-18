@@ -1,60 +1,93 @@
 use std::sync::Mutex;
+use std::time::Instant;
 
 use staged_core::{Event, EventSink, RollbackReason};
 
 pub struct TerminalReporter {
     verbose: bool,
+    quiet: bool,
+    debug: bool,
+    started_at: Instant,
     lock: Mutex<()>,
 }
 
 impl TerminalReporter {
-    pub fn new(verbose: bool) -> Self {
+    pub fn new(verbose: bool, quiet: bool, debug: bool) -> Self {
         Self {
             verbose,
+            quiet,
+            debug,
+            started_at: Instant::now(),
             lock: Mutex::new(()),
+        }
+    }
+
+    fn debug_prefix(&self) -> String {
+        if self.debug {
+            format!(
+                "[+{:.1}ms] ",
+                self.started_at.elapsed().as_secs_f64() * 1000.0
+            )
+        } else {
+            String::new()
         }
     }
 }
 
 impl EventSink for TerminalReporter {
     fn on_event(&self, event: Event<'_>) {
+        if self.quiet && !self.debug {
+            return;
+        }
+
         let _guard = self
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pfx = self.debug_prefix();
 
         match event {
             Event::RepoInspected {
                 staged_count,
                 partial_count,
             } => {
-                if self.verbose {
+                if self.verbose || self.debug {
                     eprintln!(
-                        "staged: found {staged_count} staged file(s) ({partial_count} partially staged)"
+                        "{pfx}staged: found {staged_count} staged file(s) ({partial_count} partially staged)"
                     );
                 }
             }
             Event::NoStagedFiles => {
-                eprintln!("staged: no staged files found.");
+                eprintln!("{pfx}staged: no staged files found.");
             }
             Event::NoMatchingTasks => {
-                eprintln!("staged: no staged files match any configured task.");
+                eprintln!("{pfx}staged: no staged files match any configured task.");
             }
             Event::BackupCreated { backup_ref } => {
-                if self.verbose {
-                    eprintln!("staged: backup pinned at {backup_ref}");
+                if self.verbose || self.debug {
+                    eprintln!("{pfx}staged: backup pinned at {backup_ref}");
                 }
             }
             Event::UnstagedHidden { file_count } => {
-                if self.verbose && file_count > 0 {
-                    eprintln!("staged: hid unstaged changes for {file_count} file(s)");
+                if self.debug || (self.verbose && file_count > 0) {
+                    eprintln!("{pfx}staged: hid unstaged changes for {file_count} file(s)");
                 }
             }
-            Event::TaskQueued { .. } => {}
+            Event::TaskQueued {
+                task_index,
+                label,
+                file_count,
+            } => {
+                if self.debug {
+                    eprintln!(
+                        "{pfx}staged: queued task #{task_index} `{label}` ({file_count} file(s))"
+                    );
+                }
+            }
             Event::TaskStarted {
                 label, file_count, ..
             } => {
-                eprintln!("▶ {label} ({file_count} file(s))");
+                eprintln!("{pfx}▶ {label} ({file_count} file(s))");
             }
             Event::CommandStarted {
                 command,
@@ -62,11 +95,14 @@ impl EventSink for TerminalReporter {
                 chunk_total,
                 ..
             } => {
-                if self.verbose {
+                if self.verbose || self.debug {
                     if chunk_total > 1 {
-                        eprintln!("  $ {command} [chunk {}/{chunk_total}]", chunk_index + 1);
+                        eprintln!(
+                            "{pfx}  $ {command} [chunk {}/{chunk_total}]",
+                            chunk_index + 1
+                        );
                     } else {
-                        eprintln!("  $ {command}");
+                        eprintln!("{pfx}  $ {command}");
                     }
                 }
             }
@@ -79,12 +115,12 @@ impl EventSink for TerminalReporter {
                 ..
             } => {
                 let failed = exit_code != Some(0);
-                if failed || self.verbose {
+                if failed || self.verbose || self.debug {
                     let ms = duration.as_millis();
                     if failed {
-                        eprintln!("  ✖ `{command}` failed (exit {exit_code:?}, {ms}ms)");
+                        eprintln!("{pfx}  ✖ `{command}` failed (exit {exit_code:?}, {ms}ms)");
                     } else {
-                        eprintln!("  ✓ `{command}` ({ms}ms)");
+                        eprintln!("{pfx}  ✓ `{command}` ({ms}ms)");
                     }
                     if !stdout.is_empty() {
                         eprintln!("{}", String::from_utf8_lossy(stdout).trim_end());
@@ -102,19 +138,21 @@ impl EventSink for TerminalReporter {
             } => {
                 let ms = duration.as_millis();
                 if success {
-                    eprintln!("✓ {label} ({ms}ms)");
+                    eprintln!("{pfx}✓ {label} ({ms}ms)");
                 } else {
-                    eprintln!("✖ {label} failed ({ms}ms)");
+                    eprintln!("{pfx}✖ {label} failed ({ms}ms)");
                 }
             }
             Event::ApplyingChanges { targeted_count } => {
-                if self.verbose {
-                    eprintln!("staged: applying modifications across {targeted_count} file(s)");
+                if self.verbose || self.debug {
+                    eprintln!(
+                        "{pfx}staged: applying modifications across {targeted_count} file(s)"
+                    );
                 }
             }
             Event::MergeConflict { recovery } => {
                 eprintln!(
-                    "✖ Merge conflict restoring unstaged changes for: {}",
+                    "{pfx}✖ Merge conflict restoring unstaged changes for: {}",
                     recovery.conflicted_files.join(", ")
                 );
                 if let Some(ref patch) = recovery.patch_path {
@@ -133,19 +171,21 @@ impl EventSink for TerminalReporter {
                     RollbackReason::Cancelled => "interrupted",
                     RollbackReason::ResolveFailed => "resolver failure",
                 };
-                eprintln!("↩ Rolling back working tree and index ({why})...");
+                eprintln!("{pfx}↩ Rolling back working tree and index ({why})...");
             }
             Event::RollbackFinished { preserved_recovery } => {
                 if preserved_recovery {
-                    eprintln!("↩ Restored original repository state (recovery patch preserved).");
+                    eprintln!(
+                        "{pfx}↩ Restored original repository state (recovery patch preserved)."
+                    );
                 } else {
-                    eprintln!("↩ Restored original repository state.");
+                    eprintln!("{pfx}↩ Restored original repository state.");
                 }
             }
             Event::Completed { status, duration } => {
-                if self.verbose {
+                if self.verbose || self.debug {
                     eprintln!(
-                        "staged: completed with {status:?} in {}ms",
+                        "{pfx}staged: completed with {status:?} in {}ms",
                         duration.as_millis()
                     );
                 }

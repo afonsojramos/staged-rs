@@ -226,6 +226,62 @@ pub fn inspect_repo_locked(
     })
 }
 
+/// Inspect files changed in a `--diff <spec>` range (e.g. `origin/main...HEAD`) instead of the
+/// Git index. Matches `lint-staged --diff` and `--diff-filter` (default `ACMR`).
+pub fn inspect_diff_locked(
+    repo_root: PathBuf,
+    git_dir: PathBuf,
+    cwd: &Path,
+    diff_args: &[String],
+    diff_filter: &str,
+) -> Result<RepoSnapshot, GitError> {
+    let (index_file, explicit_index_env) = resolve_index_file(&git_dir, cwd);
+    let mut git = Git::new(&repo_root);
+    if let Some(ref idx) = explicit_index_env {
+        git = git.with_index(idx);
+    }
+
+    let has_head = git
+        .raw(&["rev-parse", "--verify", "-q", "HEAD"], None)?
+        .status
+        .success();
+
+    let filter_flag = format!("--diff-filter={diff_filter}");
+    let mut args: Vec<&str> = vec!["diff", "--name-only", "-z", &filter_flag];
+    args.extend(diff_args.iter().map(String::as_str));
+    let raw = git.run(&args)?;
+
+    let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let canonical_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+
+    let mut staged_files = Vec::new();
+    for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let repo_path = String::from_utf8(entry.to_vec())?;
+        let abs_path = repo_root.join(&repo_path);
+        let canonical_abs = canonical_root.join(&repo_path);
+        let cwd_rel_path = relative_slash_path(&canonical_abs, &canonical_cwd);
+        staged_files.push(StagedFile {
+            repo_path,
+            abs_path,
+            cwd_rel_path,
+            state: StagedState::FullyStaged,
+        });
+    }
+
+    Ok(RepoSnapshot {
+        repo_root,
+        git_dir,
+        index_file,
+        explicit_index_env,
+        has_head,
+        in_merge_or_rebase: false,
+        staged_files,
+        unstaged_tracked: Vec::new(),
+        worktree_deleted: Vec::new(),
+        intent_to_add: Vec::new(),
+    })
+}
+
 /// Convenience helper that resolves repo paths and inspects without acquiring a lock
 /// (useful for read-only inspection or unit tests).
 pub fn inspect_repo(search_dir: &Path, cwd: &Path) -> Result<RepoSnapshot, GitError> {

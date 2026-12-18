@@ -514,9 +514,10 @@ fn non_ascii_spaces_symlinks_and_submodules() {
     assert_eq!(repo.git_index_content(fancy), "HELLO\n");
 
     let seen = fs::read_to_string(&received_log).unwrap();
+    let expected_abs = repo.path().join(fancy).to_string_lossy().into_owned();
     assert!(
-        seen.lines().any(|l| l == fancy),
-        "missing fancy path in: {seen}"
+        seen.lines().any(|l| l == expected_abs),
+        "missing fancy absolute path `{expected_abs}` in: {seen}"
     );
     assert!(
         !seen.contains("vendor/sub"),
@@ -527,6 +528,25 @@ fn non_ascii_spaces_symlinks_and_submodules() {
         let meta = fs::symlink_metadata(repo.path().join("link.ts")).unwrap();
         assert!(meta.file_type().is_symlink(), "symlink was corrupted");
     }
+
+    // Also verify `--relative` passes exact unquoted relative path.
+    let _ = fs::remove_file(&received_log);
+    let mut rel_opts = repo.options();
+    rel_opts.relative = true;
+    let rel_script = format!(
+        r#"for f in "$@"; do printf '%s\n' "$f" >> "{}"; done"#,
+        received_log.display()
+    );
+    let rel_rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd(&rel_script)])]);
+    let rel_out =
+        staged_core::run(&rel_opts, &rel_rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(rel_out.status, RunStatus::Success);
+    let rel_seen = fs::read_to_string(&received_log).unwrap();
+    assert!(
+        rel_seen.lines().any(|l| l == fancy),
+        "missing fancy relative path `{fancy}` in: {rel_seen}"
+    );
+
     let _ = fs::remove_file(received_log);
     repo.assert_no_leftover_artifacts();
 }
@@ -787,20 +807,17 @@ fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
     assert_eq!(repo.read("b.ts"), "b-unstaged\n");
     assert_eq!(repo.read("untracked.txt"), "keep-me\n");
 
-    // 2. Scoped re-staging: task touches a.ts + b.ts + creates temp.log -> ONLY a.ts is staged.
+    // 2. Scoped re-staging + --hide-unstaged: task touches a.ts + b.ts + creates temp.log ->
+    // ONLY a.ts is staged, and with `hide_unstaged: true`, b.ts is restored to `b-unstaged`.
     let sneaky = StaticRules::new(vec![StaticRule::new(
         "a.ts",
         vec![sh_cmd(
             r#"echo "formatted-a" > a.ts; echo "sneaky-b" > b.ts; echo "tmp" > temp.log"#,
         )],
     )]);
-    let res = staged_core::run(
-        &repo.options(),
-        &sneaky,
-        &NoopEventSink,
-        &CancelToken::new(),
-    )
-    .unwrap();
+    let mut hide_all = repo.options();
+    hide_all.hide_unstaged = true;
+    let res = staged_core::run(&hide_all, &sneaky, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(res.status, RunStatus::Success);
     assert_eq!(repo.git_index_content("a.ts"), "formatted-a\n");
     assert_eq!(repo.git_index_content("b.ts"), "b-orig\n");
@@ -1152,4 +1169,91 @@ fn intent_to_add_exec_bit_and_targeted_rollback_invariants() {
         idx_mode.starts_with("100644 "),
         "index mode unexpectedly changed: {idx_mode}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 15. lint-staged 17 / vp staged option parity:
+//     --diff / --diff-filter, --continue-on-error, --no-hide-partially-staged
+// ---------------------------------------------------------------------------
+#[test]
+fn diff_mode_continue_on_error_and_hide_partially_staged_parity() {
+    let repo = TempRepo::new("parity-opts");
+    repo.write("one.ts", "v1\n");
+    repo.write("two.ts", "v1\n");
+    repo.commit_all("c1");
+
+    repo.write("one.ts", "v2\n");
+    repo.commit_all("c2");
+
+    // 1. `--diff HEAD~1..HEAD` runs on files changed between commits without requiring staged files.
+    let diff_log = repo.path().join("diff.log");
+    let diff_rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(&format!(
+            r#"for f in "$@"; do printf '%s\n' "$f" >> "{}"; done"#,
+            diff_log.display()
+        ))],
+    )]);
+    let mut diff_opts = repo.options();
+    diff_opts.diff = Some("HEAD~1..HEAD".to_owned());
+    diff_opts.relative = true;
+    let diff_res =
+        staged_core::run(&diff_opts, &diff_rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(diff_res.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&diff_log).unwrap(), "one.ts\n");
+    let _ = fs::remove_file(&diff_log);
+
+    // 2. `--continue-on-error` executes ALL tasks to completion before failing & rolling back.
+    repo.write("one.ts", "staged-one\n");
+    repo.write("two.ts", "staged-two\n");
+    repo.git(&["add", "one.ts", "two.ts"]);
+
+    let ran_log = std::env::temp_dir().join(format!("staged-coe-{}.log", std::process::id()));
+    let _ = fs::remove_file(&ran_log);
+    let coe_rules = StaticRules::new(vec![
+        StaticRule::new(
+            "one.ts",
+            vec![sh_cmd(&format!(
+                r#"echo "task0" >> "{}"; exit 1"#,
+                ran_log.display()
+            ))],
+        ),
+        StaticRule::new(
+            "two.ts",
+            vec![sh_cmd(&format!(
+                r#"echo "task1" >> "{}""#,
+                ran_log.display()
+            ))],
+        ),
+    ]);
+    let mut coe_opts = repo.options();
+    coe_opts.continue_on_error = true;
+    coe_opts.concurrency = 1; // deterministic order: task0 fails, task1 MUST still run!
+    let coe_res =
+        staged_core::run(&coe_opts, &coe_rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(coe_res.status, RunStatus::TaskFailed);
+    assert_eq!(fs::read_to_string(&ran_log).unwrap(), "task0\ntask1\n");
+    let _ = fs::remove_file(&ran_log);
+
+    // 3. `--no-hide-partially-staged`: task sees unstaged hunk on disk, read-only task does not
+    // falsely re-stage it, and `--fail-on-changes` passes when untouched.
+    repo.write("one.ts", "staged-one\nunstaged-extra\n");
+    let seen_unstaged = StaticRules::new(vec![StaticRule::new(
+        "one.ts",
+        vec![sh_cmd(r#"grep -q "unstaged-extra" one.ts"#)],
+    )]);
+    let mut no_hide = repo.options();
+    no_hide.hide_partially_staged = false;
+    no_hide.fail_on_changes = true;
+    let nh_res = staged_core::run(
+        &no_hide,
+        &seen_unstaged,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(nh_res.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content("one.ts"), "staged-one\n");
+    assert_eq!(repo.read("one.ts"), "staged-one\nunstaged-extra\n");
+    repo.assert_no_leftover_artifacts();
 }

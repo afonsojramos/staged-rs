@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use crate::CancelToken;
 use crate::events::{Event, EventSink};
 use crate::exec::{CommandOutput, ExecOutcome, execute_command_spec};
+use crate::git::inspect::{StagedFile, relative_slash_path};
 use crate::resolver::ResolvedTask;
 
 #[derive(Debug, Clone)]
@@ -99,8 +100,11 @@ impl Drop for InFlightGuard<'_> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_tasks(
     tasks: &[ResolvedTask],
-    repo_to_cwd_rel: &HashMap<&str, &str>,
+    repo_to_file: &HashMap<&str, &StagedFile>,
+    repo_root: &Path,
     default_cwd: &Path,
+    relative_paths: bool,
+    continue_on_error: bool,
     concurrency: usize,
     max_arg_length: usize,
     cancel: &CancelToken,
@@ -160,8 +164,8 @@ pub(crate) fn run_tasks(
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         loop {
                             if cancel.is_cancelled()
-                                || guard.failed
-                                || abort_ref.load(Ordering::Acquire)
+                                || (!continue_on_error
+                                    && (guard.failed || abort_ref.load(Ordering::Acquire)))
                             {
                                 return;
                             }
@@ -187,23 +191,17 @@ pub(crate) fn run_tasks(
 
                     let task = &tasks[task_index];
                     let mut seen_files = BTreeSet::new();
-                    let cmd_files: Vec<String> = task
+                    let dedup_repo_paths: Vec<&str> = task
                         .files
                         .iter()
-                        .filter(|repo_path| seen_files.insert(repo_path.as_str()))
-                        .map(|repo_path| {
-                            repo_to_cwd_rel
-                                .get(repo_path.as_str())
-                                .copied()
-                                .unwrap_or(repo_path.as_str())
-                                .to_owned()
-                        })
+                        .map(String::as_str)
+                        .filter(|p| seen_files.insert(*p))
                         .collect();
 
                     sink.on_event(Event::TaskStarted {
                         task_index,
                         label: &task.label,
-                        file_count: task.files.len(),
+                        file_count: dedup_repo_paths.len(),
                     });
 
                     let started = Instant::now();
@@ -213,6 +211,15 @@ pub(crate) fn run_tasks(
                     let mut spawn_error = None;
 
                     for cmd in &task.commands {
+                        let cmd_cwd = cmd.cwd.as_deref().unwrap_or(default_cwd);
+                        let cmd_files = format_command_files(
+                            &dedup_repo_paths,
+                            repo_to_file,
+                            repo_root,
+                            cmd_cwd,
+                            default_cwd,
+                            relative_paths,
+                        );
                         match execute_command_spec(
                             cmd,
                             &cmd_files,
@@ -227,7 +234,9 @@ pub(crate) fn run_tasks(
                             ExecOutcome::Failed(outs) => {
                                 all_outputs.extend(outs);
                                 success = false;
-                                break;
+                                if !continue_on_error {
+                                    break;
+                                }
                             }
                             ExecOutcome::Cancelled(outs) => {
                                 all_outputs.extend(outs);
@@ -238,7 +247,9 @@ pub(crate) fn run_tasks(
                             ExecOutcome::SpawnError { command, error } => {
                                 success = false;
                                 spawn_error = Some(format!("failed to spawn `{command}`: {error}"));
-                                break;
+                                if !continue_on_error {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -251,7 +262,7 @@ pub(crate) fn run_tasks(
                         duration,
                     });
 
-                    if !success && !was_cancelled {
+                    if !success && !was_cancelled && !continue_on_error {
                         abort_ref.store(true, Ordering::Release);
                     }
 
@@ -274,8 +285,10 @@ pub(crate) fn run_tasks(
                     guard.results[task_index] = Some(result);
                     if !success {
                         guard.failed = true;
-                        cv_ref.notify_all();
-                        return;
+                        if !continue_on_error {
+                            cv_ref.notify_all();
+                            return;
+                        }
                     }
 
                     for &dep in &dag_ref[task_index].dependents {
@@ -302,6 +315,45 @@ pub(crate) fn run_tasks(
         any_failed,
         cancelled,
     }
+}
+
+fn format_command_files(
+    repo_paths: &[&str],
+    repo_to_file: &HashMap<&str, &StagedFile>,
+    repo_root: &Path,
+    cmd_cwd: &Path,
+    default_cwd: &Path,
+    relative_paths: bool,
+) -> Vec<String> {
+    let canonical_cmd_cwd = if relative_paths && cmd_cwd != default_cwd {
+        Some(std::fs::canonicalize(cmd_cwd).unwrap_or_else(|_| cmd_cwd.to_path_buf()))
+    } else {
+        None
+    };
+    let canonical_root = if canonical_cmd_cwd.is_some() {
+        Some(std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()))
+    } else {
+        None
+    };
+
+    repo_paths
+        .iter()
+        .map(|repo_path| {
+            if let Some(staged) = repo_to_file.get(repo_path) {
+                if !relative_paths {
+                    staged.abs_path.to_string_lossy().into_owned()
+                } else if let (Some(ccwd), Some(croot)) = (&canonical_cmd_cwd, &canonical_root) {
+                    relative_slash_path(&croot.join(repo_path), ccwd)
+                } else {
+                    staged.cwd_rel_path.clone()
+                }
+            } else if relative_paths {
+                (*repo_path).to_owned()
+            } else {
+                repo_root.join(repo_path).to_string_lossy().into_owned()
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]

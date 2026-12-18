@@ -1,0 +1,357 @@
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use super::{Git, GitError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedState {
+    FullyStaged,
+    PartiallyStaged,
+}
+
+/// A single staged entry discovered from `git status --porcelain=v1 -z`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedFile {
+    /// Forward-slash normalized path relative to `repo_root`.
+    pub repo_path: String,
+    /// Absolute path on disk.
+    pub abs_path: PathBuf,
+    /// Path relative to `RunOptions::cwd` (forward-slash normalized).
+    pub cwd_rel_path: String,
+    pub state: StagedState,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepoSnapshot {
+    pub repo_root: PathBuf,
+    pub git_dir: PathBuf,
+    /// Effective index file path (honors `GIT_INDEX_FILE` during `git commit -a` / `--only`).
+    pub index_file: PathBuf,
+    /// Set when `GIT_INDEX_FILE` was inherited from the environment so child `git`
+    /// commands launched with `current_dir(repo_root)` keep targeting the exact same index.
+    pub explicit_index_env: Option<PathBuf>,
+    pub has_head: bool,
+    pub in_merge_or_rebase: bool,
+    /// Staged files that exist in the index (excludes staged deletions).
+    pub staged_files: Vec<StagedFile>,
+    /// All tracked files with unstaged working-tree edits or deletions (includes partially staged).
+    pub unstaged_tracked: Vec<String>,
+    /// Tracked files currently deleted in the working tree (`AD`, `MD`, ` D`).
+    pub worktree_deleted: Vec<String>,
+}
+
+/// RAII exclusive lockfile at `<git_dir>/staged.lock` with stale-PID recovery.
+#[derive(Debug)]
+pub struct RepoLock {
+    path: PathBuf,
+}
+
+impl RepoLock {
+    pub fn acquire(git_dir: &Path) -> Result<Self, GitError> {
+        let path = git_dir.join("staged.lock");
+        for attempt in 0..2 {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    let _ = writeln!(file, "pid={}\nstarted_at={}", std::process::id(), ts);
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempt == 0 && is_stale_lock(&path) {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    return Err(GitError::AlreadyLocked(path));
+                }
+                Err(e) => return Err(GitError::Spawn(e)),
+            }
+        }
+        Err(GitError::AlreadyLocked(path))
+    }
+}
+
+impl Drop for RepoLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn is_stale_lock(path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(path) else {
+        return false;
+    };
+
+    if let Some(pid) = parse_lock_pid(&contents) {
+        return !is_pid_alive(pid);
+    }
+
+    // Empty or malformed lockfile: only treat as stale if older than 2 seconds so we
+    // never race a concurrent process between `create_new` and its `writeln!`.
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age > Duration::from_secs(2))
+}
+
+fn parse_lock_pid(contents: &str) -> Option<u32> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("pid=")
+            && let Ok(pid) = rest.trim().parse::<u32>()
+            && pid > 0
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_pid_alive(pid: u32) -> bool {
+    let Ok(pid_i32) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill(pid, 0)` performs only an existence/permission check without sending a signal.
+    let rc = unsafe { unix_kill(pid_i32, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // EPERM means the process exists even if owned by another user; ESRCH means dead.
+    std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM on Unix
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn unix_kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive(_pid: u32) -> bool {
+    // Conservative fallback on non-Unix platforms without extra crates: rely on explicit removal.
+    true
+}
+
+/// Resolve `repo_root` and `git_dir` without mutating repository state.
+pub fn resolve_repo_paths(search_dir: &Path) -> Result<(PathBuf, PathBuf), GitError> {
+    let probe = Git::new(search_dir);
+    let rev = probe
+        .run_string(&[
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+        ])
+        .map_err(|_| GitError::NotARepo)?;
+
+    let mut lines = rev.lines();
+    let repo_root = PathBuf::from(lines.next().ok_or(GitError::NotARepo)?);
+    let git_dir = PathBuf::from(lines.next().ok_or(GitError::NotARepo)?);
+    Ok((repo_root, git_dir))
+}
+
+/// Inspect repository layout and staged/unstaged status without mutating anything.
+/// Callers should hold a [`RepoLock`] for `git_dir` before invoking this so concurrent
+/// runs cannot observe a transiently hidden worktree.
+pub fn inspect_repo_locked(
+    repo_root: PathBuf,
+    git_dir: PathBuf,
+    cwd: &Path,
+) -> Result<RepoSnapshot, GitError> {
+    let (index_file, explicit_index_env) = resolve_index_file(&git_dir, cwd);
+
+    let mut git = Git::new(&repo_root);
+    if let Some(ref idx) = explicit_index_env {
+        git = git.with_index(idx);
+    }
+
+    let has_head = git
+        .raw(&["rev-parse", "--verify", "-q", "HEAD"], None)?
+        .status
+        .success();
+
+    let in_merge_or_rebase = [
+        "MERGE_HEAD",
+        "REBASE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+    ]
+    .iter()
+    .any(|marker| git_dir.join(marker).exists());
+
+    let raw_status = git.run(&[
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "-uall",
+        "--ignore-submodules=all",
+    ])?;
+
+    let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let canonical_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+
+    let parsed = parse_porcelain_z(&raw_status, &repo_root, &canonical_root, &canonical_cwd)?;
+
+    Ok(RepoSnapshot {
+        repo_root,
+        git_dir,
+        index_file,
+        explicit_index_env,
+        has_head,
+        in_merge_or_rebase,
+        staged_files: parsed.staged_files,
+        unstaged_tracked: parsed.unstaged_tracked,
+        worktree_deleted: parsed.worktree_deleted,
+    })
+}
+
+/// Convenience helper that resolves repo paths and inspects without acquiring a lock
+/// (useful for read-only inspection or unit tests).
+pub fn inspect_repo(search_dir: &Path, cwd: &Path) -> Result<RepoSnapshot, GitError> {
+    let (repo_root, git_dir) = resolve_repo_paths(search_dir)?;
+    inspect_repo_locked(repo_root, git_dir, cwd)
+}
+
+fn resolve_index_file(git_dir: &Path, cwd: &Path) -> (PathBuf, Option<PathBuf>) {
+    match std::env::var_os("GIT_INDEX_FILE") {
+        Some(p) if !p.is_empty() => {
+            let raw = PathBuf::from(p);
+            let abs = if raw.is_absolute() {
+                raw
+            } else {
+                // Git resolves relative GIT_INDEX_FILE against the process working directory.
+                std::env::current_dir()
+                    .unwrap_or_else(|_| cwd.to_path_buf())
+                    .join(raw)
+            };
+            (abs.clone(), Some(abs))
+        }
+        _ => (git_dir.join("index"), None),
+    }
+}
+
+struct ParsedStatus {
+    staged_files: Vec<StagedFile>,
+    unstaged_tracked: Vec<String>,
+    worktree_deleted: Vec<String>,
+}
+
+fn parse_porcelain_z(
+    raw: &[u8],
+    repo_root: &Path,
+    canonical_root: &Path,
+    canonical_cwd: &Path,
+) -> Result<ParsedStatus, GitError> {
+    let mut staged_files = Vec::new();
+    let mut unstaged_tracked = Vec::new();
+    let mut worktree_deleted = Vec::new();
+    let mut unmerged = Vec::new();
+
+    let mut iter = raw.split(|&b| b == 0).filter(|entry| !entry.is_empty());
+
+    while let Some(entry) = iter.next() {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let repo_path = String::from_utf8(entry[3..].to_vec())?;
+
+        // In porcelain v1 -z, renames/copies emit a second NUL-terminated original path.
+        if matches!(x, b'R' | b'C') {
+            let _orig_path = iter.next();
+        }
+
+        // Skip untracked and ignored files.
+        if matches!((x, y), (b'?', b'?') | (b'!', b'!')) {
+            continue;
+        }
+
+        // Unmerged index states block `git write-tree`; fail cleanly before mutating anything.
+        if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D') {
+            unmerged.push(repo_path);
+            continue;
+        }
+
+        let staged_present = matches!(x, b'M' | b'A' | b'R' | b'C' | b'T');
+        let unstaged_modified = matches!(y, b'M' | b'T');
+        let unstaged_deleted = y == b'D';
+
+        if staged_present {
+            let state = if unstaged_modified || unstaged_deleted {
+                StagedState::PartiallyStaged
+            } else {
+                StagedState::FullyStaged
+            };
+            let abs_path = repo_root.join(&repo_path);
+            let canonical_abs = canonical_root.join(&repo_path);
+            let cwd_rel_path = relative_slash_path(&canonical_abs, canonical_cwd);
+            staged_files.push(StagedFile {
+                repo_path: repo_path.clone(),
+                abs_path,
+                cwd_rel_path,
+                state,
+            });
+        }
+
+        if unstaged_modified || unstaged_deleted {
+            unstaged_tracked.push(repo_path.clone());
+        }
+        if unstaged_deleted {
+            worktree_deleted.push(repo_path);
+        }
+    }
+
+    if !unmerged.is_empty() {
+        return Err(GitError::UnmergedEntries(unmerged));
+    }
+
+    Ok(ParsedStatus {
+        staged_files,
+        unstaged_tracked,
+        worktree_deleted,
+    })
+}
+
+/// Compute a forward-slash relative path from `base` to `target`.
+pub(crate) fn relative_slash_path(target: &Path, base: &Path) -> String {
+    let target_comps: Vec<Component<'_>> = target.components().collect();
+    let base_comps: Vec<Component<'_>> = base.components().collect();
+
+    let mut common = 0;
+    while common < target_comps.len()
+        && common < base_comps.len()
+        && target_comps[common] == base_comps[common]
+    {
+        common += 1;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    for comp in &base_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            parts.push("..".to_owned());
+        }
+    }
+    for comp in &target_comps[common..] {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::ParentDir => parts.push("..".to_owned()),
+            _ => {}
+        }
+    }
+
+    if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}

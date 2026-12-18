@@ -1,0 +1,427 @@
+use std::io::Read;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::CancelToken;
+use crate::events::{Event, EventSink};
+use crate::resolver::CommandSpec;
+
+/// Default maximum command-line byte budget before chunking file arguments.
+/// Conservative margin below Windows' 32,767-char `CreateProcessW` cap and Unix `ARG_MAX`.
+#[cfg(windows)]
+pub const DEFAULT_MAX_ARG_LENGTH: usize = 24 * 1024;
+#[cfg(not(windows))]
+pub const DEFAULT_MAX_ARG_LENGTH: usize = 128 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct CommandOutput {
+    pub command: String,
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub duration: Duration,
+}
+
+#[derive(Debug)]
+pub enum ExecOutcome {
+    Success(Vec<CommandOutput>),
+    Failed(Vec<CommandOutput>),
+    Cancelled(Vec<CommandOutput>),
+    SpawnError {
+        command: String,
+        error: std::io::Error,
+    },
+}
+
+/// Partition `files` into sequential chunks whose combined command-line length stays
+/// within `max_arg_length`. Always includes at least one file per chunk.
+pub(crate) fn chunk_files(
+    base_len: usize,
+    files: &[String],
+    max_arg_length: usize,
+) -> Vec<&[String]> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+
+    let mut chunks = Vec::new();
+    let mut start = 0;
+
+    while start < files.len() {
+        let mut end = start + 1;
+        // Reserve 3 extra bytes per arg (space + optional quoting slack).
+        let mut current_len = base_len
+            .saturating_add(files[start].len())
+            .saturating_add(3);
+
+        while end < files.len() {
+            let next_cost = files[end].len().saturating_add(3);
+            if current_len.saturating_add(next_cost) > max_arg_length {
+                break;
+            }
+            current_len = current_len.saturating_add(next_cost);
+            end += 1;
+        }
+
+        chunks.push(&files[start..end]);
+        start = end;
+    }
+
+    chunks
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_command_spec(
+    spec: &CommandSpec,
+    files: &[String],
+    default_cwd: &Path,
+    max_arg_length: usize,
+    cancel: &CancelToken,
+    abort: &AtomicBool,
+    task_index: usize,
+    sink: &dyn EventSink,
+) -> ExecOutcome {
+    let cwd = spec.cwd.as_deref().unwrap_or(default_cwd);
+    let display = spec.display_base();
+
+    let base_len = spec.program.len()
+        + spec
+            .args
+            .iter()
+            .map(|a| a.len().saturating_add(3))
+            .sum::<usize>();
+
+    let chunks: Vec<&[String]> = if spec.append_files && !files.is_empty() {
+        chunk_files(base_len, files, max_arg_length)
+    } else {
+        vec![&[]]
+    };
+
+    let chunk_total = chunks.len();
+    let mut outputs = Vec::with_capacity(chunk_total);
+
+    for (chunk_index, chunk) in chunks.into_iter().enumerate() {
+        if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
+            return ExecOutcome::Cancelled(outputs);
+        }
+
+        sink.on_event(Event::CommandStarted {
+            task_index,
+            command: &display,
+            chunk_index,
+            chunk_total,
+        });
+
+        let started = Instant::now();
+        let run_res = spawn_and_wait_cancellable(spec, chunk, cwd, cancel, abort);
+        let duration = started.elapsed();
+
+        match run_res {
+            Ok(SpawnWaitResult::Exited {
+                exit_code,
+                stdout,
+                stderr,
+            }) => {
+                sink.on_event(Event::CommandFinished {
+                    task_index,
+                    command: &display,
+                    exit_code,
+                    stdout: &stdout,
+                    stderr: &stderr,
+                    duration,
+                });
+                let success = exit_code == Some(0);
+                outputs.push(CommandOutput {
+                    command: display.clone(),
+                    exit_code,
+                    stdout,
+                    stderr,
+                    duration,
+                });
+                if !success {
+                    return ExecOutcome::Failed(outputs);
+                }
+            }
+            Ok(SpawnWaitResult::Cancelled { stdout, stderr }) => {
+                sink.on_event(Event::CommandFinished {
+                    task_index,
+                    command: &display,
+                    exit_code: None,
+                    stdout: &stdout,
+                    stderr: &stderr,
+                    duration,
+                });
+                outputs.push(CommandOutput {
+                    command: display.clone(),
+                    exit_code: None,
+                    stdout,
+                    stderr,
+                    duration,
+                });
+                return ExecOutcome::Cancelled(outputs);
+            }
+            Err(error) => {
+                return ExecOutcome::SpawnError {
+                    command: display,
+                    error,
+                };
+            }
+        }
+    }
+
+    ExecOutcome::Success(outputs)
+}
+
+enum SpawnWaitResult {
+    Exited {
+        exit_code: Option<i32>,
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+    Cancelled {
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+}
+
+fn spawn_and_wait_cancellable(
+    spec: &CommandSpec,
+    extra_files: &[String],
+    cwd: &Path,
+    cancel: &CancelToken,
+    abort: &AtomicBool,
+) -> std::io::Result<SpawnWaitResult> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.current_dir(cwd)
+        .args(&spec.args)
+        .args(extra_files)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    configure_process_group(&mut cmd);
+
+    let mut child = cmd.spawn()?;
+    let mut job_guard = attach_windows_job(&child);
+
+    let mut child_stdout = child.stdout.take();
+    let mut child_stderr = child.stderr.take();
+
+    thread::scope(|scope| {
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = child_stdout {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut r) = child_stderr {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let mut was_cancelled = false;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
+                was_cancelled = true;
+                // Close Windows job handle first (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) so
+                // grandchildren release inherited stdout/stderr pipes before joining readers.
+                let _ = job_guard.take();
+                terminate_process_tree(&mut child);
+                break child.wait()?;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        let stdout = out_handle.join().unwrap_or_default();
+        let stderr = err_handle.join().unwrap_or_default();
+
+        if was_cancelled {
+            Ok(SpawnWaitResult::Cancelled { stdout, stderr })
+        } else {
+            Ok(SpawnWaitResult::Exited {
+                exit_code: status.code(),
+                stdout,
+                stderr,
+            })
+        }
+    })
+}
+
+#[cfg(unix)]
+fn configure_process_group(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // Place child in its own process group (pgid == child pid) so cancellation kills
+    // grandchildren as well as the direct child.
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+fn configure_process_group(_cmd: &mut Command) {}
+
+#[cfg(unix)]
+fn terminate_process_tree(child: &mut Child) {
+    const SIGTERM: i32 = 15;
+    const SIGKILL: i32 = 9;
+
+    if let Ok(pid) = i32::try_from(child.id()) {
+        // SAFETY: sending signals to the negative process group id created by `process_group(0)`.
+        unsafe {
+            unix_kill(-pid, SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < deadline {
+            let child_exited = matches!(child.try_wait(), Ok(Some(_)));
+            // Check whether ANY process remains in the process group (`kill(-pid, 0)` returns
+            // -1 with ESRCH once the entire group has exited).
+            // SAFETY: signal 0 checks process-group existence without delivering a signal.
+            let group_alive = unsafe { unix_kill(-pid, 0) } == 0;
+            if child_exited && !group_alive {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Escalate to SIGKILL on the entire process group so grandchildren holding stdout/stderr
+        // pipes or mutating files cannot survive after the direct child exits.
+        unsafe {
+            unix_kill(-pid, SIGKILL);
+        }
+    } else {
+        let _ = child.kill();
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn unix_kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(not(unix))]
+fn terminate_process_tree(child: &mut Child) {
+    let _ = child.kill();
+}
+
+#[cfg(windows)]
+struct WindowsJobGuard(isize);
+
+#[cfg(windows)]
+impl Drop for WindowsJobGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_windows_job(child: &Child) -> Option<WindowsJobGuard> {
+    use std::os::windows::io::AsRawHandle;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_op: u64,
+        write_op: u64,
+        other_op: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic: JobObjectBasicLimitInformation,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *const core::ffi::c_void, name: *const u16) -> isize;
+        fn SetInformationJobObject(
+            job: isize,
+            class: u32,
+            info: *const core::ffi::c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job == 0 {
+            return None;
+        }
+        let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            (&raw const info).cast(),
+            u32::try_from(std::mem::size_of::<JobObjectExtendedLimitInformation>()).ok()?,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        let proc_handle = child.as_raw_handle() as isize;
+        let _ = AssignProcessToJobObject(job, proc_handle);
+        Some(WindowsJobGuard(job))
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_windows_job(_child: &Child) -> Option<()> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_respect_max_arg_length() {
+        let files: Vec<String> = (0..10).map(|i| format!("file_{i:02}.ts")).collect();
+        // Each file is 10 bytes + 3 slack = 13 bytes. Base len = 10.
+        // Budget 40 => 10 + 13 + 13 = 36 <= 40, third would be 49 > 40 => chunks of 2.
+        let chunks = chunk_files(10, &files, 40);
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.iter().all(|c| c.len() == 2));
+
+        // Even if a single file exceeds max_arg_length, it still forms a 1-file chunk.
+        let huge = vec!["a".repeat(200)];
+        let single = chunk_files(10, &huge, 50);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].len(), 1);
+    }
+}

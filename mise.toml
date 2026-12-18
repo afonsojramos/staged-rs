@@ -1,0 +1,23 @@
+[tools]
+mr-boxington = "2"
+rust = { version = "1.100.0", mr_boxington = true }
+
+[tasks.check]
+description = "Run formatting, clippy, and all tests"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo test --workspace",
+]
+
+[tasks.test]
+description = "Run the full test suite including Git torture tests"
+run = "cargo test --workspace"
+
+[tasks.fmt]
+description = "Format all Rust code"
+run = "cargo fmt --all"
+
+[tasks.clippy]
+description = "Run clippy lints across all targets"
+run = "cargo clippy --workspace --all-targets -- -D warnings"

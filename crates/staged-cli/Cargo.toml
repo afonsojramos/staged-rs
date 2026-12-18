@@ -1,0 +1,22 @@
+[package]
+name = "staged-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fast native CLI for running tasks on Git staged files"
+
+[[bin]]
+name = "staged"
+path = "src/main.rs"
+
+[dependencies]
+staged-core = { path = "../staged-core" }
+clap.workspace = true
+ctrlc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

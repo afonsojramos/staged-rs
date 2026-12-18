@@ -1,0 +1,142 @@
+pub mod inspect;
+pub mod merge;
+pub mod state;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum GitError {
+    #[error("failed to spawn git: {0}")]
+    Spawn(#[from] std::io::Error),
+    #[error("not inside a git working tree")]
+    NotARepo,
+    #[error("another staged run is already active (lock: {0})")]
+    AlreadyLocked(PathBuf),
+    #[error("repository has unmerged index entries; resolve conflicts before running: {0:?}")]
+    UnmergedEntries(Vec<String>),
+    #[error("git command failed (`git {cmd}` exited with {code:?}): {stderr}")]
+    CommandFailed {
+        cmd: String,
+        code: Option<i32>,
+        stderr: String,
+    },
+    #[error("invalid UTF-8 in git output: {0}")]
+    InvalidUtf8(#[from] std::string::FromUtf8Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct Git {
+    cwd: PathBuf,
+    index_file: Option<PathBuf>,
+}
+
+impl Git {
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            index_file: None,
+        }
+    }
+
+    /// Return a clone targeting an alternate index file (`GIT_INDEX_FILE`).
+    #[must_use]
+    pub fn with_index(&self, index_file: impl Into<PathBuf>) -> Self {
+        Self {
+            cwd: self.cwd.clone(),
+            index_file: Some(index_file.into()),
+        }
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    fn build_cmd(&self, args: &[&str]) -> Command {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&self.cwd)
+            .env("GIT_LITERAL_PATHSPECS", "1")
+            .arg("-c")
+            .arg("core.quotepath=false")
+            .args(args);
+        if let Some(ref idx) = self.index_file {
+            cmd.env("GIT_INDEX_FILE", idx);
+        }
+        cmd
+    }
+
+    /// Run a git command and return raw output without failing on non-zero exit.
+    pub fn raw(&self, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output, GitError> {
+        let mut cmd = self.build_cmd(args);
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        if stdin_bytes.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        let mut child = cmd.spawn()?;
+        if let Some(bytes) = stdin_bytes {
+            let stdin = child.stdin.take();
+            // Write stdin on a scoped thread concurrently with `wait_with_output()` so large
+            // path lists (>64KB) cannot deadlock against stdout/stderr pipe buffers, and an early
+            // git exit (BrokenPipe) still surfaces the real exit status and stderr.
+            std::thread::scope(|scope| {
+                let writer = scope.spawn(move || {
+                    if let Some(mut pipe) = stdin {
+                        let _ = pipe.write_all(bytes);
+                    }
+                });
+                let out = child.wait_with_output();
+                let _ = writer.join();
+                Ok(out?)
+            })
+        } else {
+            Ok(child.wait_with_output()?)
+        }
+    }
+
+    /// Run a git command and require exit code 0, returning stdout bytes.
+    pub fn run(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
+        self.run_with_stdin(args, None)
+    }
+
+    /// Run a git command with optional stdin bytes and require exit code 0.
+    pub fn run_with_stdin(
+        &self,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+    ) -> Result<Vec<u8>, GitError> {
+        let out = self.raw(args, stdin_bytes)?;
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(GitError::CommandFailed {
+                cmd: args.join(" "),
+                code: out.status.code(),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            })
+        }
+    }
+
+    pub fn run_string(&self, args: &[&str]) -> Result<String, GitError> {
+        let bytes = self.run(args)?;
+        Ok(String::from_utf8(bytes)?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned())
+    }
+}
+
+/// Encode repo-relative paths as a NUL-separated byte buffer for `-z --stdin`.
+pub(crate) fn encode_nul_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for p in paths {
+        buf.extend_from_slice(p.as_bytes());
+        buf.push(0);
+    }
+    buf
+}

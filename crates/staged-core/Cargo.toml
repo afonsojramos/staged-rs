@@ -1,0 +1,13 @@
+[package]
+name = "staged-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Embeddable, zero-C Git staged-file task runner"
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

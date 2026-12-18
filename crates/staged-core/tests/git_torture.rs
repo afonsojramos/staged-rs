@@ -1,0 +1,1050 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use staged_core::git::inspect::RepoLock;
+use staged_core::{
+    CancelToken, CommandResolver, CommandSpec, EngineError, GitError, NoopEventSink,
+    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules,
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempRepo {
+    dir: PathBuf,
+}
+
+impl TempRepo {
+    fn new(label: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "staged-torture-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp repo dir");
+
+        let repo = Self { dir };
+        repo.git(&["init", "-b", "main"]);
+        repo.git(&["config", "user.name", "Test User"]);
+        repo.git(&["config", "user.email", "test@example.com"]);
+        repo.git(&["config", "commit.gpgsign", "false"]);
+        repo
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    fn git_dir(&self) -> PathBuf {
+        let out = self.git(&["rev-parse", "--path-format=absolute", "--git-dir"]);
+        PathBuf::from(out.trim())
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let p = self.dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(p, content).expect("write file");
+    }
+
+    fn write_bytes(&self, rel: &str, content: &[u8]) {
+        let p = self.dir.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(p, content).expect("write bytes");
+    }
+
+    fn read(&self, rel: &str) -> String {
+        fs::read_to_string(self.dir.join(rel)).expect("read file")
+    }
+
+    fn read_bytes(&self, rel: &str) -> Vec<u8> {
+        fs::read(self.dir.join(rel)).expect("read bytes")
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(&self.dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {} failed (status {:?}):\nstdout: {}\nstderr: {}",
+            args.join(" "),
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn git_index_content(&self, rel: &str) -> String {
+        self.git(&["show", &format!(":{rel}")])
+    }
+
+    fn commit_all(&self, msg: &str) {
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-m", msg]);
+    }
+
+    fn options(&self) -> RunOptions {
+        RunOptions {
+            cwd: self.dir.clone(),
+            ..RunOptions::default()
+        }
+    }
+
+    fn assert_no_leftover_artifacts(&self) {
+        let git_dir = self.git_dir();
+        assert!(
+            !git_dir.join("staged.lock").exists(),
+            "staged.lock leaked after run"
+        );
+        let refs = self.git(&["for-each-ref", "refs/staged-backup/"]);
+        assert!(
+            refs.trim().is_empty(),
+            "backup refs leaked after clean run: {refs}"
+        );
+        for entry in fs::read_dir(&git_dir).expect("read git_dir").flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with("staged-run-"),
+                "staged-run dir leaked after clean run: {name}"
+            );
+        }
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn sh_cmd(script: &str) -> CommandSpec {
+    CommandSpec {
+        program: "sh".to_owned(),
+        args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
+        append_files: true,
+        cwd: None,
+    }
+}
+
+fn make_numbered_lines(count: usize) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for i in 1..=count {
+        let _ = writeln!(out, "line {i:02}: original");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Partial staging (git add -p), non-overlapping fix
+// ---------------------------------------------------------------------------
+#[test]
+fn partial_staging_non_overlapping_fix() {
+    let repo = TempRepo::new("partial-clean");
+    let base = make_numbered_lines(60);
+    repo.write("app.ts", &base);
+    repo.commit_all("initial");
+
+    // Stage edit on line 2.
+    let staged_v = base.replace("line 02: original", "line 02: staged");
+    repo.write("app.ts", &staged_v);
+    repo.git(&["add", "app.ts"]);
+
+    // Add unstaged edit on line 50.
+    let worktree_v = staged_v.replace("line 50: original", "line 50: unstaged");
+    repo.write("app.ts", &worktree_v);
+
+    // Formatter rewrites line 2 from "staged" -> "FORMATTED".
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(
+            r#"for f in "$@"; do sed 's/line 02: staged/line 02: FORMATTED/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
+        )],
+    )]);
+
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(outcome.modified_files, vec!["app.ts"]);
+    assert!(outcome.recovery.is_none());
+
+    // Index must contain ONLY the line 2 fix (NOT line 50 unstaged edit).
+    let index_text = repo.git_index_content("app.ts");
+    assert!(index_text.contains("line 02: FORMATTED"));
+    assert!(index_text.contains("line 50: original"));
+    assert!(!index_text.contains("line 50: unstaged"));
+
+    // Working tree must contain BOTH the line 2 fix AND the line 50 unstaged edit.
+    let disk_text = repo.read("app.ts");
+    assert!(disk_text.contains("line 02: FORMATTED"));
+    assert!(disk_text.contains("line 50: unstaged"));
+
+    repo.assert_no_leftover_artifacts();
+}
+
+// ---------------------------------------------------------------------------
+// 2. Partial staging (git add -p), overlapping conflict (vite-plus#3356)
+// ---------------------------------------------------------------------------
+#[test]
+fn partial_staging_overlapping_conflict_preserves_patch() {
+    let repo = TempRepo::new("partial-conflict");
+    let base = make_numbered_lines(10);
+    repo.write("app.ts", &base);
+    repo.commit_all("initial");
+
+    let staged_v = base.replace("line 05: original", "line 05: staged_change");
+    repo.write("app.ts", &staged_v);
+    repo.git(&["add", "app.ts"]);
+
+    let worktree_v = base.replace("line 05: original", "line 05: unstaged_change");
+    repo.write("app.ts", &worktree_v);
+
+    // Formatter mutates the exact same line 5.
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(
+            r#"for f in "$@"; do sed 's/line 05: staged_change/line 05: formatter_change/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
+        )],
+    )]);
+
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::MergeConflict);
+
+    // Exact pre-run index and working tree must be restored.
+    assert_eq!(repo.git_index_content("app.ts"), staged_v);
+    assert_eq!(repo.read("app.ts"), worktree_v);
+
+    // Recovery patch MUST exist on disk (never deleted before reporting, #3356).
+    let recovery = outcome.recovery.expect("recovery info on conflict");
+    assert_eq!(recovery.conflicted_files, vec!["app.ts"]);
+    let patch_path = recovery.patch_path.expect("patch path");
+    assert!(
+        patch_path.exists(),
+        "recovery patch was deleted before reporting: {}",
+        patch_path.display()
+    );
+    let patch_text = fs::read_to_string(&patch_path).expect("read recovery patch");
+    assert!(patch_text.contains("unstaged_change"));
+    assert!(recovery.backup_ref.is_some());
+}
+
+// ---------------------------------------------------------------------------
+// 3. Initial commit (no HEAD)
+// ---------------------------------------------------------------------------
+#[test]
+fn initial_commit_no_head_format_and_rollback() {
+    let repo = TempRepo::new("no-head");
+    let v1 = make_numbered_lines(20);
+    repo.write("first.ts", &v1);
+    repo.git(&["add", "first.ts"]);
+
+    // Add an unstaged edit on line 18 while HEAD does not exist.
+    let v2 = v1.replace("line 18: original", "line 18: unstaged");
+    repo.write("first.ts", &v2);
+
+    // Part A: Failing task rolls back cleanly with no HEAD.
+    let fail_rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(
+            r#"for f in "$@"; do echo "corrupted" > "$f"; done; exit 1"#,
+        )],
+    )]);
+    let failed = staged_core::run(
+        &repo.options(),
+        &fail_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(failed.status, RunStatus::TaskFailed);
+    assert_eq!(repo.git_index_content("first.ts"), v1);
+    assert_eq!(repo.read("first.ts"), v2);
+    repo.assert_no_leftover_artifacts();
+
+    // Part B: Successful formatter + 3-way merge with no HEAD.
+    let ok_rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(
+            r#"for f in "$@"; do sed 's/line 02: original/line 02: FIXED/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
+        )],
+    )]);
+    let ok = staged_core::run(
+        &repo.options(),
+        &ok_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(ok.status, RunStatus::Success);
+    assert!(
+        repo.git_index_content("first.ts")
+            .contains("line 02: FIXED")
+    );
+    assert!(
+        !repo
+            .git_index_content("first.ts")
+            .contains("line 18: unstaged")
+    );
+    assert!(repo.read("first.ts").contains("line 02: FIXED"));
+    assert!(repo.read("first.ts").contains("line 18: unstaged"));
+    repo.assert_no_leftover_artifacts();
+}
+
+// ---------------------------------------------------------------------------
+// 4. Active merge (MERGE_HEAD) + failing linter
+// ---------------------------------------------------------------------------
+#[test]
+fn active_merge_head_survives_rollback() {
+    let repo = TempRepo::new("merge-head");
+    repo.write("shared.ts", "const x = 1;\n");
+    repo.commit_all("base");
+
+    repo.git(&["checkout", "-b", "feature"]);
+    repo.write("shared.ts", "const x = 2;\n");
+    repo.commit_all("feature edit");
+
+    repo.git(&["checkout", "main"]);
+    repo.write("shared.ts", "const x = 3;\n");
+    repo.commit_all("main edit");
+
+    // Start merge that produces a conflict.
+    let merge_out = Command::new("git")
+        .current_dir(repo.path())
+        .args(["merge", "feature"])
+        .output()
+        .unwrap();
+    assert!(!merge_out.status.success(), "expected merge conflict");
+    assert!(repo.git_dir().join("MERGE_HEAD").exists());
+
+    // Resolve conflict and stage resolution.
+    repo.write("shared.ts", "const x = 23;\n");
+    repo.git(&["add", "shared.ts"]);
+
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(
+            r#"for f in "$@"; do echo "broken" > "$f"; done; exit 1"#,
+        )],
+    )]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+
+    // MERGE_HEAD MUST still be intact and resolution preserved!
+    assert!(
+        repo.git_dir().join("MERGE_HEAD").exists(),
+        "MERGE_HEAD was destroyed during rollback!"
+    );
+    assert_eq!(repo.read("shared.ts"), "const x = 23;\n");
+    assert_eq!(repo.git_index_content("shared.ts"), "const x = 23;\n");
+    repo.assert_no_leftover_artifacts();
+}
+
+// ---------------------------------------------------------------------------
+// 5. Staged + worktree-deleted (AD / MD)
+// ---------------------------------------------------------------------------
+#[test]
+fn staged_plus_worktree_deleted_preserves_deletion() {
+    let repo = TempRepo::new("worktree-deleted");
+    repo.write("existing.ts", "v0\n");
+    repo.commit_all("init");
+
+    // MD: modify existing.ts, stage it, then delete from disk.
+    repo.write("existing.ts", "v1\n");
+    repo.git(&["add", "existing.ts"]);
+    fs::remove_file(repo.path().join("existing.ts")).unwrap();
+
+    // AD: add brand_new.ts, stage it, then delete from disk.
+    repo.write("brand_new.ts", "new\n");
+    repo.git(&["add", "brand_new.ts"]);
+    fs::remove_file(repo.path().join("brand_new.ts")).unwrap();
+
+    // Case A: Clean no-op linter should preserve deletions on disk.
+    let noop = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd("true")])]);
+    let ok = staged_core::run(&repo.options(), &noop, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(ok.status, RunStatus::Success);
+    assert!(!repo.path().join("existing.ts").exists());
+    assert!(!repo.path().join("brand_new.ts").exists());
+    assert_eq!(repo.git_index_content("existing.ts"), "v1\n");
+    assert_eq!(repo.git_index_content("brand_new.ts"), "new\n");
+
+    // Case B: Failing linter rollback must NOT resurrect deleted files.
+    let fail = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd("exit 1")])]);
+    let failed =
+        staged_core::run(&repo.options(), &fail, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(failed.status, RunStatus::TaskFailed);
+    assert!(!repo.path().join("existing.ts").exists());
+    assert!(!repo.path().join("brand_new.ts").exists());
+
+    // Case C: Formatter editing a worktree-deleted staged file triggers modify/delete conflict.
+    let mutate = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(r#"for f in "$@"; do echo "edited" > "$f"; done"#)],
+    )]);
+    let conflict = staged_core::run(
+        &repo.options(),
+        &mutate,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(conflict.status, RunStatus::MergeConflict);
+    assert!(!repo.path().join("existing.ts").exists());
+    assert!(!repo.path().join("brand_new.ts").exists());
+    let recovery = conflict.recovery.unwrap();
+    assert!(recovery.patch_path.unwrap().exists());
+}
+
+// ---------------------------------------------------------------------------
+// 6. Overlapping vs. disjoint globs
+// ---------------------------------------------------------------------------
+#[test]
+fn overlapping_globs_serialize_and_disjoint_run_concurrently() {
+    let repo = TempRepo::new("overlap-dag");
+    repo.write("app.ts", "raw\n");
+    repo.write("style.css", "body {}\n");
+    repo.commit_all("init");
+
+    repo.write("app.ts", "step0\n");
+    repo.write("style.css", "body { color: red; }\n");
+    repo.git(&["add", "app.ts", "style.css"]);
+
+    // Use a rendezvous directory outside the repo so untracked repo state isn't involved.
+    let sync_dir = std::env::temp_dir().join(format!("staged-sync-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sync_dir);
+    fs::create_dir_all(&sync_dir).unwrap();
+    let ts1_started = sync_dir.join("ts1.started");
+    let css_started = sync_dir.join("css.started");
+    let order_log = sync_dir.join("order.log");
+
+    // Task 0 (*.ts): signal start, wait for css_started (proving concurrent execution with Task 2!),
+    // then rewrite app.ts to "step1" and log "ts1".
+    let task0_script = format!(
+        r#"touch "{ts1}"; i=0; while [ ! -f "{css}" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; echo "step1" > app.ts; echo "ts1" >> "{log}""#,
+        ts1 = ts1_started.display(),
+        css = css_started.display(),
+        log = order_log.display(),
+    );
+    // Task 1 (*.ts): must run strictly AFTER Task 0; asserts app.ts is "step1", writes "step2", logs "ts2".
+    let task1_script = format!(
+        r#"grep -q "step1" app.ts || exit 42; echo "step2" > app.ts; echo "ts2" >> "{log}""#,
+        log = order_log.display(),
+    );
+    // Task 2 (*.css): disjoint from *.ts; signals css_started and waits for ts1_started!
+    // If Task 0 and Task 2 did NOT run concurrently, this rendezvous would time out.
+    let task2_script = format!(
+        r#"touch "{css}"; i=0; while [ ! -f "{ts1}" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; test -f "{ts1}""#,
+        css = css_started.display(),
+        ts1 = ts1_started.display(),
+    );
+
+    let rules = StaticRules::new(vec![
+        StaticRule::new("*.ts", vec![sh_cmd(&task0_script)]),
+        StaticRule::new("*.ts", vec![sh_cmd(&task1_script)]),
+        StaticRule::new("*.css", vec![sh_cmd(&task2_script)]),
+    ]);
+
+    let mut opts = repo.options();
+    opts.concurrency = 4;
+    let outcome = staged_core::run(&opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content("app.ts"), "step2\n");
+    assert_eq!(fs::read_to_string(&order_log).unwrap(), "ts1\nts2\n");
+
+    let _ = fs::remove_dir_all(&sync_dir);
+    repo.assert_no_leftover_artifacts();
+}
+
+// ---------------------------------------------------------------------------
+// 7. Non-ASCII, spaces, symlinks, submodules
+// ---------------------------------------------------------------------------
+#[test]
+fn non_ascii_spaces_symlinks_and_submodules() {
+    let repo = TempRepo::new("paths-special");
+    repo.write("base.txt", "init\n");
+    repo.commit_all("init");
+
+    // Non-ASCII + spaces + parentheses filename.
+    let fancy = "café file (1).ts";
+    repo.write(fancy, "hello\n");
+    repo.git(&["add", fancy]);
+
+    // Symlink (mode 120000).
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("base.txt", repo.path().join("link.ts")).unwrap();
+        repo.git(&["add", "link.ts"]);
+    }
+
+    // Submodule (mode 160000).
+    let sub_origin = TempRepo::new("sub-origin");
+    sub_origin.write("sub.ts", "sub\n");
+    sub_origin.commit_all("sub init");
+    repo.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        &sub_origin.path().to_string_lossy(),
+        "vendor/sub",
+    ]);
+
+    let received_log = repo.path().join("received.log");
+    let script = format!(
+        r#"for f in "$@"; do printf '%s\n' "$f" >> "{}"; done; sed 's/hello/HELLO/' "café file (1).ts" > "café file (1).ts.tmp" && mv "café file (1).ts.tmp" "café file (1).ts""#,
+        received_log.display()
+    );
+    let rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd(&script)])]);
+
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content(fancy), "HELLO\n");
+
+    let seen = fs::read_to_string(&received_log).unwrap();
+    assert!(
+        seen.lines().any(|l| l == fancy),
+        "missing fancy path in: {seen}"
+    );
+    assert!(
+        !seen.contains("vendor/sub"),
+        "submodule should have been ignored: {seen}"
+    );
+    #[cfg(unix)]
+    {
+        let meta = fs::symlink_metadata(repo.path().join("link.ts")).unwrap();
+        assert!(meta.file_type().is_symlink(), "symlink was corrupted");
+    }
+    let _ = fs::remove_file(received_log);
+    repo.assert_no_leftover_artifacts();
+}
+
+// ---------------------------------------------------------------------------
+// 8. CRLF + >32KB arg list chunking (1,500 files)
+// ---------------------------------------------------------------------------
+#[test]
+fn crlf_partial_merge_and_1500_file_chunking() {
+    // Part A: core.autocrlf=true must cause zero false conflicts during 3-way merge.
+    let crlf_repo = TempRepo::new("crlf");
+    crlf_repo.git(&["config", "core.autocrlf", "true"]);
+    let mut base = String::new();
+    for i in 1..=20 {
+        use std::fmt::Write;
+        let _ = write!(base, "line {i:02}: orig\r\n");
+    }
+    crlf_repo.write_bytes("win.ts", base.as_bytes());
+    crlf_repo.commit_all("init crlf");
+
+    let staged = base.replace("line 02: orig", "line 02: staged");
+    crlf_repo.write_bytes("win.ts", staged.as_bytes());
+    crlf_repo.git(&["add", "win.ts"]);
+
+    let worktree = staged.replace("line 18: orig", "line 18: unstaged");
+    crlf_repo.write_bytes("win.ts", worktree.as_bytes());
+
+    let fmt_rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(
+            r#"for f in "$@"; do sed 's/line 02: staged/line 02: FIXED/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
+        )],
+    )]);
+    let outcome = staged_core::run(
+        &crlf_repo.options(),
+        &fmt_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    let disk = String::from_utf8_lossy(&crlf_repo.read_bytes("win.ts")).into_owned();
+    assert!(disk.contains("line 02: FIXED"));
+    assert!(disk.contains("line 18: unstaged"));
+    crlf_repo.assert_no_leftover_artifacts();
+
+    // Part B: 1,500 staged files chunk cleanly under Windows-sized (24KB) and smaller caps.
+    let big_repo = TempRepo::new("chunk-1500");
+    big_repo.write("init.txt", "0\n");
+    big_repo.commit_all("init");
+
+    fs::create_dir_all(big_repo.path().join("src")).unwrap();
+    for i in 0..1500 {
+        let name = format!("src/long_module_filename_number_{i:04}.ts");
+        fs::write(
+            big_repo.path().join(&name),
+            format!("export const v = {i};\n"),
+        )
+        .unwrap();
+    }
+    big_repo.git(&["add", "src"]);
+
+    let count_file = std::env::temp_dir().join(format!("staged-count-{}", std::process::id()));
+    let _ = fs::remove_file(&count_file);
+    let count_script = format!(
+        r#"for f in "$@"; do echo "$f" >> "{}"; done"#,
+        count_file.display()
+    );
+    let chunk_rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd(&count_script)])]);
+
+    let mut opts = big_repo.options();
+    opts.max_arg_length = Some(16 * 1024); // force multiple chunks even on Unix
+    let res = staged_core::run(&opts, &chunk_rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(res.status, RunStatus::Success);
+    assert!(
+        res.task_results[0].outputs.len() > 1,
+        "expected multiple chunks for 1500 files, got {}",
+        res.task_results[0].outputs.len()
+    );
+
+    let recorded_count = fs::read_to_string(&count_file).unwrap().lines().count();
+    assert_eq!(recorded_count, 1500);
+    let _ = fs::remove_file(&count_file);
+    big_repo.assert_no_leftover_artifacts();
+}
+
+// ---------------------------------------------------------------------------
+// 9. SIGINT / CancelToken mid-task kills process tree and restores O + B
+// ---------------------------------------------------------------------------
+#[cfg(unix)]
+#[test]
+fn cancel_mid_task_kills_grandchild_and_rolls_back() {
+    let repo = TempRepo::new("cancel-sigint");
+    repo.write("app.ts", "base\n");
+    repo.commit_all("init");
+
+    repo.write("app.ts", "staged\n");
+    repo.git(&["add", "app.ts"]);
+    repo.write("app.ts", "staged\nunstaged\n");
+
+    let pid_file =
+        std::env::temp_dir().join(format!("staged-grandchild-{}.pid", std::process::id()));
+    let _ = fs::remove_file(&pid_file);
+
+    // Mutate app.ts, spawn a long-sleeping grandchild, record its PID, then wait.
+    let slow_script = format!(
+        r#"echo "dirty-by-task" > app.ts; sleep 30 & echo $! > "{}"; wait"#,
+        pid_file.display()
+    );
+    let rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd(&slow_script)])]);
+
+    let cancel = CancelToken::new();
+    let cancel_trigger = cancel.clone();
+    let pid_file_watch = pid_file.clone();
+
+    let watcher = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&pid_file_watch)
+                && text.trim().parse::<u32>().is_ok()
+            {
+                cancel_trigger.cancel();
+                return;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        cancel_trigger.cancel();
+    });
+
+    let started = Instant::now();
+    let outcome = staged_core::run(&repo.options(), &rules, &NoopEventSink, &cancel).unwrap();
+    let elapsed = started.elapsed();
+    watcher.join().unwrap();
+
+    assert_eq!(outcome.status, RunStatus::Cancelled);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "cancellation took too long: {elapsed:?}"
+    );
+
+    // Exact pre-run index O and worktree B must be restored.
+    assert_eq!(repo.git_index_content("app.ts"), "staged\n");
+    assert_eq!(repo.read("app.ts"), "staged\nunstaged\n");
+
+    // Verify grandchild process was terminated (allow brief OS reaping window).
+    if let Ok(text) = fs::read_to_string(&pid_file)
+        && let Ok(gpid) = text.trim().parse::<i32>()
+    {
+        let mut alive = true;
+        for _ in 0..20 {
+            let status = Command::new("kill")
+                .args(["-0", &gpid.to_string()])
+                .status()
+                .unwrap();
+            if !status.success() {
+                alive = false;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!alive, "grandchild pid {gpid} survived cancellation");
+    }
+
+    let _ = fs::remove_file(&pid_file);
+    repo.assert_no_leftover_artifacts();
+}
+
+// ---------------------------------------------------------------------------
+// 10. Git worktrees & detached HEAD
+// ---------------------------------------------------------------------------
+#[test]
+fn worktree_and_detached_head_support() {
+    let main_repo = TempRepo::new("worktree-main");
+    let base = make_numbered_lines(15);
+    main_repo.write("lib.ts", &base);
+    main_repo.commit_all("init");
+
+    let wt_path = std::env::temp_dir().join(format!("staged-wt-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&wt_path);
+    main_repo.git(&[
+        "worktree",
+        "add",
+        "--detach",
+        &wt_path.to_string_lossy(),
+        "HEAD",
+    ]);
+
+    // Inside detached-HEAD worktree: partially stage lib.ts and format line 2.
+    let staged = base.replace("line 02: original", "line 02: wt-staged");
+    fs::write(wt_path.join("lib.ts"), &staged).unwrap();
+    Command::new("git")
+        .current_dir(&wt_path)
+        .args(["add", "lib.ts"])
+        .status()
+        .unwrap();
+    let worktree = staged.replace("line 14: original", "line 14: wt-unstaged");
+    fs::write(wt_path.join("lib.ts"), &worktree).unwrap();
+
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(
+            r#"for f in "$@"; do sed 's/line 02: wt-staged/line 02: WT-FIXED/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
+        )],
+    )]);
+
+    let opts = RunOptions {
+        cwd: wt_path.clone(),
+        ..RunOptions::default()
+    };
+    let outcome = staged_core::run(&opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+
+    let wt_index = String::from_utf8(
+        Command::new("git")
+            .current_dir(&wt_path)
+            .args(["show", ":lib.ts"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(wt_index.contains("line 02: WT-FIXED"));
+    assert!(!wt_index.contains("line 14: wt-unstaged"));
+
+    let wt_disk = fs::read_to_string(wt_path.join("lib.ts")).unwrap();
+    assert!(wt_disk.contains("line 02: WT-FIXED"));
+    assert!(wt_disk.contains("line 14: wt-unstaged"));
+
+    let _ = fs::remove_dir_all(&wt_path);
+}
+
+// ---------------------------------------------------------------------------
+// 11. --fail-on-changes, --no-stash, allow_empty, scoped re-staging
+// ---------------------------------------------------------------------------
+#[test]
+fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
+    let repo = TempRepo::new("options-parity");
+    repo.write("a.ts", "orig\n");
+    repo.write("b.ts", "b-orig\n");
+    repo.commit_all("init");
+
+    repo.write("a.ts", "changed\n");
+    repo.git(&["add", "a.ts"]);
+    repo.write("b.ts", "b-unstaged\n");
+    repo.write("untracked.txt", "keep-me\n");
+
+    // 1. --fail-on-changes reverts modifications and fails.
+    let mutate_a = StaticRules::new(vec![StaticRule::new(
+        "a.ts",
+        vec![sh_cmd(r#"echo "formatted" > a.ts"#)],
+    )]);
+    let mut foc = repo.options();
+    foc.fail_on_changes = true;
+    let res = staged_core::run(&foc, &mutate_a, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(res.status, RunStatus::FailedOnChanges);
+    assert_eq!(res.modified_files, vec!["a.ts"]);
+    assert_eq!(repo.git_index_content("a.ts"), "changed\n");
+    assert_eq!(repo.read("b.ts"), "b-unstaged\n");
+    assert_eq!(repo.read("untracked.txt"), "keep-me\n");
+
+    // 2. Scoped re-staging: task touches a.ts + b.ts + creates temp.log -> ONLY a.ts is staged.
+    let sneaky = StaticRules::new(vec![StaticRule::new(
+        "a.ts",
+        vec![sh_cmd(
+            r#"echo "formatted-a" > a.ts; echo "sneaky-b" > b.ts; echo "tmp" > temp.log"#,
+        )],
+    )]);
+    let res = staged_core::run(
+        &repo.options(),
+        &sneaky,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(res.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content("a.ts"), "formatted-a\n");
+    assert_eq!(repo.git_index_content("b.ts"), "b-orig\n");
+    assert_eq!(repo.read("b.ts"), "b-unstaged\n");
+    assert_eq!(repo.read("untracked.txt"), "keep-me\n");
+
+    // 3. Empty commit rejection when formatter reverts staged file back to HEAD.
+    let revert_to_head = StaticRules::new(vec![StaticRule::new(
+        "a.ts",
+        vec![sh_cmd(r#"echo "orig" > a.ts"#)],
+    )]);
+    let empty_res = staged_core::run(
+        &repo.options(),
+        &revert_to_head,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(empty_res.status, RunStatus::EmptyCommit);
+    assert_eq!(repo.git_index_content("a.ts"), "formatted-a\n");
+
+    // With allow_empty: true, succeeds!
+    let mut allow_empty_opts = repo.options();
+    allow_empty_opts.allow_empty = true;
+    let ok_empty = staged_core::run(
+        &allow_empty_opts,
+        &revert_to_head,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(ok_empty.status, RunStatus::Success);
+
+    // 4. --no-stash mode: re-stages targeted edits directly.
+    repo.write("a.ts", "v2\n");
+    repo.git(&["add", "a.ts"]);
+    let mut no_stash = repo.options();
+    no_stash.stash = false;
+    let ns_res =
+        staged_core::run(&no_stash, &mutate_a, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(ns_res.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content("a.ts"), "formatted\n");
+}
+
+// ---------------------------------------------------------------------------
+// 12. Impure CommandResolver (dynamic JS callback contract) + lockfile recovery
+// ---------------------------------------------------------------------------
+struct ImpureCallbackResolver;
+
+impl CommandResolver for ImpureCallbackResolver {
+    fn is_pure(&self) -> bool {
+        false
+    }
+
+    fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+        let mut tasks = Vec::new();
+        for file in ctx.staged_files {
+            // Unstaged hunks MUST already be hidden before impure resolvers execute!
+            let on_disk = fs::read_to_string(&file.abs_path)
+                .map_err(|e| ResolveError::Custom(e.to_string()))?;
+            if on_disk.contains("unstaged") {
+                return Err(ResolveError::Custom(
+                    "impure resolver saw unhidden unstaged changes!".into(),
+                ));
+            }
+            if ctx.matcher.is_match("!(*.md)", &file.cwd_rel_path).unwrap() {
+                // Dynamic JS functions typically interpolate filenames and set append_files = false.
+                let mut cmd = sh_cmd(&format!(
+                    r#"sed 's/line 02: staged/line 02: DYNAMIC/' "{}" > "{}.tmp" && mv "{}.tmp" "{}""#,
+                    file.cwd_rel_path, file.cwd_rel_path, file.cwd_rel_path, file.cwd_rel_path
+                ));
+                cmd.append_files = false;
+                tasks.push(ResolvedTask {
+                    label: "dynamic-js".into(),
+                    commands: vec![cmd],
+                    files: vec![file.repo_path.clone()],
+                });
+            }
+        }
+        Ok(tasks)
+    }
+}
+
+#[test]
+fn impure_resolver_and_stale_lock_recovery() {
+    let repo = TempRepo::new("impure-and-lock");
+    let base = make_numbered_lines(15);
+    repo.write("dyn.ts", &base);
+    repo.commit_all("init");
+
+    let staged = base.replace("line 02: original", "line 02: staged");
+    repo.write("dyn.ts", &staged);
+    repo.git(&["add", "dyn.ts"]);
+    let worktree = staged.replace("line 14: original", "line 14: unstaged");
+    repo.write("dyn.ts", &worktree);
+
+    // 1. Live lock blocks concurrent run with AlreadyLocked.
+    {
+        let _live_lock = RepoLock::acquire(&repo.git_dir()).unwrap();
+        let err = staged_core::run(
+            &repo.options(),
+            &ImpureCallbackResolver,
+            &NoopEventSink,
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, EngineError::Git(GitError::AlreadyLocked(_))));
+    }
+
+    // 2. Stale lock (dead PID) is automatically recovered on Unix.
+    #[cfg(unix)]
+    {
+        fs::write(
+            repo.git_dir().join("staged.lock"),
+            "pid=9999999\nstarted_at=1\n",
+        )
+        .unwrap();
+    }
+
+    let outcome = staged_core::run(
+        &repo.options(),
+        &ImpureCallbackResolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert!(
+        repo.git_index_content("dyn.ts")
+            .contains("line 02: DYNAMIC")
+    );
+    assert!(repo.read("dyn.ts").contains("line 02: DYNAMIC"));
+    assert!(repo.read("dyn.ts").contains("line 14: unstaged"));
+    repo.assert_no_leftover_artifacts();
+}
+
+// ---------------------------------------------------------------------------
+// 13. Regression tests from independent review:
+//     - --no-revert with stash preserves unrelated hidden unstaged edits
+//     - GIT_LITERAL_PATHSPECS protects bracket route filenames ([id])
+//     - --no-stash does not misidentify pre-existing partial unstaged edits
+//     - partially-staged binary conflict returns MergeConflict with recovery patch
+// ---------------------------------------------------------------------------
+#[test]
+fn review_regressions_no_revert_literal_pathspecs_no_stash_and_binary() {
+    // A. `stash: true, revert: false` on TaskFailed restores unrelated hidden unstaged edits!
+    let repo = TempRepo::new("no-revert-safe");
+    repo.write("a.ts", "orig-a\n");
+    repo.write("other.ts", "orig-other\n");
+    repo.commit_all("init");
+
+    repo.write("a.ts", "staged-a\n");
+    repo.git(&["add", "a.ts"]);
+    repo.write("other.ts", "precious-unstaged-work\n");
+
+    let fail_rules = StaticRules::new(vec![StaticRule::new(
+        "a.ts",
+        vec![sh_cmd(r#"echo "task-edit" > a.ts; exit 1"#)],
+    )]);
+    let mut opts = repo.options();
+    opts.revert = false;
+    let res = staged_core::run(&opts, &fail_rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(res.status, RunStatus::TaskFailed);
+    // Task edit kept on a.ts because revert=false, AND unrelated unstaged work on other.ts restored!
+    assert_eq!(repo.read("a.ts"), "task-edit\n");
+    assert_eq!(repo.read("other.ts"), "precious-unstaged-work\n");
+
+    // B. Literal pathspecs: staging `src/routes/[id]/page.tsx` must NEVER stage `src/routes/i/page.tsx`.
+    let bracket_repo = TempRepo::new("literal-pathspec");
+    bracket_repo.write("src/routes/[id]/page.tsx", "base\n");
+    bracket_repo.write("src/routes/i/page.tsx", "sibling-base\n");
+    bracket_repo.commit_all("init");
+
+    bracket_repo.write("src/routes/[id]/page.tsx", "raw\n");
+    bracket_repo.git(&["add", "src/routes/[id]/page.tsx"]);
+    bracket_repo.write("src/routes/i/page.tsx", "sibling-unstaged\n");
+
+    let bracket_rules = StaticRules::new(vec![StaticRule::new(
+        "*.tsx",
+        vec![sh_cmd(
+            r#"for f in "$@"; do sed 's/raw/FORMATTED/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
+        )],
+    )]);
+    let b_res = staged_core::run(
+        &bracket_repo.options(),
+        &bracket_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(b_res.status, RunStatus::Success);
+    assert_eq!(
+        bracket_repo.git_index_content("src/routes/[id]/page.tsx"),
+        "FORMATTED\n"
+    );
+    assert_eq!(
+        bracket_repo.git_index_content("src/routes/i/page.tsx"),
+        "sibling-base\n"
+    );
+    assert_eq!(
+        bracket_repo.read("src/routes/i/page.tsx"),
+        "sibling-unstaged\n"
+    );
+
+    // C. `--no-stash` with a read-only task on a partially-staged file must NOT stage pre-existing
+    // unstaged hunks or falsely trip `--fail-on-changes`.
+    let ns_repo = TempRepo::new("no-stash-partial");
+    ns_repo.write("p.ts", "base\n");
+    ns_repo.commit_all("init");
+    ns_repo.write("p.ts", "staged-hunk\n");
+    ns_repo.git(&["add", "p.ts"]);
+    ns_repo.write("p.ts", "staged-hunk\nunstaged-hunk\n");
+
+    let noop = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd("true")])]);
+    let mut ns_opts = ns_repo.options();
+    ns_opts.stash = false;
+    ns_opts.fail_on_changes = true;
+    let ns_res = staged_core::run(&ns_opts, &noop, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(ns_res.status, RunStatus::Success);
+    assert_eq!(ns_res.modified_files, Vec::<String>::new());
+    assert_eq!(ns_repo.git_index_content("p.ts"), "staged-hunk\n");
+    assert_eq!(ns_repo.read("p.ts"), "staged-hunk\nunstaged-hunk\n");
+
+    // D. Partially-staged binary file modified by task returns MergeConflict with recovery patch.
+    let bin_repo = TempRepo::new("binary-partial");
+    bin_repo.write_bytes("blob.bin", &[0, 1, 2, 3, 4]);
+    bin_repo.commit_all("init");
+    bin_repo.write_bytes("blob.bin", &[0, 1, 9, 3, 4]);
+    bin_repo.git(&["add", "blob.bin"]);
+    bin_repo.write_bytes("blob.bin", &[0, 1, 9, 3, 8]);
+
+    let bin_rules = StaticRules::new(vec![StaticRule::new(
+        "*.bin",
+        vec![sh_cmd(r"printf '\000\001\007\003\004' > blob.bin")],
+    )]);
+    let bin_res = staged_core::run(
+        &bin_repo.options(),
+        &bin_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(bin_res.status, RunStatus::MergeConflict);
+    let rec = bin_res.recovery.expect("binary conflict recovery info");
+    assert!(rec.patch_path.unwrap().exists());
+    assert_eq!(bin_repo.read_bytes("blob.bin"), vec![0, 1, 9, 3, 8]);
+}

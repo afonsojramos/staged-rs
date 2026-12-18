@@ -1,0 +1,927 @@
+use thiserror::Error;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum GlobError {
+    #[error("empty glob pattern")]
+    EmptyPattern,
+    #[error("unclosed bracket `[` in glob pattern `{0}`")]
+    UnclosedBracket(String),
+    #[error("unclosed extglob `(` in glob pattern `{0}`")]
+    UnclosedParen(String),
+    #[error("unclosed brace `{{` in glob pattern `{0}`")]
+    UnclosedBrace(String),
+}
+
+/// Stateless helper passed to [`crate::CommandResolver`] implementations so dynamic
+/// resolvers can reuse the exact same picomatch-compatible matcher as [`crate::StaticRules`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GlobMatcher;
+
+impl GlobMatcher {
+    pub fn compile(&self, pattern: &str) -> Result<GlobPattern, GlobError> {
+        GlobPattern::compile(pattern)
+    }
+
+    pub fn is_match(&self, pattern: &str, path: &str) -> Result<bool, GlobError> {
+        Ok(GlobPattern::compile(pattern)?.is_match(path))
+    }
+}
+
+/// A compiled picomatch-compatible glob pattern supporting:
+/// - `*`, `**`, `?`, `[abc]`, `[a-z]`, `[!a-z]`, backslash escapes
+/// - brace expansion `{a,b,c}` (including nested braces and `{1..5}` / `{a..z}` ranges)
+/// - extglobs `!(a|b)`, `?(a|b)`, `*(a|b)`, `+(a|b)`, `@(a|b)`
+/// - leading negation `!pattern`
+/// - `lint-staged` defaults: `dot: true` and `matchBase: true` (patterns without `/` match basename)
+#[derive(Debug, Clone)]
+pub struct GlobPattern {
+    negated: bool,
+    branches: Vec<CompiledBranch>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledBranch {
+    match_base: bool,
+    tokens: Vec<Token>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtGlobKind {
+    Not,        // !(...)
+    ZeroOrOne,  // ?(...)
+    ZeroOrMore, // *(...)
+    OneOrMore,  // +(...)
+    ExactlyOne, // @(...)
+}
+
+#[derive(Debug, Clone)]
+enum ClassItem {
+    Single(char),
+    Range(char, char),
+}
+
+#[derive(Debug, Clone)]
+enum Token {
+    Literal(char),
+    AnyChar,
+    Star,
+    /// `**` matching zero or more characters including `/`.
+    GlobStar,
+    /// `**/` matching zero or more complete path segments (so `**/a` matches both `a` and `x/a`).
+    GlobStarSlash,
+    CharClass {
+        negated: bool,
+        items: Vec<ClassItem>,
+    },
+    ExtGlob {
+        kind: ExtGlobKind,
+        alts: Vec<Vec<Token>>,
+        allows_slash: bool,
+    },
+    /// Nested `{a,b}` inside an extglob.
+    Group(Vec<Vec<Token>>),
+}
+
+impl GlobPattern {
+    pub fn compile(pattern: &str) -> Result<Self, GlobError> {
+        if pattern.is_empty() {
+            return Err(GlobError::EmptyPattern);
+        }
+
+        // Peel leading `!` negation (but NOT `!(...)`, which is an extglob).
+        let mut negated = false;
+        let mut rest = pattern;
+        while let Some(after) = rest.strip_prefix('!') {
+            if after.starts_with('(') {
+                break;
+            }
+            negated = !negated;
+            rest = after;
+        }
+
+        if rest.is_empty() {
+            return Err(GlobError::EmptyPattern);
+        }
+
+        // Expand top-level `{a,b}` (outside extglob parens) into independent branches so
+        // `{*.ts,src/*.js}` can apply basename matching to `*.ts` and path matching to `src/*.js`.
+        let expanded = expand_top_level_braces(rest)?;
+        let mut branches = Vec::with_capacity(expanded.len());
+        for raw_branch in expanded {
+            let has_slash = contains_unescaped_slash(&raw_branch);
+            let normalized = raw_branch.strip_prefix("./").unwrap_or(&raw_branch);
+            let tokens = parse_tokens(normalized, &raw_branch)?;
+            branches.push(CompiledBranch {
+                match_base: !has_slash,
+                tokens,
+            });
+        }
+
+        Ok(Self { negated, branches })
+    }
+
+    /// Match a forward-slash normalized path against this pattern.
+    pub fn is_match(&self, path: &str) -> bool {
+        let normalized = path.strip_prefix("./").unwrap_or(path);
+        let basename = normalized.rsplit('/').next().unwrap_or(normalized);
+
+        let matched = self.branches.iter().any(|branch| {
+            let target = if branch.match_base {
+                basename
+            } else {
+                normalized
+            };
+            match_tokens(&branch.tokens, target)
+        });
+
+        if self.negated { !matched } else { matched }
+    }
+}
+
+fn contains_unescaped_slash(s: &str) -> bool {
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '/' {
+            return true;
+        }
+    }
+    false
+}
+
+const MAX_BRACE_EXPANSIONS: usize = 4096;
+
+/// Expand brace groups `{a,b}` that occur at paren-depth 0.
+/// Braces inside extglob parentheses `!(*.{ts,tsx})` are preserved for the token parser so
+/// they stay scoped inside the extglob instead of turning into a top-level OR.
+fn expand_top_level_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
+    let mut out = Vec::new();
+    expand_top_level_braces_bounded(pattern, &mut out)?;
+    Ok(out)
+}
+
+fn expand_top_level_braces_bounded(pattern: &str, out: &mut Vec<String>) -> Result<(), GlobError> {
+    if out.len() >= MAX_BRACE_EXPANSIONS {
+        return Ok(());
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut paren_depth = 0usize;
+    let mut bracket = false;
+    let mut escaped = false;
+
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if bracket {
+            if c == ']' {
+                bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '[' => bracket = true,
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '{' if paren_depth == 0 => {
+                if let Some((close_idx, parts)) = find_brace_group(&chars, i)? {
+                    let prefix: String = chars[..i].iter().collect();
+                    let suffix: String = chars[close_idx + 1..].iter().collect();
+                    for part in parts {
+                        if out.len() >= MAX_BRACE_EXPANSIONS {
+                            break;
+                        }
+                        let combined = format!("{prefix}{part}{suffix}");
+                        expand_top_level_braces_bounded(&combined, out)?;
+                    }
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    out.push(pattern.to_owned());
+    Ok(())
+}
+
+/// Find the matching `}` for `{` at `start`. Returns `Ok(None)` if the brace contains no `,`
+/// and no valid `..` range (so literal `{foo}` is left intact).
+fn find_brace_group(
+    chars: &[char],
+    start: usize,
+) -> Result<Option<(usize, Vec<String>)>, GlobError> {
+    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket = false;
+    let mut escaped = false;
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut has_comma = false;
+
+    let mut i = start + 1;
+    while i < chars.len() {
+        let c = chars[i];
+        if escaped {
+            cur.push('\\');
+            cur.push(c);
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if bracket {
+            cur.push(c);
+            if c == ']' {
+                bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '[' => {
+                bracket = true;
+                cur.push(c);
+            }
+            '(' => {
+                paren_depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cur.push(c);
+            }
+            '{' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ',' if depth == 0 && paren_depth == 0 => {
+                has_comma = true;
+                parts.push(std::mem::take(&mut cur));
+            }
+            '}' => {
+                if depth == 0 {
+                    parts.push(cur);
+                    if has_comma {
+                        return Ok(Some((i, parts)));
+                    }
+                    if let Some(range) = expand_range(&parts[0]) {
+                        return Ok(Some((i, range)));
+                    }
+                    return Ok(None);
+                }
+                depth -= 1;
+                cur.push(c);
+            }
+            _ => cur.push(c),
+        }
+        i += 1;
+    }
+
+    Err(GlobError::UnclosedBrace(chars.iter().collect()))
+}
+
+fn expand_range(spec: &str) -> Option<Vec<String>> {
+    let (lhs, rhs) = spec.split_once("..")?;
+    if rhs.contains("..") {
+        return None;
+    }
+    if let (Ok(a), Ok(b)) = (lhs.parse::<i32>(), rhs.parse::<i32>()) {
+        if a.abs_diff(b) > 1024 {
+            return None;
+        }
+        let iter: Vec<i32> = if a <= b {
+            (a..=b).collect()
+        } else {
+            (b..=a).rev().collect()
+        };
+        return Some(iter.into_iter().map(|n| n.to_string()).collect());
+    }
+    if lhs.chars().count() == 1 && rhs.chars().count() == 1 {
+        let a = lhs.chars().next()?;
+        let b = rhs.chars().next()?;
+        let same_case_alpha = (a.is_ascii_lowercase() && b.is_ascii_lowercase())
+            || (a.is_ascii_uppercase() && b.is_ascii_uppercase());
+        if same_case_alpha {
+            let mut out = Vec::new();
+            if a <= b {
+                for c in a..=b {
+                    out.push(c.to_string());
+                }
+            } else {
+                for c in (b..=a).rev() {
+                    out.push(c.to_string());
+                }
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn parse_tokens(input: &str, full_pattern: &str) -> Result<Vec<Token>, GlobError> {
+    let chars: Vec<char> = input.chars().collect();
+    let (tokens, _) = parse_seq(&chars, 0, None, full_pattern)?;
+    Ok(tokens)
+}
+
+fn parse_seq(
+    chars: &[char],
+    mut i: usize,
+    stop_char: Option<char>,
+    full_pattern: &str,
+) -> Result<(Vec<Token>, usize), GlobError> {
+    let mut tokens = Vec::new();
+    // Track literal nested parentheses (such as `!(src/app/(auth)/login.tsx)`) so their closing
+    // `)` does not prematurely terminate an enclosing extglob.
+    let mut literal_paren_depth = 0usize;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(stop) = stop_char
+            && literal_paren_depth == 0
+            && (c == stop || (c == '|' && stop == ')'))
+        {
+            break;
+        }
+
+        if c == '\\' {
+            if i + 1 < chars.len() {
+                tokens.push(Token::Literal(chars[i + 1]));
+                i += 2;
+            } else {
+                tokens.push(Token::Literal('\\'));
+                i += 1;
+            }
+            continue;
+        }
+
+        // Extglob: !(..), ?(..), *(..), +(..), @(..)
+        if i + 1 < chars.len() && chars[i + 1] == '(' {
+            let kind = match c {
+                '!' => Some(ExtGlobKind::Not),
+                '?' => Some(ExtGlobKind::ZeroOrOne),
+                '*' => Some(ExtGlobKind::ZeroOrMore),
+                '+' => Some(ExtGlobKind::OneOrMore),
+                '@' => Some(ExtGlobKind::ExactlyOne),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                let (alts, next_i) = parse_extglob_alts(chars, i + 2, full_pattern)?;
+                let allows_slash = alts.iter().any(|alt| tokens_may_match_slash(alt));
+                tokens.push(Token::ExtGlob {
+                    kind,
+                    alts,
+                    allows_slash,
+                });
+                i = next_i;
+                continue;
+            }
+        }
+
+        // Nested brace group inside an extglob (e.g. `!(*.{ts,tsx})`).
+        if c == '{'
+            && let Some((close_idx, parts)) = find_brace_group(chars, i)?
+        {
+            let mut alts = Vec::with_capacity(parts.len());
+            for part in parts {
+                alts.push(parse_tokens(&part, full_pattern)?);
+            }
+            tokens.push(Token::Group(alts));
+            i = close_idx + 1;
+            continue;
+        }
+
+        match c {
+            '(' => {
+                if stop_char == Some(')') {
+                    literal_paren_depth += 1;
+                }
+                tokens.push(Token::Literal('('));
+                i += 1;
+            }
+            ')' => {
+                literal_paren_depth = literal_paren_depth.saturating_sub(1);
+                tokens.push(Token::Literal(')'));
+                i += 1;
+            }
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    let at_segment_start = tokens.is_empty()
+                        || matches!(
+                            tokens.last(),
+                            Some(Token::Literal('/') | Token::GlobStarSlash)
+                        );
+                    // Collapse consecutive `*`.
+                    while i < chars.len() && chars[i] == '*' {
+                        i += 1;
+                    }
+                    let at_segment_end = i == chars.len()
+                        || (stop_char.is_some()
+                            && literal_paren_depth == 0
+                            && (Some(chars[i]) == stop_char
+                                || (chars[i] == '|' && stop_char == Some(')'))));
+                    if at_segment_start && i < chars.len() && chars[i] == '/' {
+                        i += 1;
+                        tokens.push(Token::GlobStarSlash);
+                    } else if at_segment_start && at_segment_end {
+                        tokens.push(Token::GlobStar);
+                    } else if !matches!(tokens.last(), Some(Token::Star)) {
+                        // Picomatch semantics: `**` embedded inside a segment (`a**b`, `a**/b`)
+                        // matches only within that single path segment, like `*`.
+                        tokens.push(Token::Star);
+                    }
+                } else {
+                    if !matches!(tokens.last(), Some(Token::Star)) {
+                        tokens.push(Token::Star);
+                    }
+                    i += 1;
+                }
+            }
+            '?' => {
+                tokens.push(Token::AnyChar);
+                i += 1;
+            }
+            '[' => {
+                let (tok, next_i) = parse_char_class(chars, i + 1, full_pattern)?;
+                tokens.push(tok);
+                i = next_i;
+            }
+            _ => {
+                tokens.push(Token::Literal(c));
+                i += 1;
+            }
+        }
+    }
+
+    Ok((tokens, i))
+}
+
+fn parse_extglob_alts(
+    chars: &[char],
+    mut i: usize,
+    full_pattern: &str,
+) -> Result<(Vec<Vec<Token>>, usize), GlobError> {
+    let mut alts = Vec::new();
+    loop {
+        let (alt, next_i) = parse_seq(chars, i, Some(')'), full_pattern)?;
+        alts.push(alt);
+        if next_i >= chars.len() {
+            return Err(GlobError::UnclosedParen(full_pattern.to_owned()));
+        }
+        if chars[next_i] == '|' {
+            i = next_i + 1;
+            continue;
+        }
+        debug_assert_eq!(chars[next_i], ')');
+        return Ok((alts, next_i + 1));
+    }
+}
+
+fn parse_char_class(
+    chars: &[char],
+    mut i: usize,
+    full_pattern: &str,
+) -> Result<(Token, usize), GlobError> {
+    if i >= chars.len() {
+        return Err(GlobError::UnclosedBracket(full_pattern.to_owned()));
+    }
+    let negated = if chars[i] == '!' || chars[i] == '^' {
+        i += 1;
+        true
+    } else {
+        false
+    };
+
+    let mut items = Vec::new();
+    let mut first = true;
+    while i < chars.len() {
+        if chars[i] == ']' && !first {
+            return Ok((Token::CharClass { negated, items }, i + 1));
+        }
+        first = false;
+        let ch = if chars[i] == '\\' && i + 1 < chars.len() {
+            i += 1;
+            chars[i]
+        } else {
+            chars[i]
+        };
+        if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
+            let end = if chars[i + 2] == '\\' && i + 3 < chars.len() {
+                i += 3;
+                chars[i]
+            } else {
+                i += 2;
+                chars[i]
+            };
+            items.push(ClassItem::Range(ch, end));
+        } else {
+            items.push(ClassItem::Single(ch));
+        }
+        i += 1;
+    }
+
+    Err(GlobError::UnclosedBracket(full_pattern.to_owned()))
+}
+
+fn tokens_may_match_slash(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| match t {
+        Token::Literal('/') | Token::GlobStar | Token::GlobStarSlash => true,
+        Token::ExtGlob { allows_slash, .. } => *allows_slash,
+        Token::Group(alts) => alts.iter().any(|a| tokens_may_match_slash(a)),
+        _ => false,
+    })
+}
+
+fn match_tokens(tokens: &[Token], text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let cols = chars.len() + 1;
+    let mut memo = vec![None; (tokens.len() + 1) * cols];
+    match_dp(tokens, &chars, 0, 0, cols, &mut memo)
+}
+
+fn match_dp(
+    tokens: &[Token],
+    chars: &[char],
+    ti: usize,
+    ci: usize,
+    cols: usize,
+    memo: &mut [Option<bool>],
+) -> bool {
+    let key = ti * cols + ci;
+    if let Some(cached) = memo[key] {
+        return cached;
+    }
+
+    let result = if ti == tokens.len() {
+        ci == chars.len()
+    } else {
+        match &tokens[ti] {
+            Token::Literal(expected) => {
+                ci < chars.len()
+                    && chars[ci] == *expected
+                    && match_dp(tokens, chars, ti + 1, ci + 1, cols, memo)
+            }
+            Token::AnyChar => {
+                ci < chars.len()
+                    && chars[ci] != '/'
+                    && match_dp(tokens, chars, ti + 1, ci + 1, cols, memo)
+            }
+            Token::CharClass { negated, items } => {
+                if ci < chars.len() && chars[ci] != '/' {
+                    let ch = chars[ci];
+                    let in_set = items.iter().any(|item| match *item {
+                        ClassItem::Single(c) => ch == c,
+                        ClassItem::Range(a, b) => ch >= a && ch <= b,
+                    });
+                    let ok = if *negated { !in_set } else { in_set };
+                    ok && match_dp(tokens, chars, ti + 1, ci + 1, cols, memo)
+                } else {
+                    false
+                }
+            }
+            Token::Star => {
+                // Zero characters, or consume one non-`/` char and keep Star.
+                match_dp(tokens, chars, ti + 1, ci, cols, memo)
+                    || (ci < chars.len()
+                        && chars[ci] != '/'
+                        && match_dp(tokens, chars, ti, ci + 1, cols, memo))
+            }
+            Token::GlobStar => {
+                match_dp(tokens, chars, ti + 1, ci, cols, memo)
+                    || (ci < chars.len() && match_dp(tokens, chars, ti, ci + 1, cols, memo))
+            }
+            Token::GlobStarSlash => {
+                // Match zero segments (`**/foo` -> `foo`), or consume up to and including a `/`.
+                if match_dp(tokens, chars, ti + 1, ci, cols, memo) {
+                    true
+                } else {
+                    let mut k = ci;
+                    let mut found = false;
+                    while k < chars.len() {
+                        if chars[k] == '/' && match_dp(tokens, chars, ti + 1, k + 1, cols, memo) {
+                            found = true;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    found
+                }
+            }
+            Token::Group(alts) => match_span_any(alts, chars, ci, true, tokens, ti + 1, cols, memo),
+            Token::ExtGlob {
+                kind,
+                alts,
+                allows_slash,
+            } => match kind {
+                ExtGlobKind::ExactlyOne => {
+                    match_span_any(alts, chars, ci, *allows_slash, tokens, ti + 1, cols, memo)
+                }
+                ExtGlobKind::ZeroOrOne => {
+                    match_dp(tokens, chars, ti + 1, ci, cols, memo)
+                        || match_span_any(
+                            alts,
+                            chars,
+                            ci,
+                            *allows_slash,
+                            tokens,
+                            ti + 1,
+                            cols,
+                            memo,
+                        )
+                }
+                ExtGlobKind::ZeroOrMore => {
+                    match_dp(tokens, chars, ti + 1, ci, cols, memo)
+                        || match_repeat(alts, chars, ci, *allows_slash, tokens, ti, cols, memo)
+                }
+                ExtGlobKind::OneOrMore => {
+                    // Consume at least one non-empty match (or allow empty match to advance).
+                    match_one_or_more(alts, chars, ci, *allows_slash, tokens, ti, cols, memo)
+                }
+                ExtGlobKind::Not => {
+                    // Try every end position (stopping at `/` unless an alternative allows `/`).
+                    let limit = if *allows_slash {
+                        chars.len()
+                    } else {
+                        chars[ci..]
+                            .iter()
+                            .position(|&c| c == '/')
+                            .map_or(chars.len(), |off| ci + off)
+                    };
+                    let mut found = false;
+                    for end in ci..=limit {
+                        let slice = &chars[ci..end];
+                        let any_alt_matches = alts.iter().any(|alt| match_slice(alt, slice));
+                        if !any_alt_matches && match_dp(tokens, chars, ti + 1, end, cols, memo) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
+                }
+            },
+        }
+    };
+
+    memo[key] = Some(result);
+    result
+}
+
+fn match_slice(tokens: &[Token], slice: &[char]) -> bool {
+    let cols = slice.len() + 1;
+    let mut memo = vec![None; (tokens.len() + 1) * cols];
+    match_dp(tokens, slice, 0, 0, cols, &mut memo)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_span_any(
+    alts: &[Vec<Token>],
+    chars: &[char],
+    ci: usize,
+    allows_slash: bool,
+    outer_tokens: &[Token],
+    next_ti: usize,
+    cols: usize,
+    memo: &mut [Option<bool>],
+) -> bool {
+    let limit = if allows_slash {
+        chars.len()
+    } else {
+        chars[ci..]
+            .iter()
+            .position(|&c| c == '/')
+            .map_or(chars.len(), |off| ci + off)
+    };
+    for end in ci..=limit {
+        let slice = &chars[ci..end];
+        if alts.iter().any(|alt| match_slice(alt, slice))
+            && match_dp(outer_tokens, chars, next_ti, end, cols, memo)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_repeat(
+    alts: &[Vec<Token>],
+    chars: &[char],
+    ci: usize,
+    allows_slash: bool,
+    outer_tokens: &[Token],
+    cur_ti: usize,
+    cols: usize,
+    memo: &mut [Option<bool>],
+) -> bool {
+    let limit = if allows_slash {
+        chars.len()
+    } else {
+        chars[ci..]
+            .iter()
+            .position(|&c| c == '/')
+            .map_or(chars.len(), |off| ci + off)
+    };
+    // Require strict progress (`end > ci`) on recursive steps so empty alternatives cannot loop.
+    for end in (ci + 1)..=limit {
+        let slice = &chars[ci..end];
+        if alts.iter().any(|alt| match_slice(alt, slice))
+            && match_dp(outer_tokens, chars, cur_ti, end, cols, memo)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_one_or_more(
+    alts: &[Vec<Token>],
+    chars: &[char],
+    ci: usize,
+    allows_slash: bool,
+    outer_tokens: &[Token],
+    cur_ti: usize,
+    cols: usize,
+    memo: &mut [Option<bool>],
+) -> bool {
+    let limit = if allows_slash {
+        chars.len()
+    } else {
+        chars[ci..]
+            .iter()
+            .position(|&c| c == '/')
+            .map_or(chars.len(), |off| ci + off)
+    };
+    // If an alternative matches empty string, allow transitioning straight to `cur_ti + 1`.
+    if alts.iter().any(|alt| match_slice(alt, &[]))
+        && match_dp(outer_tokens, chars, cur_ti + 1, ci, cols, memo)
+    {
+        return true;
+    }
+    for end in (ci + 1)..=limit {
+        let slice = &chars[ci..end];
+        if alts.iter().any(|alt| match_slice(alt, slice))
+            && (match_dp(outer_tokens, chars, cur_ti + 1, end, cols, memo)
+                || match_dp(outer_tokens, chars, cur_ti, end, cols, memo))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basename_vs_path_matching() {
+        let p = GlobPattern::compile("*.ts").unwrap();
+        assert!(p.is_match("foo.ts"));
+        assert!(p.is_match("src/deep/foo.ts"));
+        assert!(p.is_match(".hidden.ts"));
+        assert!(!p.is_match("src/foo.js"));
+
+        let rooted = GlobPattern::compile("src/*.ts").unwrap();
+        assert!(rooted.is_match("src/foo.ts"));
+        assert!(!rooted.is_match("src/nested/foo.ts"));
+        assert!(!rooted.is_match("foo.ts"));
+
+        let dot_slash = GlobPattern::compile("./*.ts").unwrap();
+        assert!(dot_slash.is_match("foo.ts"));
+        assert!(!dot_slash.is_match("src/foo.ts"));
+    }
+
+    #[test]
+    fn globstar_matching() {
+        let p = GlobPattern::compile("src/**/*.ts").unwrap();
+        assert!(p.is_match("src/foo.ts"));
+        assert!(p.is_match("src/a/b/foo.ts"));
+        assert!(!p.is_match("other/foo.ts"));
+
+        let leading = GlobPattern::compile("**/*.md").unwrap();
+        assert!(leading.is_match("README.md"));
+        assert!(leading.is_match("docs/guide/intro.md"));
+    }
+
+    #[test]
+    fn brace_expansion_and_mixed_branches() {
+        let p = GlobPattern::compile("*.{ts,tsx,js}").unwrap();
+        assert!(p.is_match("src/app.tsx"));
+        assert!(p.is_match("index.js"));
+        assert!(!p.is_match("style.css"));
+
+        let mixed = GlobPattern::compile("{*.rs,docs/*.md}").unwrap();
+        assert!(mixed.is_match("crates/core/lib.rs"));
+        assert!(mixed.is_match("docs/README.md"));
+        assert!(!mixed.is_match("README.md"));
+
+        let range = GlobPattern::compile("file{1..3}.txt").unwrap();
+        assert!(range.is_match("file1.txt"));
+        assert!(range.is_match("file3.txt"));
+        assert!(!range.is_match("file4.txt"));
+    }
+
+    #[test]
+    fn negation_and_extglobs() {
+        let bang = GlobPattern::compile("!*.md").unwrap();
+        assert!(bang.is_match("src/app.ts"));
+        assert!(!bang.is_match("docs/README.md"));
+
+        let ext_not = GlobPattern::compile("!(*.ts|*.tsx)").unwrap();
+        assert!(ext_not.is_match("src/app.js"));
+        assert!(ext_not.is_match("README.md"));
+        assert!(!ext_not.is_match("src/app.ts"));
+        assert!(!ext_not.is_match("src/app.tsx"));
+
+        let ext_not_braces = GlobPattern::compile("!(*.{ts,tsx})").unwrap();
+        assert!(ext_not_braces.is_match("src/app.js"));
+        assert!(!ext_not_braces.is_match("src/app.ts"));
+        assert!(!ext_not_braces.is_match("src/app.tsx"));
+
+        let prefix_not = GlobPattern::compile("!(*.test|*.spec).ts").unwrap();
+        assert!(prefix_not.is_match("src/utils.ts"));
+        assert!(!prefix_not.is_match("src/utils.test.ts"));
+        assert!(!prefix_not.is_match("src/utils.spec.ts"));
+
+        let dir_not = GlobPattern::compile("src/!(generated)/*.ts").unwrap();
+        assert!(dir_not.is_match("src/app/index.ts"));
+        assert!(!dir_not.is_match("src/generated/index.ts"));
+
+        let plus = GlobPattern::compile("+(a|b).txt").unwrap();
+        assert!(plus.is_match("a.txt"));
+        assert!(plus.is_match("abba.txt"));
+        assert!(!plus.is_match(".txt"));
+        assert!(!plus.is_match("c.txt"));
+
+        let at = GlobPattern::compile("@(foo|bar).ts").unwrap();
+        assert!(at.is_match("foo.ts"));
+        assert!(at.is_match("bar.ts"));
+        assert!(!at.is_match("foobar.ts"));
+
+        let q = GlobPattern::compile("?(pre-)file.ts").unwrap();
+        assert!(q.is_match("file.ts"));
+        assert!(q.is_match("pre-file.ts"));
+        assert!(!q.is_match("pre-pre-file.ts"));
+    }
+
+    #[test]
+    fn char_classes_and_dotfiles() {
+        let cls = GlobPattern::compile("file[!0-9].ts").unwrap();
+        assert!(cls.is_match("fileA.ts"));
+        assert!(!cls.is_match("file5.ts"));
+
+        let star = GlobPattern::compile("*").unwrap();
+        assert!(star.is_match(".gitignore"));
+        assert!(star.is_match("src/.env.local"));
+    }
+
+    #[test]
+    fn globstar_boundaries_literal_parens_and_mixed_case_ranges() {
+        // Non-segment `**` must not cross `/` or swallow `/`.
+        let embedded = GlobPattern::compile("src/a**b.ts").unwrap();
+        assert!(embedded.is_match("src/axxb.ts"));
+        assert!(!embedded.is_match("src/a/nested/b.ts"));
+
+        let slash_after_embedded = GlobPattern::compile("a**/b").unwrap();
+        assert!(slash_after_embedded.is_match("ax/b"));
+        assert!(!slash_after_embedded.is_match("ab"));
+
+        // Literal parens inside extglobs (e.g. Next.js route groups).
+        let route_group = GlobPattern::compile("!(src/app/(auth)/login.tsx)").unwrap();
+        assert!(route_group.is_match("src/app/(auth)/signup.tsx"));
+        assert!(!route_group.is_match("src/app/(auth)/login.tsx"));
+
+        let alt_paren = GlobPattern::compile("!(foo(bar)|baz).ts").unwrap();
+        assert!(alt_paren.is_match("qux.ts"));
+        assert!(!alt_paren.is_match("foo(bar).ts"));
+        assert!(!alt_paren.is_match("baz.ts"));
+
+        // Mixed-case `{A..z}` is not expanded through `[` `\` `]`.
+        let mixed = GlobPattern::compile("file{A..z}.ts").unwrap();
+        assert!(mixed.is_match("file{A..z}.ts"));
+    }
+}

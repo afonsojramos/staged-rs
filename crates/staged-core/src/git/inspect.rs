@@ -225,7 +225,7 @@ pub fn inspect_repo_locked(
     git_dir: PathBuf,
     cwd: &Path,
 ) -> Result<RepoSnapshot, GitError> {
-    let (index_file, explicit_index_env) = resolve_index_file(&git_dir, cwd);
+    let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
 
     let mut git = Git::new(&repo_root);
     if let Some(ref idx) = explicit_index_env {
@@ -281,7 +281,7 @@ pub fn inspect_diff_locked(
     diff_args: &[String],
     diff_filter: &str,
 ) -> Result<RepoSnapshot, GitError> {
-    let (index_file, explicit_index_env) = resolve_index_file(&git_dir, cwd);
+    let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
     let mut git = Git::new(&repo_root);
     if let Some(ref idx) = explicit_index_env {
         git = git.with_index(idx);
@@ -342,17 +342,17 @@ fn resolve_head(git: &Git) -> Result<Option<String>, GitError> {
     Ok((!oid.is_empty()).then_some(oid))
 }
 
-fn resolve_index_file(git_dir: &Path, cwd: &Path) -> (PathBuf, Option<PathBuf>) {
+fn resolve_index_file(git_dir: &Path, repo_root: &Path) -> (PathBuf, Option<PathBuf>) {
     match std::env::var_os("GIT_INDEX_FILE") {
         Some(p) if !p.is_empty() => {
             let raw = PathBuf::from(p);
+            // Git changes to the top of the worktree before it opens the index, so a relative
+            // path is relative to `repo_root`, not to our working directory. A plain
+            // `git commit` passes `.git/index` to hooks, which may `cd` into a package first.
             let abs = if raw.is_absolute() {
                 raw
             } else {
-                // Git resolves relative GIT_INDEX_FILE against the process working directory.
-                std::env::current_dir()
-                    .unwrap_or_else(|_| cwd.to_path_buf())
-                    .join(raw)
+                repo_root.join(raw)
             };
             (abs.clone(), Some(abs))
         }
@@ -512,18 +512,21 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Exercises the registry on its own: on local filesystems a second `flock` in the same
+    /// process already fails, which would hide a broken registry.
     #[test]
-    fn same_git_dir_is_locked_once_per_process_under_any_spelling() {
+    fn same_git_dir_is_registered_once_per_process_under_any_spelling() {
         let dir = scratch_dir("in-process");
         fs::create_dir_all(dir.join("sub")).unwrap();
-        let held = RepoLock::acquire(&dir).unwrap();
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        let held = InProcessRegistration::claim(&dir, &lock_path).unwrap();
         let other_spelling = dir.join("sub").join("..");
         assert!(matches!(
-            RepoLock::acquire(&other_spelling),
+            InProcessRegistration::claim(&other_spelling, &lock_path),
             Err(GitError::AlreadyLocked(_))
         ));
         drop(held);
-        drop(RepoLock::acquire(&other_spelling).unwrap());
+        drop(InProcessRegistration::claim(&other_spelling, &lock_path).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 }

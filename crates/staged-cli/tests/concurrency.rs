@@ -55,7 +55,7 @@ struct Fixture {
 impl Fixture {
     fn new(label: &str) -> Self {
         let root = unique_dir(label);
-        let control = unique_dir(&format!("{label}-control"));
+        let control = unique_dir(&format!("{}-control", label.replace(' ', "-")));
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&control).unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
@@ -91,6 +91,11 @@ impl Fixture {
 
     /// Write an executable script and a JSON config that runs it for `README.md`.
     fn config_running(&self, name: &str, script: &str) -> PathBuf {
+        self.config_for(name, "README.md", script)
+    }
+
+    /// Write an executable script and a JSON config that runs it for files matching `pattern`.
+    fn config_for(&self, name: &str, pattern: &str, script: &str) -> PathBuf {
         let script_path = self.control.join(format!("{name}.sh"));
         fs::write(&script_path, format!("#!/bin/sh\nset -e\n{script}\n")).unwrap();
         let mut perms = fs::metadata(&script_path).unwrap().permissions();
@@ -98,7 +103,7 @@ impl Fixture {
         fs::set_permissions(&script_path, perms).unwrap();
 
         let config_path = self.control.join(format!("{name}.json"));
-        let config = format!(r#"{{ "README.md": "sh {}" }}"#, script_path.display());
+        let config = format!(r#"{{ "{pattern}": "sh {}" }}"#, script_path.display());
         fs::write(&config_path, config).unwrap();
         config_path
     }
@@ -324,14 +329,25 @@ fn termination_signals_cancel_and_restore_the_original_state() {
 
         let started = fx.control.join("started");
         let slow = fx.config_running("slow", &format!("touch {}\nsleep 30", started.display()));
-        let mut child = Command::new(BIN)
+        let mut command = Command::new(BIN);
+        command
             .current_dir(&fx.root)
             .arg("--config")
             .arg(&slow)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::null());
+        // staged keeps signals it inherits as ignored, so a test runner started under `nohup`
+        // would otherwise see SIGHUP ignored.
+        // SAFETY: `signal` is async-signal-safe, so it may run between `fork` and `exec`.
+        unsafe {
+            command.pre_exec(|| {
+                for (signal, _) in TERMINATION_SIGNALS {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
 
         wait_for(&started, "task to start");
         send(i32::try_from(child.id()).unwrap(), signal);
@@ -443,5 +459,145 @@ fn signals_during_a_commit_hook_leave_no_stale_index_lock() {
         assert_eq!(git(&fx.root, &["show", ":README.md"]), "base\n");
         git(&fx.root, &["add", "README.md"]);
         assert!(fx.backup_refs().is_empty(), "{:?}", fx.backup_refs());
+    }
+}
+
+fn write_hook(root: &Path, body: &str) {
+    let hook = root.join(".git/hooks/pre-commit");
+    fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn wait_for_run_lock(root: &Path, what: &str) {
+    let git_dir = root.join(".git");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while RepoLock::acquire(&git_dir).is_err() {
+        assert!(Instant::now() < deadline, "{what}: staged never finished");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// When only Git dies (an IDE cancelling `git commit -i`), Git deletes the `.git/index.lock` it
+/// passed as `GIT_INDEX_FILE` while staged keeps running. Staging task changes into that path
+/// afterwards would re-create the lock file, so staged must fail without writing it.
+#[test]
+fn git_dropping_its_index_mid_run_fails_without_recreating_it() {
+    for (mode, flags) in [("no-stash", "--no-stash"), ("default", "")] {
+        let fx = Fixture::new(&format!("git-killed-{mode}"));
+        fs::write(fx.root.join("README.md"), "edited\n").unwrap();
+
+        let started = fx.control.join("started");
+        let go = fx.control.join("go");
+        let gated = fx.config_running(
+            "gated",
+            &format!(
+                "touch {started}\nwhile [ ! -f {go} ]; do sleep 0.02; done\nprintf 'linted\\n' >> \"$1\"",
+                started = started.display(),
+                go = go.display(),
+            ),
+        );
+        write_hook(
+            &fx.root,
+            &format!("exec {BIN} {flags} --config {}", gated.display()),
+        );
+
+        let mut commit = Command::new("git")
+            .current_dir(&fx.root)
+            .args(["commit", "-q", "-i", "README.md", "-m", "cancelled"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for(&started, "hook task to start");
+        send(i32::try_from(commit.id()).unwrap(), libc::SIGTERM);
+        let status = wait_for_exit(&mut commit, "git commit");
+        assert!(!status.success(), "{mode}: the commit must not complete");
+
+        fs::write(&go, "").unwrap();
+        wait_for_run_lock(&fx.root, mode);
+
+        assert!(
+            !fx.root.join(".git/index.lock").exists(),
+            "{mode}: staged re-created Git's index.lock"
+        );
+        git(&fx.root, &["add", "README.md"]);
+        assert!(fx.backup_refs().is_empty(), "{:?}", fx.backup_refs());
+    }
+}
+
+/// A plain `git commit` passes `GIT_INDEX_FILE=.git/index`, relative to the top of the worktree.
+/// A hook that changes into a package directory must still read Git's index and run its tasks.
+#[test]
+fn hook_running_from_a_subdirectory_reads_gits_index() {
+    let fx = Fixture::new("hook-subdir");
+    fs::create_dir_all(fx.root.join("pkg")).unwrap();
+    fs::write(fx.root.join("pkg/a.txt"), "raw\n").unwrap();
+    git(&fx.root, &["add", "pkg/a.txt"]);
+
+    let lint = fx.config_for("lint", "*.txt", "printf 'linted\\n' >> \"$1\"");
+    write_hook(
+        &fx.root,
+        &format!("cd pkg && exec {BIN} --config {}", lint.display()),
+    );
+    git(&fx.root, &["commit", "-q", "-m", "from subdir"]);
+
+    assert_eq!(git(&fx.root, &["show", "HEAD:pkg/a.txt"]), "raw\nlinted\n");
+}
+
+/// Recovery hints print paths as data on their own line, never inside a shell command: a
+/// repository path with a space (macOS names duplicates `app copy`) must not turn into an
+/// `rm -r` of a sibling directory.
+#[test]
+fn conflict_hints_never_build_shell_commands_from_paths() {
+    for revert in [true, false] {
+        let fx = Fixture::new("app copy");
+        fs::write(fx.root.join("README.md"), "staged\n").unwrap();
+        git(&fx.root, &["add", "README.md"]);
+        fs::write(fx.root.join("README.md"), "unstaged\n").unwrap();
+
+        // The task rewrites the line the unstaged edit also changed, so the merge conflicts.
+        let fix = fx.config_running(
+            "fix",
+            r#"sed 's/staged/FIXED/' "$1" > "$1.tmp" && mv "$1.tmp" "$1""#,
+        );
+        let mut command = Command::new(BIN);
+        command.current_dir(&fx.root).arg("--config").arg(&fix);
+        if !revert {
+            command.arg("--no-revert");
+        }
+        let out = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(!stderr.contains("rm "), "revert={revert}: {stderr}");
+
+        let patch = fx.root.join(".git/staged-unstaged.patch");
+        if revert {
+            assert!(
+                stderr
+                    .lines()
+                    .any(|line| line.trim() == patch.to_string_lossy()),
+                "{stderr}"
+            );
+            assert!(fx.backup_refs().is_empty(), "{:?}", fx.backup_refs());
+            assert!(!stderr.contains("update-ref"), "{stderr}");
+            assert_eq!(
+                fs::read_to_string(fx.root.join("README.md")).unwrap(),
+                "unstaged\n"
+            );
+        } else {
+            let refs = fx.backup_refs();
+            assert_eq!(refs.len(), 1, "{refs:?}");
+            assert!(
+                stderr.contains(&format!("git update-ref -d {}", refs[0])),
+                "{stderr}"
+            );
+            let mut lines = stderr.lines().map(str::trim);
+            lines
+                .find(|line| line.ends_with("delete this directory:"))
+                .expect("backup directory hint");
+            let backup_dir = lines.next().expect("backup directory line");
+            assert!(Path::new(backup_dir).is_dir(), "{backup_dir}");
+            assert!(backup_dir.contains("app copy"), "{backup_dir}");
+        }
     }
 }

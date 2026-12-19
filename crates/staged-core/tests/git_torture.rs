@@ -235,7 +235,13 @@ fn partial_staging_overlapping_conflict_preserves_patch() {
     );
     let patch_text = fs::read_to_string(&patch_path).expect("read recovery patch");
     assert!(patch_text.contains("unstaged_change"));
-    assert!(recovery.backup_ref.is_some());
+
+    // Rollback restored everything, so only the patch remains; the backup is gone.
+    assert!(recovery.restored);
+    assert_eq!(recovery.backup_ref, None);
+    assert_eq!(recovery.backup_dir, None);
+    assert_eq!(patch_path, repo.git_dir().join("staged-unstaged.patch"));
+    repo.assert_no_leftover_artifacts();
 }
 
 // ---------------------------------------------------------------------------

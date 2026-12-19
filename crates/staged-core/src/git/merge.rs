@@ -110,7 +110,7 @@ pub(crate) fn merge_partial_file(
 /// into `<run_dir>/unstaged-conflict.patch`.
 pub(crate) fn write_conflict_patch(
     git: &Git,
-    run_dir: &Path,
+    patch_path: &Path,
     orig_index_tree: &str,
     orig_worktree_tree: &str,
     conflicted_files: &[String],
@@ -136,7 +136,6 @@ pub(crate) fn write_conflict_patch(
         patch_bytes.extend_from_slice(&bytes);
     }
 
-    let patch_path = run_dir.join("unstaged-conflict.patch");
-    fs::write(&patch_path, patch_bytes)?;
-    Ok(patch_path)
+    fs::write(patch_path, patch_bytes)?;
+    Ok(patch_path.to_path_buf())
 }

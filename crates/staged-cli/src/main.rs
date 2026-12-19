@@ -1,9 +1,19 @@
+/// Like `eprintln!`, but ignores write errors. After a terminal hangup every write to stderr fails
+/// with `EIO`, and `eprintln!` would panic, possibly in the middle of a rollback.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 mod config;
 mod reporter;
 
 /// `ctrlc` installs its handler even for signals the parent process told us to ignore. Honor
-/// those dispositions, as shells do: `nohup git commit` must keep committing after a hangup, and
-/// a background job started by a non-interactive shell ignores SIGINT.
+/// those dispositions, as shells do: `nohup staged` keeps running after a hangup, and a
+/// background job started by a non-interactive shell ignores SIGINT. Git hooks never inherit an
+/// ignored SIGHUP, because Git resets handled signals before it runs a hook.
 #[cfg(unix)]
 mod signals {
     const HANDLED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
@@ -180,7 +190,7 @@ fn main() -> ExitCode {
             Ok(dir) => dir,
             Err(err) => {
                 if !cli.quiet {
-                    eprintln!("staged: failed to determine current directory: {err}");
+                    say!("staged: failed to determine current directory: {err}");
                 }
                 return ExitCode::from(1);
             }
@@ -192,7 +202,7 @@ fn main() -> ExitCode {
             Ok(cfg) => Some(cfg),
             Err(err) => {
                 if !cli.quiet {
-                    eprintln!("staged: {err}");
+                    say!("staged: {err}");
                 }
                 return ExitCode::from(1);
             }
@@ -268,7 +278,7 @@ fn main() -> ExitCode {
             }
             RunStatus::FailedOnChanges => {
                 if !cli.quiet {
-                    eprintln!(
+                    say!(
                         "staged: tasks modified files with --fail-on-changes enabled: {}",
                         outcome.modified_files.join(", ")
                     );
@@ -277,9 +287,7 @@ fn main() -> ExitCode {
             }
             RunStatus::EmptyCommit => {
                 if !cli.quiet {
-                    eprintln!(
-                        "staged: prevented an empty git commit (pass --allow-empty to permit)."
-                    );
+                    say!("staged: prevented an empty git commit (pass --allow-empty to permit).");
                 }
                 ExitCode::from(1)
             }
@@ -288,7 +296,7 @@ fn main() -> ExitCode {
         },
         Err(err) => {
             if !cli.quiet {
-                eprintln!("staged: {err}");
+                say!("staged: {err}");
             }
             ExitCode::from(1)
         }

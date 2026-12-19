@@ -27,6 +27,11 @@ pub enum GitError {
         #[source]
         source: std::io::Error,
     },
+    #[error(
+        "Git deleted the index it passed to this hook ({0}), so its commit was aborted. Task \
+         changes were not staged"
+    )]
+    IndexDiscarded(PathBuf),
     #[error("repository has unmerged index entries; resolve conflicts before running: {0:?}")]
     UnmergedEntries(Vec<String>),
     #[error("git command failed (`git {cmd}` exited with {code:?}): {stderr}")]

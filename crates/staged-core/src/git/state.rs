@@ -31,6 +31,9 @@ pub struct RecoveryInfo {
     /// The run already restored the original index and working tree; the backup is only a
     /// safety copy. False when `revert` is off and conflicted files keep the task's version.
     pub restored: bool,
+    /// Run directory kept with the backup (backup index and scratch files). Delete it together
+    /// with `backup_ref` after recovering.
+    pub backup_dir: Option<PathBuf>,
     pub conflicted_files: Vec<String>,
 }
 
@@ -120,6 +123,19 @@ impl GitSession {
 
     pub fn backup_ref(&self) -> Option<&str> {
         self.backup.as_ref().map(|b| b.backup_ref.as_str())
+    }
+
+    /// The index file Git passed as `GIT_INDEX_FILE`, if Git has since deleted it.
+    ///
+    /// Under `git commit -a`, `-i`, or `--only`, that file is Git's own lock file (for example
+    /// `.git/index.lock`). Git deletes it when its commit dies, for example on a signal or an
+    /// IDE's cancel. Writing to the path afterwards re-creates the lock file and blocks every
+    /// later `git add`.
+    pub fn discarded_index(&self) -> Option<&Path> {
+        self.snapshot
+            .explicit_index_env
+            .as_deref()
+            .filter(|index| !index.exists())
     }
 
     pub fn mark_finalized(&mut self) {
@@ -389,19 +405,29 @@ impl GitSession {
         }
 
         if !conflicted_files.is_empty() {
+            let backup_ref = backup.backup_ref.clone();
+            let backup_commit = backup.backup_commit.clone();
+            let backup_dir = backup.run_dir.clone();
+            let stash_compatible = backup.stash_compatible;
+            // The patch must still exist when the caller reports it (vite-plus#3356). After a
+            // full rollback it is the only artifact left, so it goes to one fixed path per
+            // worktree that the next conflict overwrites; the run lock serializes writers.
+            // Otherwise it stays beside the preserved backup.
+            let patch_destination = if revert_on_error {
+                self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME)
+            } else {
+                backup.run_dir.join(RUN_PATCH_FILE_NAME)
+            };
             let patch_path = write_conflict_patch(
                 &self.git,
-                &backup.run_dir,
+                &patch_destination,
                 &backup.orig_index_tree,
                 &backup.orig_worktree_tree,
                 &conflicted_files,
             )?;
-            let backup_ref = Some(backup.backup_ref.clone());
-            let backup_commit = Some(backup.backup_commit.clone());
-            let stash_compatible = backup.stash_compatible;
-            if revert_on_error {
-                // Keep `run_dir` & `backup_ref` intact so `RecoveryInfo.patch_path` stays on disk.
-                self.rollback(true)?;
+            let backup_kept = if revert_on_error {
+                // The original index and working tree are back, so the backup is redundant.
+                self.rollback(false)?
             } else {
                 // Even under `--no-revert`, restore all non-conflicted hidden unstaged files so
                 // unrelated unstaged edits across the repo are never lost, and keep recovery data.
@@ -409,13 +435,15 @@ impl GitSession {
                 self.restore_untouched_unstaged(&skip)?;
                 self.hidden = false;
                 self.cleanup_artifacts(true);
-            }
+                true
+            };
             return Ok(ApplyOutcome::Conflict(RecoveryInfo {
                 patch_path: Some(patch_path),
-                backup_ref,
-                backup_commit,
+                backup_ref: backup_kept.then_some(backup_ref),
+                backup_commit: backup_kept.then_some(backup_commit),
                 stash_compatible,
                 restored: revert_on_error,
+                backup_dir: backup_kept.then_some(backup_dir),
                 conflicted_files,
             }));
         }
@@ -508,7 +536,7 @@ impl GitSession {
         {
             let _ = write_conflict_patch(
                 &self.git,
-                &backup.run_dir,
+                &backup.run_dir.join(RUN_PATCH_FILE_NAME),
                 &backup.orig_index_tree,
                 &backup.orig_worktree_tree,
                 &overlapping,
@@ -569,7 +597,12 @@ impl GitSession {
     /// Never calls `git reset --hard`, preserving `MERGE_HEAD`, `REBASE_HEAD`, and untracked files.
     /// Only checks out tracked paths that were hidden or actually differ from `B`, leaving
     /// unrelated mtimes and `--assume-unchanged` files untouched.
-    pub fn rollback(&mut self, preserve_recovery: bool) -> Result<(), GitError> {
+    ///
+    /// Returns whether the backup ref and run directory were kept: always when
+    /// `preserve_recovery` is set, and also when the restore set could not be computed, because
+    /// then edits outside the hidden paths may not have been restored.
+    pub fn rollback(&mut self, preserve_recovery: bool) -> Result<bool, GitError> {
+        let mut restore_set_complete = true;
         if let Some(ref backup) = self.backup {
             // Compute the exact set of tracked paths currently diverging from Theirs (B)
             // before resetting the index.
@@ -596,7 +629,9 @@ impl GitSession {
             // The backup index holds B, so diffing the working tree against it finds every path
             // that diverges from B without reading the real index, which may be gone (below).
             let backup_git = self.git.with_index(&backup.backup_index);
-            if let Ok(raw_diff) = backup_git.run(&["diff", "--name-only", "-z"]) {
+            let diff = backup_git.run(&["diff", "--name-only", "-z"]);
+            restore_set_complete = diff.is_ok();
+            if let Ok(raw_diff) = diff {
                 for path in raw_diff
                     .split(|&b| b == 0)
                     .filter(|s| !s.is_empty())
@@ -613,11 +648,7 @@ impl GitSession {
             // Git deletes that file and exits before this rollback runs. Writing the index then
             // would re-create the lock file and block every later `git add`, and there is no
             // commit left for it to serve, so restore only the working tree.
-            let index_discarded = self
-                .snapshot
-                .explicit_index_env
-                .as_deref()
-                .is_some_and(|index| !index.exists());
+            let index_discarded = self.discarded_index().is_some();
 
             if !index_discarded {
                 self.git
@@ -646,8 +677,9 @@ impl GitSession {
 
         self.hidden = false;
         self.hidden_paths.clear();
-        self.cleanup_artifacts(preserve_recovery);
-        Ok(())
+        let keep = preserve_recovery || !restore_set_complete;
+        self.cleanup_artifacts(keep);
+        Ok(keep)
     }
 
     pub fn cleanup_artifacts(&mut self, preserve_recovery: bool) {
@@ -676,6 +708,11 @@ impl GitSession {
 /// writes its own ref instead of pushing onto a shared list such as `refs/stash`, whose
 /// positional indexes shift under concurrent writers (lint-staged#1877).
 pub const BACKUP_REF_PREFIX: &str = "refs/staged-backup/";
+
+/// Patch of the conflicting unstaged changes after a rollback, in the worktree's `git_dir`.
+pub const CONFLICT_PATCH_FILE_NAME: &str = "staged-unstaged.patch";
+/// Patch of conflicting unstaged changes kept inside a preserved run directory.
+const RUN_PATCH_FILE_NAME: &str = "unstaged-conflict.patch";
 
 /// Create this run's scratch directory inside the per-worktree `git_dir`.
 ///

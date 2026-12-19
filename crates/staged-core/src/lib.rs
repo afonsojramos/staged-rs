@@ -6,7 +6,7 @@ pub mod resolver;
 pub mod scheduler;
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -356,6 +356,20 @@ pub fn run(
             recovery: None,
             task_results: sched.results,
         });
+    }
+
+    // Git dropped its index while tasks ran, so its commit is dead. Staging into that path would
+    // re-create Git's lock file, and a commit that survived (its SIGHUP ignored) would record an
+    // empty tree. Restore the working tree and fail instead.
+    if !is_diff_mode && let Some(index) = session.discarded_index().map(Path::to_path_buf) {
+        if effective_stash && options.revert {
+            session.rollback(false)?;
+        } else if effective_stash {
+            session.restore_hidden_preserving_task_edits()?;
+        } else {
+            session.mark_finalized();
+        }
+        return Err(EngineError::Git(GitError::IndexDiscarded(index)));
     }
 
     // Phase 5: Scoped re-staging + 3-way merge of partially-staged files.

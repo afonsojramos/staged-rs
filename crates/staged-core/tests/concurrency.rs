@@ -382,8 +382,20 @@ fn lock_file_without_write_access_still_locks() {
     assert_eq!(outcome.status, RunStatus::Success);
     assert_restored(&repo.root, "main");
 
+    // A privileged user can still open the file for writing; the fallback is then not in play.
+    if fs::OpenOptions::new().write(true).open(&lock_path).is_ok() {
+        eprintln!("skipping read-only lock assertions: running with write access to {lock_path:?}");
+        return;
+    }
+
+    // The read-only handle takes a real OS lock: an independent handle cannot lock the file.
+    // A second `RepoLock::acquire` would be refused by the in-process registry first.
     let held = RepoLock::acquire(&git_dir(&repo.root)).unwrap();
-    let err = RepoLock::acquire(&git_dir(&repo.root)).unwrap_err();
-    assert!(matches!(err, GitError::AlreadyLocked(_)), "{err:?}");
+    let other = fs::File::open(&lock_path).unwrap();
+    assert!(matches!(
+        other.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
     drop(held);
+    other.try_lock().unwrap();
 }

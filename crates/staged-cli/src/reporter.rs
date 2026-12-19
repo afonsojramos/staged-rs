@@ -3,15 +3,6 @@ use std::time::Instant;
 
 use staged_core::{Event, EventSink, RollbackReason};
 
-/// Like `eprintln!`, but ignores write errors. After a terminal hangup every write to stderr fails
-/// with `EIO`, and `eprintln!` would panic in the middle of a rollback.
-macro_rules! say {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
-    }};
-}
-
 pub struct TerminalReporter {
     verbose: bool,
     quiet: bool,
@@ -161,38 +152,29 @@ impl EventSink for TerminalReporter {
                     recovery.conflicted_files.join(", ")
                 );
                 if let Some(ref patch) = recovery.patch_path {
-                    say!("  Saved unstaged recovery patch at: {}", patch.display());
+                    say!("  Saved the conflicting unstaged changes as a patch:");
+                    say!("    {}", patch.display());
                 }
                 if let (Some(backup_ref), Some(commit)) =
                     (&recovery.backup_ref, &recovery.backup_commit)
                 {
-                    let run_dir = recovery
-                        .patch_path
-                        .as_deref()
-                        .and_then(std::path::Path::parent);
-                    if recovery.restored {
+                    if !recovery.restored {
+                        say!("  Unstaged changes to those files were not restored.");
+                    }
+                    say!("  The original index and working tree are backed up in {backup_ref}.");
+                    if recovery.stash_compatible {
                         say!(
-                            "  Your changes are restored. A copy stays in {backup_ref} ({commit})."
-                        );
-                    } else if recovery.stash_compatible {
-                        say!(
-                            "  Unstaged changes to those files were not restored. To recover them,"
-                        );
-                        say!(
-                            "  create a worktree at HEAD and run there: git stash apply --index {commit}"
-                        );
-                    } else {
-                        say!(
-                            "  Unstaged changes to those files were not restored. Recover them from the patch."
+                            "  To restore them, create a worktree at HEAD and run there: git stash apply --index {commit}"
                         );
                     }
-                    if let Some(dir) = run_dir {
-                        say!(
-                            "  To delete the copy: git update-ref -d {backup_ref} && rm -r {}",
-                            dir.display()
-                        );
-                    } else {
-                        say!("  To delete the copy: git update-ref -d {backup_ref}");
+                    say!(
+                        "  After recovering, delete the backup with: git update-ref -d {backup_ref}"
+                    );
+                    if let Some(ref dir) = recovery.backup_dir {
+                        // Printed as data on its own line, never inside a shell command: the
+                        // path may contain spaces or shell metacharacters.
+                        say!("  and delete this directory:");
+                        say!("    {}", dir.display());
                     }
                 }
             }

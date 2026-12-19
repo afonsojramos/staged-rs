@@ -1,7 +1,6 @@
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{Git, GitError};
 
@@ -44,112 +43,52 @@ pub struct RepoSnapshot {
     pub intent_to_add: Vec<String>,
 }
 
-/// RAII exclusive lockfile at `<git_dir>/staged.lock` with stale-PID recovery.
+/// Exclusive per-worktree run lock on `<git_dir>/staged.lock`.
+///
+/// The lock is an OS advisory lock (`flock` on Unix, `LockFileEx` on Windows) held on an open
+/// handle, not the existence of the file:
+///
+/// - The kernel releases it when the holder exits for any reason (including `SIGKILL` or a
+///   crash), so there is no staleness heuristic. PID checks misfire when a PID is reused, and
+///   cannot work on Windows at all.
+/// - The file is never deleted. Unlinking a lock file opens a window where one process locks the
+///   unlinked inode while another creates and locks a fresh file, so both believe they own it.
+///
+/// `git_dir` is per worktree, so runs in sibling worktrees never contend for this lock; they share
+/// only the object database and `refs/`, which backups touch through unique ref names.
 #[derive(Debug)]
 pub struct RepoLock {
-    path: PathBuf,
+    _file: Option<File>,
 }
 
 impl RepoLock {
     pub fn acquire(git_dir: &Path) -> Result<Self, GitError> {
-        let path = git_dir.join("staged.lock");
-        for attempt in 0..2 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(mut file) => {
-                    let ts = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    let _ = writeln!(file, "pid={}\nstarted_at={}", std::process::id(), ts);
-                    return Ok(Self { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if attempt == 0 && is_stale_lock(&path) {
-                        // Claim the stale lock atomically via rename before unlinking so two
-                        // concurrent processes can never delete each other's newly created lock.
-                        let nonce = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map_or(0, |d| d.as_nanos());
-                        let claimed = git_dir
-                            .join(format!("staged.lock.stale.{}-{nonce}", std::process::id()));
-                        if fs::rename(&path, &claimed).is_ok() {
-                            let _ = fs::remove_file(&claimed);
-                        }
-                        continue;
-                    }
-                    return Err(GitError::AlreadyLocked(path));
-                }
-                Err(e) => return Err(GitError::Spawn(e)),
+        let path = git_dir.join(LOCK_FILE_NAME);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(GitError::AlreadyLocked(path)),
+            // Some network and FUSE filesystems do not implement advisory locks. Running
+            // unlocked there matches lint-staged, which never locks.
+            Err(TryLockError::Error(err)) if err.kind() == ErrorKind::Unsupported => {
+                return Ok(Self { _file: None });
             }
+            Err(TryLockError::Error(err)) => return Err(GitError::Spawn(err)),
         }
-        Err(GitError::AlreadyLocked(path))
+        // Record the holder for humans inspecting the file; correctness never reads it.
+        let _ = file.set_len(0);
+        let _ = writeln!(file, "pid={}", std::process::id());
+        Ok(Self { _file: Some(file) })
     }
 }
 
-impl Drop for RepoLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-fn is_stale_lock(path: &Path) -> bool {
-    let Ok(contents) = fs::read_to_string(path) else {
-        return false;
-    };
-
-    if let Some(pid) = parse_lock_pid(&contents) {
-        return !is_pid_alive(pid);
-    }
-
-    // Empty or malformed lockfile: only treat as stale if older than 2 seconds so we
-    // never race a concurrent process between `create_new` and its `writeln!`.
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    let Ok(modified) = meta.modified() else {
-        return false;
-    };
-    SystemTime::now()
-        .duration_since(modified)
-        .is_ok_and(|age| age > Duration::from_secs(2))
-}
-
-fn parse_lock_pid(contents: &str) -> Option<u32> {
-    for line in contents.lines() {
-        if let Some(rest) = line.strip_prefix("pid=")
-            && let Ok(pid) = rest.trim().parse::<u32>()
-            && pid > 0
-        {
-            return Some(pid);
-        }
-    }
-    None
-}
-
-#[cfg(unix)]
-fn is_pid_alive(pid: u32) -> bool {
-    let Ok(pid_i32) = i32::try_from(pid) else {
-        return false;
-    };
-    // SAFETY: `kill(pid, 0)` performs only an existence/permission check without sending a signal.
-    let rc = unsafe { unix_kill(pid_i32, 0) };
-    if rc == 0 {
-        return true;
-    }
-    // EPERM means the process exists even if owned by another user; ESRCH means dead.
-    std::io::Error::last_os_error().raw_os_error() == Some(1) // EPERM on Unix
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    #[link_name = "kill"]
-    fn unix_kill(pid: i32, sig: i32) -> i32;
-}
-
-#[cfg(not(unix))]
-fn is_pid_alive(_pid: u32) -> bool {
-    // Conservative fallback on non-Unix platforms without extra crates: rely on explicit removal.
-    true
-}
+/// File name of the per-worktree run lock inside `git_dir`.
+pub const LOCK_FILE_NAME: &str = "staged.lock";
 
 /// Resolve `repo_root` and `git_dir` without mutating repository state.
 pub fn resolve_repo_paths(search_dir: &Path) -> Result<(PathBuf, PathBuf), GitError> {

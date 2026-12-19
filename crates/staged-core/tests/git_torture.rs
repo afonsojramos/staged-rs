@@ -103,10 +103,8 @@ impl TempRepo {
 
     fn assert_no_leftover_artifacts(&self) {
         let git_dir = self.git_dir();
-        assert!(
-            !git_dir.join("staged.lock").exists(),
-            "staged.lock leaked after run"
-        );
+        // The lock file persists by design; what matters is that nothing still holds it.
+        drop(RepoLock::acquire(&git_dir).expect("run lock released after run"));
         let refs = self.git(&["for-each-ref", "refs/staged-backup/"]);
         assert!(
             refs.trim().is_empty(),
@@ -927,15 +925,12 @@ fn impure_resolver_and_stale_lock_recovery() {
         assert!(matches!(err, EngineError::Git(GitError::AlreadyLocked(_))));
     }
 
-    // 2. Stale lock (dead PID) is automatically recovered on Unix.
-    #[cfg(unix)]
-    {
-        fs::write(
-            repo.git_dir().join("staged.lock"),
-            "pid=9999999\nstarted_at=1\n",
-        )
-        .unwrap();
-    }
+    // 2. A lock file left by a dead run is not held by anyone, so it never blocks.
+    fs::write(
+        repo.git_dir().join("staged.lock"),
+        "pid=9999999\nstarted_at=1\n",
+    )
+    .unwrap();
 
     let outcome = staged_core::run(
         &repo.options(),

@@ -205,6 +205,8 @@ fn main() -> ExitCode {
 
     let cancel = CancelToken::new();
     let cancel_for_signal = cancel.clone();
+    // With the `termination` feature this also covers SIGTERM and SIGHUP, so a killed terminal or
+    // a hook manager's timeout restores the original state instead of leaving changes hidden.
     let _ = ctrlc::set_handler(move || {
         cancel_for_signal.cancel();
     });

@@ -1,6 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::hash::{BuildHasher, Hasher, RandomState};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::inspect::{RepoLock, RepoSnapshot, StagedState};
@@ -18,6 +21,12 @@ pub struct RecoveryInfo {
     /// Guaranteed to remain on disk when `Some` (never deleted before reporting).
     pub patch_path: Option<PathBuf>,
     pub backup_ref: Option<String>,
+    /// Commit the backup ref pointed at when the run created it. Still valid for recovery if the
+    /// ref is later deleted or repointed.
+    pub backup_commit: Option<String>,
+    /// `git stash apply --index <backup>` restores the pre-run index and working tree onto a
+    /// clean checkout of the same `HEAD`. False for initial commits, which have no `HEAD`.
+    pub stash_compatible: bool,
     pub conflicted_files: Vec<String>,
 }
 
@@ -41,10 +50,13 @@ struct BackupState {
     run_dir: PathBuf,
     backup_index: PathBuf,
     backup_ref: String,
+    /// Commit `backup_ref` was created at; cleanup deletes the ref only while it still points here.
+    backup_commit: String,
     /// Exact pre-run staged index tree (Base O).
     orig_index_tree: String,
     /// Exact pre-run tracked working tree (Theirs B).
     orig_worktree_tree: String,
+    stash_compatible: bool,
 }
 
 /// Manages the lifecycle of a single staged-file run.
@@ -110,7 +122,8 @@ impl GitSession {
         self.finalized = true;
     }
 
-    /// Phase 2: Snapshot Base (O) and Theirs (B) into the Git object DB without touching refs/stash.
+    /// Phase 2: Snapshot Base (O) and Theirs (B) into the Git object DB without touching
+    /// `refs/stash`, which every worktree of the repository shares.
     pub fn create_backup(&mut self) -> Result<Option<String>, GitError> {
         if !self.stash_enabled {
             return Ok(None);
@@ -119,77 +132,89 @@ impl GitSession {
             return Ok(Some(b.backup_ref.clone()));
         }
 
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let run_id = format!("{}-{}", std::process::id(), nonce);
-        let run_dir = self.snapshot.git_dir.join(format!("staged-run-{run_id}"));
-        fs::create_dir_all(&run_dir)?;
+        let (run_id, run_dir) = create_run_dir(&self.snapshot.git_dir)?;
+        match self.write_backup(&run_id, &run_dir) {
+            Ok(backup) => {
+                let backup_ref = backup.backup_ref.clone();
+                self.backup = Some(backup);
+                Ok(Some(backup_ref))
+            }
+            Err(err) => {
+                // Nothing is hidden yet, so the scratch directory holds no user data.
+                let _ = fs::remove_dir_all(&run_dir);
+                Err(err)
+            }
+        }
+    }
 
+    fn write_backup(&self, run_id: &str, run_dir: &Path) -> Result<BackupState, GitError> {
         // Base O: exact pre-run staged index (operates on GIT_INDEX_FILE when set).
         let orig_index_tree = self.git.run_string(&["write-tree"])?;
 
-        // Copy real index into an isolated index file. When there are no unstaged edits to
-        // tracked files, the copied index already equals the tracked working tree (B == O),
-        // saving three git subprocesses (`add -u`, second `write-tree`, second `commit-tree`).
+        // Copy the real index into an isolated index file. When there are no unstaged edits to
+        // tracked files, the copy already equals the tracked working tree (B == O), which saves
+        // `add -u` and a second `write-tree`.
         let backup_index = run_dir.join("backup.index");
         fs::copy(&self.snapshot.index_file, &backup_index)?;
 
-        let (orig_worktree_tree, pin_commit) = if self.snapshot.unstaged_tracked.is_empty() {
-            let c_o = self.git.run_string(&[
-                "-c",
-                "user.name=staged",
-                "-c",
-                "user.email=staged@local",
-                "commit-tree",
-                &orig_index_tree,
-                "-m",
-                "staged-core backup: index/worktree (O == B)",
-            ])?;
-            (orig_index_tree.clone(), c_o)
+        let orig_worktree_tree = if self.snapshot.unstaged_tracked.is_empty() {
+            orig_index_tree.clone()
         } else {
             let backup_git = self.git.with_index(&backup_index);
             backup_git.run(&["add", "-u"])?;
-            let worktree_tree = backup_git.run_string(&["write-tree"])?;
-
-            // Pin both O and B under one ref (C_B -> parent C_O) so git gc cannot prune them.
-            // Explicit author/committer identity ensures clean CI repos without git config work.
-            let c_o = self.git.run_string(&[
-                "-c",
-                "user.name=staged",
-                "-c",
-                "user.email=staged@local",
-                "commit-tree",
-                &orig_index_tree,
-                "-m",
-                "staged-core backup: index (O)",
-            ])?;
-            let c_b = self.git.run_string(&[
-                "-c",
-                "user.name=staged",
-                "-c",
-                "user.email=staged@local",
-                "commit-tree",
-                &worktree_tree,
-                "-p",
-                &c_o,
-                "-m",
-                "staged-core backup: worktree (B)",
-            ])?;
-            (worktree_tree, c_b)
+            backup_git.run_string(&["write-tree"])?
         };
 
-        let backup_ref = format!("refs/staged-backup/{run_id}");
-        self.git.run(&["update-ref", &backup_ref, &pin_commit])?;
+        // Shape the backup like `git stash create` output so a user can restore it from any
+        // worktree with `git stash apply --index <ref>` after an interrupted run: the worktree
+        // commit (tree B) has parents [HEAD, I], and the index commit I (tree O) has parent HEAD.
+        // Without HEAD (initial commit) there is nothing for `git stash` to apply onto, so the
+        // commits are parentless and only pin the trees against `git gc`.
+        let message = format!("staged automatic backup ({run_id})");
+        let index_message = format!("index on {message}");
+        let has_head = self.snapshot.has_head;
+        let backup_commit = if has_head {
+            let index_commit = self.commit_tree(&orig_index_tree, &["HEAD"], &index_message)?;
+            self.commit_tree(&orig_worktree_tree, &["HEAD", &index_commit], &message)?
+        } else if orig_worktree_tree == orig_index_tree {
+            self.commit_tree(&orig_index_tree, &[], &message)?
+        } else {
+            let index_commit = self.commit_tree(&orig_index_tree, &[], &index_message)?;
+            self.commit_tree(&orig_worktree_tree, &[&index_commit], &message)?
+        };
 
-        self.backup = Some(BackupState {
-            run_dir,
+        // The empty <old-oid> makes `update-ref` refuse to overwrite an existing ref, so an ID
+        // collision with a run in any worktree fails safely before anything is hidden.
+        let backup_ref = format!("{BACKUP_REF_PREFIX}{run_id}");
+        self.git
+            .run(&["update-ref", "--no-deref", &backup_ref, &backup_commit, ""])?;
+
+        Ok(BackupState {
+            run_dir: run_dir.to_path_buf(),
             backup_index,
-            backup_ref: backup_ref.clone(),
+            backup_ref,
+            backup_commit,
             orig_index_tree,
             orig_worktree_tree,
-        });
-        Ok(Some(backup_ref))
+            stash_compatible: has_head,
+        })
+    }
+
+    fn commit_tree(&self, tree: &str, parents: &[&str], message: &str) -> Result<String, GitError> {
+        // An explicit identity lets backups succeed in CI containers and fresh repos without one.
+        let mut args = vec![
+            "-c",
+            "user.name=staged",
+            "-c",
+            "user.email=staged@local",
+            "commit-tree",
+            tree,
+        ];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        args.extend(["-m", message]);
+        self.git.run_string(&args)
     }
 
     /// Phase 3: Check out exact staged snapshots for tracked files that have unstaged changes.
@@ -368,6 +393,8 @@ impl GitSession {
                 &conflicted_files,
             )?;
             let backup_ref = Some(backup.backup_ref.clone());
+            let backup_commit = Some(backup.backup_commit.clone());
+            let stash_compatible = backup.stash_compatible;
             if revert_on_error {
                 // Keep `run_dir` & `backup_ref` intact so `RecoveryInfo.patch_path` stays on disk.
                 self.rollback(true)?;
@@ -382,6 +409,8 @@ impl GitSession {
             return Ok(ApplyOutcome::Conflict(RecoveryInfo {
                 patch_path: Some(patch_path),
                 backup_ref,
+                backup_commit,
+                stash_compatible,
                 conflicted_files,
             }));
         }
@@ -608,13 +637,60 @@ impl GitSession {
         if let Some(backup) = self.backup.take()
             && !preserve_recovery
         {
-            let _ = self
-                .git
-                .raw(&["update-ref", "-d", &backup.backup_ref], None);
+            // Compare-and-delete: once something else repoints the ref, it no longer holds this
+            // run's backup, so leave it to whoever owns it now.
+            let _ = self.git.raw(
+                &[
+                    "update-ref",
+                    "--no-deref",
+                    "-d",
+                    &backup.backup_ref,
+                    &backup.backup_commit,
+                ],
+                None,
+            );
             let _ = fs::remove_dir_all(&backup.run_dir);
         }
         self.finalized = true;
     }
+}
+
+/// Namespace for backup refs. `refs/` is shared by every worktree of a repository, so each run
+/// writes its own ref instead of pushing onto a shared list such as `refs/stash`, whose
+/// positional indexes shift under concurrent writers (lint-staged#1877).
+pub const BACKUP_REF_PREFIX: &str = "refs/staged-backup/";
+
+/// Create this run's scratch directory inside the per-worktree `git_dir`.
+///
+/// `create_dir` (unlike `create_dir_all`) fails when the directory exists, so two runs never
+/// share scratch space even if their IDs collide; a collision just draws a new ID.
+fn create_run_dir(git_dir: &Path) -> Result<(String, PathBuf), GitError> {
+    let mut collision = None;
+    for _ in 0..8 {
+        let run_id = new_run_id();
+        let run_dir = git_dir.join(format!("staged-run-{run_id}"));
+        match fs::create_dir(&run_dir) {
+            Ok(()) => return Ok((run_id, run_dir)),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => collision = Some(err),
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(collision.expect("loop runs at least once").into())
+}
+
+/// A 64-bit run ID. `RandomState` keys come from OS randomness; the PID, a process-wide sequence
+/// number, and the clock are mixed in so runs within one embedding process differ as well.
+fn new_run_id() -> String {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    format!("{:016x}", hasher.finish())
 }
 
 impl Drop for GitSession {

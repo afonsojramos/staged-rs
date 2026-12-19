@@ -160,6 +160,12 @@ impl EventSink for TerminalReporter {
                 }
                 if let Some(ref backup_ref) = recovery.backup_ref {
                     eprintln!("  Backup ref preserved at: {backup_ref}");
+                    if recovery.stash_compatible {
+                        eprintln!(
+                            "  To restore it on a clean checkout: git stash apply --index {backup_ref}"
+                        );
+                    }
+                    eprintln!("  To delete it afterwards: git update-ref -d {backup_ref}");
                 }
             }
             Event::RollbackStarted { reason } => {

@@ -1,0 +1,361 @@
+//! Concurrency invariants for backups and locking, modelled on lint-staged#1877.
+//!
+//! lint-staged kept its backups in `refs/stash`, which every worktree of a repository shares, and
+//! looked them up by index. A concurrent `git stash` (or a run in another worktree) could shift
+//! that index so a run dropped someone else's stash. These tests pin the properties that make
+//! `staged-core` immune to that class of bug:
+//!
+//! - backups live in unique private refs (`refs/staged-backup/<id>`), never in `refs/stash`;
+//! - creating a backup ref never overwrites an existing ref, and deleting one is a
+//!   compare-and-delete that leaves a ref alone once something else has repointed it;
+//! - runs in sibling worktrees proceed concurrently and only share the object database;
+//! - the per-worktree run lock is an OS lock, so a second run in the same worktree fails fast and
+//!   a hard-killed run never leaves a lock behind.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use staged_core::git::inspect::RepoLock;
+use staged_core::{
+    CancelToken, CommandSpec, EngineError, GitError, NoopEventSink, RunOptions, RunStatus,
+    StaticRule, StaticRules,
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn unique_dir(label: &str) -> PathBuf {
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "staged-concurrency-{label}-{}-{id}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {} failed in {}:\nstdout: {}\nstderr: {}",
+        args.join(" "),
+        dir.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+struct Repo {
+    root: PathBuf,
+    extra_dirs: Vec<PathBuf>,
+}
+
+impl Repo {
+    fn new(label: &str) -> Self {
+        let root = unique_dir(label);
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "Test User"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        fs::write(root.join("README.md"), "base\n").unwrap();
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-q", "-m", "init"]);
+        Self {
+            root,
+            extra_dirs: Vec::new(),
+        }
+    }
+
+    fn add_worktree(&mut self, label: &str) -> PathBuf {
+        let dir = unique_dir(label);
+        git(
+            &self.root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &dir.to_string_lossy(),
+                "HEAD",
+            ],
+        );
+        self.extra_dirs.push(dir.clone());
+        dir
+    }
+
+    fn backup_refs(&self) -> Vec<String> {
+        git(
+            &self.root,
+            &["for-each-ref", "--format=%(refname)", "refs/staged-backup/"],
+        )
+        .lines()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    fn stash_list(&self) -> Vec<String> {
+        git(&self.root, &["stash", "list", "--format=%H"])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        for dir in &self.extra_dirs {
+            let _ = fs::remove_dir_all(dir);
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn git_dir(dir: &Path) -> PathBuf {
+    PathBuf::from(git(dir, &["rev-parse", "--path-format=absolute", "--git-dir"]).trim())
+}
+
+/// Partially stage README.md (`staged <name>` in the index, an extra unstaged line on disk) and
+/// leave an untracked draft next to it, mirroring lint-staged's worktree backup test.
+fn prepare_partial(dir: &Path, name: &str) {
+    fs::write(dir.join("README.md"), format!("staged {name}\n")).unwrap();
+    git(dir, &["add", "README.md"]);
+    fs::write(
+        dir.join("README.md"),
+        format!("staged {name}\nunstaged {name}\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("draft.txt"), format!("untracked {name}\n")).unwrap();
+}
+
+fn assert_restored(dir: &Path, name: &str) {
+    assert_eq!(
+        git(dir, &["show", ":README.md"]),
+        format!("staged {name}\n")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("README.md")).unwrap(),
+        format!("staged {name}\nunstaged {name}\n")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("draft.txt")).unwrap(),
+        format!("untracked {name}\n")
+    );
+}
+
+fn sh(script: &str) -> CommandSpec {
+    CommandSpec {
+        program: "sh".to_owned(),
+        args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
+        append_files: false,
+        cwd: None,
+    }
+}
+
+fn wait_for(path: &Path, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// Two runs in sibling worktrees overlap in time inside one process (the way `vite-plus` embeds
+/// the engine). While both are paused mid-task, the user pushes a stash in the main worktree.
+/// Each run must own a distinct backup ref, restore exactly its own worktree, and leave the
+/// shared stash list untouched.
+#[cfg(unix)]
+#[test]
+fn concurrent_runs_in_sibling_worktrees_keep_backups_and_user_stashes_separate() {
+    let mut repo = Repo::new("siblings");
+    let control = unique_dir("siblings-control");
+    fs::create_dir_all(&control).unwrap();
+
+    // Stashes are shared by every worktree of a repository.
+    fs::write(repo.root.join("README.md"), "before staged\n").unwrap();
+    git(&repo.root, &["stash", "push", "-q"]);
+    let original_stash = repo.stash_list();
+    assert_eq!(original_stash.len(), 1);
+
+    let first = repo.add_worktree("siblings-first");
+    let second = repo.add_worktree("siblings-second");
+    prepare_partial(&first, "first");
+    prepare_partial(&second, "second");
+
+    let go = control.join("go");
+    let spawn_run = |dir: PathBuf, name: &'static str| {
+        let started = control.join(format!("{name}.started"));
+        let script = format!(
+            "touch {started}; while [ ! -f {go} ]; do sleep 0.02; done",
+            started = shell_quote(&started),
+            go = shell_quote(&go),
+        );
+        let handle = thread::spawn(move || {
+            let rules = StaticRules::new(vec![StaticRule::new("README.md", vec![sh(&script)])]);
+            let options = RunOptions {
+                cwd: dir,
+                ..RunOptions::default()
+            };
+            staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
+        });
+        (handle, started)
+    };
+
+    let (first_run, first_started) = spawn_run(first.clone(), "first");
+    let (second_run, second_started) = spawn_run(second.clone(), "second");
+    wait_for(&first_started, "first task to start");
+    wait_for(&second_started, "second task to start");
+
+    // Both runs are mid-task: each holds its own private backup ref.
+    let live_refs = repo.backup_refs();
+    assert_eq!(
+        live_refs.len(),
+        2,
+        "expected one backup per run: {live_refs:?}"
+    );
+    assert_ne!(live_refs[0], live_refs[1]);
+    assert_eq!(
+        repo.stash_list(),
+        original_stash,
+        "runs must not touch refs/stash"
+    );
+
+    // Another stash is created while both runs still hold their backups.
+    fs::write(repo.root.join("README.md"), "during staged\n").unwrap();
+    git(&repo.root, &["stash", "push", "-q"]);
+    let new_stash = git(&repo.root, &["rev-parse", "refs/stash"])
+        .trim()
+        .to_owned();
+
+    fs::write(&go, "").unwrap();
+    let first_outcome = first_run.join().unwrap().unwrap();
+    let second_outcome = second_run.join().unwrap().unwrap();
+    assert_eq!(first_outcome.status, RunStatus::Success);
+    assert_eq!(second_outcome.status, RunStatus::Success);
+
+    assert_restored(&first, "first");
+    assert_restored(&second, "second");
+    assert!(
+        repo.backup_refs().is_empty(),
+        "backups leaked: {:?}",
+        repo.backup_refs()
+    );
+    assert_eq!(
+        repo.stash_list(),
+        vec![new_stash, original_stash[0].clone()],
+        "user stashes must survive concurrent runs untouched"
+    );
+
+    let _ = fs::remove_dir_all(&control);
+}
+
+/// Deleting the backup is a compare-and-delete: when something else repoints the ref during the
+/// run, the run leaves that ref alone instead of deleting data it does not own.
+#[cfg(unix)]
+#[test]
+fn cleanup_leaves_a_backup_ref_that_was_repointed() {
+    let repo = Repo::new("repointed");
+    prepare_partial(&repo.root, "main");
+    let foreign = git(&repo.root, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let script = format!(
+        r#"ref=$(git for-each-ref --format='%(refname)' refs/staged-backup/) && git update-ref "$ref" {foreign}"#
+    );
+    let rules = StaticRules::new(vec![StaticRule::new("README.md", vec![sh(&script)])]);
+    let options = RunOptions {
+        cwd: repo.root.clone(),
+        ..RunOptions::default()
+    };
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_restored(&repo.root, "main");
+
+    let refs = repo.backup_refs();
+    assert_eq!(
+        refs.len(),
+        1,
+        "the repointed ref must survive cleanup: {refs:?}"
+    );
+    assert_eq!(git(&repo.root, &["rev-parse", &refs[0]]).trim(), foreign);
+}
+
+/// A second run in the same worktree fails fast without mutating anything, the lock lives on an
+/// OS lock rather than on file existence (so a leftover file never blocks a run), and runs in a
+/// sibling worktree are not blocked by it.
+#[test]
+fn run_lock_is_per_worktree_and_never_goes_stale() {
+    let mut repo = Repo::new("lock");
+    prepare_partial(&repo.root, "main");
+    let sibling = repo.add_worktree("lock-sibling");
+    prepare_partial(&sibling, "sibling");
+
+    let rules = StaticRules::new(vec![StaticRule::new("README.md", vec![sh("true")])]);
+    let options = |cwd: &Path| RunOptions {
+        cwd: cwd.to_path_buf(),
+        ..RunOptions::default()
+    };
+
+    {
+        let _held = RepoLock::acquire(&git_dir(&repo.root)).unwrap();
+        let err = staged_core::run(
+            &options(&repo.root),
+            &rules,
+            &NoopEventSink,
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, EngineError::Git(GitError::AlreadyLocked(_))),
+            "{err:?}"
+        );
+        assert_restored(&repo.root, "main");
+        let refs = repo.backup_refs();
+        assert!(
+            refs.is_empty(),
+            "a refused run must not create a backup: {refs:?}"
+        );
+
+        // The sibling worktree has its own git dir and therefore its own lock.
+        let outcome = staged_core::run(
+            &options(&sibling),
+            &rules,
+            &NoopEventSink,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(outcome.status, RunStatus::Success);
+        assert_restored(&sibling, "sibling");
+    }
+
+    // A lock file left behind by a crashed run, even one naming a live PID, does not block.
+    fs::write(
+        git_dir(&repo.root).join("staged.lock"),
+        format!("pid={}\n", std::process::id()),
+    )
+    .unwrap();
+    let outcome = staged_core::run(
+        &options(&repo.root),
+        &rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_restored(&repo.root, "main");
+
+    // Released after the run: acquiring again succeeds immediately.
+    drop(RepoLock::acquire(&git_dir(&repo.root)).unwrap());
+}

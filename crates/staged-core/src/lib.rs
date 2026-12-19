@@ -25,7 +25,8 @@ pub use crate::resolver::{
 };
 pub use crate::scheduler::TaskResult;
 
-/// Shared cancellation flag wired to SIGINT/SIGTERM by the CLI or an embedding host (`vite-plus`).
+/// Shared cancellation flag that the CLI sets on SIGINT, SIGTERM, or SIGHUP, and that an
+/// embedding host (`vite-plus`) sets from its own signal handling.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 

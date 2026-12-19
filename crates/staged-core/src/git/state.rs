@@ -17,6 +17,7 @@ const EMPTY_TREE_OID_SHA256: &str =
     "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RecoveryInfo {
     /// Guaranteed to remain on disk when `Some` (never deleted before reporting).
     pub patch_path: Option<PathBuf>,
@@ -27,6 +28,9 @@ pub struct RecoveryInfo {
     /// `git stash apply --index <backup>` restores the pre-run index and working tree onto a
     /// clean checkout of the same `HEAD`. False for initial commits, which have no `HEAD`.
     pub stash_compatible: bool,
+    /// The run already restored the original index and working tree; the backup is only a
+    /// safety copy. False when `revert` is off and conflicted files keep the task's version.
+    pub restored: bool,
     pub conflicted_files: Vec<String>,
 }
 
@@ -172,10 +176,10 @@ impl GitSession {
         // commits are parentless and only pin the trees against `git gc`.
         let message = format!("staged automatic backup ({run_id})");
         let index_message = format!("index on {message}");
-        let has_head = self.snapshot.has_head;
-        let backup_commit = if has_head {
-            let index_commit = self.commit_tree(&orig_index_tree, &["HEAD"], &index_message)?;
-            self.commit_tree(&orig_worktree_tree, &["HEAD", &index_commit], &message)?
+        let head = self.snapshot.head_oid.as_deref();
+        let backup_commit = if let Some(head) = head {
+            let index_commit = self.commit_tree(&orig_index_tree, &[head], &index_message)?;
+            self.commit_tree(&orig_worktree_tree, &[head, &index_commit], &message)?
         } else if orig_worktree_tree == orig_index_tree {
             self.commit_tree(&orig_index_tree, &[], &message)?
         } else {
@@ -196,7 +200,7 @@ impl GitSession {
             backup_commit,
             orig_index_tree,
             orig_worktree_tree,
-            stash_compatible: has_head,
+            stash_compatible: head.is_some(),
         })
     }
 
@@ -411,6 +415,7 @@ impl GitSession {
                 backup_ref,
                 backup_commit,
                 stash_compatible,
+                restored: revert_on_error,
                 conflicted_files,
             }));
         }
@@ -588,10 +593,10 @@ impl GitSession {
                 .cloned()
                 .collect();
 
-            if let Ok(raw_diff) =
-                self.git
-                    .run(&["diff", "--name-only", "-z", &backup.orig_worktree_tree])
-            {
+            // The backup index holds B, so diffing the working tree against it finds every path
+            // that diverges from B without reading the real index, which may be gone (below).
+            let backup_git = self.git.with_index(&backup.backup_index);
+            if let Ok(raw_diff) = backup_git.run(&["diff", "--name-only", "-z"]) {
                 for path in raw_diff
                     .split(|&b| b == 0)
                     .filter(|s| !s.is_empty())
@@ -603,10 +608,23 @@ impl GitSession {
                 }
             }
 
-            self.git
-                .run(&["read-tree", "--reset", &backup.orig_index_tree])?;
+            // Under `git commit -a`, `-i`, or `--only`, Git passes its own lock file (for example
+            // `.git/index.lock`) as `GIT_INDEX_FILE`. When a signal hits the whole process group,
+            // Git deletes that file and exits before this rollback runs. Writing the index then
+            // would re-create the lock file and block every later `git add`, and there is no
+            // commit left for it to serve, so restore only the working tree.
+            let index_discarded = self
+                .snapshot
+                .explicit_index_env
+                .as_deref()
+                .is_some_and(|index| !index.exists());
 
-            if !self.snapshot.intent_to_add.is_empty() {
+            if !index_discarded {
+                self.git
+                    .run(&["read-tree", "--reset", &backup.orig_index_tree])?;
+            }
+
+            if !index_discarded && !self.snapshot.intent_to_add.is_empty() {
                 let stdin =
                     encode_nul_paths(self.snapshot.intent_to_add.iter().map(String::as_str));
                 let _ = self.git.run_with_stdin(
@@ -616,7 +634,6 @@ impl GitSession {
             }
 
             if !to_restore.is_empty() {
-                let backup_git = self.git.with_index(&backup.backup_index);
                 let stdin = encode_nul_paths(to_restore.iter().map(String::as_str));
                 backup_git
                     .run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;

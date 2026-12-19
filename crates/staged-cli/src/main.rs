@@ -1,6 +1,47 @@
 mod config;
 mod reporter;
 
+/// `ctrlc` installs its handler even for signals the parent process told us to ignore. Honor
+/// those dispositions, as shells do: `nohup git commit` must keep committing after a hangup, and
+/// a background job started by a non-interactive shell ignores SIGINT.
+#[cfg(unix)]
+mod signals {
+    const HANDLED: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+
+    pub fn ignored_at_startup() -> Vec<libc::c_int> {
+        HANDLED
+            .into_iter()
+            .filter(|&signal| {
+                // SAFETY: with a null `act`, `sigaction` only writes the current disposition into
+                // `old`, which is a valid, zero-initialized `sigaction`.
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    libc::sigaction(signal, std::ptr::null(), &raw mut old) == 0
+                        && old.sa_sigaction == libc::SIG_IGN
+                }
+            })
+            .collect()
+    }
+
+    pub fn keep_ignored(signals: &[libc::c_int]) {
+        for &signal in signals {
+            // SAFETY: SIGINT, SIGTERM, and SIGHUP may always be set to SIG_IGN.
+            unsafe {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod signals {
+    pub fn ignored_at_startup() -> Vec<i32> {
+        Vec::new()
+    }
+
+    pub fn keep_ignored(_signals: &[i32]) {}
+}
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -205,11 +246,13 @@ fn main() -> ExitCode {
 
     let cancel = CancelToken::new();
     let cancel_for_signal = cancel.clone();
-    // With the `termination` feature this also covers SIGTERM and SIGHUP, so a killed terminal or
-    // a hook manager's timeout restores the original state instead of leaving changes hidden.
+    let ignored = signals::ignored_at_startup();
+    // On Unix the `termination` feature also covers SIGTERM and SIGHUP, so a closed terminal or a
+    // hook manager's timeout restores the original state instead of leaving changes hidden.
     let _ = ctrlc::set_handler(move || {
         cancel_for_signal.cancel();
     });
+    signals::keep_ignored(&ignored);
 
     let reporter = TerminalReporter::new(options.verbose, cli.quiet, cli.debug);
 

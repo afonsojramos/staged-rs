@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use super::{Git, GitError};
 
@@ -32,6 +33,9 @@ pub struct RepoSnapshot {
     /// commands launched with `current_dir(repo_root)` keep targeting the exact same index.
     pub explicit_index_env: Option<PathBuf>,
     pub has_head: bool,
+    /// Commit `HEAD` resolved to during inspection. Backups use this OID rather than the name
+    /// `HEAD`, so every backup commit shares one base even if `HEAD` moves mid-run.
+    pub head_oid: Option<String>,
     pub in_merge_or_rebase: bool,
     /// Staged files that exist in the index (excludes staged deletions).
     pub staged_files: Vec<StagedFile>,
@@ -56,39 +60,144 @@ pub struct RepoSnapshot {
 ///
 /// `git_dir` is per worktree, so runs in sibling worktrees never contend for this lock; they share
 /// only the object database and `refs/`, which backups touch through unique ref names.
+///
+/// Runs inside one process (an embedding host such as `vite-plus`) are also excluded through a
+/// process-wide registry, because NFS emulates `flock` with per-process POSIX locks that never
+/// conflict within a process.
 #[derive(Debug)]
 pub struct RepoLock {
-    _file: Option<File>,
+    // Field order is drop order: release the OS lock before the in-process registration.
+    _held: Held,
+    _registration: InProcessRegistration,
+}
+
+#[derive(Debug)]
+enum Held {
+    /// Advisory lock on the persistent lock file, released when the handle closes.
+    Os(#[allow(dead_code)] File),
+    /// Fallback for filesystems without working advisory locks: an exclusively created marker
+    /// file, deleted on release.
+    Marker(PathBuf),
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Self::Marker(path) = self {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 impl RepoLock {
     pub fn acquire(git_dir: &Path) -> Result<Self, GitError> {
         let path = git_dir.join(LOCK_FILE_NAME);
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(TryLockError::WouldBlock) => return Err(GitError::AlreadyLocked(path)),
-            // Some network and FUSE filesystems do not implement advisory locks. Running
-            // unlocked there matches lint-staged, which never locks.
-            Err(TryLockError::Error(err)) if err.kind() == ErrorKind::Unsupported => {
-                return Ok(Self { _file: None });
+        let registration = InProcessRegistration::claim(git_dir, &path)?;
+
+        let (mut file, writable) = open_lock_file(&path)?;
+        let held = match file.try_lock() {
+            Ok(()) => {
+                if writable {
+                    // Record the holder for humans inspecting the file; correctness never reads it.
+                    let _ = file.set_len(0);
+                    let _ = writeln!(file, "pid={}", std::process::id());
+                }
+                Held::Os(file)
             }
-            Err(TryLockError::Error(err)) => return Err(GitError::Spawn(err)),
+            Err(TryLockError::WouldBlock) => return Err(GitError::AlreadyLocked(path)),
+            // Advisory locks are unavailable here: `ENOLCK` on NFS without a lock manager,
+            // `EOPNOTSUPP` on some FUSE and WebDAV mounts. Exclude runs with a marker file instead
+            // of running unlocked.
+            Err(TryLockError::Error(_)) => acquire_marker(git_dir)?,
+        };
+        Ok(Self {
+            _held: held,
+            _registration: registration,
+        })
+    }
+}
+
+/// Open the persistent lock file, creating it on first use.
+///
+/// The file outlives every run, so it may belong to another user (for example after
+/// `sudo git commit`). Advisory locks need no write access, so a read-only handle works then.
+fn open_lock_file(path: &Path) -> Result<(File, bool), GitError> {
+    let unavailable = |source| GitError::LockUnavailable {
+        path: path.to_path_buf(),
+        source,
+    };
+    match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+    {
+        Ok(file) => Ok((file, true)),
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => File::open(path)
+            .map(|file| (file, false))
+            .map_err(unavailable),
+        Err(err) => Err(unavailable(err)),
+    }
+}
+
+/// Lock with an exclusively created marker file. A crashed run leaves the marker behind, and on
+/// a network filesystem its holder may live on another host, so a PID check cannot tell whether
+/// it is stale. The error names the file so the user can delete it.
+fn acquire_marker(git_dir: &Path) -> Result<Held, GitError> {
+    let marker = git_dir.join(MARKER_FILE_NAME);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+    {
+        Ok(mut file) => {
+            let _ = writeln!(file, "pid={}", std::process::id());
+            Ok(Held::Marker(marker))
         }
-        // Record the holder for humans inspecting the file; correctness never reads it.
-        let _ = file.set_len(0);
-        let _ = writeln!(file, "pid={}", std::process::id());
-        Ok(Self { _file: Some(file) })
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            Err(GitError::LockMarkerExists(marker))
+        }
+        Err(source) => Err(GitError::LockUnavailable {
+            path: marker,
+            source,
+        }),
+    }
+}
+
+/// Git dirs locked by runs in this process, keyed by canonical path so different spellings of
+/// one git dir collide.
+static LOCKED_IN_PROCESS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[derive(Debug)]
+struct InProcessRegistration(PathBuf);
+
+impl InProcessRegistration {
+    fn claim(git_dir: &Path, lock_path: &Path) -> Result<Self, GitError> {
+        let key = fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+        let mut locked = LOCKED_IN_PROCESS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if locked.contains(&key) {
+            return Err(GitError::AlreadyLocked(lock_path.to_path_buf()));
+        }
+        locked.push(key.clone());
+        Ok(Self(key))
+    }
+}
+
+impl Drop for InProcessRegistration {
+    fn drop(&mut self) {
+        let mut locked = LOCKED_IN_PROCESS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        locked.retain(|key| key != &self.0);
     }
 }
 
 /// File name of the per-worktree run lock inside `git_dir`.
 pub const LOCK_FILE_NAME: &str = "staged.lock";
+/// File name of the fallback lock marker inside `git_dir`, used only where advisory locks fail.
+pub const MARKER_FILE_NAME: &str = "staged.lock.pid";
 
 /// Resolve `repo_root` and `git_dir` without mutating repository state.
 pub fn resolve_repo_paths(search_dir: &Path) -> Result<(PathBuf, PathBuf), GitError> {
@@ -123,10 +232,7 @@ pub fn inspect_repo_locked(
         git = git.with_index(idx);
     }
 
-    let has_head = git
-        .raw(&["rev-parse", "--verify", "-q", "HEAD"], None)?
-        .status
-        .success();
+    let head_oid = resolve_head(&git)?;
 
     let in_merge_or_rebase = [
         "MERGE_HEAD",
@@ -156,7 +262,8 @@ pub fn inspect_repo_locked(
         git_dir,
         index_file,
         explicit_index_env,
-        has_head,
+        has_head: head_oid.is_some(),
+        head_oid,
         in_merge_or_rebase,
         staged_files: parsed.staged_files,
         unstaged_tracked: parsed.unstaged_tracked,
@@ -180,10 +287,7 @@ pub fn inspect_diff_locked(
         git = git.with_index(idx);
     }
 
-    let has_head = git
-        .raw(&["rev-parse", "--verify", "-q", "HEAD"], None)?
-        .status
-        .success();
+    let head_oid = resolve_head(&git)?;
 
     let filter_flag = format!("--diff-filter={diff_filter}");
     let mut args: Vec<&str> = vec!["diff", "--name-only", "-z", &filter_flag];
@@ -212,7 +316,8 @@ pub fn inspect_diff_locked(
         git_dir,
         index_file,
         explicit_index_env,
-        has_head,
+        has_head: head_oid.is_some(),
+        head_oid,
         in_merge_or_rebase: false,
         staged_files,
         unstaged_tracked: Vec::new(),
@@ -226,6 +331,15 @@ pub fn inspect_diff_locked(
 pub fn inspect_repo(search_dir: &Path, cwd: &Path) -> Result<RepoSnapshot, GitError> {
     let (repo_root, git_dir) = resolve_repo_paths(search_dir)?;
     inspect_repo_locked(repo_root, git_dir, cwd)
+}
+
+fn resolve_head(git: &Git) -> Result<Option<String>, GitError> {
+    let out = git.raw(&["rev-parse", "--verify", "-q", "HEAD"], None)?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let oid = String::from_utf8(out.stdout)?.trim().to_owned();
+    Ok((!oid.is_empty()).then_some(oid))
 }
 
 fn resolve_index_file(git_dir: &Path, cwd: &Path) -> (PathBuf, Option<PathBuf>) {
@@ -369,5 +483,47 @@ pub(crate) fn relative_slash_path(target: &Path, base: &Path) -> String {
         ".".to_owned()
     } else {
         parts.join("/")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("staged-inspect-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn marker_fallback_excludes_and_releases() {
+        let dir = scratch_dir("marker");
+        let held = acquire_marker(&dir).unwrap();
+        assert!(matches!(
+            acquire_marker(&dir),
+            Err(GitError::LockMarkerExists(_))
+        ));
+        drop(held);
+        assert!(!dir.join(MARKER_FILE_NAME).exists());
+        drop(acquire_marker(&dir).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_git_dir_is_locked_once_per_process_under_any_spelling() {
+        let dir = scratch_dir("in-process");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let held = RepoLock::acquire(&dir).unwrap();
+        let other_spelling = dir.join("sub").join("..");
+        assert!(matches!(
+            RepoLock::acquire(&other_spelling),
+            Err(GitError::AlreadyLocked(_))
+        ));
+        drop(held);
+        drop(RepoLock::acquire(&other_spelling).unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

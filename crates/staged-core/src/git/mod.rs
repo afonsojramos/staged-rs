@@ -14,8 +14,19 @@ pub enum GitError {
     Spawn(#[from] std::io::Error),
     #[error("not inside a git working tree")]
     NotARepo,
-    #[error("another staged run is already active (lock: {0})")]
+    #[error("another staged run is already active in this worktree (lock: {0})")]
     AlreadyLocked(PathBuf),
+    #[error(
+        "another staged run holds {0}. This filesystem has no file locks, so a crashed run leaves \
+         that file behind. If no staged run is active, delete it"
+    )]
+    LockMarkerExists(PathBuf),
+    #[error("cannot open the run lock {path}: {source}. Fix its permissions or delete it")]
+    LockUnavailable {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("repository has unmerged index entries; resolve conflicts before running: {0:?}")]
     UnmergedEntries(Vec<String>),
     #[error("git command failed (`git {cmd}` exited with {code:?}): {stderr}")]

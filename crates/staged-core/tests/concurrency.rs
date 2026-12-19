@@ -359,3 +359,31 @@ fn run_lock_is_per_worktree_and_never_goes_stale() {
     // Released after the run: acquiring again succeeds immediately.
     drop(RepoLock::acquire(&git_dir(&repo.root)).unwrap());
 }
+
+/// The lock file outlives every run, so it may belong to another user (for example after
+/// `sudo git commit`). A lock file without write access must not block later runs.
+#[cfg(unix)]
+#[test]
+fn lock_file_without_write_access_still_locks() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new("readonly-lock");
+    prepare_partial(&repo.root, "main");
+    let lock_path = git_dir(&repo.root).join("staged.lock");
+    fs::write(&lock_path, "pid=1\n").unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let rules = StaticRules::new(vec![StaticRule::new("README.md", vec![sh("true")])]);
+    let options = RunOptions {
+        cwd: repo.root.clone(),
+        ..RunOptions::default()
+    };
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_restored(&repo.root, "main");
+
+    let held = RepoLock::acquire(&git_dir(&repo.root)).unwrap();
+    let err = RepoLock::acquire(&git_dir(&repo.root)).unwrap_err();
+    assert!(matches!(err, GitError::AlreadyLocked(_)), "{err:?}");
+    drop(held);
+}

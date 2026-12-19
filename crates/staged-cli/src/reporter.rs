@@ -3,6 +3,15 @@ use std::time::Instant;
 
 use staged_core::{Event, EventSink, RollbackReason};
 
+/// Like `eprintln!`, but ignores write errors. After a terminal hangup every write to stderr fails
+/// with `EIO`, and `eprintln!` would panic in the middle of a rollback.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 pub struct TerminalReporter {
     verbose: bool,
     quiet: bool,
@@ -52,25 +61,25 @@ impl EventSink for TerminalReporter {
                 partial_count,
             } => {
                 if self.verbose || self.debug {
-                    eprintln!(
+                    say!(
                         "{pfx}staged: found {staged_count} staged file(s) ({partial_count} partially staged)"
                     );
                 }
             }
             Event::NoStagedFiles => {
-                eprintln!("{pfx}staged: no staged files found.");
+                say!("{pfx}staged: no staged files found.");
             }
             Event::NoMatchingTasks => {
-                eprintln!("{pfx}staged: no staged files match any configured task.");
+                say!("{pfx}staged: no staged files match any configured task.");
             }
             Event::BackupCreated { backup_ref } => {
                 if self.verbose || self.debug {
-                    eprintln!("{pfx}staged: backup pinned at {backup_ref}");
+                    say!("{pfx}staged: backup pinned at {backup_ref}");
                 }
             }
             Event::UnstagedHidden { file_count } => {
                 if self.debug || (self.verbose && file_count > 0) {
-                    eprintln!("{pfx}staged: hid unstaged changes for {file_count} file(s)");
+                    say!("{pfx}staged: hid unstaged changes for {file_count} file(s)");
                 }
             }
             Event::TaskQueued {
@@ -79,15 +88,13 @@ impl EventSink for TerminalReporter {
                 file_count,
             } => {
                 if self.debug {
-                    eprintln!(
-                        "{pfx}staged: queued task #{task_index} `{label}` ({file_count} file(s))"
-                    );
+                    say!("{pfx}staged: queued task #{task_index} `{label}` ({file_count} file(s))");
                 }
             }
             Event::TaskStarted {
                 label, file_count, ..
             } => {
-                eprintln!("{pfx}▶ {label} ({file_count} file(s))");
+                say!("{pfx}▶ {label} ({file_count} file(s))");
             }
             Event::CommandStarted {
                 command,
@@ -97,12 +104,12 @@ impl EventSink for TerminalReporter {
             } => {
                 if self.verbose || self.debug {
                     if chunk_total > 1 {
-                        eprintln!(
+                        say!(
                             "{pfx}  $ {command} [chunk {}/{chunk_total}]",
                             chunk_index + 1
                         );
                     } else {
-                        eprintln!("{pfx}  $ {command}");
+                        say!("{pfx}  $ {command}");
                     }
                 }
             }
@@ -118,15 +125,15 @@ impl EventSink for TerminalReporter {
                 if failed || self.verbose || self.debug {
                     let ms = duration.as_millis();
                     if failed {
-                        eprintln!("{pfx}  ✖ `{command}` failed (exit {exit_code:?}, {ms}ms)");
+                        say!("{pfx}  ✖ `{command}` failed (exit {exit_code:?}, {ms}ms)");
                     } else {
-                        eprintln!("{pfx}  ✓ `{command}` ({ms}ms)");
+                        say!("{pfx}  ✓ `{command}` ({ms}ms)");
                     }
                     if !stdout.is_empty() {
-                        eprintln!("{}", String::from_utf8_lossy(stdout).trim_end());
+                        say!("{}", String::from_utf8_lossy(stdout).trim_end());
                     }
                     if !stderr.is_empty() {
-                        eprintln!("{}", String::from_utf8_lossy(stderr).trim_end());
+                        say!("{}", String::from_utf8_lossy(stderr).trim_end());
                     }
                 }
             }
@@ -138,34 +145,55 @@ impl EventSink for TerminalReporter {
             } => {
                 let ms = duration.as_millis();
                 if success {
-                    eprintln!("{pfx}✓ {label} ({ms}ms)");
+                    say!("{pfx}✓ {label} ({ms}ms)");
                 } else {
-                    eprintln!("{pfx}✖ {label} failed ({ms}ms)");
+                    say!("{pfx}✖ {label} failed ({ms}ms)");
                 }
             }
             Event::ApplyingChanges { targeted_count } => {
                 if self.verbose || self.debug {
-                    eprintln!(
-                        "{pfx}staged: applying modifications across {targeted_count} file(s)"
-                    );
+                    say!("{pfx}staged: applying modifications across {targeted_count} file(s)");
                 }
             }
             Event::MergeConflict { recovery } => {
-                eprintln!(
+                say!(
                     "{pfx}✖ Merge conflict restoring unstaged changes for: {}",
                     recovery.conflicted_files.join(", ")
                 );
                 if let Some(ref patch) = recovery.patch_path {
-                    eprintln!("  Saved unstaged recovery patch at: {}", patch.display());
+                    say!("  Saved unstaged recovery patch at: {}", patch.display());
                 }
-                if let Some(ref backup_ref) = recovery.backup_ref {
-                    eprintln!("  Backup ref preserved at: {backup_ref}");
-                    if recovery.stash_compatible {
-                        eprintln!(
-                            "  To restore it on a clean checkout: git stash apply --index {backup_ref}"
+                if let (Some(backup_ref), Some(commit)) =
+                    (&recovery.backup_ref, &recovery.backup_commit)
+                {
+                    let run_dir = recovery
+                        .patch_path
+                        .as_deref()
+                        .and_then(std::path::Path::parent);
+                    if recovery.restored {
+                        say!(
+                            "  Your changes are restored. A copy stays in {backup_ref} ({commit})."
+                        );
+                    } else if recovery.stash_compatible {
+                        say!(
+                            "  Unstaged changes to those files were not restored. To recover them,"
+                        );
+                        say!(
+                            "  create a worktree at HEAD and run there: git stash apply --index {commit}"
+                        );
+                    } else {
+                        say!(
+                            "  Unstaged changes to those files were not restored. Recover them from the patch."
                         );
                     }
-                    eprintln!("  To delete it afterwards: git update-ref -d {backup_ref}");
+                    if let Some(dir) = run_dir {
+                        say!(
+                            "  To delete the copy: git update-ref -d {backup_ref} && rm -r {}",
+                            dir.display()
+                        );
+                    } else {
+                        say!("  To delete the copy: git update-ref -d {backup_ref}");
+                    }
                 }
             }
             Event::RollbackStarted { reason } => {
@@ -177,20 +205,18 @@ impl EventSink for TerminalReporter {
                     RollbackReason::Cancelled => "interrupted",
                     RollbackReason::ResolveFailed => "resolver failure",
                 };
-                eprintln!("{pfx}↩ Rolling back working tree and index ({why})...");
+                say!("{pfx}↩ Rolling back working tree and index ({why})...");
             }
             Event::RollbackFinished { preserved_recovery } => {
                 if preserved_recovery {
-                    eprintln!(
-                        "{pfx}↩ Restored original repository state (recovery patch preserved)."
-                    );
+                    say!("{pfx}↩ Restored original repository state (recovery patch preserved).");
                 } else {
-                    eprintln!("{pfx}↩ Restored original repository state.");
+                    say!("{pfx}↩ Restored original repository state.");
                 }
             }
             Event::Completed { status, duration } => {
                 if self.verbose || self.debug {
-                    eprintln!(
+                    say!(
                         "{pfx}staged: completed with {status:?} in {}ms",
                         duration.as_millis()
                     );

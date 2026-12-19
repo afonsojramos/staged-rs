@@ -5,11 +5,14 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use staged_core::git::inspect::RepoLock;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -277,48 +280,168 @@ fn hard_killed_run_leaves_a_stash_compatible_backup_and_no_lock() {
     assert_success(&run_staged(&fx.root, &noop));
 }
 
-/// SIGTERM (and SIGHUP) cancel the run like Ctrl+C: tasks are killed and the original index and
+fn wait_for(path: &Path, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !path.exists() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_exit(child: &mut Child, what: &str) -> ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("{what} did not exit");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn send(pid: i32, signal: libc::c_int) {
+    // SAFETY: `kill` has no memory-safety preconditions.
+    let rc = unsafe { libc::kill(pid, signal) };
+    assert_eq!(rc, 0, "kill({pid}, {signal}) failed");
+}
+
+const TERMINATION_SIGNALS: [(libc::c_int, &str); 3] = [
+    (libc::SIGINT, "int"),
+    (libc::SIGTERM, "term"),
+    (libc::SIGHUP, "hup"),
+];
+
+/// SIGINT, SIGTERM, and SIGHUP all cancel the run: tasks are killed and the original index and
 /// working tree are restored instead of being left hidden.
 #[test]
-fn sigterm_cancels_and_restores_the_original_state() {
-    let fx = Fixture::new("sigterm");
+fn termination_signals_cancel_and_restore_the_original_state() {
+    for (signal, name) in TERMINATION_SIGNALS {
+        let fx = Fixture::new(&format!("signal-{name}"));
+        prepare_partial(&fx.root, "main");
+
+        let started = fx.control.join("started");
+        let slow = fx.config_running("slow", &format!("touch {}\nsleep 30", started.display()));
+        let mut child = Command::new(BIN)
+            .current_dir(&fx.root)
+            .arg("--config")
+            .arg(&slow)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        wait_for(&started, "task to start");
+        send(i32::try_from(child.id()).unwrap(), signal);
+        let status = wait_for_exit(&mut child, "staged");
+
+        assert_eq!(status.code(), Some(130), "SIG{name}: {status:?}");
+        assert_restored(&fx.root, "main");
+        assert!(fx.backup_refs().is_empty(), "{:?}", fx.backup_refs());
+    }
+}
+
+/// A signal ignored by the parent stays ignored: under `nohup`, a hangup must not abort the
+/// commit.
+#[test]
+fn ignored_sighup_stays_ignored() {
+    let fx = Fixture::new("nohup");
     prepare_partial(&fx.root, "main");
 
     let started = fx.control.join("started");
-    let slow = fx.config_running("slow", &format!("touch {}\nsleep 30", started.display()));
-    let mut child = Command::new(BIN)
+    let go = fx.control.join("go");
+    let gated = fx.config_running(
+        "gated",
+        &format!(
+            "touch {started}\nwhile [ ! -f {go} ]; do sleep 0.02; done",
+            started = started.display(),
+            go = go.display(),
+        ),
+    );
+    let mut child = Command::new("sh")
         .current_dir(&fx.root)
-        .arg("--config")
-        .arg(&slow)
+        .args(["-c", r#"trap '' HUP; exec "$0" --config "$1""#, BIN])
+        .arg(&gated)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !started.exists() {
-        assert!(Instant::now() < deadline, "task never started");
-        thread::sleep(Duration::from_millis(10));
-    }
-    let signalled = Instant::now();
-    let status = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    wait_for(&started, "task to start");
+    send(i32::try_from(child.id()).unwrap(), libc::SIGHUP);
+    thread::sleep(Duration::from_millis(200));
+    fs::write(&go, "").unwrap();
 
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if signalled.elapsed() > Duration::from_secs(15) {
-            let _ = child.kill();
-            panic!("staged did not exit after SIGTERM");
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-
-    assert_eq!(status.code(), Some(130), "{status:?}");
+    let status = wait_for_exit(&mut child, "staged");
+    assert!(status.success(), "{status:?}");
     assert_restored(&fx.root, "main");
-    assert!(fx.backup_refs().is_empty(), "{:?}", fx.backup_refs());
+}
+
+/// Under `git commit -i`, Git hands the hook its own `.git/index.lock` as `GIT_INDEX_FILE` and
+/// deletes it when a signal hits the process group. Rollback must restore the working tree
+/// without re-creating that file, which would block every later `git add`.
+#[test]
+fn signals_during_a_commit_hook_leave_no_stale_index_lock() {
+    for (signal, name) in TERMINATION_SIGNALS {
+        let fx = Fixture::new(&format!("hook-{name}"));
+        fs::write(fx.root.join("other.txt"), "base\n").unwrap();
+        git(&fx.root, &["add", "other.txt"]);
+        git(&fx.root, &["commit", "-q", "-m", "other"]);
+        // other.txt is partially staged, so the run hides its unstaged line.
+        fs::write(fx.root.join("other.txt"), "staged other\n").unwrap();
+        git(&fx.root, &["add", "other.txt"]);
+        fs::write(fx.root.join("other.txt"), "staged other\nunstaged other\n").unwrap();
+        fs::write(fx.root.join("README.md"), "edited\n").unwrap();
+
+        let started = fx.control.join("started");
+        let slow = fx.config_running("slow", &format!("touch {}\nsleep 30", started.display()));
+        let hook = fx.root.join(".git/hooks/pre-commit");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\nexec {BIN} --config {}\n", slow.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut commit = Command::new("git")
+            .current_dir(&fx.root)
+            .args(["commit", "-q", "-i", "README.md", "-m", "signalled"])
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for(&started, "hook task to start");
+        let group = i32::try_from(commit.id()).unwrap();
+        send(-group, signal);
+        let status = wait_for_exit(&mut commit, "git commit");
+        assert!(!status.success(), "SIG{name}: the commit must not complete");
+
+        // `staged` outlives Git; it holds the run lock until its rollback is done.
+        let git_dir = fx.root.join(".git");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while RepoLock::acquire(&git_dir).is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "SIG{name}: staged never finished"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(
+            !git_dir.join("index.lock").exists(),
+            "SIG{name}: rollback re-created Git's index.lock"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.root.join("other.txt")).unwrap(),
+            "staged other\nunstaged other\n",
+            "SIG{name}"
+        );
+        assert_eq!(git(&fx.root, &["show", ":other.txt"]), "staged other\n");
+        assert_eq!(git(&fx.root, &["show", ":README.md"]), "base\n");
+        git(&fx.root, &["add", "README.md"]);
+        assert!(fx.backup_refs().is_empty(), "{:?}", fx.backup_refs());
+    }
 }

@@ -199,14 +199,13 @@ impl EventSink for TerminalReporter {
                     say!("{pfx}↩ Restored original repository state.");
                 }
             }
-            Event::Completed { status, duration } => {
-                if self.verbose || self.debug {
-                    say!(
-                        "{pfx}staged: completed with {status:?} in {}ms",
-                        duration.as_millis()
-                    );
-                }
+            Event::Completed { status, duration } if self.verbose || self.debug => {
+                say!(
+                    "{pfx}staged: completed with {status:?} in {}ms",
+                    duration.as_millis()
+                );
             }
+            _ => {}
         }
     }
 }

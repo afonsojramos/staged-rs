@@ -13,7 +13,10 @@ pub enum RollbackReason {
     ResolveFailed,
 }
 
+/// Lifecycle events. New variants may be added in minor releases, so hosts should ignore the
+/// ones they do not handle.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Event<'a> {
     RepoInspected {
         staged_count: usize,

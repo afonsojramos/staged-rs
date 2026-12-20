@@ -551,3 +551,195 @@ fn panicking_parallel_action_stops_its_sibling() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
 }
+
+/// `--fail-on-changes` without `--revert` (lint-staged's default) leaves the task's fixes in
+/// the working tree for review and merges the unstaged edits back into them.
+#[cfg(unix)]
+#[test]
+fn fail_on_changes_without_revert_keeps_fixes_and_unstaged_edits() {
+    let repo = Repo::new("foc-keep");
+    repo.stage_partial();
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.txt",
+        vec![sh(
+            r#"sed 's/^staged$/EDITED/' "$1" > "$1.tmp" && mv "$1.tmp" "$1""#,
+        )],
+    )]);
+    let options = RunOptions {
+        fail_on_changes: true,
+        revert: false,
+        ..repo.options()
+    };
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::FailedOnChanges);
+    assert_eq!(outcome.recovery, None);
+    assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
+    assert_eq!(
+        fs::read_to_string(repo.root.join("a.txt")).unwrap(),
+        format!("{}unstaged\n", STAGED.replacen("staged", "EDITED", 1))
+    );
+    assert_eq!(repo.git(&["for-each-ref", "refs/staged-backup/"]), "");
+}
+
+/// When the kept fixes overlap the unstaged edits, the task's version stays on disk and the run
+/// reports the backup that holds the unstaged edits.
+#[cfg(unix)]
+#[test]
+fn fail_on_changes_without_revert_reports_conflicting_unstaged_edits() {
+    let repo = Repo::new("foc-conflict");
+    repo.stage_partial();
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.txt",
+        vec![sh(r#"printf 'rewritten\n' > "$1""#)],
+    )]);
+    let options = RunOptions {
+        fail_on_changes: true,
+        revert: false,
+        ..repo.options()
+    };
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::FailedOnChanges);
+    let recovery = outcome
+        .recovery
+        .expect("recovery info for the unstaged edits");
+    assert!(!recovery.restored);
+    assert_eq!(recovery.conflicted_files, ["a.txt"]);
+    let backup_ref = recovery.backup_ref.expect("backup kept");
+    assert_eq!(
+        repo.git(&["for-each-ref", "--format=%(refname)", "refs/staged-backup/"])
+            .trim(),
+        backup_ref
+    );
+    assert!(recovery.patch_path.unwrap().is_file());
+    assert_eq!(
+        fs::read_to_string(repo.root.join("a.txt")).unwrap(),
+        "rewritten\n"
+    );
+}
+
+/// An unstaged submodule change is not a task change: it is neither staged nor counted by
+/// `--fail-on-changes`, as with lint-staged.
+#[cfg(unix)]
+#[test]
+fn unstaged_submodule_changes_are_not_task_changes() {
+    let repo = Repo::new("submodule-dirty");
+    let sub = std::env::temp_dir().join(format!(
+        "staged-task-model-subrepo-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&sub);
+    fs::create_dir_all(&sub).unwrap();
+    let in_sub = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&sub)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    in_sub(&["init", "-q", "-b", "main"]);
+    in_sub(&["config", "user.name", "Test"]);
+    in_sub(&["config", "user.email", "test@example.com"]);
+    in_sub(&["commit", "-q", "--allow-empty", "-m", "one"]);
+    in_sub(&["commit", "-q", "--allow-empty", "-m", "two"]);
+    let one = in_sub(&["rev-parse", "HEAD~1"]).trim().to_owned();
+
+    repo.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        &sub.to_string_lossy(),
+        "sub",
+    ]);
+    let sub_dir = repo.root.join("sub");
+    let checkout = Command::new("git")
+        .current_dir(&sub_dir)
+        .args(["checkout", "-q", &one])
+        .status()
+        .unwrap();
+    assert!(checkout.success());
+    repo.git(&["add", "sub"]);
+    repo.git(&["commit", "-q", "-m", "submodule at one"]);
+    // Move the submodule to `two` without staging it.
+    let checkout = Command::new("git")
+        .current_dir(&sub_dir)
+        .args(["checkout", "-q", "main"])
+        .status()
+        .unwrap();
+    assert!(checkout.success());
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let rules = StaticRules::new(vec![StaticRule::new("a.txt", vec![sh("true")])]);
+    let options = RunOptions {
+        fail_on_changes: true,
+        ..repo.options()
+    };
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(
+        outcome.status,
+        RunStatus::Success,
+        "{:?}",
+        outcome.modified_files
+    );
+    assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "a.txt\n");
+
+    let _ = fs::remove_dir_all(&sub);
+}
+
+/// In `--diff` mode, uncommitted edits that were there before the tasks are not task changes.
+#[cfg(unix)]
+#[test]
+fn diff_mode_ignores_uncommitted_edits_made_before_the_tasks() {
+    let repo = Repo::new("diff-dirty");
+    fs::write(repo.root.join("notes.md"), "notes\n").unwrap();
+    repo.git(&["add", "notes.md"]);
+    repo.git(&["commit", "-q", "-m", "notes"]);
+    fs::write(repo.root.join("a.txt"), "committed change\n").unwrap();
+    repo.git(&["commit", "-q", "-am", "change a"]);
+    fs::write(repo.root.join("notes.md"), "notes\nuncommitted\n").unwrap();
+    fs::write(repo.root.join("a.txt"), "committed change\nuncommitted\n").unwrap();
+
+    let rules = StaticRules::new(vec![StaticRule::new("a.txt", vec![sh("true")])]);
+    let options = RunOptions {
+        diff: Some("HEAD~1".to_owned()),
+        fail_on_changes: true,
+        ..repo.options()
+    };
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(
+        outcome.status,
+        RunStatus::Success,
+        "{:?}",
+        outcome.modified_files
+    );
+}
+
+/// A task stopped because a different task failed was cancelled, not failed on its own.
+#[cfg(unix)]
+#[test]
+fn task_stopped_by_another_tasks_failure_is_cancelled() {
+    let repo = Repo::new("other-task-failed");
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    fs::write(repo.root.join("b.md"), "new\n").unwrap();
+    repo.git(&["add", "a.txt", "b.md"]);
+    let rules = StaticRules::new(vec![
+        StaticRule::new("*.txt", vec![sh("sleep 0.2; exit 3")]),
+        StaticRule::new("*.md", vec![sh("sleep 30")]),
+    ]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    let failed = &outcome.task_results[0];
+    let stopped = &outcome.task_results[1];
+    assert!(!failed.success && !failed.cancelled);
+    assert!(!stopped.success && stopped.cancelled);
+}

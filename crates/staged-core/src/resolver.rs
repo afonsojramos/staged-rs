@@ -283,7 +283,7 @@ pub(crate) fn split_shell_words(input: &str) -> Vec<String> {
         } else if c == '"' || c == '\'' {
             quote = Some(c);
             has_token = true;
-        } else if c.is_whitespace() {
+        } else if is_js_whitespace(c) {
             if has_token {
                 words.push(std::mem::take(&mut current));
                 has_token = false;
@@ -299,6 +299,12 @@ pub(crate) fn split_shell_words(input: &str) -> Vec<String> {
     }
 
     words
+}
+
+/// JavaScript's `\s`, which lint-staged splits on: Unicode whitespace plus U+FEFF, but not
+/// U+0085.
+fn is_js_whitespace(c: char) -> bool {
+    (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
 #[cfg(test)]

@@ -239,6 +239,15 @@ pub(crate) fn run_tasks(
                         };
 
                         let mut step_failed = false;
+                        // An action killed because a sibling in this step failed is part of that
+                        // failure. One killed because the run was cancelled, or because another
+                        // task failed, was cancelled.
+                        let sibling_failed = outcomes.iter().any(|outcome| {
+                            matches!(
+                                outcome,
+                                ExecOutcome::Failed(_) | ExecOutcome::SpawnError { .. }
+                            )
+                        });
                         for outcome in outcomes {
                             match outcome {
                                 ExecOutcome::Success(outs) => all_outputs.extend(outs),
@@ -249,9 +258,7 @@ pub(crate) fn run_tasks(
                                 ExecOutcome::Cancelled(outs) => {
                                     all_outputs.extend(outs);
                                     step_failed = true;
-                                    // A sibling killed because another action failed is part
-                                    // of that failure, not a cancellation of the run.
-                                    was_cancelled |= cancel.is_cancelled();
+                                    was_cancelled |= !sibling_failed || cancel.is_cancelled();
                                 }
                                 ExecOutcome::SpawnError { command, error } => {
                                     step_failed = true;

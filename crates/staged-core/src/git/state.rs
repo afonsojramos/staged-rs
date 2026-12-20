@@ -47,8 +47,15 @@ pub struct ApplyOptions {
 
 #[derive(Debug)]
 pub enum ApplyOutcome {
-    Clean { modified_files: Vec<String> },
-    FailedOnChanges { modified_files: Vec<String> },
+    Clean {
+        modified_files: Vec<String>,
+    },
+    FailedOnChanges {
+        modified_files: Vec<String>,
+        /// Set when the task changes stay in the working tree and some of them overlap hidden
+        /// unstaged edits, which then live only in the kept backup.
+        recovery: Option<RecoveryInfo>,
+    },
     EmptyCommit,
     Conflict(RecoveryInfo),
 }
@@ -76,8 +83,8 @@ pub struct GitSession {
     backup: Option<BackupState>,
     /// Pre-task disk fingerprints used in `--no-stash` mode so pre-existing unstaged edits on
     /// partially-staged files are not mistaken for task mutations.
-    pre_task_fingerprints: Option<HashMap<String, Option<(u64, u64)>>>,
-    /// Exact repo-relative paths hidden during `hide_unstaged()` (tracked for targeted restore).
+    pre_task_fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
+    /// Exact repo-relative paths hidden during `hide_unstaged()`, which restoring follows.
     hidden_paths: Vec<String>,
     hidden: bool,
     finalized: bool,
@@ -102,54 +109,53 @@ impl GitSession {
         }
     }
 
-    /// Snapshot current disk contents of `targeted_files` before tasks run whenever unstaged
-    /// edits are not hidden (e.g. `--no-stash`, `--no-hide-partially-staged`, or `--diff`), so we
-    /// only treat actual post-task mutations as modified.
-    pub fn snapshot_pre_task_worktree(&mut self) {
-        // Tracked files that differ from the index right before the tasks run: unstaged edits
-        // that were not hidden, and intent-to-add files. Every other tracked file equals the
-        // index, so after the tasks `git diff` alone shows what they changed.
-        let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
-        let visible: Vec<&String> = self
-            .snapshot
-            .unstaged_tracked
-            .iter()
-            .chain(&self.snapshot.intent_to_add)
-            .filter(|path| !hidden.contains(path.as_str()))
-            .collect();
-        let mut map = HashMap::with_capacity(visible.len());
-        for path in visible {
-            map.insert(
-                path.clone(),
-                file_fingerprint(&self.snapshot.repo_root.join(path)),
-            );
+    /// Record which tracked files differ from the index right before the tasks run, and their
+    /// content. Comparing the same `git diff` after the tasks then shows exactly what the tasks
+    /// changed, like lint-staged's before and after diffs, whatever the mode: hidden or visible
+    /// unstaged edits, `--diff`, intent-to-add files, or submodules.
+    pub fn snapshot_pre_task_worktree(&mut self) -> Result<(), GitError> {
+        let before = self.worktree_changes()?;
+        let mut map = HashMap::with_capacity(before.len());
+        for path in before {
+            let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(&path));
+            map.insert(path, fingerprint);
         }
         self.pre_task_fingerprints = Some(map);
+        Ok(())
     }
 
-    /// Tracked files whose content the tasks changed, in any part of the repository.
-    ///
-    /// lint-staged stages every tracked file a task changes, not only the matched ones, so
-    /// generated files and lockfiles join the commit. For `git commit <paths>` it stages only
-    /// matched files, because the other paths are not part of that commit.
-    fn task_modified_paths(
-        &self,
-        targeted_files: &BTreeSet<String>,
-    ) -> Result<Vec<String>, GitError> {
-        let raw_diff = self.git.run(&["diff", "--name-only", "-z"])?;
-        let before = self.pre_task_fingerprints.as_ref();
-        let only_matched = self.pending_default_index().is_some();
-        Ok(raw_diff
+    /// Tracked files that differ from the index. Submodules are left out, as in inspection, and
+    /// renames are not paired, so a deleted file is reported under its own name.
+    fn worktree_changes(&self) -> Result<Vec<String>, GitError> {
+        let raw = self.git.run(&[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ])?;
+        Ok(raw
             .split(|&b| b == 0)
             .filter(|s| !s.is_empty())
             .filter_map(|s| String::from_utf8(s.to_vec()).ok())
-            .filter(|path| match before.and_then(|map| map.get(path)) {
+            .collect())
+    }
+
+    /// Tracked files whose content or executable bit the tasks changed, anywhere in the
+    /// repository. Empty when no tasks ran.
+    fn task_changes(&self) -> Result<Vec<String>, GitError> {
+        let Some(before) = self.pre_task_fingerprints.as_ref() else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .worktree_changes()?
+            .into_iter()
+            .filter(|path| match before.get(path) {
                 None => true,
                 Some(fingerprint) => {
                     *fingerprint != file_fingerprint(&self.snapshot.repo_root.join(path))
                 }
             })
-            .filter(|path| !only_matched || targeted_files.contains(path))
             .collect())
     }
 
@@ -310,7 +316,7 @@ impl GitSession {
         Ok(count)
     }
 
-    /// Phase 5: Re-stage targeted edits, 3-way merge modified partially-staged files, and restore
+    /// Phase 5: Stage the tasks' changes, 3-way merge the hidden files they changed, and restore
     /// untouched hidden edits. When `opts.stage_changes` is `false` (e.g. `--diff` mode), checks
     /// `--fail-on-changes` without mutating the Git index.
     pub fn apply_and_merge(
@@ -324,16 +330,30 @@ impl GitSession {
             revert_on_error,
             stage_changes,
         } = opts;
-        let modified = self.task_modified_paths(targeted_files)?;
+        // lint-staged stages every tracked file a task changes, not only the matched ones, so
+        // generated files and lockfiles join the commit. For `git commit <paths>` it stages
+        // only matched files, because the other paths are not part of that commit.
+        let changed = self.task_changes()?;
+        let modified: Vec<String> = if self.pending_default_index().is_some() {
+            changed
+                .iter()
+                .filter(|path| targeted_files.contains(*path))
+                .cloned()
+                .collect()
+        } else {
+            changed.clone()
+        };
 
         if fail_on_changes && !modified.is_empty() {
-            if revert_on_error && self.stash_enabled {
+            let recovery = if revert_on_error && self.stash_enabled {
                 self.rollback(false)?;
+                None
             } else {
-                self.restore_hidden_preserving_task_edits()?;
-            }
+                self.keep_changes(&changed)?
+            };
             return Ok(ApplyOutcome::FailedOnChanges {
                 modified_files: modified,
+                recovery,
             });
         }
 
@@ -346,7 +366,7 @@ impl GitSession {
         }
 
         // `--no-stash` or `--no-hide-partially-staged` (without `--hide-unstaged`): skip 3-way
-        // merge and re-stage targeted modified files directly.
+        // merge and stage the changed files directly.
         if !self.stash_enabled || !self.hidden {
             self.stage_paths(&modified)?;
             if !allow_empty && self.is_staged_diff_empty()? {
@@ -363,12 +383,11 @@ impl GitSession {
             });
         }
 
+        let (merged_outputs, conflicted_files) = self.merge_hidden_changes(&modified)?;
         let backup = self
             .backup
             .as_ref()
             .expect("backup must exist when stash_enabled is true");
-
-        // Hidden files that tasks changed get their unstaged edits back through a 3-way merge.
         let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         let deleted_set: HashSet<&str> = self
             .snapshot
@@ -376,32 +395,6 @@ impl GitSession {
             .iter()
             .map(String::as_str)
             .collect();
-
-        let merge_dir = backup.run_dir.join("merge");
-        fs::create_dir_all(&merge_dir)?;
-
-        let mut merged_outputs: Vec<(String, Vec<u8>, bool)> = Vec::new();
-        let mut conflicted_files: Vec<String> = Vec::new();
-
-        for path in &modified {
-            if !hidden_set.contains(path.as_str()) {
-                continue;
-            }
-            match merge_partial_file(
-                &self.git,
-                &self.snapshot.repo_root,
-                &merge_dir,
-                &backup.orig_index_tree,
-                &backup.orig_worktree_tree,
-                path,
-                deleted_set.contains(path.as_str()),
-            )? {
-                MergeFileResult::Clean { bytes, executable } => {
-                    merged_outputs.push((path.clone(), bytes, executable));
-                }
-                MergeFileResult::Conflict => conflicted_files.push(path.clone()),
-            }
-        }
 
         if !conflicted_files.is_empty() {
             let backup_ref = backup.backup_ref.clone();
@@ -424,18 +417,14 @@ impl GitSession {
                 &backup.orig_worktree_tree,
                 &conflicted_files,
             )?;
-            let backup_kept = if revert_on_error {
-                // The original index and working tree are back, so the backup is redundant.
-                self.rollback(false)?
-            } else {
-                // Even under `--no-revert`, restore all non-conflicted hidden unstaged files so
-                // unrelated unstaged edits across the repo are never lost, and keep recovery data.
-                let skip: HashSet<&str> = modified.iter().map(String::as_str).collect();
-                self.restore_untouched_unstaged(&skip)?;
-                self.hidden = false;
-                self.cleanup_artifacts(true);
-                true
-            };
+            if !revert_on_error {
+                // Leave the task changes unstaged with every unstaged edit that merges cleanly.
+                if let Some(recovery) = self.keep_changes(&changed)? {
+                    return Ok(ApplyOutcome::Conflict(recovery));
+                }
+            }
+            // The original index and working tree are back, so the backup is redundant.
+            let backup_kept = self.rollback(false)?;
             return Ok(ApplyOutcome::Conflict(RecoveryInfo {
                 patch_path: Some(patch_path),
                 backup_ref: backup_kept.then_some(backup_ref),
@@ -447,16 +436,12 @@ impl GitSession {
             }));
         }
 
-        // 1. Stage `ours` (staged + linter fixes) for every modified targeted file.
+        // 1. Stage `ours` (staged content + task changes) for every changed file.
         self.stage_paths(&modified)?;
 
         // 2. Write 3-way merged bytes back to working tree so unstaged edits return cleanly,
         // preserving any unstaged executable-bit change from Theirs (B).
-        for (path, bytes, executable) in merged_outputs {
-            let abs = self.snapshot.repo_root.join(&path);
-            fs::write(&abs, bytes)?;
-            apply_executable_bit(&abs, executable);
-        }
+        self.write_merged(merged_outputs)?;
 
         // 3. Restore all hidden unstaged tracked files NOT modified by tasks from backup.index (B).
         let modified_set: HashSet<&str> = modified.iter().map(String::as_str).collect();
@@ -495,51 +480,102 @@ impl GitSession {
         })
     }
 
-    /// Used when `stash: true, revert: false` and a run fails/cancels before staging:
-    /// restores every hidden unstaged file not touched by tasks, and preserves the backup ref +
-    /// patch on disk if any hidden unstaged file was overwritten by a task so zero user work is
-    /// ever lost.
-    pub fn restore_hidden_preserving_task_edits(&mut self) -> Result<(), GitError> {
+    /// End a run without reverting (`--no-revert`, or `--fail-on-changes` without `--revert`):
+    /// leave the task changes in the working tree, unstaged, and give back the hidden unstaged
+    /// edits, merged into the files that tasks changed. Where an edit overlaps a task change,
+    /// the task's version stays and the returned recovery info names the kept backup.
+    pub fn keep_task_changes(&mut self) -> Result<Option<RecoveryInfo>, GitError> {
+        let changed = if self.hidden {
+            self.task_changes()?
+        } else {
+            Vec::new()
+        };
+        self.keep_changes(&changed)
+    }
+
+    fn keep_changes(&mut self, changed: &[String]) -> Result<Option<RecoveryInfo>, GitError> {
         if !self.hidden || self.backup.is_none() {
+            self.hidden = false;
             self.cleanup_artifacts(false);
-            return Ok(());
+            return Ok(None);
         }
-
-        let raw_diff = self.git.run(&["diff", "--name-only", "-z"])?;
-        let task_modified: HashSet<String> = raw_diff
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| String::from_utf8(s.to_vec()).ok())
-            .collect();
-        let skip: HashSet<&str> = task_modified.iter().map(String::as_str).collect();
-
+        let (merged, conflicted) = self.merge_hidden_changes(changed)?;
+        self.write_merged(merged)?;
+        let skip: HashSet<&str> = changed.iter().map(String::as_str).collect();
         self.restore_untouched_unstaged(&skip)?;
+        self.hidden = false;
 
-        let overlapping: Vec<String> = self
+        if conflicted.is_empty() {
+            self.cleanup_artifacts(false);
+            return Ok(None);
+        }
+        let backup = self.backup.as_ref().expect("checked above");
+        let patch_path = write_conflict_patch(
+            &self.git,
+            &backup.run_dir.join(RUN_PATCH_FILE_NAME),
+            &backup.orig_index_tree,
+            &backup.orig_worktree_tree,
+            &conflicted,
+        )?;
+        let recovery = RecoveryInfo {
+            patch_path: Some(patch_path),
+            backup_ref: Some(backup.backup_ref.clone()),
+            backup_commit: Some(backup.backup_commit.clone()),
+            stash_compatible: backup.stash_compatible,
+            restored: false,
+            backup_dir: Some(backup.run_dir.clone()),
+            conflicted_files: conflicted,
+        };
+        self.cleanup_artifacts(true);
+        Ok(Some(recovery))
+    }
+
+    /// 3-way merge the hidden unstaged edits of the `changed` files that were hidden into the
+    /// tasks' versions. Returns the merged contents and the files whose edits overlap.
+    fn merge_hidden_changes(
+        &self,
+        changed: &[String],
+    ) -> Result<(Vec<MergedFile>, Vec<String>), GitError> {
+        let Some(backup) = self.backup.as_ref() else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
+        let deleted: HashSet<&str> = self
             .snapshot
-            .unstaged_tracked
+            .worktree_deleted
             .iter()
-            .filter(|p| skip.contains(p.as_str()))
-            .cloned()
+            .map(String::as_str)
             .collect();
+        let merge_dir = backup.run_dir.join("merge");
+        fs::create_dir_all(&merge_dir)?;
 
-        let preserve = if !overlapping.is_empty()
-            && let Some(ref backup) = self.backup
-        {
-            let _ = write_conflict_patch(
+        let mut merged = Vec::new();
+        let mut conflicted = Vec::new();
+        for path in changed.iter().filter(|path| hidden.contains(path.as_str())) {
+            match merge_partial_file(
                 &self.git,
-                &backup.run_dir.join(RUN_PATCH_FILE_NAME),
+                &self.snapshot.repo_root,
+                &merge_dir,
                 &backup.orig_index_tree,
                 &backup.orig_worktree_tree,
-                &overlapping,
-            );
-            true
-        } else {
-            false
-        };
+                path,
+                deleted.contains(path.as_str()),
+            )? {
+                MergeFileResult::Clean { bytes, executable } => {
+                    merged.push((path.clone(), bytes, executable));
+                }
+                MergeFileResult::Conflict => conflicted.push(path.clone()),
+            }
+        }
+        Ok((merged, conflicted))
+    }
 
-        self.hidden = false;
-        self.cleanup_artifacts(preserve);
+    fn write_merged(&self, merged: Vec<MergedFile>) -> Result<(), GitError> {
+        for (path, bytes, executable) in merged {
+            let abs = self.snapshot.repo_root.join(&path);
+            fs::write(&abs, bytes)?;
+            apply_executable_bit(&abs, executable);
+        }
         Ok(())
     }
 
@@ -807,9 +843,15 @@ fn apply_executable_bit(path: &std::path::Path, executable: bool) {
 #[cfg(not(unix))]
 fn apply_executable_bit(_path: &std::path::Path, _executable: bool) {}
 
-/// Lightweight deterministic fingerprint (`(len, fnv1a_64)`) of a file or symlink on disk.
-/// Returns `None` if the path does not exist.
-fn file_fingerprint(path: &std::path::Path) -> Option<(u64, u64)> {
+/// `(length, FNV-1a hash, executable)` of a file's content.
+type Fingerprint = (u64, u64, bool);
+
+/// A 3-way merge result to write back: path, merged content, and executable bit.
+type MergedFile = (String, Vec<u8>, bool);
+
+/// Lightweight deterministic fingerprint (`(len, fnv1a_64, executable)`) of a file or symlink
+/// on disk. Returns `None` if the path does not exist.
+fn file_fingerprint(path: &std::path::Path) -> Option<Fingerprint> {
     let meta = fs::symlink_metadata(path).ok()?;
     let bytes = if meta.file_type().is_symlink() {
         fs::read_link(path)
@@ -827,5 +869,16 @@ fn file_fingerprint(path: &std::path::Path) -> Option<(u64, u64)> {
         hash ^= u64::from(*b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    Some((bytes.len() as u64, hash))
+    Some((bytes.len() as u64, hash, is_executable(&meta)))
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_meta: &fs::Metadata) -> bool {
+    false
 }

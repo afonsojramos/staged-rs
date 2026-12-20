@@ -133,7 +133,7 @@ struct Cli {
     #[arg(long = "diff-filter")]
     diff_filter: Option<String>,
 
-    /// Fail with exit code 1 if any task modifies a targeted file.
+    /// Fail with exit code 1 if any task changes a tracked file.
     #[arg(long = "fail-on-changes")]
     fail_on_changes: bool,
 
@@ -274,28 +274,38 @@ fn main() -> ExitCode {
     };
 
     match staged_core::run(&options, resolver, &reporter, &cancel) {
-        Ok(outcome) => match outcome.status {
-            RunStatus::Success | RunStatus::NoStagedFiles | RunStatus::NoMatchingTasks => {
-                ExitCode::SUCCESS
+        Ok(outcome) => {
+            // Merge conflicts report recovery through their event; other failures here.
+            if outcome.status != RunStatus::MergeConflict
+                && let Some(recovery) = &outcome.recovery
+            {
+                reporter::print_recovery(recovery);
             }
-            RunStatus::FailedOnChanges => {
-                if !cli.quiet {
-                    say!(
-                        "staged: tasks modified files with --fail-on-changes enabled: {}",
-                        outcome.modified_files.join(", ")
-                    );
+            match outcome.status {
+                RunStatus::Success | RunStatus::NoStagedFiles | RunStatus::NoMatchingTasks => {
+                    ExitCode::SUCCESS
                 }
-                ExitCode::from(1)
-            }
-            RunStatus::EmptyCommit => {
-                if !cli.quiet {
-                    say!("staged: prevented an empty git commit (pass --allow-empty to permit).");
+                RunStatus::FailedOnChanges => {
+                    if !cli.quiet {
+                        say!(
+                            "staged: tasks modified files with --fail-on-changes enabled: {}",
+                            outcome.modified_files.join(", ")
+                        );
+                    }
+                    ExitCode::from(1)
                 }
-                ExitCode::from(1)
+                RunStatus::EmptyCommit => {
+                    if !cli.quiet {
+                        say!(
+                            "staged: prevented an empty git commit (pass --allow-empty to permit)."
+                        );
+                    }
+                    ExitCode::from(1)
+                }
+                RunStatus::TaskFailed | RunStatus::MergeConflict => ExitCode::from(1),
+                RunStatus::Cancelled => ExitCode::from(130),
             }
-            RunStatus::TaskFailed | RunStatus::MergeConflict => ExitCode::from(1),
-            RunStatus::Cancelled => ExitCode::from(130),
-        },
+        }
         Err(err) => {
             if !cli.quiet {
                 say!("staged: {err}");

@@ -60,7 +60,7 @@ pub struct RunOptions {
     pub hide_unstaged: bool,
     /// Roll back to pre-run snapshot on task failure, conflict, or SIGINT.
     pub revert: bool,
-    /// Fail the run if any task modifies a targeted staged file (`--fail-on-changes`).
+    /// Fail the run if any task changes a tracked file (`--fail-on-changes`).
     pub fail_on_changes: bool,
     /// Allow tasks to produce an empty staged diff without failing.
     pub allow_empty: bool,
@@ -282,7 +282,7 @@ pub fn run(
                         preserved_recovery: false,
                     });
                 } else {
-                    session.restore_hidden_preserving_task_edits()?;
+                    session.keep_task_changes()?;
                 }
                 return Err(EngineError::Resolve(err));
             }
@@ -292,7 +292,7 @@ pub fn run(
     // Phase 4b: Execute tasks across the overlap dependency DAG.
     let targeted_files: BTreeSet<String> =
         tasks.iter().flat_map(|t| t.files.iter().cloned()).collect();
-    session.snapshot_pre_task_worktree();
+    session.snapshot_pre_task_worktree()?;
 
     let repo_to_file: HashMap<&str, &StagedFile> = session
         .snapshot()
@@ -321,7 +321,7 @@ pub fn run(
     );
 
     if sched.cancelled {
-        if effective_stash && options.revert {
+        let recovery = if effective_stash && options.revert {
             sink.on_event(Event::RollbackStarted {
                 reason: RollbackReason::Cancelled,
             });
@@ -329,9 +329,10 @@ pub fn run(
             sink.on_event(Event::RollbackFinished {
                 preserved_recovery: false,
             });
+            None
         } else {
-            session.restore_hidden_preserving_task_edits()?;
-        }
+            session.keep_task_changes()?
+        };
         sink.on_event(Event::Completed {
             status: RunStatus::Cancelled,
             duration: run_started.elapsed(),
@@ -339,13 +340,13 @@ pub fn run(
         return Ok(RunOutcome {
             status: RunStatus::Cancelled,
             modified_files: Vec::new(),
-            recovery: None,
+            recovery,
             task_results: sched.results,
         });
     }
 
     if sched.any_failed {
-        if effective_stash && options.revert {
+        let recovery = if effective_stash && options.revert {
             sink.on_event(Event::RollbackStarted {
                 reason: RollbackReason::TaskFailed,
             });
@@ -353,9 +354,10 @@ pub fn run(
             sink.on_event(Event::RollbackFinished {
                 preserved_recovery: false,
             });
+            None
         } else {
-            session.restore_hidden_preserving_task_edits()?;
-        }
+            session.keep_task_changes()?
+        };
         sink.on_event(Event::Completed {
             status: RunStatus::TaskFailed,
             duration: run_started.elapsed(),
@@ -363,7 +365,7 @@ pub fn run(
         return Ok(RunOutcome {
             status: RunStatus::TaskFailed,
             modified_files: Vec::new(),
-            recovery: None,
+            recovery,
             task_results: sched.results,
         });
     }
@@ -375,14 +377,14 @@ pub fn run(
         if effective_stash && options.revert {
             session.rollback(false)?;
         } else if effective_stash {
-            session.restore_hidden_preserving_task_edits()?;
+            session.keep_task_changes()?;
         } else {
             session.mark_finalized();
         }
         return Err(EngineError::Git(GitError::IndexDiscarded(index)));
     }
 
-    // Phase 5: Scoped re-staging + 3-way merge of partially-staged files.
+    // Phase 5: Stage the tasks' changes and merge hidden unstaged edits back.
     sink.on_event(Event::ApplyingChanges {
         targeted_count: targeted_files.len(),
     });
@@ -404,7 +406,10 @@ pub fn run(
             recovery: None,
             task_results: sched.results,
         },
-        ApplyOutcome::FailedOnChanges { modified_files } => {
+        ApplyOutcome::FailedOnChanges {
+            modified_files,
+            recovery,
+        } => {
             if effective_stash && options.revert {
                 sink.on_event(Event::RollbackStarted {
                     reason: RollbackReason::FailedOnChanges,
@@ -416,7 +421,7 @@ pub fn run(
             RunOutcome {
                 status: RunStatus::FailedOnChanges,
                 modified_files,
-                recovery: None,
+                recovery,
                 task_results: sched.results,
             }
         }

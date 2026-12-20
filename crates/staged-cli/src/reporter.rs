@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
-use staged_core::{Event, EventSink, RollbackReason};
+use staged_core::{Event, EventSink, RecoveryInfo, RollbackReason};
 
 pub struct TerminalReporter {
     verbose: bool,
@@ -154,32 +154,7 @@ impl EventSink for TerminalReporter {
                     "{pfx}✖ Merge conflict restoring unstaged changes for: {}",
                     recovery.conflicted_files.join(", ")
                 );
-                if let Some(ref patch) = recovery.patch_path {
-                    say!("  Saved the conflicting unstaged changes as a patch:");
-                    say!("    {}", patch.display());
-                }
-                if let (Some(backup_ref), Some(commit)) =
-                    (&recovery.backup_ref, &recovery.backup_commit)
-                {
-                    if !recovery.restored {
-                        say!("  Unstaged changes to those files were not restored.");
-                    }
-                    say!("  The original index and working tree are backed up in {backup_ref}.");
-                    if recovery.stash_compatible {
-                        say!(
-                            "  To restore them, create a worktree at HEAD and run there: git stash apply --index {commit}"
-                        );
-                    }
-                    say!(
-                        "  After recovering, delete the backup with: git update-ref -d {backup_ref}"
-                    );
-                    if let Some(ref dir) = recovery.backup_dir {
-                        // Printed as data on its own line, never inside a shell command: the
-                        // path may contain spaces or shell metacharacters.
-                        say!("  and delete this directory:");
-                        say!("    {}", dir.display());
-                    }
-                }
+                print_recovery(recovery);
             }
             Event::RollbackStarted { reason } => {
                 let why = match reason {
@@ -206,6 +181,35 @@ impl EventSink for TerminalReporter {
                 );
             }
             _ => {}
+        }
+    }
+}
+
+/// Tell the user where unstaged edits that the run could not put back are kept.
+pub fn print_recovery(recovery: &RecoveryInfo) {
+    if let Some(ref patch) = recovery.patch_path {
+        say!("  Saved the conflicting unstaged changes as a patch:");
+        say!("    {}", patch.display());
+    }
+    if let (Some(backup_ref), Some(commit)) = (&recovery.backup_ref, &recovery.backup_commit) {
+        if !recovery.restored {
+            say!(
+                "  Unstaged changes to {} were not restored.",
+                recovery.conflicted_files.join(", ")
+            );
+        }
+        say!("  The original index and working tree are backed up in {backup_ref}.");
+        if recovery.stash_compatible {
+            say!(
+                "  To restore them, create a worktree at HEAD and run there: git stash apply --index {commit}"
+            );
+        }
+        say!("  After recovering, delete the backup with: git update-ref -d {backup_ref}");
+        if let Some(ref dir) = recovery.backup_dir {
+            // Printed as data on its own line, never inside a shell command: the path may
+            // contain spaces or shell metacharacters.
+            say!("  and delete this directory:");
+            say!("    {}", dir.display());
         }
     }
 }

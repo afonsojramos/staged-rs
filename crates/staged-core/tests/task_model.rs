@@ -396,3 +396,32 @@ fn merge_commit_runs_tasks_only_on_files_changed_against_both_parents() {
     assert_eq!(fs::read_to_string(&seen).unwrap(), "theirs.txt\n");
     assert!(repo.root.join(".git/MERGE_HEAD").exists());
 }
+
+/// A command that cannot start is reported with its title and fails the task.
+#[test]
+fn spawn_failure_is_reported_as_an_event() {
+    #[derive(Default)]
+    struct SpawnFailures(Mutex<Vec<String>>);
+    impl EventSink for SpawnFailures {
+        fn on_event(&self, event: Event<'_>) {
+            if let Event::CommandSpawnFailed { command, .. } = event {
+                self.0.lock().unwrap().push(command.to_owned());
+            }
+        }
+    }
+
+    let repo = Repo::new("spawn-failure");
+    repo.stage_partial();
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.txt",
+        vec![CommandSpec::parse_command_string("staged-test-no-such-program --flag").unwrap()],
+    )]);
+    let sink = SpawnFailures::default();
+    let outcome = staged_core::run(&repo.options(), &rules, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert_eq!(
+        sink.0.lock().unwrap().as_slice(),
+        ["staged-test-no-such-program --flag"]
+    );
+    assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
+}

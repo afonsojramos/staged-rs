@@ -30,6 +30,31 @@ pub struct ResolveContext<'a> {
     pub max_arg_length: usize,
 }
 
+impl ResolveContext<'_> {
+    /// Staged files that `pattern` matches, with lint-staged semantics: the pattern applies to
+    /// paths relative to `cwd`, matches a file's basename when it has no `/`, and only reaches
+    /// files outside `cwd` when it starts with `..`.
+    pub fn matching_files(&self, pattern: &str) -> Result<Vec<&StagedFile>, ResolveError> {
+        let compiled =
+            self.matcher
+                .compile(pattern)
+                .map_err(|source| ResolveError::InvalidGlob {
+                    pattern: pattern.to_owned(),
+                    source,
+                })?;
+        let allow_outside_cwd = pattern.starts_with("..");
+        Ok(self
+            .staged_files
+            .iter()
+            .filter(|file| {
+                (allow_outside_cwd
+                    || !(file.cwd_rel_path.starts_with("../") || file.cwd_rel_path == ".."))
+                    && compiled.is_match(&file.cwd_rel_path)
+            })
+            .collect())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSpec {
     /// Executable program name or path.
@@ -215,26 +240,9 @@ impl CommandResolver for StaticRules {
         let mut tasks = Vec::new();
 
         for rule in &self.rules {
-            let compiled =
-                ctx.matcher
-                    .compile(&rule.pattern)
-                    .map_err(|source| ResolveError::InvalidGlob {
-                        pattern: rule.pattern.clone(),
-                        source,
-                    })?;
-
-            let allow_outside_cwd = rule.pattern.starts_with("..");
             let matched: Vec<String> = ctx
-                .staged_files
-                .iter()
-                .filter(|file| {
-                    if !allow_outside_cwd
-                        && (file.cwd_rel_path.starts_with("../") || file.cwd_rel_path == "..")
-                    {
-                        return false;
-                    }
-                    compiled.is_match(&file.cwd_rel_path)
-                })
+                .matching_files(&rule.pattern)?
+                .into_iter()
                 .map(|file| file.repo_path.clone())
                 .collect();
 

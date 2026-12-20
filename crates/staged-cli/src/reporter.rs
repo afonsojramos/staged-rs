@@ -128,6 +128,9 @@ impl EventSink for TerminalReporter {
                     }
                 }
             }
+            Event::CommandSpawnFailed { command, error, .. } => {
+                say!("{pfx}  ✖ `{command}` failed to start: {error}");
+            }
             Event::TaskFinished {
                 label,
                 success,

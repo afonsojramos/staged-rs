@@ -51,6 +51,12 @@ pub enum Event<'a> {
         stderr: &'a [u8],
         duration: Duration,
     },
+    /// A command could not be started, for example because the program does not exist.
+    CommandSpawnFailed {
+        task_index: usize,
+        command: &'a str,
+        error: &'a std::io::Error,
+    },
     TaskFinished {
         task_index: usize,
         label: &'a str,

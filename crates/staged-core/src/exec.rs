@@ -201,6 +201,11 @@ pub(crate) fn execute_command_spec(
                 return ExecOutcome::Cancelled(outputs);
             }
             Err(error) => {
+                sink.on_event(Event::CommandSpawnFailed {
+                    task_index,
+                    command: &display,
+                    error: &error,
+                });
                 return ExecOutcome::SpawnError {
                     command: display,
                     error,

@@ -158,6 +158,7 @@ fn sh(script: &str) -> CommandSpec {
         args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
         append_files: false,
         cwd: None,
+        title: script.to_owned(),
     }
 }
 

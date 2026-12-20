@@ -6,6 +6,7 @@ pub mod resolver;
 pub mod scheduler;
 
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,14 +15,15 @@ use std::time::Instant;
 use thiserror::Error;
 
 pub use crate::events::{Event, EventSink, NoopEventSink, RollbackReason};
+use crate::exec::ExecContext;
 pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH};
 pub use crate::git::GitError;
 pub use crate::git::inspect::{RepoSnapshot, StagedFile, StagedState, inspect_repo};
 pub use crate::git::state::{ApplyOptions, ApplyOutcome, GitSession, RecoveryInfo};
 pub use crate::glob::{GlobError, GlobMatcher, GlobPattern};
 pub use crate::resolver::{
-    CommandResolver, CommandSpec, ResolveContext, ResolveError, ResolvedTask, StaticRule,
-    StaticRules,
+    CallbackResult, CommandResolver, CommandSpec, ResolveContext, ResolveError, ResolvedTask,
+    StaticRule, StaticRules, TaskAction, TaskCallback,
 };
 pub use crate::scheduler::TaskResult;
 
@@ -77,6 +79,9 @@ pub struct RunOptions {
     pub max_arg_length: Option<usize>,
     /// Emit full task stdout/stderr even on success (`--verbose`).
     pub verbose: bool,
+    /// Extra environment variables for every spawned task command, such as `FORCE_COLOR` or
+    /// `NO_COLOR` to match the host's color support.
+    pub task_env: Vec<(OsString, OsString)>,
 }
 
 impl Default for RunOptions {
@@ -99,6 +104,7 @@ impl Default for RunOptions {
             concurrency,
             max_arg_length: None,
             verbose: false,
+            task_env: Vec::new(),
         }
     }
 }
@@ -193,6 +199,7 @@ pub fn run(
     }
 
     let matcher = GlobMatcher;
+    let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
 
     // Fast path for pure resolvers: match rules BEFORE creating backups or touching disk,
     // so commits with zero matching rules exit in ~5ms with zero repo mutation.
@@ -203,6 +210,7 @@ pub fn run(
             cwd: &options.cwd,
             staged_files: &session.snapshot().staged_files,
             matcher: &matcher,
+            max_arg_length,
         };
         let tasks = resolver.resolve(&ctx)?;
         if tasks.is_empty() {
@@ -246,6 +254,7 @@ pub fn run(
             cwd: &options.cwd,
             staged_files: &session.snapshot().staged_files,
             matcher: &matcher,
+            max_arg_length,
         };
         match resolver.resolve(&ctx) {
             Ok(tasks) if tasks.is_empty() => {
@@ -296,18 +305,23 @@ pub fn run(
         .map(|f| (f.repo_path.as_str(), f))
         .collect();
 
-    let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
+    let abort = AtomicBool::new(false);
+    let exec = ExecContext {
+        repo_root: &session.snapshot().repo_root,
+        default_cwd: &options.cwd,
+        max_arg_length,
+        task_env: &options.task_env,
+        cancel,
+        abort: &abort,
+        sink,
+    };
     let sched = scheduler::run_tasks(
         &tasks,
         &repo_to_file,
-        &session.snapshot().repo_root,
-        &options.cwd,
         options.relative,
         options.continue_on_error,
         options.concurrency,
-        max_arg_length,
-        cancel,
-        sink,
+        &exec,
     );
 
     if sched.cancelled {

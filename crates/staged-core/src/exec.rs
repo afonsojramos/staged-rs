@@ -74,20 +74,54 @@ pub(crate) fn chunk_files(
     chunks
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Shared inputs for running the actions of one run.
+pub(crate) struct ExecContext<'a> {
+    pub repo_root: &'a Path,
+    pub default_cwd: &'a Path,
+    pub max_arg_length: usize,
+    /// Extra environment variables for every spawned command.
+    pub task_env: &'a [(OsString, OsString)],
+    pub cancel: &'a CancelToken,
+    /// Set when another action failed and the run is stopping.
+    pub abort: &'a AtomicBool,
+    pub sink: &'a dyn EventSink,
+}
+
+/// Directory a command runs in: its own override, else the repository root for `git` (as
+/// lint-staged does, so `git` tasks see repository-relative pathspecs), else the run's cwd.
+pub(crate) fn command_cwd<'a>(
+    spec: &'a CommandSpec,
+    repo_root: &'a Path,
+    default_cwd: &'a Path,
+) -> &'a Path {
+    if let Some(cwd) = spec.cwd.as_deref() {
+        cwd
+    } else if spec.program.eq_ignore_ascii_case("git")
+        || spec.program.eq_ignore_ascii_case("git.exe")
+    {
+        repo_root
+    } else {
+        default_cwd
+    }
+}
+
 pub(crate) fn execute_command_spec(
     spec: &CommandSpec,
     files: &[String],
-    repo_root: &Path,
-    default_cwd: &Path,
-    max_arg_length: usize,
-    cancel: &CancelToken,
-    abort: &AtomicBool,
     task_index: usize,
-    sink: &dyn EventSink,
+    ctx: &ExecContext<'_>,
 ) -> ExecOutcome {
-    let cwd = spec.cwd.as_deref().unwrap_or(default_cwd);
-    let display = spec.display_base();
+    let ExecContext {
+        repo_root,
+        default_cwd,
+        max_arg_length,
+        task_env,
+        cancel,
+        abort,
+        sink,
+    } = *ctx;
+    let cwd = command_cwd(spec, repo_root, default_cwd);
+    let display = spec.title.clone();
 
     let base_len = spec.program.len()
         + spec
@@ -118,7 +152,8 @@ pub(crate) fn execute_command_spec(
         });
 
         let started = Instant::now();
-        let run_res = spawn_and_wait_cancellable(spec, chunk, repo_root, cwd, cancel, abort);
+        let run_res =
+            spawn_and_wait_cancellable(spec, chunk, repo_root, cwd, task_env, cancel, abort);
         let duration = started.elapsed();
 
         match run_res {
@@ -194,6 +229,7 @@ fn spawn_and_wait_cancellable(
     extra_files: &[String],
     repo_root: &Path,
     cwd: &Path,
+    task_env: &[(OsString, OsString)],
     cancel: &CancelToken,
     abort: &AtomicBool,
 ) -> std::io::Result<SpawnWaitResult> {
@@ -208,6 +244,7 @@ fn spawn_and_wait_cancellable(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    cmd.envs(task_env.iter().map(|(key, value)| (key, value)));
     if let Some(path_val) = augmented_path {
         cmd.env("PATH", path_val);
     }

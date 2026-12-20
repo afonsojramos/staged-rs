@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use thiserror::Error;
 
@@ -23,6 +24,10 @@ pub struct ResolveContext<'a> {
     pub cwd: &'a Path,
     pub staged_files: &'a [StagedFile],
     pub matcher: &'a GlobMatcher,
+    /// Command-line budget the engine chunks appended file arguments to. A host that generates
+    /// commands with file names already interpolated (lint-staged function tasks) uses it to
+    /// split the file list itself.
+    pub max_arg_length: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,15 +41,24 @@ pub struct CommandSpec {
     pub append_files: bool,
     /// Optional working directory override for this command (defaults to `RunOptions::cwd`).
     pub cwd: Option<PathBuf>,
+    /// Name shown in events: the command as written in the config.
+    pub title: String,
 }
 
 impl CommandSpec {
     pub fn new(program: impl Into<String>, args: Vec<String>) -> Self {
+        let program = program.into();
+        let title = if args.is_empty() {
+            program.clone()
+        } else {
+            format!("{program} {}", args.join(" "))
+        };
         Self {
-            program: program.into(),
+            program,
             args,
             append_files: true,
             cwd: None,
+            title,
         }
     }
 
@@ -61,16 +75,62 @@ impl CommandSpec {
             args,
             append_files: true,
             cwd: None,
+            title: input.trim().to_owned(),
         })
     }
+}
 
-    /// Render a human-readable display string of the base command (without appended files).
-    pub fn display_base(&self) -> String {
-        if self.args.is_empty() {
-            self.program.clone()
-        } else {
-            format!("{} {}", self.program, self.args.join(" "))
+/// Outcome of a [`TaskCallback`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackResult {
+    pub success: bool,
+    /// Output to report for the step, like a command's captured output.
+    pub output: String,
+}
+
+/// A task step that the host runs itself instead of spawning a process, such as a JavaScript
+/// `{ title, task }` object in a lint-staged config.
+///
+/// The engine calls it on a worker thread while unstaged changes are hidden, and cannot
+/// interrupt it: cancellation takes effect when it returns.
+pub trait TaskCallback: Send + Sync {
+    /// `files` are formatted like the arguments appended to a command.
+    fn run(&self, files: &[String]) -> CallbackResult;
+}
+
+/// One action in a task step.
+#[derive(Clone)]
+pub enum TaskAction {
+    Command(CommandSpec),
+    Callback {
+        title: String,
+        callback: Arc<dyn TaskCallback>,
+    },
+}
+
+impl TaskAction {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Command(spec) => &spec.title,
+            Self::Callback { title, .. } => title,
         }
+    }
+}
+
+impl std::fmt::Debug for TaskAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Command(spec) => f.debug_tuple("Command").field(spec).finish(),
+            Self::Callback { title, .. } => {
+                f.debug_struct("Callback").field("title", title).finish()
+            }
+        }
+    }
+}
+
+impl From<CommandSpec> for TaskAction {
+    fn from(spec: CommandSpec) -> Self {
+        Self::Command(spec)
     }
 }
 
@@ -79,9 +139,29 @@ impl CommandSpec {
 #[derive(Debug, Clone)]
 pub struct ResolvedTask {
     pub label: String,
-    pub commands: Vec<CommandSpec>,
+    /// Steps run in order. The actions inside one step run in parallel, like a nested array in a
+    /// lint-staged config: `["a", ["b", "c"], "d"]` is three steps, the second with two actions.
+    pub steps: Vec<Vec<TaskAction>>,
     /// Repo-relative paths (forward-slash normalized) owned by this task.
     pub files: Vec<String>,
+}
+
+impl ResolvedTask {
+    /// A task that runs `commands` one after another.
+    pub fn sequential(
+        label: impl Into<String>,
+        commands: Vec<CommandSpec>,
+        files: Vec<String>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            steps: commands
+                .into_iter()
+                .map(|command| vec![TaskAction::Command(command)])
+                .collect(),
+            files,
+        }
+    }
 }
 
 /// Core extension point: implemented directly by [`StaticRules`] in Rust,
@@ -100,14 +180,20 @@ pub trait CommandResolver: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct StaticRule {
     pub pattern: String,
-    pub commands: Vec<CommandSpec>,
+    /// Steps run in order; the commands inside one step run in parallel.
+    pub steps: Vec<Vec<CommandSpec>>,
 }
 
 impl StaticRule {
+    /// A rule that runs `commands` one after another.
     pub fn new(pattern: impl Into<String>, commands: Vec<CommandSpec>) -> Self {
+        Self::with_steps(pattern, commands.into_iter().map(|c| vec![c]).collect())
+    }
+
+    pub fn with_steps(pattern: impl Into<String>, steps: Vec<Vec<CommandSpec>>) -> Self {
         Self {
             pattern: pattern.into(),
-            commands,
+            steps,
         }
     }
 }
@@ -155,7 +241,11 @@ impl CommandResolver for StaticRules {
             if !matched.is_empty() {
                 tasks.push(ResolvedTask {
                     label: rule.pattern.clone(),
-                    commands: rule.commands.clone(),
+                    steps: rule
+                        .steps
+                        .iter()
+                        .map(|step| step.iter().cloned().map(TaskAction::Command).collect())
+                        .collect(),
                     files: matched,
                 });
             }

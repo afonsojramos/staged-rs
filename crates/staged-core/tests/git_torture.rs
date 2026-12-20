@@ -132,6 +132,7 @@ fn sh_cmd(script: &str) -> CommandSpec {
         args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
         append_files: true,
         cwd: None,
+        title: script.to_owned(),
     }
 }
 
@@ -894,11 +895,11 @@ impl CommandResolver for ImpureCallbackResolver {
                     file.cwd_rel_path, file.cwd_rel_path, file.cwd_rel_path, file.cwd_rel_path
                 ));
                 cmd.append_files = false;
-                tasks.push(ResolvedTask {
-                    label: "dynamic-js".into(),
-                    commands: vec![cmd],
-                    files: vec![file.repo_path.clone()],
-                });
+                tasks.push(ResolvedTask::sequential(
+                    "dynamic-js",
+                    vec![cmd],
+                    vec![file.repo_path.clone()],
+                ));
             }
         }
         Ok(tasks)

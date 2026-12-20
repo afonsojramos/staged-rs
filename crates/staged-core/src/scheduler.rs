@@ -5,11 +5,10 @@ use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::CancelToken;
-use crate::events::{Event, EventSink};
-use crate::exec::{CommandOutput, ExecOutcome, execute_command_spec};
+use crate::events::Event;
+use crate::exec::{CommandOutput, ExecContext, ExecOutcome, command_cwd, execute_command_spec};
 use crate::git::inspect::{StagedFile, relative_slash_path};
-use crate::resolver::ResolvedTask;
+use crate::resolver::{CallbackResult, ResolvedTask, TaskAction};
 
 #[derive(Debug, Clone)]
 pub struct TaskResult {
@@ -97,19 +96,15 @@ impl Drop for InFlightGuard<'_> {
 }
 
 /// Map each task's repo-relative file paths into command arguments and run the overlap DAG.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_tasks(
     tasks: &[ResolvedTask],
     repo_to_file: &HashMap<&str, &StagedFile>,
-    repo_root: &Path,
-    default_cwd: &Path,
     relative_paths: bool,
     continue_on_error: bool,
     concurrency: usize,
-    max_arg_length: usize,
-    cancel: &CancelToken,
-    sink: &dyn EventSink,
+    exec: &ExecContext<'_>,
 ) -> ScheduleOutcome {
+    let ExecContext { cancel, sink, .. } = *exec;
     if tasks.is_empty() {
         return ScheduleOutcome {
             results: Vec::new(),
@@ -138,7 +133,8 @@ pub(crate) fn run_tasks(
 
     let total = tasks.len();
     let workers = concurrency.max(1).min(total);
-    let internal_abort = AtomicBool::new(false);
+    // The caller's abort flag stops every action once one fails; see `run_action`.
+    let internal_abort = exec.abort;
     let state = Mutex::new(SchedulerState {
         ready,
         in_degree,
@@ -154,7 +150,7 @@ pub(crate) fn run_tasks(
             let state_ref = &state;
             let cv_ref = &cv;
             let dag_ref = &dag;
-            let abort_ref = &internal_abort;
+            let abort_ref = internal_abort;
 
             scope.spawn(move || {
                 loop {
@@ -210,47 +206,63 @@ pub(crate) fn run_tasks(
                     let mut was_cancelled = false;
                     let mut spawn_error = None;
 
-                    for cmd in &task.commands {
-                        let cmd_cwd = cmd.cwd.as_deref().unwrap_or(default_cwd);
-                        let cmd_files = format_command_files(
-                            &dedup_repo_paths,
-                            repo_to_file,
-                            repo_root,
-                            cmd_cwd,
-                            default_cwd,
-                            relative_paths,
-                        );
-                        match execute_command_spec(
-                            cmd,
-                            &cmd_files,
-                            repo_root,
-                            default_cwd,
-                            max_arg_length,
-                            cancel,
-                            abort_ref,
-                            task_index,
-                            sink,
-                        ) {
-                            ExecOutcome::Success(outs) => all_outputs.extend(outs),
-                            ExecOutcome::Failed(outs) => {
-                                all_outputs.extend(outs);
-                                success = false;
-                                if !continue_on_error {
-                                    break;
+                    let step_ctx = StepContext {
+                        task_index,
+                        repo_paths: &dedup_repo_paths,
+                        repo_to_file,
+                        relative_paths,
+                        continue_on_error,
+                        exec,
+                    };
+                    for step in &task.steps {
+                        let outcomes: Vec<ExecOutcome> = if let [action] = step.as_slice() {
+                            vec![run_action(action, &step_ctx)]
+                        } else {
+                            thread::scope(|step_scope| {
+                                let handles: Vec<_> = step
+                                    .iter()
+                                    .map(|action| {
+                                        let step_ctx = &step_ctx;
+                                        step_scope.spawn(move || run_action(action, step_ctx))
+                                    })
+                                    .collect();
+                                handles
+                                    .into_iter()
+                                    .map(|handle| {
+                                        handle.join().unwrap_or_else(|_| ExecOutcome::SpawnError {
+                                            command: String::from("task step"),
+                                            error: std::io::Error::other("task step panicked"),
+                                        })
+                                    })
+                                    .collect()
+                            })
+                        };
+
+                        let mut step_failed = false;
+                        for outcome in outcomes {
+                            match outcome {
+                                ExecOutcome::Success(outs) => all_outputs.extend(outs),
+                                ExecOutcome::Failed(outs) => {
+                                    all_outputs.extend(outs);
+                                    step_failed = true;
+                                }
+                                ExecOutcome::Cancelled(outs) => {
+                                    all_outputs.extend(outs);
+                                    step_failed = true;
+                                    was_cancelled = true;
+                                }
+                                ExecOutcome::SpawnError { command, error } => {
+                                    step_failed = true;
+                                    spawn_error.get_or_insert(format!(
+                                        "failed to spawn `{command}`: {error}"
+                                    ));
                                 }
                             }
-                            ExecOutcome::Cancelled(outs) => {
-                                all_outputs.extend(outs);
-                                success = false;
-                                was_cancelled = true;
+                        }
+                        if step_failed {
+                            success = false;
+                            if was_cancelled || !continue_on_error {
                                 break;
-                            }
-                            ExecOutcome::SpawnError { command, error } => {
-                                success = false;
-                                spawn_error = Some(format!("failed to spawn `{command}`: {error}"));
-                                if !continue_on_error {
-                                    break;
-                                }
                             }
                         }
                     }
@@ -318,6 +330,94 @@ pub(crate) fn run_tasks(
     }
 }
 
+struct StepContext<'a> {
+    task_index: usize,
+    repo_paths: &'a [&'a str],
+    repo_to_file: &'a HashMap<&'a str, &'a StagedFile>,
+    relative_paths: bool,
+    continue_on_error: bool,
+    exec: &'a ExecContext<'a>,
+}
+
+/// Run one action of a step. A failure stops the rest of the run (unless `continue_on_error`)
+/// by raising the shared abort flag at once, so parallel siblings are killed like lint-staged's
+/// `SIGKILL` on abort.
+fn run_action(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
+    let exec = ctx.exec;
+    let outcome = match action {
+        TaskAction::Command(spec) => {
+            let cwd = command_cwd(spec, exec.repo_root, exec.default_cwd);
+            let files = format_command_files(
+                ctx.repo_paths,
+                ctx.repo_to_file,
+                exec.repo_root,
+                cwd,
+                exec.default_cwd,
+                ctx.relative_paths,
+            );
+            execute_command_spec(spec, &files, ctx.task_index, exec)
+        }
+        TaskAction::Callback { title, callback } => {
+            if exec.cancel.is_cancelled() || exec.abort.load(Ordering::Acquire) {
+                return ExecOutcome::Cancelled(Vec::new());
+            }
+            let files = format_command_files(
+                ctx.repo_paths,
+                ctx.repo_to_file,
+                exec.repo_root,
+                exec.default_cwd,
+                exec.default_cwd,
+                ctx.relative_paths,
+            );
+            exec.sink.on_event(Event::CommandStarted {
+                task_index: ctx.task_index,
+                command: title,
+                chunk_index: 0,
+                chunk_total: 1,
+            });
+            let started = Instant::now();
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.run(&files)))
+                    .unwrap_or_else(|_| CallbackResult {
+                        success: false,
+                        output: format!("task `{title}` panicked"),
+                    });
+            let duration = started.elapsed();
+            let exit_code = Some(i32::from(!result.success));
+            let stdout = result.output.into_bytes();
+            exec.sink.on_event(Event::CommandFinished {
+                task_index: ctx.task_index,
+                command: title,
+                exit_code,
+                stdout: &stdout,
+                stderr: &[],
+                duration,
+            });
+            let output = CommandOutput {
+                command: title.clone(),
+                exit_code,
+                stdout,
+                stderr: Vec::new(),
+                duration,
+            };
+            if result.success {
+                ExecOutcome::Success(vec![output])
+            } else {
+                ExecOutcome::Failed(vec![output])
+            }
+        }
+    };
+    if !ctx.continue_on_error
+        && matches!(
+            outcome,
+            ExecOutcome::Failed(_) | ExecOutcome::SpawnError { .. }
+        )
+    {
+        exec.abort.store(true, Ordering::Release);
+    }
+    outcome
+}
+
 fn format_command_files(
     repo_paths: &[&str],
     repo_to_file: &HashMap<&str, &StagedFile>,
@@ -367,22 +467,22 @@ mod tests {
         let tasks = vec![
             ResolvedTask {
                 label: "*".into(),
-                commands: vec![CommandSpec::new("true", vec![])],
+                steps: vec![vec![CommandSpec::new("true", vec![]).into()]],
                 files: vec!["a.ts".into(), "b.css".into()],
             },
             ResolvedTask {
                 label: "*.ts".into(),
-                commands: vec![CommandSpec::new("true", vec![])],
+                steps: vec![vec![CommandSpec::new("true", vec![]).into()]],
                 files: vec!["a.ts".into()],
             },
             ResolvedTask {
                 label: "*.rs".into(),
-                commands: vec![CommandSpec::new("true", vec![])],
+                steps: vec![vec![CommandSpec::new("true", vec![]).into()]],
                 files: vec!["lib.rs".into()],
             },
             ResolvedTask {
                 label: "*.css".into(),
-                commands: vec![CommandSpec::new("true", vec![])],
+                steps: vec![vec![CommandSpec::new("true", vec![]).into()]],
                 files: vec!["b.css".into()],
             },
         ];
@@ -399,7 +499,7 @@ mod tests {
     fn duplicate_files_in_single_task_do_not_create_self_cycle() {
         let tasks = vec![ResolvedTask {
             label: "dup".into(),
-            commands: vec![CommandSpec::new("true", vec![])],
+            steps: vec![vec![CommandSpec::new("true", vec![]).into()]],
             files: vec!["a.ts".into(), "a.ts".into()],
         }];
         let dag = build_overlap_dag(&tasks);

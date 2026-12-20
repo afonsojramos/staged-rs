@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
 use staged_core::{
     CommandResolver, CommandSpec, ResolveContext, ResolveError, ResolvedTask, StaticRule,
-    StaticRules,
+    StaticRules, TaskAction,
 };
 
 #[derive(Debug)]
@@ -53,17 +53,37 @@ pub struct LoadedConfig {
 #[serde(untagged)]
 enum CommandList {
     Single(String),
-    Multiple(Vec<String>),
+    Multiple(Vec<CommandEntry>),
+}
+
+/// One entry of a command array. A nested array runs its commands in parallel, as in
+/// lint-staged 17: `["a", ["b", "c"], "d"]`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CommandEntry {
+    Command(String),
+    Parallel(Vec<String>),
 }
 
 impl CommandList {
-    fn into_specs(self) -> Vec<CommandSpec> {
-        let raw = match self {
-            Self::Single(s) => vec![s],
+    fn into_steps(self) -> Vec<Vec<CommandSpec>> {
+        let entries = match self {
+            Self::Single(s) => vec![CommandEntry::Command(s)],
             Self::Multiple(v) => v,
         };
-        raw.into_iter()
-            .filter_map(|s| CommandSpec::parse_command_string(&s))
+        entries
+            .into_iter()
+            .map(|entry| {
+                let commands = match entry {
+                    CommandEntry::Command(command) => vec![command],
+                    CommandEntry::Parallel(commands) => commands,
+                };
+                commands
+                    .iter()
+                    .filter_map(|command| CommandSpec::parse_command_string(command))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|step| !step.is_empty())
             .collect()
     }
 }
@@ -92,9 +112,9 @@ impl<'de> Deserialize<'de> for OrderedRules {
             {
                 let mut rules = Vec::new();
                 while let Some((pattern, cmds)) = map.next_entry::<String, CommandList>()? {
-                    let commands = cmds.into_specs();
-                    if !commands.is_empty() {
-                        rules.push(StaticRule::new(pattern, commands));
+                    let steps = cmds.into_steps();
+                    if !steps.is_empty() {
+                        rules.push(StaticRule::with_steps(pattern, steps));
                     }
                 }
                 Ok(OrderedRules(rules))
@@ -233,19 +253,23 @@ impl CommandResolver for MultiDirConfigResolver {
                     .collect();
 
                 if !matched_repo_paths.is_empty() {
-                    let commands: Vec<CommandSpec> = rule
-                        .commands
+                    let steps = rule
+                        .steps
                         .iter()
-                        .map(|cmd| {
-                            let mut c = cmd.clone();
-                            c.cwd = Some(cfg.dir.clone());
-                            c
+                        .map(|step| {
+                            step.iter()
+                                .map(|cmd| {
+                                    let mut c = cmd.clone();
+                                    c.cwd = Some(cfg.dir.clone());
+                                    TaskAction::Command(c)
+                                })
+                                .collect()
                         })
                         .collect();
 
                     tasks.push(ResolvedTask {
                         label: format!("{cfg_rel_prefix}{}", rule.pattern),
-                        commands,
+                        steps,
                         files: matched_repo_paths,
                     });
                 }
@@ -407,5 +431,43 @@ fn relative_slash_path(target: &Path, base: &Path) -> String {
         ".".to_owned()
     } else {
         parts.join("/")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_arrays_become_parallel_steps() {
+        let OrderedRules(rules) =
+            serde_json::from_str(r#"{ "*.ts": ["a --x", ["b", "c 'd e'"], "f"], "*.md": "g" }"#)
+                .unwrap();
+        let titles: Vec<(String, Vec<Vec<String>>)> = rules
+            .iter()
+            .map(|rule| {
+                let steps = rule
+                    .steps
+                    .iter()
+                    .map(|step| step.iter().map(|c| c.title.clone()).collect())
+                    .collect();
+                (rule.pattern.clone(), steps)
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                (
+                    "*.ts".to_owned(),
+                    vec![
+                        vec!["a --x".to_owned()],
+                        vec!["b".to_owned(), "c 'd e'".to_owned()],
+                        vec!["f".to_owned()],
+                    ]
+                ),
+                ("*.md".to_owned(), vec![vec!["g".to_owned()]]),
+            ]
+        );
+        assert_eq!(rules[0].steps[1][1].args, ["d e"]);
     }
 }

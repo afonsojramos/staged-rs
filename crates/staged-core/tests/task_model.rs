@@ -1,0 +1,356 @@
+//! Task model features that lint-staged 17 configs need: parallel step groups (nested arrays),
+//! host callback steps (`{ title, task }` objects), command titles, task environment, and the
+//! repository-root working directory for `git` commands.
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use staged_core::{
+    CallbackResult, CancelToken, CommandResolver, CommandSpec, Event, EventSink, NoopEventSink,
+    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules,
+    TaskAction, TaskCallback,
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+const STAGED: &str = "staged\none\ntwo\nthree\n";
+const EDITED: &str = "edited by callback\none\ntwo\nthree\n";
+
+struct Repo {
+    root: PathBuf,
+}
+
+impl Repo {
+    fn new(label: &str) -> Self {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "staged-task-model-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let repo = Self { root };
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo.git(&["config", "user.name", "Test"]);
+        repo.git(&["config", "user.email", "test@example.com"]);
+        repo.git(&["config", "commit.gpgsign", "false"]);
+        fs::write(repo.root.join("a.txt"), "base\n").unwrap();
+        repo.git(&["add", "-A"]);
+        repo.git(&["commit", "-q", "-m", "init"]);
+        repo
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(&self.root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Partially stage a.txt: `STAGED` in the index, plus an unstaged last line on disk that is
+    /// far enough from line 1 to merge cleanly with an edit there.
+    fn stage_partial(&self) {
+        fs::write(self.root.join("a.txt"), STAGED).unwrap();
+        self.git(&["add", "a.txt"]);
+        fs::write(self.root.join("a.txt"), format!("{STAGED}unstaged\n")).unwrap();
+    }
+
+    fn options(&self) -> RunOptions {
+        RunOptions {
+            cwd: self.root.clone(),
+            ..RunOptions::default()
+        }
+    }
+}
+
+impl Drop for Repo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn sh(script: &str) -> CommandSpec {
+    CommandSpec {
+        program: "sh".to_owned(),
+        args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
+        append_files: true,
+        cwd: None,
+        title: script.to_owned(),
+    }
+}
+
+fn quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+}
+
+/// Records `(title, exit code, stdout)` for every finished command or callback.
+#[derive(Default)]
+struct Recorder(Mutex<Vec<(String, Option<i32>, String)>>);
+
+impl EventSink for Recorder {
+    fn on_event(&self, event: Event<'_>) {
+        if let Event::CommandFinished {
+            command,
+            exit_code,
+            stdout,
+            ..
+        } = event
+        {
+            self.0.lock().unwrap().push((
+                command.to_owned(),
+                exit_code,
+                String::from_utf8_lossy(stdout).into_owned(),
+            ));
+        }
+    }
+}
+
+/// Both actions of a parallel step must be running at the same time: each waits until the
+/// other has started, which would deadlock (and time out) if the step ran them in sequence.
+#[cfg(unix)]
+#[test]
+fn parallel_step_runs_its_actions_concurrently() {
+    let repo = Repo::new("parallel");
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let marks = repo.root.join(".git/marks");
+    fs::create_dir_all(&marks).unwrap();
+    let wait_for = |me: &str, other: &str| {
+        sh(&format!(
+            "touch {me}; i=0; while [ ! -f {other} ]; do i=$((i+1)); [ $i -gt 500 ] && exit 9; sleep 0.01; done",
+            me = quote(&marks.join(me)),
+            other = quote(&marks.join(other)),
+        ))
+    };
+    let rules = StaticRules::new(vec![StaticRule::with_steps(
+        "*.txt",
+        vec![vec![wait_for("left", "right"), wait_for("right", "left")]],
+    )]);
+
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+}
+
+/// A failing action in a parallel step stops its sibling at once, and later steps never run.
+#[cfg(unix)]
+#[test]
+fn failing_parallel_action_kills_its_sibling_and_skips_later_steps() {
+    let repo = Repo::new("parallel-fail");
+    repo.stage_partial();
+    let later = repo.root.join(".git/later-ran");
+
+    let rules = StaticRules::new(vec![StaticRule::with_steps(
+        "*.txt",
+        vec![
+            vec![sh("exit 3"), sh("sleep 30")],
+            vec![sh(&format!("touch {}", quote(&later)))],
+        ],
+    )]);
+    let started = std::time::Instant::now();
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the sleeping sibling was not killed"
+    );
+    assert!(!later.exists(), "a step after the failure ran");
+    assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
+    assert_eq!(
+        fs::read_to_string(repo.root.join("a.txt")).unwrap(),
+        format!("{STAGED}unstaged\n")
+    );
+}
+
+struct EditCallback {
+    seen: Mutex<Vec<String>>,
+    unstaged_visible: Mutex<bool>,
+    succeed: bool,
+}
+
+impl TaskCallback for EditCallback {
+    fn run(&self, files: &[String]) -> CallbackResult {
+        for file in files {
+            let content = fs::read_to_string(file).unwrap();
+            *self.unstaged_visible.lock().unwrap() |= content.contains("unstaged");
+            fs::write(file, content.replacen("staged", "edited by callback", 1)).unwrap();
+        }
+        self.seen.lock().unwrap().extend(files.iter().cloned());
+        CallbackResult {
+            success: self.succeed,
+            output: "callback output".to_owned(),
+        }
+    }
+}
+
+struct CallbackResolver(Arc<EditCallback>);
+
+impl CommandResolver for CallbackResolver {
+    fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+        Ok(vec![ResolvedTask {
+            label: "*.txt".to_owned(),
+            steps: vec![vec![TaskAction::Callback {
+                title: "edit in JS".to_owned(),
+                callback: self.0.clone(),
+            }]],
+            files: ctx
+                .staged_files
+                .iter()
+                .map(|file| file.repo_path.clone())
+                .collect(),
+        }])
+    }
+}
+
+/// A callback step runs while unstaged changes are hidden, gets absolute file paths, and its
+/// edits are staged and merged with the unstaged changes like a command's.
+#[test]
+fn callback_step_edits_are_staged_and_reported_under_its_title() {
+    let repo = Repo::new("callback");
+    repo.stage_partial();
+    let callback = Arc::new(EditCallback {
+        seen: Mutex::new(Vec::new()),
+        unstaged_visible: Mutex::new(false),
+        succeed: true,
+    });
+    let recorder = Recorder::default();
+
+    let outcome = staged_core::run(
+        &repo.options(),
+        &CallbackResolver(callback.clone()),
+        &recorder,
+        &CancelToken::new(),
+    )
+    .unwrap();
+
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert!(!*callback.unstaged_visible.lock().unwrap());
+    let seen = callback.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert!(Path::new(&seen[0]).is_absolute(), "{seen:?}");
+    assert_eq!(repo.git(&["show", ":a.txt"]), EDITED);
+    assert_eq!(
+        fs::read_to_string(repo.root.join("a.txt")).unwrap(),
+        format!("{EDITED}unstaged\n")
+    );
+    assert_eq!(
+        recorder.0.lock().unwrap().as_slice(),
+        [(
+            "edit in JS".to_owned(),
+            Some(0),
+            "callback output".to_owned()
+        )]
+    );
+}
+
+/// A failing callback fails the task, which rolls its edits back.
+#[test]
+fn failing_callback_rolls_back() {
+    let repo = Repo::new("callback-fail");
+    repo.stage_partial();
+    let callback = Arc::new(EditCallback {
+        seen: Mutex::new(Vec::new()),
+        unstaged_visible: Mutex::new(false),
+        succeed: false,
+    });
+    let recorder = Recorder::default();
+
+    let outcome = staged_core::run(
+        &repo.options(),
+        &CallbackResolver(callback),
+        &recorder,
+        &CancelToken::new(),
+    )
+    .unwrap();
+
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
+    assert_eq!(
+        fs::read_to_string(repo.root.join("a.txt")).unwrap(),
+        format!("{STAGED}unstaged\n")
+    );
+    assert_eq!(recorder.0.lock().unwrap()[0].1, Some(1));
+}
+
+/// Events name a parsed command by the string written in the config, quotes included.
+#[cfg(unix)]
+#[test]
+fn command_events_use_the_configured_title() {
+    let repo = Repo::new("title");
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let command = r#"sh -c 'echo "$0 ran"' greeter"#;
+    let spec = CommandSpec::parse_command_string(command).unwrap();
+    let mut spec_no_files = spec;
+    spec_no_files.append_files = false;
+    let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![spec_no_files])]);
+    let recorder = Recorder::default();
+
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &recorder, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(
+        recorder.0.lock().unwrap().as_slice(),
+        [(command.to_owned(), Some(0), "greeter ran\n".to_owned())]
+    );
+}
+
+/// `task_env` reaches every command, and `git` runs from the repository root even when the
+/// run's working directory is a subdirectory.
+#[cfg(unix)]
+#[test]
+fn task_env_and_git_working_directory() {
+    let repo = Repo::new("env-git");
+    fs::create_dir_all(repo.root.join("pkg")).unwrap();
+    fs::write(repo.root.join("pkg/b.txt"), "b\n").unwrap();
+    repo.git(&["add", "pkg/b.txt"]);
+
+    let env_out = repo.root.join(".git/env-out");
+    let mut git_add = CommandSpec::new("git", vec!["rev-parse".into(), "--show-prefix".into()]);
+    git_add.append_files = false;
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.txt",
+        vec![
+            sh(&format!(
+                r#"printf '%s' "$STAGED_TEST_VAR" > {}"#,
+                quote(&env_out)
+            )),
+            git_add,
+        ],
+    )]);
+    let recorder = Recorder::default();
+    let options = RunOptions {
+        cwd: repo.root.join("pkg"),
+        task_env: vec![(
+            OsString::from("STAGED_TEST_VAR"),
+            OsString::from("from host"),
+        )],
+        ..RunOptions::default()
+    };
+
+    let outcome = staged_core::run(&options, &rules, &recorder, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&env_out).unwrap(), "from host");
+    // `--show-prefix` prints an empty line at the top of the worktree, `pkg/` below it.
+    let events = recorder.0.lock().unwrap();
+    let git_event = events
+        .iter()
+        .find(|(title, ..)| title.starts_with("git "))
+        .unwrap();
+    assert_eq!(git_event.2, "\n");
+}

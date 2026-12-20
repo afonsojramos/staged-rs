@@ -255,7 +255,20 @@ pub fn inspect_repo_locked(
     let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let canonical_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
 
-    let parsed = parse_porcelain_z(&raw_status, &repo_root, &canonical_root, &canonical_cwd)?;
+    let mut parsed = parse_porcelain_z(&raw_status, &repo_root, &canonical_root, &canonical_cwd)?;
+
+    // While a merge is in progress, run tasks only on files that also differ from MERGE_HEAD,
+    // like lint-staged: a file taken unchanged from the merged branch was checked there.
+    if !parsed.staged_files.is_empty() && git_dir.join("MERGE_HEAD").is_file() {
+        let raw = git.run(&["diff", "--cached", "--name-only", "-z", "MERGE_HEAD"])?;
+        let changed: std::collections::HashSet<&[u8]> = raw
+            .split(|&b| b == 0)
+            .filter(|path| !path.is_empty())
+            .collect();
+        parsed
+            .staged_files
+            .retain(|file| changed.contains(file.repo_path.as_bytes()));
+    }
 
     Ok(RepoSnapshot {
         repo_root,

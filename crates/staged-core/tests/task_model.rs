@@ -354,3 +354,45 @@ fn task_env_and_git_working_directory() {
         .unwrap();
     assert_eq!(git_event.2, "\n");
 }
+
+/// While a merge is in progress, lint-staged runs tasks only on files that also differ from
+/// `MERGE_HEAD`: a file taken unchanged from the merged branch is not linted again.
+#[cfg(unix)]
+#[test]
+fn merge_commit_runs_tasks_only_on_files_changed_against_both_parents() {
+    let repo = Repo::new("merge-filter");
+    fs::write(repo.root.join("theirs.txt"), "base\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-q", "-m", "base"]);
+    repo.git(&["switch", "-q", "-c", "topic"]);
+    fs::write(repo.root.join("theirs.txt"), "from topic\n").unwrap();
+    repo.git(&["commit", "-q", "-am", "topic"]);
+    repo.git(&["switch", "-q", "main"]);
+    fs::write(repo.root.join("a.txt"), "from main\n").unwrap();
+    repo.git(&["commit", "-q", "-am", "main"]);
+    repo.git(&["merge", "-q", "--no-commit", "--no-ff", "topic"]);
+
+    let seen = repo.root.join(".git/seen");
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.txt",
+        vec![sh(&format!(
+            r#"for f in "$@"; do basename "$f" >> {}; done"#,
+            quote(&seen)
+        ))],
+    )]);
+
+    // theirs.txt is staged against HEAD but identical to MERGE_HEAD.
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::NoStagedFiles);
+    assert!(!seen.exists());
+
+    // Editing it while resolving the merge makes it differ from both parents.
+    fs::write(repo.root.join("theirs.txt"), "resolved\n").unwrap();
+    repo.git(&["add", "theirs.txt"]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "theirs.txt\n");
+    assert!(repo.root.join(".git/MERGE_HEAD").exists());
+}

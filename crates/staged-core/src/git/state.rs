@@ -338,13 +338,7 @@ impl GitSession {
         // `--no-stash` or `--no-hide-partially-staged` (without `--hide-unstaged`): skip 3-way
         // merge and re-stage targeted modified files directly.
         if !self.stash_enabled || !self.hidden {
-            if !modified_targeted.is_empty() {
-                let stdin = encode_nul_paths(modified_targeted.iter().map(String::as_str));
-                self.git.run_with_stdin(
-                    &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                    Some(&stdin),
-                )?;
-            }
+            self.stage_paths(&modified_targeted)?;
             if !allow_empty && self.is_staged_diff_empty()? {
                 if revert_on_error && self.stash_enabled {
                     self.rollback(false)?;
@@ -449,13 +443,7 @@ impl GitSession {
         }
 
         // 1. Stage `ours` (staged + linter fixes) for every modified targeted file.
-        if !modified_targeted.is_empty() {
-            let stdin = encode_nul_paths(modified_targeted.iter().map(String::as_str));
-            self.git.run_with_stdin(
-                &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                Some(&stdin),
-            )?;
-        }
+        self.stage_paths(&modified_targeted)?;
 
         // 2. Write 3-way merged bytes back to working tree so unstaged edits return cleanly,
         // preserving any unstaged executable-bit change from Theirs (B).
@@ -581,6 +569,43 @@ impl GitSession {
             }
         }
         Ok(())
+    }
+
+    /// Stage `paths` from the working tree into the index Git gave this run.
+    fn stage_paths(&self, paths: &[String]) -> Result<(), GitError> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let stdin = encode_nul_paths(paths.iter().map(String::as_str));
+        let add = ["add", "--pathspec-from-file=-", "--pathspec-file-nul"];
+        self.git.run_with_stdin(&add, Some(&stdin))?;
+        if let Some(default_index) = self.pending_default_index() {
+            self.git
+                .with_index(default_index)
+                .run_with_stdin(&add, Some(&stdin))?;
+        }
+        Ok(())
+    }
+
+    /// The index Git installs after a `git commit <paths>` (`--only`) commit.
+    ///
+    /// For `--only`, Git runs the hook against a temporary index (`next-index-<pid>.lock`) that
+    /// becomes the commit, while it holds `.git/index.lock` with the paths added for the real
+    /// index it writes afterwards. Fixes staged only into the temporary index would leave the
+    /// real index with the unfixed content, a diff that reverts them right after the commit.
+    /// lint-staged stages them into both for the same reason.
+    fn pending_default_index(&self) -> Option<PathBuf> {
+        let active = self.snapshot.explicit_index_env.as_deref()?;
+        let default_lock = self.snapshot.git_dir.join("index.lock");
+        let is_lock = active.extension().is_some_and(|ext| ext == "lock");
+        let same = |a: &Path, b: &Path| {
+            a == b
+                || fs::canonicalize(a)
+                    .ok()
+                    .zip(fs::canonicalize(b).ok())
+                    .is_some_and(|(a, b)| a == b)
+        };
+        (is_lock && default_lock.exists() && !same(active, &default_lock)).then_some(default_lock)
     }
 
     fn is_staged_diff_empty(&self) -> Result<bool, GitError> {

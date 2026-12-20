@@ -194,3 +194,36 @@ fn missing_config_fails_clearly() {
     );
     let _ = fs::remove_dir_all(&repo);
 }
+
+/// `git commit <paths>` (`--only`) commits a temporary index (`next-index-*.lock`) and then
+/// writes `.git/index.lock` as the new index. Task fixes staged only into the temporary index
+/// would leave a diff that reverts them in the real index after the commit.
+#[cfg(unix)]
+#[test]
+fn commit_only_leaves_no_diff_after_task_fixes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = temp_repo("commit-only-index");
+    let bin = env!("CARGO_BIN_EXE_staged");
+    fs::write(
+        repo.join(".stagedrc.json"),
+        r#"{ "*.ts": "sh -c 'for f in \"$@\"; do sed \"s/raw/FORMATTED/\" \"$f\" > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; done' sh" }"#,
+    )
+    .unwrap();
+    fs::write(repo.join("a.ts"), "init\n").unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let hook_path = repo.join(".git/hooks/pre-commit");
+    fs::write(&hook_path, format!("#!/bin/sh\nexec \"{bin}\"\n")).unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(repo.join("a.ts"), "raw-a\n").unwrap();
+    run_git(&repo, &["commit", "-m", "only a", "a.ts"]);
+
+    assert_eq!(run_git(&repo, &["show", "HEAD:a.ts"]), "FORMATTED-a\n");
+    assert_eq!(run_git(&repo, &["show", ":a.ts"]), "FORMATTED-a\n");
+    assert_eq!(run_git(&repo, &["status", "--porcelain"]), "");
+
+    let _ = fs::remove_dir_all(&repo);
+}

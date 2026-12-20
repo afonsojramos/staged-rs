@@ -812,8 +812,10 @@ fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
     assert_eq!(repo.read("b.ts"), "b-unstaged\n");
     assert_eq!(repo.read("untracked.txt"), "keep-me\n");
 
-    // 2. Scoped re-staging + --hide-unstaged: task touches a.ts + b.ts + creates temp.log ->
-    // ONLY a.ts is staged, and with `hide_unstaged: true`, b.ts is restored to `b-unstaged`.
+    // 2. --hide-unstaged: the task rewrites a.ts, rewrites the hidden b.ts, and creates
+    // temp.log. Like lint-staged, the change to b.ts is staged too, so it is merged with the
+    // hidden unstaged edit. The two edits overlap, so the run reports a conflict and restores
+    // the original state instead of dropping either edit. Untracked files are never staged.
     let sneaky = StaticRules::new(vec![StaticRule::new(
         "a.ts",
         vec![sh_cmd(
@@ -823,11 +825,30 @@ fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
     let mut hide_all = repo.options();
     hide_all.hide_unstaged = true;
     let res = staged_core::run(&hide_all, &sneaky, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(res.status, RunStatus::MergeConflict);
+    assert_eq!(res.recovery.unwrap().conflicted_files, ["b.ts"]);
+    assert_eq!(repo.git_index_content("a.ts"), "changed\n");
+    assert_eq!(repo.git_index_content("b.ts"), "b-orig\n");
+    assert_eq!(repo.read("b.ts"), "b-unstaged\n");
+    assert_eq!(repo.read("untracked.txt"), "keep-me\n");
+
+    // Without the overlap, the task's edit to the other file is staged.
+    let format_a = StaticRules::new(vec![StaticRule::new(
+        "a.ts",
+        vec![sh_cmd(
+            r#"echo "formatted-a" > a.ts; echo "tmp" > temp.log"#,
+        )],
+    )]);
+    let res = staged_core::run(&hide_all, &format_a, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(res.status, RunStatus::Success);
     assert_eq!(repo.git_index_content("a.ts"), "formatted-a\n");
     assert_eq!(repo.git_index_content("b.ts"), "b-orig\n");
     assert_eq!(repo.read("b.ts"), "b-unstaged\n");
-    assert_eq!(repo.read("untracked.txt"), "keep-me\n");
+    assert!(
+        !repo
+            .git(&["ls-files", "--", "temp.log"])
+            .contains("temp.log")
+    );
 
     // 3. Empty commit rejection when formatter reverts staged file back to HEAD.
     let revert_to_head = StaticRules::new(vec![StaticRule::new(

@@ -170,11 +170,7 @@ pub fn run(
         git::inspect::inspect_repo_locked(repo_root, git_dir, &options.cwd)?
     };
 
-    let partial_count = snapshot
-        .staged_files
-        .iter()
-        .filter(|f| f.state == StagedState::PartiallyStaged)
-        .count();
+    let partial_count = snapshot.partially_staged.len();
 
     sink.on_event(Event::RepoInspected {
         staged_count: snapshot.staged_files.len(),
@@ -296,7 +292,7 @@ pub fn run(
     // Phase 4b: Execute tasks across the overlap dependency DAG.
     let targeted_files: BTreeSet<String> =
         tasks.iter().flat_map(|t| t.files.iter().cloned()).collect();
-    session.snapshot_pre_task_worktree(&targeted_files);
+    session.snapshot_pre_task_worktree();
 
     let repo_to_file: HashMap<&str, &StagedFile> = session
         .snapshot()
@@ -409,7 +405,7 @@ pub fn run(
             task_results: sched.results,
         },
         ApplyOutcome::FailedOnChanges { modified_files } => {
-            if options.stash && options.revert {
+            if effective_stash && options.revert {
                 sink.on_event(Event::RollbackStarted {
                     reason: RollbackReason::FailedOnChanges,
                 });
@@ -425,7 +421,7 @@ pub fn run(
             }
         }
         ApplyOutcome::EmptyCommit => {
-            if options.stash && options.revert {
+            if effective_stash && options.revert {
                 sink.on_event(Event::RollbackStarted {
                     reason: RollbackReason::EmptyCommit,
                 });
@@ -444,7 +440,7 @@ pub fn run(
             sink.on_event(Event::MergeConflict {
                 recovery: &recovery,
             });
-            if options.stash && options.revert {
+            if effective_stash && options.revert {
                 sink.on_event(Event::RollbackStarted {
                     reason: RollbackReason::MergeConflict,
                 });

@@ -425,3 +425,74 @@ fn spawn_failure_is_reported_as_an_event() {
     );
     assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
 }
+
+/// During a merge, a partially staged file that equals `MERGE_HEAD` gets no task, but its
+/// unstaged edits must still be hidden from tasks that read the whole project.
+#[cfg(unix)]
+#[test]
+fn merge_filter_still_hides_unstaged_edits_of_filtered_files() {
+    let repo = Repo::new("merge-hide");
+    fs::write(repo.root.join("theirs.txt"), "base\n").unwrap();
+    repo.git(&["add", "theirs.txt"]);
+    repo.git(&["commit", "-q", "-m", "base"]);
+    repo.git(&["switch", "-q", "-c", "topic"]);
+    fs::write(repo.root.join("theirs.txt"), "from topic\n").unwrap();
+    repo.git(&["commit", "-q", "-am", "topic"]);
+    repo.git(&["switch", "-q", "main"]);
+    repo.git(&["merge", "-q", "--no-commit", "--no-ff", "topic"]);
+    fs::write(repo.root.join("a.ts"), "export {};\n").unwrap();
+    repo.git(&["add", "a.ts"]);
+    fs::write(repo.root.join("theirs.txt"), "from topic\nUNSTAGED WIP\n").unwrap();
+
+    let seen = repo.root.join(".git/seen");
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh(&format!("cat theirs.txt > {}", quote(&seen)))],
+    )]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&seen).unwrap(), "from topic\n");
+    assert_eq!(
+        fs::read_to_string(repo.root.join("theirs.txt")).unwrap(),
+        "from topic\nUNSTAGED WIP\n"
+    );
+}
+
+/// Like lint-staged, changes that tasks make to tracked files outside the matched set (such as
+/// generated files) are staged, and `--fail-on-changes` counts them.
+#[cfg(unix)]
+#[test]
+fn task_changes_to_other_tracked_files_are_staged() {
+    let repo = Repo::new("generated");
+    fs::write(repo.root.join("generated.md"), "v1\n").unwrap();
+    fs::write(repo.root.join("notes.md"), "notes\n").unwrap();
+    repo.git(&["add", "generated.md", "notes.md"]);
+    repo.git(&["commit", "-q", "-m", "generated"]);
+    // An unrelated unstaged edit that no task touches stays unstaged.
+    fs::write(repo.root.join("notes.md"), "notes\nwip\n").unwrap();
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "a.txt",
+        vec![sh("printf 'v2\\n' > generated.md")],
+    )]);
+    let fail = RunOptions {
+        fail_on_changes: true,
+        ..repo.options()
+    };
+    let outcome = staged_core::run(&fail, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::FailedOnChanges);
+    assert_eq!(outcome.modified_files, ["generated.md"]);
+
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(repo.git(&["show", ":generated.md"]), "v2\n");
+    assert_eq!(repo.git(&["show", ":notes.md"]), "notes\n");
+    assert_eq!(
+        fs::read_to_string(repo.root.join("notes.md")).unwrap(),
+        "notes\nwip\n"
+    );
+}

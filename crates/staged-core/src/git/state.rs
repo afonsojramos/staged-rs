@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::inspect::{RepoLock, RepoSnapshot, StagedState};
+use super::inspect::{RepoLock, RepoSnapshot};
 use super::merge::{MergeFileResult, merge_partial_file, write_conflict_patch};
 use super::{Git, GitError, encode_nul_paths};
 
@@ -105,16 +105,52 @@ impl GitSession {
     /// Snapshot current disk contents of `targeted_files` before tasks run whenever unstaged
     /// edits are not hidden (e.g. `--no-stash`, `--no-hide-partially-staged`, or `--diff`), so we
     /// only treat actual post-task mutations as modified.
-    pub fn snapshot_pre_task_worktree(&mut self, targeted_files: &BTreeSet<String>) {
-        if self.hidden {
-            return;
-        }
-        let mut map = HashMap::with_capacity(targeted_files.len());
-        for path in targeted_files {
-            let abs = self.snapshot.repo_root.join(path);
-            map.insert(path.clone(), file_fingerprint(&abs));
+    pub fn snapshot_pre_task_worktree(&mut self) {
+        // Tracked files that differ from the index right before the tasks run: unstaged edits
+        // that were not hidden, and intent-to-add files. Every other tracked file equals the
+        // index, so after the tasks `git diff` alone shows what they changed.
+        let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
+        let visible: Vec<&String> = self
+            .snapshot
+            .unstaged_tracked
+            .iter()
+            .chain(&self.snapshot.intent_to_add)
+            .filter(|path| !hidden.contains(path.as_str()))
+            .collect();
+        let mut map = HashMap::with_capacity(visible.len());
+        for path in visible {
+            map.insert(
+                path.clone(),
+                file_fingerprint(&self.snapshot.repo_root.join(path)),
+            );
         }
         self.pre_task_fingerprints = Some(map);
+    }
+
+    /// Tracked files whose content the tasks changed, in any part of the repository.
+    ///
+    /// lint-staged stages every tracked file a task changes, not only the matched ones, so
+    /// generated files and lockfiles join the commit. For `git commit <paths>` it stages only
+    /// matched files, because the other paths are not part of that commit.
+    fn task_modified_paths(
+        &self,
+        targeted_files: &BTreeSet<String>,
+    ) -> Result<Vec<String>, GitError> {
+        let raw_diff = self.git.run(&["diff", "--name-only", "-z"])?;
+        let before = self.pre_task_fingerprints.as_ref();
+        let only_matched = self.pending_default_index().is_some();
+        Ok(raw_diff
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| String::from_utf8(s.to_vec()).ok())
+            .filter(|path| match before.and_then(|map| map.get(path)) {
+                None => true,
+                Some(fingerprint) => {
+                    *fingerprint != file_fingerprint(&self.snapshot.repo_root.join(path))
+                }
+            })
+            .filter(|path| !only_matched || targeted_files.contains(path))
+            .collect())
     }
 
     pub fn snapshot(&self) -> &RepoSnapshot {
@@ -258,12 +294,7 @@ impl GitSession {
         let paths_to_hide: Vec<String> = if hide_all_unstaged {
             self.snapshot.unstaged_tracked.clone()
         } else {
-            self.snapshot
-                .staged_files
-                .iter()
-                .filter(|f| f.state == StagedState::PartiallyStaged)
-                .map(|f| f.repo_path.clone())
-                .collect()
+            self.snapshot.partially_staged.clone()
         };
 
         let count = paths_to_hide.len();
@@ -293,37 +324,16 @@ impl GitSession {
             revert_on_error,
             stage_changes,
         } = opts;
-        // Discover targeted files mutated on disk during task execution.
-        let modified_targeted: Vec<String> = if !self.hidden
-            && let Some(ref pre_map) = self.pre_task_fingerprints
-        {
-            targeted_files
-                .iter()
-                .filter(|path| {
-                    let abs = self.snapshot.repo_root.join(path);
-                    let now = file_fingerprint(&abs);
-                    pre_map.get(*path) != Some(&now)
-                })
-                .cloned()
-                .collect()
-        } else {
-            let raw_diff = self.git.run(&["diff", "--name-only", "-z"])?;
-            raw_diff
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| String::from_utf8(s.to_vec()).ok())
-                .filter(|p| targeted_files.contains(p))
-                .collect()
-        };
+        let modified = self.task_modified_paths(targeted_files)?;
 
-        if fail_on_changes && !modified_targeted.is_empty() {
+        if fail_on_changes && !modified.is_empty() {
             if revert_on_error && self.stash_enabled {
                 self.rollback(false)?;
             } else {
                 self.restore_hidden_preserving_task_edits()?;
             }
             return Ok(ApplyOutcome::FailedOnChanges {
-                modified_files: modified_targeted,
+                modified_files: modified,
             });
         }
 
@@ -331,14 +341,14 @@ impl GitSession {
         if !stage_changes {
             self.cleanup_artifacts(false);
             return Ok(ApplyOutcome::Clean {
-                modified_files: modified_targeted,
+                modified_files: modified,
             });
         }
 
         // `--no-stash` or `--no-hide-partially-staged` (without `--hide-unstaged`): skip 3-way
         // merge and re-stage targeted modified files directly.
         if !self.stash_enabled || !self.hidden {
-            self.stage_paths(&modified_targeted)?;
+            self.stage_paths(&modified)?;
             if !allow_empty && self.is_staged_diff_empty()? {
                 if revert_on_error && self.stash_enabled {
                     self.rollback(false)?;
@@ -349,7 +359,7 @@ impl GitSession {
             }
             self.cleanup_artifacts(false);
             return Ok(ApplyOutcome::Clean {
-                modified_files: modified_targeted,
+                modified_files: modified,
             });
         }
 
@@ -358,13 +368,8 @@ impl GitSession {
             .as_ref()
             .expect("backup must exist when stash_enabled is true");
 
-        let partial_set: HashSet<&str> = self
-            .snapshot
-            .staged_files
-            .iter()
-            .filter(|f| f.state == StagedState::PartiallyStaged)
-            .map(|f| f.repo_path.as_str())
-            .collect();
+        // Hidden files that tasks changed get their unstaged edits back through a 3-way merge.
+        let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         let deleted_set: HashSet<&str> = self
             .snapshot
             .worktree_deleted
@@ -378,8 +383,8 @@ impl GitSession {
         let mut merged_outputs: Vec<(String, Vec<u8>, bool)> = Vec::new();
         let mut conflicted_files: Vec<String> = Vec::new();
 
-        for path in &modified_targeted {
-            if !partial_set.contains(path.as_str()) {
+        for path in &modified {
+            if !hidden_set.contains(path.as_str()) {
                 continue;
             }
             match merge_partial_file(
@@ -425,7 +430,7 @@ impl GitSession {
             } else {
                 // Even under `--no-revert`, restore all non-conflicted hidden unstaged files so
                 // unrelated unstaged edits across the repo are never lost, and keep recovery data.
-                let skip: HashSet<&str> = modified_targeted.iter().map(String::as_str).collect();
+                let skip: HashSet<&str> = modified.iter().map(String::as_str).collect();
                 self.restore_untouched_unstaged(&skip)?;
                 self.hidden = false;
                 self.cleanup_artifacts(true);
@@ -443,7 +448,7 @@ impl GitSession {
         }
 
         // 1. Stage `ours` (staged + linter fixes) for every modified targeted file.
-        self.stage_paths(&modified_targeted)?;
+        self.stage_paths(&modified)?;
 
         // 2. Write 3-way merged bytes back to working tree so unstaged edits return cleanly,
         // preserving any unstaged executable-bit change from Theirs (B).
@@ -454,7 +459,7 @@ impl GitSession {
         }
 
         // 3. Restore all hidden unstaged tracked files NOT modified by tasks from backup.index (B).
-        let modified_set: HashSet<&str> = modified_targeted.iter().map(String::as_str).collect();
+        let modified_set: HashSet<&str> = modified.iter().map(String::as_str).collect();
         let untouched_restore: Vec<&str> = self
             .hidden_paths
             .iter()
@@ -468,7 +473,6 @@ impl GitSession {
             backup_git.run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
         }
 
-        let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         for del in &self.snapshot.worktree_deleted {
             if hidden_set.contains(del.as_str()) && !modified_set.contains(del.as_str()) {
                 let _ = fs::remove_file(self.snapshot.repo_root.join(del));
@@ -487,7 +491,7 @@ impl GitSession {
 
         self.cleanup_artifacts(false);
         Ok(ApplyOutcome::Clean {
-            modified_files: modified_targeted,
+            modified_files: modified,
         })
     }
 

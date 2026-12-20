@@ -33,6 +33,9 @@ pub struct RepoSnapshot {
     /// commands launched with `current_dir(repo_root)` keep targeting the exact same index.
     pub explicit_index_env: Option<PathBuf>,
     pub has_head: bool,
+    /// Partially staged files, including any that the `MERGE_HEAD` filter removed from
+    /// `staged_files`: their unstaged edits are hidden from tasks either way.
+    pub partially_staged: Vec<String>,
     /// Commit `HEAD` resolved to during inspection. Backups use this OID rather than the name
     /// `HEAD`, so every backup commit shares one base even if `HEAD` moves mid-run.
     pub head_oid: Option<String>,
@@ -256,11 +259,26 @@ pub fn inspect_repo_locked(
     let canonical_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
 
     let mut parsed = parse_porcelain_z(&raw_status, &repo_root, &canonical_root, &canonical_cwd)?;
+    let partially_staged = parsed
+        .staged_files
+        .iter()
+        .filter(|file| file.state == StagedState::PartiallyStaged)
+        .map(|file| file.repo_path.clone())
+        .collect();
 
     // While a merge is in progress, run tasks only on files that also differ from MERGE_HEAD,
     // like lint-staged: a file taken unchanged from the merged branch was checked there.
     if !parsed.staged_files.is_empty() && git_dir.join("MERGE_HEAD").is_file() {
-        let raw = git.run(&["diff", "--cached", "--name-only", "-z", "MERGE_HEAD"])?;
+        // `--` keeps a file named MERGE_HEAD from making the revision ambiguous.
+        let raw = git.run(&[
+            "diff",
+            "--cached",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "MERGE_HEAD",
+            "--",
+        ])?;
         let changed: std::collections::HashSet<&[u8]> = raw
             .split(|&b| b == 0)
             .filter(|path| !path.is_empty())
@@ -276,6 +294,7 @@ pub fn inspect_repo_locked(
         index_file,
         explicit_index_env,
         has_head: head_oid.is_some(),
+        partially_staged,
         head_oid,
         in_merge_or_rebase,
         staged_files: parsed.staged_files,
@@ -330,6 +349,7 @@ pub fn inspect_diff_locked(
         index_file,
         explicit_index_env,
         has_head: head_oid.is_some(),
+        partially_staged: Vec::new(),
         head_oid,
         in_merge_or_rebase: false,
         staged_files,

@@ -164,7 +164,8 @@ struct Cli {
     #[arg(short = 'r', long = "relative")]
     relative: bool,
 
-    /// Revert to original state in case of errors (default: true).
+    /// Revert to original state in case of errors (default: true, or false with
+    /// `--fail-on-changes`).
     #[arg(long = "revert", overrides_with = "no_revert")]
     revert: bool,
 
@@ -219,11 +220,12 @@ fn main() -> ExitCode {
         let _ = cli.hide_partially_staged;
         true
     };
+    // lint-staged keeps a `--fail-on-changes` run's fixes in the working tree for review unless
+    // `--revert` is passed.
     let revert = if cli.no_revert {
         false
     } else {
-        let _ = cli.revert;
-        true
+        cli.revert || !cli.fail_on_changes
     };
 
     let mut options = RunOptions {

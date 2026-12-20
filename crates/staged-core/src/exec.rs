@@ -87,21 +87,19 @@ pub(crate) struct ExecContext<'a> {
     pub sink: &'a dyn EventSink,
 }
 
-/// Directory a command runs in: its own override, else the repository root for `git` (as
-/// lint-staged does, so `git` tasks see repository-relative pathspecs), else the run's cwd.
+/// Directory a command runs in. `git` always runs from the repository root, even for a
+/// nested config, as in lint-staged, so its pathspecs are repository-relative. lint-staged
+/// matches any program name starting with `git` (so `gitleaks` too); this matches only `git`
+/// itself. Other commands run in their own `cwd`, else the run's cwd.
 pub(crate) fn command_cwd<'a>(
     spec: &'a CommandSpec,
     repo_root: &'a Path,
     default_cwd: &'a Path,
 ) -> &'a Path {
-    if let Some(cwd) = spec.cwd.as_deref() {
-        cwd
-    } else if spec.program.eq_ignore_ascii_case("git")
-        || spec.program.eq_ignore_ascii_case("git.exe")
-    {
+    if spec.program.eq_ignore_ascii_case("git") || spec.program.eq_ignore_ascii_case("git.exe") {
         repo_root
     } else {
-        default_cwd
+        spec.cwd.as_deref().unwrap_or(default_cwd)
     }
 }
 

@@ -249,7 +249,9 @@ pub(crate) fn run_tasks(
                                 ExecOutcome::Cancelled(outs) => {
                                     all_outputs.extend(outs);
                                     step_failed = true;
-                                    was_cancelled = true;
+                                    // A sibling killed because another action failed is part
+                                    // of that failure, not a cancellation of the run.
+                                    was_cancelled |= cancel.is_cancelled();
                                 }
                                 ExecOutcome::SpawnError { command, error } => {
                                     step_failed = true;
@@ -261,7 +263,7 @@ pub(crate) fn run_tasks(
                         }
                         if step_failed {
                             success = false;
-                            if was_cancelled || !continue_on_error {
+                            if was_cancelled || cancel.is_cancelled() || !continue_on_error {
                                 break;
                             }
                         }
@@ -343,8 +345,29 @@ struct StepContext<'a> {
 /// by raising the shared abort flag at once, so parallel siblings are killed like lint-staged's
 /// `SIGKILL` on abort.
 fn run_action(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
+    // A panic (in a host callback or event sink) fails this action like an error would, so it
+    // also stops its parallel siblings instead of leaving them to run to completion.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_action_inner(action, ctx)
+    }))
+    .unwrap_or_else(|_| ExecOutcome::SpawnError {
+        command: action.title().to_owned(),
+        error: std::io::Error::other("the action panicked"),
+    });
+    if !ctx.continue_on_error
+        && matches!(
+            outcome,
+            ExecOutcome::Failed(_) | ExecOutcome::SpawnError { .. }
+        )
+    {
+        ctx.exec.abort.store(true, Ordering::Release);
+    }
+    outcome
+}
+
+fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
     let exec = ctx.exec;
-    let outcome = match action {
+    match action {
         TaskAction::Command(spec) => {
             let cwd = command_cwd(spec, exec.repo_root, exec.default_cwd);
             let files = format_command_files(
@@ -406,16 +429,7 @@ fn run_action(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
                 ExecOutcome::Failed(vec![output])
             }
         }
-    };
-    if !ctx.continue_on_error
-        && matches!(
-            outcome,
-            ExecOutcome::Failed(_) | ExecOutcome::SpawnError { .. }
-        )
-    {
-        exec.abort.store(true, Ordering::Release);
     }
-    outcome
 }
 
 fn format_command_files(

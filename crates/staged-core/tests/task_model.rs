@@ -323,6 +323,8 @@ fn task_env_and_git_working_directory() {
     let env_out = repo.root.join(".git/env-out");
     let mut git_add = CommandSpec::new("git", vec!["rev-parse".into(), "--show-prefix".into()]);
     git_add.append_files = false;
+    // Even an explicit cwd (a nested config's directory) does not move `git` off the root.
+    git_add.cwd = Some(repo.root.join("pkg"));
     let rules = StaticRules::new(vec![StaticRule::new(
         "*.txt",
         vec![
@@ -495,4 +497,57 @@ fn task_changes_to_other_tracked_files_are_staged() {
         fs::read_to_string(repo.root.join("notes.md")).unwrap(),
         "notes\nwip\n"
     );
+}
+
+/// A sibling killed because another action of its step failed is part of that failure: the
+/// task is reported as failed, not cancelled.
+#[cfg(unix)]
+#[test]
+fn killed_parallel_sibling_does_not_mark_the_task_cancelled() {
+    let repo = Repo::new("sibling-killed");
+    repo.stage_partial();
+    let rules = StaticRules::new(vec![StaticRule::with_steps(
+        "*.txt",
+        vec![vec![sh("exit 3"), sh("sleep 30")]],
+    )]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert!(!outcome.task_results[0].success);
+    assert!(!outcome.task_results[0].cancelled);
+}
+
+/// A panic inside one parallel action (here, in the event sink) fails the step at once and
+/// kills its sibling, like an ordinary failure.
+#[cfg(unix)]
+#[test]
+fn panicking_parallel_action_stops_its_sibling() {
+    struct PanicOn(&'static str);
+    impl EventSink for PanicOn {
+        fn on_event(&self, event: Event<'_>) {
+            if let Event::CommandStarted { command, .. } = event
+                && command == self.0
+            {
+                panic!("sink failure for {command}");
+            }
+        }
+    }
+
+    let repo = Repo::new("action-panic");
+    repo.stage_partial();
+    let rules = StaticRules::new(vec![StaticRule::with_steps(
+        "*.txt",
+        vec![vec![sh("sleep 0.2; true"), sh("sleep 30")]],
+    )]);
+    let started = std::time::Instant::now();
+    let outcome = staged_core::run(
+        &repo.options(),
+        &rules,
+        &PanicOn("sleep 0.2; true"),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
 }

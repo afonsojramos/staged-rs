@@ -30,11 +30,11 @@ pub struct ResolveContext<'a> {
     pub max_arg_length: usize,
 }
 
-impl ResolveContext<'_> {
+impl<'a> ResolveContext<'a> {
     /// Staged files that `pattern` matches, with lint-staged semantics: the pattern applies to
     /// paths relative to `cwd`, matches a file's basename when it has no `/`, and only reaches
     /// files outside `cwd` when it starts with `..`.
-    pub fn matching_files(&self, pattern: &str) -> Result<Vec<&StagedFile>, ResolveError> {
+    pub fn matching_files(&self, pattern: &str) -> Result<Vec<&'a StagedFile>, ResolveError> {
         let compiled =
             self.matcher
                 .compile(pattern)
@@ -263,72 +263,38 @@ impl CommandResolver for StaticRules {
     }
 }
 
-/// Split a shell-like command line string into argv tokens (matching `string-argv` semantics).
+/// Split a command string into argv tokens exactly as lint-staged 17 does
+/// (`parseArgsStringToArgv`): whitespace separates tokens, a pair of `'` or `"` quotes groups
+/// characters (including whitespace) and is removed, and nothing else is special. Backslashes
+/// stay literal, so Windows paths such as `.\scripts\check.js` keep their separators.
 pub(crate) fn split_shell_words(input: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
-    let mut in_token = false;
-    let mut single_quote = false;
-    let mut double_quote = false;
-    let mut chars = input.chars().peekable();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
 
-    while let Some(c) = chars.next() {
-        if single_quote {
-            if c == '\'' {
-                single_quote = false;
+    for c in input.chars() {
+        if let Some(open) = quote {
+            if c == open {
+                quote = None;
             } else {
                 current.push(c);
             }
-            continue;
-        }
-        if double_quote {
-            if c == '"' {
-                double_quote = false;
-            } else if c == '\\' {
-                if let Some(&next) = chars.peek()
-                    && matches!(next, '"' | '\\' | '$' | '`')
-                {
-                    current.push(chars.next().unwrap());
-                } else {
-                    current.push('\\');
-                }
-            } else {
-                current.push(c);
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+            has_token = true;
+        } else if c.is_whitespace() {
+            if has_token {
+                words.push(std::mem::take(&mut current));
+                has_token = false;
             }
-            continue;
-        }
-
-        match c {
-            '\'' => {
-                single_quote = true;
-                in_token = true;
-            }
-            '"' => {
-                double_quote = true;
-                in_token = true;
-            }
-            '\\' => {
-                in_token = true;
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                } else {
-                    current.push('\\');
-                }
-            }
-            ch if ch.is_whitespace() => {
-                if in_token {
-                    words.push(std::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            _ => {
-                in_token = true;
-                current.push(c);
-            }
+        } else {
+            current.push(c);
+            has_token = true;
         }
     }
 
-    if in_token {
+    if has_token {
         words.push(current);
     }
 
@@ -349,9 +315,22 @@ mod tests {
             split_shell_words(r#"sh -c "echo 'hello world'""#),
             vec!["sh", "-c", "echo 'hello world'"]
         );
+        // lint-staged keeps backslashes literal and has no escapes.
         assert_eq!(
-            split_shell_words(r"prettier --write my\ file.ts"),
-            vec!["prettier", "--write", "my file.ts"]
+            split_shell_words(r#"node args.cjs scripts\lint.js "c\d" --x="y z" 'q\r' """#),
+            vec![
+                "node",
+                "args.cjs",
+                r"scripts\lint.js",
+                r"c\d",
+                "--x=y z",
+                r"q\r",
+                ""
+            ]
+        );
+        assert_eq!(
+            split_shell_words("  eslint\t--fix  "),
+            vec!["eslint", "--fix"]
         );
     }
 }

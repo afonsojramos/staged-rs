@@ -26,8 +26,8 @@ pub fn is_js_config_path(path: &Path) -> bool {
 }
 
 /// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) returned by `fs::canonicalize`
-/// so Node's `pathToFileURL` and `current_dir` receive normal paths.
-fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+/// so Node's `pathToFileURL`, `current_dir`, and cross-path component comparisons stay consistent.
+pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let raw = path.to_string_lossy();
@@ -39,6 +39,13 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+/// Canonicalize `path` (falling back to `path` if missing) and strip any Windows verbatim prefix
+/// so every path compared via `relative_slash_path` or passed to child processes shares one form.
+pub(crate) fn canonicalize_clean(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(&canonical)
 }
 
 /// Embedded Node.js helper for loading `.lintstagedrc.{js,mjs,cjs,ts,mts,cts}`,
@@ -416,9 +423,7 @@ impl LoadedJsConfig {
         cancel: CancelToken,
         quiet: bool,
     ) -> Result<Self, ConfigError> {
-        let canonical = strip_windows_verbatim_prefix(
-            &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
-        );
+        let canonical = canonicalize_clean(path);
         let dir = canonical
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);

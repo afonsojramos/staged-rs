@@ -564,3 +564,66 @@ exports.default = {
     let _ = fs::remove_dir_all(&mono);
     let _ = fs::remove_dir_all(&bad_pkg);
 }
+
+#[test]
+fn monorepo_subpackage_js_config_hides_unstaged_before_resolve() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_staged");
+    let repo = temp_repo("mono-subpkg-impure");
+    fs::create_dir_all(repo.join("packages/app/src")).unwrap();
+    // Static root config must NOT trick `is_pure_for` into skipping backup/hide for sub-package JS.
+    fs::write(repo.join(".stagedrc.json"), r#"{ "*.md": "true" }"#).unwrap();
+    fs::write(
+        repo.join("packages/app/lint-staged.config.mjs"),
+        r"
+import fs from 'node:fs';
+export default {
+  '*.txt': (files) => {
+    const content = fs.readFileSync(files[0], 'utf8');
+    if (content.includes('UNSTAGED_SECRET')) {
+      throw new Error('sub-package JS function ran before unstaged hunks were hidden!');
+    }
+    return [];
+  },
+};
+",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("packages/app/src/x.txt"),
+        "line1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // Stage one edit, leave a separate unstaged edit in the same file.
+    fs::write(
+        repo.join("packages/app/src/x.txt"),
+        "STAGED\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "packages/app/src/x.txt"]);
+    fs::write(
+        repo.join("packages/app/src/x.txt"),
+        "STAGED\nline2\nline3\nline4\nUNSTAGED_SECRET\n",
+    )
+    .unwrap();
+
+    // Invoked from repo root: sub-package JS function must see hidden file, then restore unstaged.
+    let out = Command::new(bin).current_dir(&repo).output().unwrap();
+    assert!(
+        out.status.success(),
+        "expected sub-package JS config to run after hiding unstaged:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("packages/app/src/x.txt")).unwrap(),
+        "STAGED\nline2\nline3\nline4\nUNSTAGED_SECRET\n"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}

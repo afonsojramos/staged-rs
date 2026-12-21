@@ -60,9 +60,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use staged_core::{CancelToken, CommandResolver, RunOptions, RunStatus};
 
-use crate::config::{
-    ExplicitConfigResolver, MultiDirConfigResolver, has_ancestor_js_config, load_explicit_config,
-};
+use crate::config::{ExplicitConfigResolver, MultiDirConfigResolver, load_explicit_config};
 use crate::reporter::TerminalReporter;
 
 #[derive(Debug, Clone)]
@@ -339,7 +337,6 @@ fn main() -> ExitCode {
     let multi_resolver = MultiDirConfigResolver {
         relative: options.relative,
         quiet: cli.quiet,
-        has_js_config: explicit_cfg.is_none() && has_ancestor_js_config(&options.cwd),
         cancel: cancel.clone(),
     };
     let resolver: &dyn CommandResolver = match explicit_resolver.as_ref() {

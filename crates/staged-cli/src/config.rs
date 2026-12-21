@@ -11,7 +11,7 @@ use staged_core::{
     StaticRule, StaticRules, TaskAction,
 };
 
-use crate::js_config::{ExplicitJsResolver, LoadedJsConfig, is_js_config_path};
+use crate::js_config::{ExplicitJsResolver, LoadedJsConfig, canonicalize_clean, is_js_config_path};
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -225,28 +225,51 @@ pub fn load_explicit_config(
     parse_file(path, Some(cwd), cancel, quiet)
 }
 
-/// Fast startup check for whether any JS/TS config file exists walking up from `start_dir` to the
-/// nearest `.git` boundary, so pure JSON/YAML/TOML repos keep the zero-mutation fast path.
-pub fn has_ancestor_js_config(start_dir: &Path) -> bool {
+/// Fast check for whether the closest config for `start_dir` (walking up to `repo_root`) could
+/// be a JS/TS config file, without parsing configs or spawning Node.
+///
+/// Stops early at any non-manifest static config (which shadows ancestor configs). Keeps walking
+/// past `package.{json,yaml,yml}` because a manifest without a `staged`/`lint-staged` key falls
+/// through to ancestor configs.
+fn closest_config_might_be_js(
+    start_dir: &Path,
+    repo_root: &Path,
+    cache: &mut HashMap<PathBuf, bool>,
+) -> bool {
+    let mut visited = Vec::new();
     let mut cur = Some(start_dir);
+    let mut found_js = false;
+
     while let Some(dir) = cur {
+        if let Some(&cached) = cache.get(dir) {
+            found_js = cached;
+            break;
+        }
+        let mut shadowed_by_static = false;
         for name in CANDIDATE_FILES {
             let candidate = dir.join(name);
             if candidate.is_file() {
                 if is_js_config_path(&candidate) {
-                    return true;
+                    found_js = true;
+                    break;
                 }
                 if !matches!(*name, "package.json" | "package.yaml" | "package.yml") {
-                    return false;
+                    shadowed_by_static = true;
+                    break;
                 }
             }
         }
-        if dir.join(".git").exists() {
+        visited.push(dir.to_path_buf());
+        if found_js || shadowed_by_static || dir == repo_root {
             break;
         }
         cur = dir.parent();
     }
-    false
+
+    for dir in visited {
+        cache.insert(dir, found_js);
+    }
+    found_js
 }
 
 /// Discover a single config in `dir` (ignoring broken `package.{json,yaml,yml}` manifest syntax
@@ -281,7 +304,6 @@ pub fn find_config_in_dir(
 pub struct MultiDirConfigResolver {
     pub relative: bool,
     pub quiet: bool,
-    pub has_js_config: bool,
     pub cancel: CancelToken,
 }
 
@@ -290,12 +312,25 @@ type ConfigScope = (Arc<LoadedConfig>, Vec<(String, String, PathBuf)>);
 
 impl CommandResolver for MultiDirConfigResolver {
     fn is_pure(&self) -> bool {
-        !self.has_js_config
+        false
+    }
+
+    fn is_pure_for(&self, ctx: &ResolveContext<'_>) -> bool {
+        let canonical_root = canonicalize_clean(ctx.repo_root);
+        let mut dir_cache: HashMap<PathBuf, bool> = HashMap::new();
+        for file in ctx.staged_files {
+            let abs = canonicalize_clean(&file.abs_path);
+            let start_dir = abs.parent().unwrap_or(&canonical_root);
+            if closest_config_might_be_js(start_dir, &canonical_root, &mut dir_cache) {
+                return false;
+            }
+        }
+        let canonical_cwd = canonicalize_clean(ctx.cwd);
+        !closest_config_might_be_js(&canonical_cwd, &canonical_root, &mut dir_cache)
     }
 
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
-        let canonical_root =
-            fs::canonicalize(ctx.repo_root).unwrap_or_else(|_| ctx.repo_root.to_path_buf());
+        let canonical_root = canonicalize_clean(ctx.repo_root);
 
         // Cache per-directory lookup results so thousands of files in the same dir hit disk once.
         let mut dir_cache: HashMap<PathBuf, Option<Arc<LoadedConfig>>> = HashMap::new();
@@ -303,7 +338,7 @@ impl CommandResolver for MultiDirConfigResolver {
         let mut grouped: BTreeMap<PathBuf, ConfigScope> = BTreeMap::new();
 
         for file in ctx.staged_files {
-            let abs = fs::canonicalize(&file.abs_path).unwrap_or_else(|_| file.abs_path.clone());
+            let abs = canonicalize_clean(&file.abs_path);
             let start_dir = abs.parent().unwrap_or(&canonical_root);
 
             let config = find_closest_config(
@@ -328,8 +363,9 @@ impl CommandResolver for MultiDirConfigResolver {
         if grouped.is_empty() {
             // If no config exists even at cwd/repo_root, surface ConfigError::NotFound cleanly
             // (matching lint-staged exiting non-zero when no config exists in the repo).
+            let canonical_cwd = canonicalize_clean(ctx.cwd);
             let fallback = find_closest_config(
-                ctx.cwd,
+                &canonical_cwd,
                 &canonical_root,
                 &self.cancel,
                 self.quiet,
@@ -531,7 +567,7 @@ fn finalize_loaded_config(path: &Path, ordered: OrderedRules) -> Result<LoadedCo
         );
     }
 
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = canonicalize_clean(path);
     let dir = canonical
         .parent()
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
@@ -618,6 +654,14 @@ fn parse_file(
     finalize_loaded_config(path, ordered)
 }
 
+#[derive(Deserialize)]
+struct PackageManifest {
+    #[serde(default)]
+    staged: Option<OrderedRules>,
+    #[serde(rename = "lint-staged", default)]
+    lint_staged: Option<OrderedRules>,
+}
+
 fn parse_package_manifest(path: &Path) -> Result<Option<LoadedConfig>, ConfigError> {
     let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
@@ -626,42 +670,53 @@ fn parse_package_manifest(path: &Path) -> Result<Option<LoadedConfig>, ConfigErr
     let is_yaml = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
-    let ordered = if is_yaml {
-        let root: serde_yaml_ng::Value =
-            serde_yaml_ng::from_str(&contents).map_err(|e| ConfigError::InvalidManifest {
-                path: path.to_path_buf(),
-                message: e.to_string(),
-            })?;
-        let Some(mapping) = root.as_mapping() else {
-            return Ok(None);
-        };
-        let field = mapping
-            .get(serde_yaml_ng::Value::String("staged".to_owned()))
-            .or_else(|| mapping.get(serde_yaml_ng::Value::String("lint-staged".to_owned())));
-        let Some(val) = field.filter(|v| !v.is_null()) else {
-            return Ok(None);
-        };
-        serde_yaml_ng::from_value::<OrderedRules>(val.clone()).map_err(|e| ConfigError::Parse {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?
+
+    // Stream directly into `OrderedRules` so rule declaration order is preserved without
+    // `serde_json::Value`'s `BTreeMap` sorting. Fall back to `Value` only on error to distinguish
+    // broken manifest syntax (`InvalidManifest`, skipped on auto-discovery) from an invalid
+    // `staged`/`lint-staged` value inside an otherwise valid manifest (`Parse`, surfaced).
+    let manifest = if is_yaml {
+        match serde_yaml_ng::from_str::<PackageManifest>(&contents) {
+            Ok(manifest) => manifest,
+            Err(parse_err) => {
+                let root: serde_yaml_ng::Value =
+                    serde_yaml_ng::from_str(&contents).map_err(|e| {
+                        ConfigError::InvalidManifest {
+                            path: path.to_path_buf(),
+                            message: e.to_string(),
+                        }
+                    })?;
+                if !root.is_mapping() {
+                    return Ok(None);
+                }
+                return Err(ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    message: parse_err.to_string(),
+                });
+            }
+        }
     } else {
-        let root: serde_json::Value =
-            serde_json::from_str(&contents).map_err(|e| ConfigError::InvalidManifest {
-                path: path.to_path_buf(),
-                message: e.to_string(),
-            })?;
-        let Some(obj) = root.as_object() else {
-            return Ok(None);
-        };
-        let field = obj.get("staged").or_else(|| obj.get("lint-staged"));
-        let Some(val) = field.filter(|v| !v.is_null()) else {
-            return Ok(None);
-        };
-        serde_json::from_value::<OrderedRules>(val.clone()).map_err(|e| ConfigError::Parse {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?
+        match serde_json::from_str::<PackageManifest>(&contents) {
+            Ok(manifest) => manifest,
+            Err(parse_err) => {
+                let root: serde_json::Value =
+                    serde_json::from_str(&contents).map_err(|e| ConfigError::InvalidManifest {
+                        path: path.to_path_buf(),
+                        message: e.to_string(),
+                    })?;
+                if !root.is_object() {
+                    return Ok(None);
+                }
+                return Err(ConfigError::Parse {
+                    path: path.to_path_buf(),
+                    message: parse_err.to_string(),
+                });
+            }
+        }
+    };
+
+    let Some(ordered) = manifest.staged.or(manifest.lint_staged) else {
+        return Ok(None);
     };
     finalize_loaded_config(path, ordered).map(Some)
 }
@@ -734,5 +789,112 @@ mod tests {
             ]
         );
         assert_eq!(rules[0].steps[1][1].args, ["d e"]);
+    }
+
+    #[test]
+    fn package_manifest_preserves_rule_declaration_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "staged-pkg-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let pkg_json = dir.join("package.json");
+        fs::write(
+            &pkg_json,
+            r#"{ "name": "order-test", "lint-staged": { "*.ts": "eslint --fix", "*": "prettier --write" } }"#,
+        )
+        .unwrap();
+        let cfg = parse_package_manifest(&pkg_json).unwrap().unwrap();
+        let ConfigRules::Static(rules) = cfg.rules else {
+            panic!("expected static rules");
+        };
+        let patterns: Vec<&str> = rules.rules.iter().map(|r| r.pattern.as_str()).collect();
+        assert_eq!(patterns, vec!["*.ts", "*"]);
+
+        let pkg_yaml = dir.join("package.yaml");
+        fs::write(
+            &pkg_yaml,
+            "name: order-test\nlint-staged:\n  '*.ts': eslint --fix\n  '*': prettier --write\n",
+        )
+        .unwrap();
+        let cfg_yaml = parse_package_manifest(&pkg_yaml).unwrap().unwrap();
+        let ConfigRules::Static(yaml_rules) = cfg_yaml.rules else {
+            panic!("expected static rules");
+        };
+        let yaml_patterns: Vec<&str> = yaml_rules
+            .rules
+            .iter()
+            .map(|r| r.pattern.as_str())
+            .collect();
+        assert_eq!(yaml_patterns, vec!["*.ts", "*"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_dir_purity_detects_subpackage_js_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "staged-purity-mono-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("packages/app/src")).unwrap();
+        fs::write(dir.join(".stagedrc.json"), r#"{ "*.md": "true" }"#).unwrap();
+        fs::write(
+            dir.join("packages/app/lint-staged.config.mjs"),
+            "export default { '*.ts': () => 'true' };\n",
+        )
+        .unwrap();
+        fs::write(dir.join("README.md"), "hi\n").unwrap();
+        fs::write(dir.join("packages/app/src/a.ts"), "export {};\n").unwrap();
+
+        let resolver = MultiDirConfigResolver {
+            relative: false,
+            quiet: true,
+            cancel: CancelToken::new(),
+        };
+        let matcher = staged_core::GlobMatcher;
+
+        // Only a root file staged -> closest config is static `.stagedrc.json` -> pure fast path.
+        let root_file = staged_core::StagedFile {
+            repo_path: "README.md".into(),
+            cwd_rel_path: "README.md".into(),
+            abs_path: dir.join("README.md"),
+            state: staged_core::StagedState::FullyStaged,
+        };
+        let root_ctx = ResolveContext {
+            repo_root: &dir,
+            cwd: &dir,
+            staged_files: std::slice::from_ref(&root_file),
+            matcher: &matcher,
+            max_arg_length: 8192,
+        };
+        assert!(resolver.is_pure_for(&root_ctx));
+
+        // Sub-package file staged -> closest config is `packages/app/lint-staged.config.mjs` -> impure!
+        let sub_file = staged_core::StagedFile {
+            repo_path: "packages/app/src/a.ts".into(),
+            cwd_rel_path: "packages/app/src/a.ts".into(),
+            abs_path: dir.join("packages/app/src/a.ts"),
+            state: staged_core::StagedState::FullyStaged,
+        };
+        let sub_ctx = ResolveContext {
+            repo_root: &dir,
+            cwd: &dir,
+            staged_files: std::slice::from_ref(&sub_file),
+            matcher: &matcher,
+            max_arg_length: 8192,
+        };
+        assert!(!resolver.is_pure_for(&sub_ctx));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

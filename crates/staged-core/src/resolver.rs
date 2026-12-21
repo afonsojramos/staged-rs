@@ -204,6 +204,14 @@ pub trait CommandResolver: Send + Sync {
         true
     }
 
+    /// Context-aware purity check called before backing up and hiding unstaged changes.
+    /// Defaults to [`Self::is_pure`]. Multi-directory resolvers can inspect the staged files'
+    /// ancestor directories to stay pure for static configs while deferring JS/TS configs until
+    /// after unstaged changes are hidden.
+    fn is_pure_for(&self, _ctx: &ResolveContext<'_>) -> bool {
+        self.is_pure()
+    }
+
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError>;
 }
 

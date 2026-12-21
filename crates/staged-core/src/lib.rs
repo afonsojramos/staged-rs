@@ -212,15 +212,15 @@ pub fn run(
     // Fast path for pure resolvers: match rules BEFORE creating backups or touching disk,
     // so commits with zero matching rules exit in ~5ms with zero repo mutation.
     let mut resolved_tasks: Option<Vec<ResolvedTask>> = None;
-    if resolver.is_pure() {
-        let ctx = ResolveContext {
-            repo_root: &session.snapshot().repo_root,
-            cwd: &options.cwd,
-            staged_files: &session.snapshot().staged_files,
-            matcher: &matcher,
-            max_arg_length,
-        };
-        let tasks = resolver.resolve(&ctx)?;
+    let pre_ctx = ResolveContext {
+        repo_root: &session.snapshot().repo_root,
+        cwd: &options.cwd,
+        staged_files: &session.snapshot().staged_files,
+        matcher: &matcher,
+        max_arg_length,
+    };
+    if resolver.is_pure_for(&pre_ctx) {
+        let tasks = resolver.resolve(&pre_ctx)?;
         if tasks.is_empty() {
             session.mark_finalized();
             sink.on_event(Event::NoMatchingTasks);

@@ -56,7 +56,9 @@ pub enum ApplyOutcome {
         /// unstaged edits, which then live only in the kept backup.
         recovery: Option<RecoveryInfo>,
     },
-    EmptyCommit,
+    EmptyCommit {
+        modified_files: Vec<String>,
+    },
     Conflict(RecoveryInfo),
 }
 
@@ -414,7 +416,9 @@ impl GitSession {
                 // Like lint-staged, keep the formatter's revert staged so the user is not stuck
                 // re-committing the same formatting-only diff, and clean up the backup.
                 self.cleanup_artifacts(false);
-                return Ok(ApplyOutcome::EmptyCommit);
+                return Ok(ApplyOutcome::EmptyCommit {
+                    modified_files: modified,
+                });
             }
             self.cleanup_artifacts(false);
             return Ok(ApplyOutcome::Clean {
@@ -465,16 +469,9 @@ impl GitSession {
                 }));
             }
 
-            // Cannot/will not roll back (`--no-revert` or `--no-stash`): stage the task changes,
-            // merge back every unstaged edit that applies cleanly, and save the conflicting
-            // unstaged edits to a patch file.
-            self.stage_paths(&modified)?;
-            self.write_merged(merged_outputs)?;
-            let skip: HashSet<&str> = modified.iter().map(String::as_str).collect();
-            self.restore_untouched_unstaged(&skip)?;
-            self.hidden = false;
-
-            let backup = self.backup.as_ref().expect("checked above");
+            // Write the conflict patch BEFORE mutating the index/worktree or clearing
+            // `self.hidden`: if writing the patch fails, `Drop` still sees `self.hidden == true`
+            // and restores the hidden unstaged edits instead of deleting `run_dir`.
             let has_pinned_backup = backup.backup_ref.is_some();
             let patch_destination = if has_pinned_backup {
                 backup.run_dir.join(RUN_PATCH_FILE_NAME)
@@ -488,6 +485,15 @@ impl GitSession {
                 &backup.orig_worktree_tree,
                 &conflicted_files,
             )?;
+
+            // Cannot/will not roll back (`--no-revert` or `--no-stash`): stage the task changes,
+            // merge back every unstaged edit that applies cleanly, and return the saved patch.
+            self.stage_paths(&modified)?;
+            self.write_merged(merged_outputs)?;
+            let skip: HashSet<&str> = modified.iter().map(String::as_str).collect();
+            self.restore_untouched_unstaged(&skip)?;
+            self.hidden = false;
+
             let recovery = RecoveryInfo {
                 patch_path: Some(patch_path),
                 backup_ref,
@@ -534,7 +540,9 @@ impl GitSession {
         // back: the staged diff is already empty and unstaged edits are back in the working tree.
         if !allow_empty && self.is_staged_diff_empty()? {
             self.cleanup_artifacts(false);
-            return Ok(ApplyOutcome::EmptyCommit);
+            return Ok(ApplyOutcome::EmptyCommit {
+                modified_files: modified,
+            });
         }
 
         self.cleanup_artifacts(false);
@@ -585,40 +593,55 @@ impl GitSession {
             return Ok(None);
         }
         let (merged, conflicted) = self.merge_hidden_changes(changed)?;
+
+        // Write the conflict patch BEFORE writing merged files or clearing `self.hidden`: if
+        // writing the patch fails, `Drop` still sees `self.hidden == true` and recovers.
+        let recovery = if conflicted.is_empty() {
+            None
+        } else {
+            let backup = self.backup.as_ref().expect("checked above");
+            let has_pinned_backup = backup.backup_ref.is_some();
+            let patch_destination = if has_pinned_backup {
+                backup.run_dir.join(RUN_PATCH_FILE_NAME)
+            } else {
+                self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME)
+            };
+            let patch_path = write_conflict_patch(
+                &self.git,
+                &patch_destination,
+                &backup.orig_index_tree,
+                &backup.orig_worktree_tree,
+                &conflicted,
+            )?;
+            Some((
+                has_pinned_backup,
+                RecoveryInfo {
+                    patch_path: Some(patch_path),
+                    backup_ref: backup.backup_ref.clone(),
+                    backup_commit: backup.backup_commit.clone(),
+                    stash_compatible: backup.stash_compatible,
+                    restored: false,
+                    backup_dir: has_pinned_backup.then(|| backup.run_dir.clone()),
+                    conflicted_files: conflicted,
+                },
+            ))
+        };
+
         self.write_merged(merged)?;
         let skip: HashSet<&str> = changed.iter().map(String::as_str).collect();
         self.restore_untouched_unstaged(&skip)?;
         self.hidden = false;
 
-        if conflicted.is_empty() {
-            self.cleanup_artifacts(false);
-            return Ok(None);
+        match recovery {
+            None => {
+                self.cleanup_artifacts(false);
+                Ok(None)
+            }
+            Some((has_pinned_backup, info)) => {
+                self.cleanup_artifacts(has_pinned_backup);
+                Ok(Some(info))
+            }
         }
-        let backup = self.backup.as_ref().expect("checked above");
-        let has_pinned_backup = backup.backup_ref.is_some();
-        let patch_destination = if has_pinned_backup {
-            backup.run_dir.join(RUN_PATCH_FILE_NAME)
-        } else {
-            self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME)
-        };
-        let patch_path = write_conflict_patch(
-            &self.git,
-            &patch_destination,
-            &backup.orig_index_tree,
-            &backup.orig_worktree_tree,
-            &conflicted,
-        )?;
-        let recovery = RecoveryInfo {
-            patch_path: Some(patch_path),
-            backup_ref: backup.backup_ref.clone(),
-            backup_commit: backup.backup_commit.clone(),
-            stash_compatible: backup.stash_compatible,
-            restored: false,
-            backup_dir: has_pinned_backup.then(|| backup.run_dir.clone()),
-            conflicted_files: conflicted,
-        };
-        self.cleanup_artifacts(has_pinned_backup);
-        Ok(Some(recovery))
     }
 
     /// 3-way merge the hidden unstaged edits of the `changed` files that were hidden into the

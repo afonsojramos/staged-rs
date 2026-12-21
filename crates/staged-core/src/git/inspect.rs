@@ -262,15 +262,21 @@ pub fn inspect_repo_locked(
     let mut parsed = parse_porcelain_z(&raw_status, &repo_root, &canonical_root, &canonical_cwd)?;
     let partially_staged = parsed.partially_staged;
 
-    // If the caller supplied `--diff-filter`, filter staged files through `git diff --staged`
-    // so Git's own filter semantics (including lowercase exclusions) apply identically.
-    if let Some(filter) = diff_filter
-        && !parsed.staged_files.is_empty()
-    {
-        let filter_flag = format!("--diff-filter={}", filter.trim());
-        let raw = git.run(&["diff", "--staged", &filter_flag, "--raw", "-z"])?;
-        let allowed: std::collections::HashSet<String> =
-            parse_git_diff_raw_z(&raw)?.into_iter().collect();
+    // Authoritatively filter staged files by their Git index mode (excluding `120000` symlinks
+    // and `160000` submodules, even for `AD`/`MD`/`AT`/`MT`/`TT` or Windows `core.symlinks=false`),
+    // and apply `--diff-filter` when supplied.
+    if !parsed.staged_files.is_empty() {
+        let allowed: std::collections::HashSet<String> = if let Some(filter) = diff_filter {
+            let filter_flag = format!("--diff-filter={}", filter.trim());
+            let raw = git.run(&["diff", "--staged", &filter_flag, "--raw", "-z"])?;
+            parse_git_diff_raw_z(&raw)?.into_iter().collect()
+        } else if head_oid.is_some() {
+            let raw = git.run(&["diff", "--cached", "--raw", "-z", "--no-renames"])?;
+            parse_git_diff_raw_z(&raw)?.into_iter().collect()
+        } else {
+            let raw = git.run(&["ls-files", "--full-name", "--stage", "-z"])?;
+            parse_ls_files_regular_stage_z(&raw)?
+        };
         parsed
             .staged_files
             .retain(|file| allowed.contains(&file.repo_path));
@@ -355,6 +361,10 @@ pub fn inspect_all_locked(
             continue;
         }
         let abs_path = repo_root.join(&repo_path);
+        // Skip tracked files currently deleted in the working tree so tasks do not fail with ENOENT.
+        if fs::symlink_metadata(&abs_path).is_err() {
+            continue;
+        }
         let canonical_abs = canonical_root.join(&repo_path);
         let cwd_rel_path = relative_slash_path(&canonical_abs, &canonical_cwd);
         staged_files.push(StagedFile {
@@ -440,7 +450,7 @@ pub fn inspect_diff_locked(
 }
 
 /// Parse `git diff --raw -z` output, returning destination repo-relative paths while
-/// filtering out submodules (`160000`) and symlinks (`120000`).
+/// filtering out submodules (`160000`) and symlinks (`120000`), including deleted ones.
 fn parse_git_diff_raw_z(raw: &[u8]) -> Result<Vec<String>, GitError> {
     let mut paths = Vec::new();
     let mut iter = raw.split(|&b| b == 0).filter(|entry| !entry.is_empty());
@@ -451,7 +461,7 @@ fn parse_git_diff_raw_z(raw: &[u8]) -> Result<Vec<String>, GitError> {
             continue;
         };
         let mut parts = rest.split_whitespace();
-        let _src_mode = parts.next();
+        let src_mode = parts.next().unwrap_or("");
         let dst_mode = parts.next().unwrap_or("");
         let _src_oid = parts.next();
         let _dst_oid = parts.next();
@@ -469,12 +479,34 @@ fn parse_git_diff_raw_z(raw: &[u8]) -> Result<Vec<String>, GitError> {
             src_bytes
         };
 
-        if dst_mode == "160000" || dst_mode == "120000" {
+        let is_non_regular = matches!(dst_mode, "160000" | "120000")
+            || (dst_mode == "000000" && matches!(src_mode, "160000" | "120000"));
+        if is_non_regular {
             continue;
         }
         paths.push(String::from_utf8(target_bytes.to_vec())?);
     }
 
+    Ok(paths)
+}
+
+/// Parse `git ls-files --full-name --stage -z` output into the set of regular (non-symlink,
+/// non-submodule) index paths, used on initial commits with no `HEAD`.
+fn parse_ls_files_regular_stage_z(
+    raw: &[u8],
+) -> Result<std::collections::HashSet<String>, GitError> {
+    let mut paths = std::collections::HashSet::new();
+    for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = std::str::from_utf8(&entry[..tab]).unwrap_or("");
+        let mode = meta.split_whitespace().next().unwrap_or("");
+        if mode == "160000" || mode == "120000" {
+            continue;
+        }
+        paths.insert(String::from_utf8(entry[tab + 1..].to_vec())?);
+    }
     Ok(paths)
 }
 
@@ -577,21 +609,14 @@ fn parse_porcelain_z(
                 StagedState::FullyStaged
             };
             let abs_path = repo_root.join(&repo_path);
-            // Skip staged symlinks (mode 120000) from task execution, matching lint-staged 17 so
-            // formatters do not overwrite or follow symlinks. When `y == 'T'`, the worktree type
-            // differs from the index so we only skip when the index entry itself is a symlink.
-            let is_staged_symlink = y != b'T'
-                && fs::symlink_metadata(&abs_path).is_ok_and(|meta| meta.file_type().is_symlink());
-            if !is_staged_symlink {
-                let canonical_abs = canonical_root.join(&repo_path);
-                let cwd_rel_path = relative_slash_path(&canonical_abs, canonical_cwd);
-                staged_files.push(StagedFile {
-                    repo_path: repo_path.clone(),
-                    abs_path,
-                    cwd_rel_path,
-                    state,
-                });
-            }
+            let canonical_abs = canonical_root.join(&repo_path);
+            let cwd_rel_path = relative_slash_path(&canonical_abs, canonical_cwd);
+            staged_files.push(StagedFile {
+                repo_path: repo_path.clone(),
+                abs_path,
+                cwd_rel_path,
+                state,
+            });
         }
 
         if unstaged_modified || unstaged_deleted {

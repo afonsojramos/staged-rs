@@ -1,12 +1,16 @@
-use std::io::{BufRead, BufReader, ErrorKind, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use staged_core::{
-    CallbackResult, CommandResolver, CommandSpec, ResolveContext, ResolveError, ResolvedTask,
-    StagedFile, TaskAction, TaskCallback,
+    CallbackResult, CancelToken, CommandResolver, CommandSpec, ResolveContext, ResolveError,
+    ResolvedTask, StagedFile, TaskAction, TaskCallback,
 };
 
 use crate::config::ConfigError;
@@ -21,6 +25,22 @@ pub fn is_js_config_path(path: &Path) -> bool {
     })
 }
 
+/// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) returned by `fs::canonicalize`
+/// so Node's `pathToFileURL` and `current_dir` receive normal paths.
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(plain) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(plain);
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Embedded Node.js helper for loading `.lintstagedrc.{js,mjs,cjs,ts,mts,cts}`,
 /// `lint-staged.config.*`, and `staged.config.*` files. Never spawned for JSON/YAML/TOML configs.
 const JS_BRIDGE_SCRIPT: &str = r"
@@ -28,9 +48,17 @@ import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { format, inspect } from 'node:util';
 
+// Isolate the JSON-RPC protocol channel from user code (`console.log`, `process.stdout.write`).
+const protoWrite = process.stdout.write.bind(process.stdout);
+process.stdout.write = process.stderr.write.bind(process.stderr);
+
+function send(msg) {
+  protoWrite(JSON.stringify(msg) + '\n');
+}
+
 const configPath = process.argv[1];
 const INCORRECT_BRACES = /(?<![\\$])(\{)(?:(?!(?<!\\),|\.\.|\{|\}).)*?(?<!\\)(\})/g;
-const DOUBLE_BRACES = /\{\{[^}{]*\}\}/;
+const DOUBLE_BRACES = /(?<![\\$])\{\{[^}{]*\}\}/g;
 
 function fixBraces(pattern) {
   let output = `${pattern}`;
@@ -40,10 +68,7 @@ function fixBraces(pattern) {
     INCORRECT_BRACES.lastIndex = 0;
     match = INCORRECT_BRACES.exec(output);
   }
-  const dbl = DOUBLE_BRACES.exec(output)?.[0];
-  if (dbl) {
-    output = output.replace(dbl, dbl.replace('{{', '{').replace('}}', '}'));
-  }
+  output = output.replace(DOUBLE_BRACES, (m) => m.slice(1, -1));
   return output;
 }
 
@@ -96,14 +121,19 @@ async function prepare(commands, files, maxArgLength, depth = 0) {
   return halves.flat();
 }
 
-function send(msg) {
-  process.stdout.write(JSON.stringify(msg) + '\n');
-}
-
 let raw;
 try {
   const mod = await import(pathToFileURL(configPath).href);
-  raw = await (mod.default ?? mod);
+  let exported = Object.prototype.hasOwnProperty.call(mod, 'default') ? mod.default : mod;
+  if (
+    exported &&
+    typeof exported === 'object' &&
+    exported.__esModule &&
+    Object.prototype.hasOwnProperty.call(exported, 'default')
+  ) {
+    exported = exported.default;
+  }
+  raw = await exported;
 } catch (err) {
   send({ ok: false, error: err instanceof Error ? err.message : String(err) });
   process.exit(0);
@@ -176,24 +206,17 @@ if (!needsWorker) {
   process.exit(0);
 }
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-for await (const line of rl) {
-  if (!line.trim()) continue;
-  let req;
-  try {
-    req = JSON.parse(line);
-  } catch (err) {
-    send({ ok: false, error: String(err) });
-    continue;
-  }
+async function handleRequest(req) {
+  const req_id = req.req_id;
   if (req.op === 'resolveRule') {
     try {
       const prepared = await prepare(values[req.index], req.files, req.max_arg_length);
       const steps = prepared.flatMap((e) => (Array.isArray(e) ? e : [e])).map(actionsOf);
       const hasGitAdd = steps.some((step) => step.some((a) => a.command?.includes('git add')));
-      send({ ok: true, steps, has_git_add: hasGitAdd });
+      send({ req_id, ok: true, steps, has_git_add: hasGitAdd });
     } catch (err) {
       send({
+        req_id,
         ok: false,
         error: `function for '${rules[req.index].pattern}' failed: ${err instanceof Error ? err.message : inspect(err)}`,
       });
@@ -203,13 +226,26 @@ for await (const line of rl) {
     const log = (...args) => output.push(format(...args));
     try {
       await tasks[req.id].task([...req.files], { log });
-      send({ ok: true, success: true, output: output.join('\n').trimEnd() });
+      send({ req_id, ok: true, success: true, output: output.join('\n').trimEnd() });
     } catch (err) {
       log('\n%O', err);
-      send({ ok: true, success: false, output: output.join('\n').trimEnd() });
+      send({ req_id, ok: true, success: false, output: output.join('\n').trimEnd() });
     }
   }
 }
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  let req;
+  try {
+    req = JSON.parse(line);
+  } catch (err) {
+    send({ req_id: 0, ok: false, error: String(err) });
+    return;
+  }
+  void handleRequest(req);
+});
 ";
 
 #[derive(Debug, Clone, Deserialize)]
@@ -244,6 +280,7 @@ struct InitResponse {
 
 #[derive(Serialize)]
 struct ResolveRuleRequest<'a> {
+    req_id: u64,
     op: &'static str,
     index: usize,
     files: &'a [String],
@@ -263,6 +300,7 @@ struct ResolveRuleResponse {
 
 #[derive(Serialize)]
 struct RunTaskRequest<'a> {
+    req_id: u64,
     op: &'static str,
     id: usize,
     files: &'a [String],
@@ -279,61 +317,120 @@ struct RunTaskResponse {
     output: String,
 }
 
+#[derive(Deserialize)]
+struct ResponseEnvelope {
+    req_id: u64,
+}
+
+struct PendingState {
+    responses: HashMap<u64, String>,
+    closed: bool,
+}
+
 struct NodeWorker {
-    child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    child: Mutex<Option<Child>>,
+    stdin: Mutex<ChildStdin>,
+    pending: Arc<(Mutex<PendingState>, Condvar)>,
+    next_req_id: AtomicU64,
+    cancel: CancelToken,
 }
 
 impl NodeWorker {
+    fn kill_child(&self) {
+        if let Some(mut child) = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
     fn request<Req: Serialize, Res: for<'de> Deserialize<'de>>(
-        &mut self,
+        &self,
+        req_id: u64,
         req: &Req,
     ) -> Result<Res, String> {
+        if self.cancel.is_cancelled() {
+            self.kill_child();
+            return Err("cancelled".to_owned());
+        }
+
         let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
         line.push('\n');
-        self.stdin
-            .write_all(line.as_bytes())
-            .and_then(|()| self.stdin.flush())
-            .map_err(|e| format!("failed to talk to Node.js config worker: {e}"))?;
-
-        let mut resp = String::new();
-        let n = self
-            .stdout
-            .read_line(&mut resp)
-            .map_err(|e| format!("failed to read from Node.js config worker: {e}"))?;
-        if n == 0 {
-            return Err("Node.js config worker exited unexpectedly".to_owned());
+        {
+            let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
+            stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.flush())
+                .map_err(|e| format!("failed to talk to Node.js config worker: {e}"))?;
         }
-        serde_json::from_str(&resp)
-            .map_err(|e| format!("invalid response from Node.js config worker: {e}"))
+
+        let (lock, cv) = &*self.pending;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(raw) = guard.responses.remove(&req_id) {
+                return serde_json::from_str(&raw)
+                    .map_err(|e| format!("invalid response from Node.js config worker: {e}"));
+            }
+            if self.cancel.is_cancelled() {
+                drop(guard);
+                self.kill_child();
+                return Err("cancelled".to_owned());
+            }
+            if guard.closed {
+                return Err("Node.js config worker exited unexpectedly".to_owned());
+            }
+            let (next_guard, _) = cv
+                .wait_timeout(guard, Duration::from_millis(20))
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next_guard;
+        }
     }
 }
 
 impl Drop for NodeWorker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.kill_child();
     }
 }
 
 pub struct LoadedJsConfig {
     pub path: PathBuf,
     pub dir: PathBuf,
+    /// Optional working directory override for commands/callbacks (`None` for `--config` so they
+    /// run in `options.cwd`, `Some(cfg.dir)` for auto-discovered monorepo configs).
+    command_cwd: Option<PathBuf>,
     pub rules: Vec<JsRuleSpec>,
     pub warnings: Vec<String>,
-    worker: Option<Arc<Mutex<NodeWorker>>>,
+    worker: Option<Arc<NodeWorker>>,
+    warned_git_add: AtomicBool,
 }
 
 impl LoadedJsConfig {
-    pub fn load(path: &Path) -> Result<Self, ConfigError> {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    pub fn load(
+        path: &Path,
+        explicit_cwd: Option<&Path>,
+        cancel: CancelToken,
+        quiet: bool,
+    ) -> Result<Self, ConfigError> {
+        let canonical = strip_windows_verbatim_prefix(
+            &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        );
         let dir = canonical
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let worker_cwd = explicit_cwd.map_or_else(|| dir.clone(), strip_windows_verbatim_prefix);
+        let command_cwd = if explicit_cwd.is_some() {
+            None
+        } else {
+            Some(dir.clone())
+        };
 
         let mut cmd = Command::new("node");
-        cmd.current_dir(&dir)
+        cmd.current_dir(&worker_cwd)
             .args(["--input-type=module", "-e", JS_BRIDGE_SCRIPT, "--"])
             .arg(&canonical)
             .stdin(Stdio::piped())
@@ -356,6 +453,33 @@ impl LoadedJsConfig {
 
         let stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
+        let mut stderr = child.stderr.take().expect("piped stderr");
+
+        // Drain `stderr` continuously on a background thread so Node never deadlocks on a full
+        // pipe buffer (and runtime logs / `console.log` redirected from user code remain visible).
+        let startup_stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let init_done = Arc::new(AtomicBool::new(false));
+        let startup_stderr_ref = Arc::clone(&startup_stderr);
+        let init_done_ref = Arc::clone(&init_done);
+        let stderr_handle = thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if !init_done_ref.load(Ordering::Acquire) {
+                    let mut cap = startup_stderr_ref
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if cap.len() < 64 * 1024 {
+                        let take = (64 * 1024 - cap.len()).min(n);
+                        cap.extend_from_slice(&buf[..take]);
+                    }
+                } else if !quiet {
+                    let _ = std::io::stderr().lock().write_all(&buf[..n]);
+                }
+            }
+        });
 
         let mut line = String::new();
         let read_res = stdout.read_line(&mut line);
@@ -364,6 +488,7 @@ impl LoadedJsConfig {
             Err(source) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stderr_handle.join();
                 return Err(ConfigError::Io {
                     path: canonical,
                     source,
@@ -372,18 +497,33 @@ impl LoadedJsConfig {
         };
 
         if n == 0 {
-            let out = child.wait_with_output().ok();
-            let stderr = out.map_or_else(String::new, |o| {
-                String::from_utf8_lossy(&o.stderr).trim().to_owned()
-            });
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            let err_bytes = startup_stderr
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let err_text = String::from_utf8_lossy(&err_bytes).trim().to_owned();
             return Err(ConfigError::Parse {
                 path: canonical,
-                message: if stderr.is_empty() {
+                message: if err_text.is_empty() {
                     "Node.js failed to load configuration".to_owned()
                 } else {
-                    stderr
+                    err_text
                 },
             });
+        }
+
+        // Flush any startup `console.log`/`console.error` captured during import once init succeeds.
+        init_done.store(true, Ordering::Release);
+        if !quiet {
+            let captured = std::mem::take(
+                &mut *startup_stderr
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            );
+            if !captured.is_empty() {
+                let _ = std::io::stderr().lock().write_all(&captured);
+            }
         }
 
         let init: InitResponse = serde_json::from_str(&line).map_err(|e| {
@@ -409,24 +549,62 @@ impl LoadedJsConfig {
         }
 
         let worker = if init.needs_worker {
-            Some(Arc::new(Mutex::new(NodeWorker {
-                child,
-                stdin,
-                stdout,
-            })))
+            let pending = Arc::new((
+                Mutex::new(PendingState {
+                    responses: HashMap::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            ));
+            let pending_reader = Arc::clone(&pending);
+            thread::spawn(move || {
+                let mut resp = String::new();
+                loop {
+                    resp.clear();
+                    match stdout.read_line(&mut resp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Ok(env) = serde_json::from_str::<ResponseEnvelope>(&resp) {
+                                let (lock, cv) = &*pending_reader;
+                                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                                guard.responses.insert(env.req_id, resp.clone());
+                                cv.notify_all();
+                            }
+                        }
+                    }
+                }
+                let (lock, cv) = &*pending_reader;
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.closed = true;
+                cv.notify_all();
+            });
+            Some(Arc::new(NodeWorker {
+                child: Mutex::new(Some(child)),
+                stdin: Mutex::new(stdin),
+                pending,
+                next_req_id: AtomicU64::new(1),
+                cancel,
+            }))
         } else {
             drop(stdin);
             let _ = child.wait();
+            let _ = stderr_handle.join();
             None
         };
 
         Ok(Self {
             path: canonical,
             dir,
+            command_cwd,
             rules: init.rules,
             warnings: init.warnings,
             worker,
+            warned_git_add: AtomicBool::new(false),
         })
+    }
+
+    pub fn has_dynamic_rules(&self) -> bool {
+        self.rules.iter().any(|r| r.dynamic)
     }
 
     pub fn resolve_rule(
@@ -441,15 +619,18 @@ impl LoadedJsConfig {
                 .worker
                 .as_ref()
                 .ok_or_else(|| ResolveError::Custom("JS config worker not running".to_owned()))?;
+            let req_id = worker.next_req_id.fetch_add(1, Ordering::Relaxed);
             let resp: ResolveRuleResponse = worker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .request(&ResolveRuleRequest {
-                    op: "resolveRule",
-                    index,
-                    files,
-                    max_arg_length,
-                })
+                .request(
+                    req_id,
+                    &ResolveRuleRequest {
+                        req_id,
+                        op: "resolveRule",
+                        index,
+                        files,
+                        max_arg_length,
+                    },
+                )
                 .map_err(ResolveError::Custom)?;
             if !resp.ok {
                 return Err(ResolveError::Custom(
@@ -457,7 +638,7 @@ impl LoadedJsConfig {
                         .unwrap_or_else(|| "JS command function failed".to_owned()),
                 ));
             }
-            if resp.has_git_add && !quiet {
+            if resp.has_git_add && !quiet && !self.warned_git_add.swap(true, Ordering::AcqRel) {
                 say!(
                     "⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index."
                 );
@@ -487,18 +668,19 @@ impl LoadedJsConfig {
                     id,
                     worker: Arc::clone(worker),
                 }),
+                cwd: self.command_cwd.clone(),
             });
         }
         let mut spec = CommandSpec::parse_command_string(&action.command?)?;
         spec.append_files = action.append_files.unwrap_or(true);
-        spec.cwd = Some(self.dir.clone());
+        spec.cwd.clone_from(&self.command_cwd);
         Some(TaskAction::Command(spec))
     }
 }
 
 struct JsTaskCallback {
     id: usize,
-    worker: Arc<Mutex<NodeWorker>>,
+    worker: Arc<NodeWorker>,
 }
 
 impl TaskCallback for JsTaskCallback {
@@ -513,15 +695,16 @@ impl TaskCallback for JsTaskCallback {
                 }
             })
             .collect();
-        let res: Result<RunTaskResponse, String> = self
-            .worker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .request(&RunTaskRequest {
+        let req_id = self.worker.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let res: Result<RunTaskResponse, String> = self.worker.request(
+            req_id,
+            &RunTaskRequest {
+                req_id,
                 op: "runTask",
                 id: self.id,
                 files: &normalized,
-            });
+            },
+        );
         match res {
             Ok(resp) if resp.ok => CallbackResult {
                 success: resp.success,
@@ -547,6 +730,10 @@ pub struct ExplicitJsResolver<'a> {
 }
 
 impl CommandResolver for ExplicitJsResolver<'_> {
+    fn is_pure(&self) -> bool {
+        !self.config.has_dynamic_rules()
+    }
+
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
         let mut tasks = Vec::new();
         for (index, rule) in self.config.rules.iter().enumerate() {

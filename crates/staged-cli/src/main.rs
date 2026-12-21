@@ -60,7 +60,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use staged_core::{CancelToken, CommandResolver, RunOptions, RunStatus};
 
-use crate::config::{ExplicitConfigResolver, MultiDirConfigResolver, load_explicit_config};
+use crate::config::{
+    ExplicitConfigResolver, MultiDirConfigResolver, has_ancestor_js_config, load_explicit_config,
+};
 use crate::reporter::TerminalReporter;
 
 #[derive(Debug, Clone)]
@@ -89,7 +91,7 @@ fn parse_concurrent(raw: &str) -> Result<ConcurrentArg, String> {
     about = "Fast native runner for tasks on Git staged files"
 )]
 struct Cli {
-    /// Path to a JSON, YAML, or TOML staged config file.
+    /// Path to a JSON, YAML, TOML, JS, or TS staged config file.
     #[arg(short = 'c', long = "config")]
     config: Option<PathBuf>,
 
@@ -102,7 +104,7 @@ struct Cli {
     repo_root: Option<PathBuf>,
 
     /// Run tasks on all files tracked in Git instead of only staged files.
-    #[arg(short = 'a', long = "all")]
+    #[arg(short = 'a', long = "all", conflicts_with = "diff")]
     all: bool,
 
     /// Allow tasks to leave an empty staged diff without failing.
@@ -143,7 +145,7 @@ struct Cli {
     #[arg(long = "diff")]
     diff: Option<String>,
 
-    /// Override the default `--diff-filter=ACMR` used with `--diff`.
+    /// Override the default `--diff-filter=ACMR` for `git diff` (staged or `--diff` mode).
     #[arg(long = "diff-filter")]
     diff_filter: Option<String>,
 
@@ -166,7 +168,8 @@ struct Cli {
     #[arg(long = "hide-unstaged")]
     hide_unstaged: bool,
 
-    /// Disable backup, hiding, and 3-way merge restore.
+    /// Disable the backup snapshot and rollback on error (partially-staged hunks are still hidden
+    /// unless `--no-hide-partially-staged` is also passed).
     #[arg(long = "no-stash")]
     no_stash: bool,
 
@@ -212,8 +215,18 @@ fn main() -> ExitCode {
         },
     };
 
+    let cancel = CancelToken::new();
+    let cancel_for_signal = cancel.clone();
+    let ignored = signals::ignored_at_startup();
+    // On Unix the `termination` feature also covers SIGTERM and SIGHUP, so a closed terminal or a
+    // hook manager's timeout restores the original state instead of leaving changes hidden.
+    let _ = ctrlc::set_handler(move || {
+        cancel_for_signal.cancel();
+    });
+    signals::keep_ignored(&ignored);
+
     let explicit_cfg = match cli.config.as_deref() {
-        Some(path) => match load_explicit_config(path) {
+        Some(path) => match load_explicit_config(path, &cwd, cancel.clone(), cli.quiet) {
             Ok(cfg) => {
                 if !cli.quiet {
                     for warning in &cfg.warnings {
@@ -289,11 +302,20 @@ fn main() -> ExitCode {
         diff_filter: cli.diff_filter,
         max_arg_length: cli.max_arg_length,
         verbose: cli.verbose,
-        task_env: vec![if colors {
-            ("FORCE_COLOR".into(), "true".into())
+        // Remove the conflicting color env var so inherited `FORCE_COLOR=1` / `NO_COLOR=1` cannot
+        // override the chosen setting or trigger Node's `NO_COLOR ignored` warning.
+        task_env: if colors {
+            vec![
+                ("FORCE_COLOR".into(), "true".into()),
+                ("NO_COLOR".into(), "".into()),
+                ("NODE_DISABLE_COLORS".into(), "".into()),
+            ]
         } else {
-            ("NO_COLOR".into(), "true".into())
-        }],
+            vec![
+                ("NO_COLOR".into(), "true".into()),
+                ("FORCE_COLOR".into(), "".into()),
+            ]
+        },
         ..RunOptions::default()
     };
 
@@ -307,16 +329,6 @@ fn main() -> ExitCode {
         }
     }
 
-    let cancel = CancelToken::new();
-    let cancel_for_signal = cancel.clone();
-    let ignored = signals::ignored_at_startup();
-    // On Unix the `termination` feature also covers SIGTERM and SIGHUP, so a closed terminal or a
-    // hook manager's timeout restores the original state instead of leaving changes hidden.
-    let _ = ctrlc::set_handler(move || {
-        cancel_for_signal.cancel();
-    });
-    signals::keep_ignored(&ignored);
-
     let reporter = TerminalReporter::new(options.verbose, cli.quiet, cli.debug);
 
     let explicit_resolver = explicit_cfg.as_ref().map(|cfg| ExplicitConfigResolver {
@@ -327,6 +339,8 @@ fn main() -> ExitCode {
     let multi_resolver = MultiDirConfigResolver {
         relative: options.relative,
         quiet: cli.quiet,
+        has_js_config: explicit_cfg.is_none() && has_ancestor_js_config(&options.cwd),
+        cancel: cancel.clone(),
     };
     let resolver: &dyn CommandResolver = match explicit_resolver.as_ref() {
         Some(res) => res,
@@ -346,20 +360,14 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 RunStatus::FailedOnChanges => {
-                    if !cli.quiet {
-                        say!(
-                            "staged: tasks modified files with --fail-on-changes enabled: {}",
-                            outcome.modified_files.join(", ")
-                        );
-                    }
+                    say!(
+                        "staged: tasks modified files with --fail-on-changes enabled: {}",
+                        outcome.modified_files.join(", ")
+                    );
                     ExitCode::from(1)
                 }
                 RunStatus::EmptyCommit => {
-                    if !cli.quiet {
-                        say!(
-                            "staged: prevented an empty git commit (pass --allow-empty to permit)."
-                        );
-                    }
+                    say!("staged: prevented an empty git commit (pass --allow-empty to permit).");
                     ExitCode::from(1)
                 }
                 RunStatus::TaskFailed | RunStatus::MergeConflict => ExitCode::from(1),

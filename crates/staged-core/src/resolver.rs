@@ -130,6 +130,9 @@ pub enum TaskAction {
     Callback {
         title: String,
         callback: Arc<dyn TaskCallback>,
+        /// Optional working directory for formatting `--relative` file paths passed to the
+        /// callback (defaults to `RunOptions::cwd`).
+        cwd: Option<PathBuf>,
     },
 }
 
@@ -146,9 +149,11 @@ impl std::fmt::Debug for TaskAction {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Command(spec) => f.debug_tuple("Command").field(spec).finish(),
-            Self::Callback { title, .. } => {
-                f.debug_struct("Callback").field("title", title).finish()
-            }
+            Self::Callback { title, cwd, .. } => f
+                .debug_struct("Callback")
+                .field("title", title)
+                .field("cwd", cwd)
+                .finish(),
         }
     }
 }

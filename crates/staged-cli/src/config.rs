@@ -7,8 +7,8 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
 use staged_core::{
-    CommandResolver, CommandSpec, ResolveContext, ResolveError, ResolvedTask, StaticRule,
-    StaticRules, TaskAction,
+    CancelToken, CommandResolver, CommandSpec, ResolveContext, ResolveError, ResolvedTask,
+    StaticRule, StaticRules, TaskAction,
 };
 
 use crate::js_config::{ExplicitJsResolver, LoadedJsConfig, is_js_config_path};
@@ -23,6 +23,12 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
+    /// Broken `package.{json,yaml,yml}` manifest syntax (skipped during auto-discovery, reported
+    /// when passed explicitly via `--config`).
+    InvalidManifest {
+        path: PathBuf,
+        message: String,
+    },
     Parse {
         path: PathBuf,
         message: String,
@@ -34,7 +40,7 @@ impl fmt::Display for ConfigError {
         match self {
             Self::NotFound => write!(
                 f,
-                "no staged configuration found (looked for .stagedrc*, staged.{{json,toml,yaml,yml}}, .lintstagedrc*, package.{{json,yaml,yml}})"
+                "no staged configuration found (looked for .stagedrc*, staged.{{json,toml,yaml,yml}}, .lintstagedrc*, lint-staged.config.*, package.{{json,yaml,yml}})"
             ),
             Self::Empty { path } => {
                 write!(f, "staged configuration in `{}` is empty", path.display())
@@ -42,7 +48,7 @@ impl fmt::Display for ConfigError {
             Self::Io { path, source } => {
                 write!(f, "failed to read config `{}`: {source}", path.display())
             }
-            Self::Parse { path, message } => {
+            Self::InvalidManifest { path, message } | Self::Parse { path, message } => {
                 write!(f, "failed to parse config `{}`: {message}", path.display())
             }
         }
@@ -71,6 +77,13 @@ pub struct ExplicitConfigResolver<'a> {
 }
 
 impl CommandResolver for ExplicitConfigResolver<'_> {
+    fn is_pure(&self) -> bool {
+        match &self.config.rules {
+            ConfigRules::Static(_) => true,
+            ConfigRules::Js(js) => !js.has_dynamic_rules(),
+        }
+    }
+
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
         match &self.config.rules {
             ConfigRules::Static(rules) => rules.resolve(ctx),
@@ -160,13 +173,6 @@ impl<'de> Deserialize<'de> for OrderedRules {
     }
 }
 
-#[derive(Deserialize)]
-struct PackageJsonConfig {
-    staged: Option<OrderedRules>,
-    #[serde(rename = "lint-staged")]
-    lint_staged: Option<OrderedRules>,
-}
-
 const CANDIDATE_FILES: &[&str] = &[
     ".stagedrc.json",
     "staged.json",
@@ -210,13 +216,46 @@ const CANDIDATE_FILES: &[&str] = &[
     "package.yml",
 ];
 
-pub fn load_explicit_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
-    parse_file(path, true)
+pub fn load_explicit_config(
+    path: &Path,
+    cwd: &Path,
+    cancel: CancelToken,
+    quiet: bool,
+) -> Result<LoadedConfig, ConfigError> {
+    parse_file(path, Some(cwd), cancel, quiet)
 }
 
-/// Discover a single config in `dir` (ignoring invalid `package.{json,yaml,yml}` during
-/// auto-discovery, matching `lint-staged`).
-pub fn find_config_in_dir(dir: &Path) -> Result<Option<LoadedConfig>, ConfigError> {
+/// Fast startup check for whether any JS/TS config file exists walking up from `start_dir` to the
+/// nearest `.git` boundary, so pure JSON/YAML/TOML repos keep the zero-mutation fast path.
+pub fn has_ancestor_js_config(start_dir: &Path) -> bool {
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        for name in CANDIDATE_FILES {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                if is_js_config_path(&candidate) {
+                    return true;
+                }
+                if !matches!(*name, "package.json" | "package.yaml" | "package.yml") {
+                    return false;
+                }
+            }
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+/// Discover a single config in `dir` (ignoring broken `package.{json,yaml,yml}` manifest syntax
+/// during auto-discovery, while still surfacing invalid `staged`/`lint-staged` values).
+pub fn find_config_in_dir(
+    dir: &Path,
+    cancel: &CancelToken,
+    quiet: bool,
+) -> Result<Option<LoadedConfig>, ConfigError> {
     for name in CANDIDATE_FILES {
         let candidate = dir.join(name);
         if !candidate.is_file() {
@@ -225,12 +264,13 @@ pub fn find_config_in_dir(dir: &Path) -> Result<Option<LoadedConfig>, ConfigErro
         if matches!(*name, "package.json" | "package.yaml" | "package.yml") {
             match parse_package_manifest(&candidate) {
                 Ok(Some(cfg)) => return Ok(Some(cfg)),
-                // Matching lint-staged: skip manifests without a staged key or with broken syntax.
-                Ok(None) | Err(ConfigError::Parse { .. }) => continue,
+                // Skip manifests without a staged key or with invalid manifest syntax.
+                Ok(None) | Err(ConfigError::InvalidManifest { .. }) => continue,
+                // Propagate invalid `staged`/`lint-staged` field values inside a valid manifest.
                 Err(err) => return Err(err),
             }
         }
-        return parse_file(&candidate, false).map(Some);
+        return parse_file(&candidate, None, cancel.clone(), quiet).map(Some);
     }
     Ok(None)
 }
@@ -241,12 +281,18 @@ pub fn find_config_in_dir(dir: &Path) -> Result<Option<LoadedConfig>, ConfigErro
 pub struct MultiDirConfigResolver {
     pub relative: bool,
     pub quiet: bool,
+    pub has_js_config: bool,
+    pub cancel: CancelToken,
 }
 
 /// A loaded config plus `(repo_path, path_relative_to_config_dir, abs_path)` tuples in its scope.
 type ConfigScope = (Arc<LoadedConfig>, Vec<(String, String, PathBuf)>);
 
 impl CommandResolver for MultiDirConfigResolver {
+    fn is_pure(&self) -> bool {
+        !self.has_js_config
+    }
+
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
         let canonical_root =
             fs::canonicalize(ctx.repo_root).unwrap_or_else(|_| ctx.repo_root.to_path_buf());
@@ -260,8 +306,14 @@ impl CommandResolver for MultiDirConfigResolver {
             let abs = fs::canonicalize(&file.abs_path).unwrap_or_else(|_| file.abs_path.clone());
             let start_dir = abs.parent().unwrap_or(&canonical_root);
 
-            let config = find_closest_config(start_dir, &canonical_root, &mut dir_cache)
-                .map_err(|e| ResolveError::Custom(e.to_string()))?;
+            let config = find_closest_config(
+                start_dir,
+                &canonical_root,
+                &self.cancel,
+                self.quiet,
+                &mut dir_cache,
+            )
+            .map_err(|e| ResolveError::Custom(e.to_string()))?;
 
             if let Some(cfg) = config {
                 let rel_to_cfg = relative_slash_path(&abs, &cfg.dir);
@@ -276,8 +328,14 @@ impl CommandResolver for MultiDirConfigResolver {
         if grouped.is_empty() {
             // If no config exists even at cwd/repo_root, surface ConfigError::NotFound cleanly
             // (matching lint-staged exiting non-zero when no config exists in the repo).
-            let fallback = find_closest_config(ctx.cwd, &canonical_root, &mut dir_cache)
-                .map_err(|e| ResolveError::Custom(e.to_string()))?;
+            let fallback = find_closest_config(
+                ctx.cwd,
+                &canonical_root,
+                &self.cancel,
+                self.quiet,
+                &mut dir_cache,
+            )
+            .map_err(|e| ResolveError::Custom(e.to_string()))?;
             if fallback.is_none() {
                 return Err(ResolveError::Custom(ConfigError::NotFound.to_string()));
             }
@@ -407,6 +465,8 @@ impl CommandResolver for MultiDirConfigResolver {
 fn find_closest_config(
     start_dir: &Path,
     repo_root: &Path,
+    cancel: &CancelToken,
+    quiet: bool,
     cache: &mut HashMap<PathBuf, Option<Arc<LoadedConfig>>>,
 ) -> Result<Option<Arc<LoadedConfig>>, ConfigError> {
     let mut visited = Vec::new();
@@ -418,7 +478,7 @@ fn find_closest_config(
             found.clone_from(cached);
             break;
         }
-        if let Some(cfg) = find_config_in_dir(dir)? {
+        if let Some(cfg) = find_config_in_dir(dir, cancel, quiet)? {
             let arc = Arc::new(cfg);
             cache.insert(dir.to_path_buf(), Some(Arc::clone(&arc)));
             found = Some(arc);
@@ -484,9 +544,14 @@ fn finalize_loaded_config(path: &Path, ordered: OrderedRules) -> Result<LoadedCo
     })
 }
 
-fn parse_file(path: &Path, explicit: bool) -> Result<LoadedConfig, ConfigError> {
+fn parse_file(
+    path: &Path,
+    explicit_cwd: Option<&Path>,
+    cancel: CancelToken,
+    quiet: bool,
+) -> Result<LoadedConfig, ConfigError> {
     if is_js_config_path(path) {
-        let loaded = LoadedJsConfig::load(path)?;
+        let loaded = LoadedJsConfig::load(path, explicit_cwd, cancel, quiet)?;
         return Ok(LoadedConfig {
             path: loaded.path.clone(),
             dir: loaded.dir.clone(),
@@ -510,7 +575,6 @@ fn parse_file(path: &Path, explicit: bool) -> Result<LoadedConfig, ConfigError> 
         });
     }
 
-    let _ = explicit;
     let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
@@ -562,19 +626,42 @@ fn parse_package_manifest(path: &Path) -> Result<Option<LoadedConfig>, ConfigErr
     let is_yaml = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
-    let pkg: PackageJsonConfig = if is_yaml {
-        serde_yaml_ng::from_str(&contents).map_err(|e| ConfigError::Parse {
+    let ordered = if is_yaml {
+        let root: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&contents).map_err(|e| ConfigError::InvalidManifest {
+                path: path.to_path_buf(),
+                message: e.to_string(),
+            })?;
+        let Some(mapping) = root.as_mapping() else {
+            return Ok(None);
+        };
+        let field = mapping
+            .get(serde_yaml_ng::Value::String("staged".to_owned()))
+            .or_else(|| mapping.get(serde_yaml_ng::Value::String("lint-staged".to_owned())));
+        let Some(val) = field.filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        serde_yaml_ng::from_value::<OrderedRules>(val.clone()).map_err(|e| ConfigError::Parse {
             path: path.to_path_buf(),
             message: e.to_string(),
         })?
     } else {
-        serde_json::from_str(&contents).map_err(|e| ConfigError::Parse {
+        let root: serde_json::Value =
+            serde_json::from_str(&contents).map_err(|e| ConfigError::InvalidManifest {
+                path: path.to_path_buf(),
+                message: e.to_string(),
+            })?;
+        let Some(obj) = root.as_object() else {
+            return Ok(None);
+        };
+        let field = obj.get("staged").or_else(|| obj.get("lint-staged"));
+        let Some(val) = field.filter(|v| !v.is_null()) else {
+            return Ok(None);
+        };
+        serde_json::from_value::<OrderedRules>(val.clone()).map_err(|e| ConfigError::Parse {
             path: path.to_path_buf(),
             message: e.to_string(),
         })?
-    };
-    let Some(ordered) = pkg.staged.or(pkg.lint_staged) else {
-        return Ok(None);
     };
     finalize_loaded_config(path, ordered).map(Some)
 }

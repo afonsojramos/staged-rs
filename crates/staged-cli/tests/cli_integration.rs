@@ -395,3 +395,172 @@ export default {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+/// Regression tests for review findings in `staged-cli` (P1 #1, P1 #3, P2 #4, P2 #5, P2 #9, P2 #10):
+/// - `console.log` and >128 KiB `console.error` in JS configs neither corrupt protocol nor deadlock;
+/// - CJS `__esModule` interop and `export default null` validation;
+/// - `--config subdir/cfg.mjs --relative` runs in `options.cwd`;
+/// - monorepo `packages/app/lint-staged.config.mjs` + `--relative` + `{ title, task }` matches cwd;
+/// - dynamic JS command functions run with unstaged hunks hidden (`is_pure() == false`);
+/// - invalid `lint-staged` field in valid `package.json` surfaces a parse error;
+/// - `--no-color` clears inherited `FORCE_COLOR=1`.
+#[cfg(unix)]
+#[test]
+fn review_regressions_js_worker_cwd_cjs_package_manifest_and_color() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    // A. `console.log` + >128 KiB `console.error` + `--config configs/cfg.mjs --relative` +
+    // hidden unstaged hunks during dynamic JS function resolution.
+    let repo = temp_repo("js-hardening");
+    fs::create_dir_all(repo.join("configs")).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("configs/cfg.mjs"),
+        r#"
+import fs from 'node:fs';
+console.log('top-level stdout noise should not break protocol');
+console.error('E'.repeat(140 * 1024));
+export default {
+  '*.txt': (files) => {
+    console.log('fn stdout noise:', files.join(','));
+    for (const f of files) {
+      if (fs.readFileSync(f, 'utf8').includes('unstaged-secret')) {
+        throw new Error('dynamic function saw unhidden unstaged edit');
+      }
+    }
+    return files.map((f) => `sh -c 'sed "s/v1-staged/v1-FIXED/" "${f}" > "${f}.tmp" && mv "${f}.tmp" "${f}"'`);
+  },
+  '*.md': {
+    title: 'relative-md-task',
+    task(files) {
+      console.log('task stdout noise');
+      console.error('T'.repeat(140 * 1024));
+      for (const f of files) {
+        // Must resolve relative to repo root (`options.cwd`), NOT `configs/`.
+        fs.appendFileSync(f, 'task-ok\n');
+      }
+    },
+  },
+};
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join("src/a.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+    fs::write(repo.join("src/doc.md"), "md\n").unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    fs::write(repo.join("src/a.txt"), "v1-staged\nl2\nl3\nl4\nl5\n").unwrap();
+    fs::write(repo.join("src/doc.md"), "md-v2\n").unwrap();
+    run_git(&repo, &["add", "src/a.txt", "src/doc.md"]);
+    fs::write(
+        repo.join("src/a.txt"),
+        "v1-staged\nl2\nl3\nl4\nunstaged-secret\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--config", "configs/cfg.mjs", "--relative"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "explicit js config failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        run_git(&repo, &["show", ":src/a.txt"]),
+        "v1-FIXED\nl2\nl3\nl4\nl5\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("src/a.txt")).unwrap(),
+        "v1-FIXED\nl2\nl3\nl4\nunstaged-secret\n"
+    );
+    assert_eq!(run_git(&repo, &["show", ":src/doc.md"]), "md-v2\ntask-ok\n");
+
+    // B. Monorepo `packages/app/lint-staged.config.cjs` with CJS `__esModule` + `{ title, task }` +
+    // `--relative` invoked from repo root.
+    let mono = temp_repo("js-mono-cjs");
+    fs::create_dir_all(mono.join("packages/app/src")).unwrap();
+    fs::write(
+        mono.join("packages/app/lint-staged.config.cjs"),
+        r"
+const fs = require('node:fs');
+Object.defineProperty(exports, '__esModule', { value: true });
+exports.default = {
+  '*.txt': {
+    title: 'mono-task',
+    task(files) {
+      for (const f of files) {
+        // Worker runs in packages/app, so `f` must be `src/x.txt`, not `packages/app/src/x.txt`.
+        fs.appendFileSync(f, 'cjs-ok\n');
+      }
+    },
+  },
+};
+",
+    )
+    .unwrap();
+    fs::write(mono.join("packages/app/src/x.txt"), "start\n").unwrap();
+    run_git(&mono, &["add", "-A"]);
+
+    let out = Command::new(bin)
+        .current_dir(&mono)
+        .arg("--relative")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "mono cjs config failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        run_git(&mono, &["show", ":packages/app/src/x.txt"]),
+        "start\ncjs-ok\n"
+    );
+
+    // C. Valid `package.json` with invalid `lint-staged` value surfaces a parse error (not NotFound),
+    // and `--no-color` clears inherited `FORCE_COLOR=1`.
+    let bad_pkg = temp_repo("bad-pkg-field");
+    fs::write(
+        bad_pkg.join("package.json"),
+        r#"{ "name": "x", "lint-staged": { "*.ts": 123 } }"#,
+    )
+    .unwrap();
+    fs::write(bad_pkg.join("a.ts"), "a\n").unwrap();
+    run_git(&bad_pkg, &["add", "-A"]);
+    let out = Command::new(bin).current_dir(&bad_pkg).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("failed to parse config"),
+        "expected parse error, got: {err}"
+    );
+
+    // `--no-color` overrides inherited `FORCE_COLOR=1`.
+    fs::write(
+        bad_pkg.join(".stagedrc.json"),
+        r#"{ "*.ts": "sh -c 'printf \"%s|%s\" \"$FORCE_COLOR\" \"$NO_COLOR\" > color.out' sh" }"#,
+    )
+    .unwrap();
+    let out = Command::new(bin)
+        .current_dir(&bad_pkg)
+        .env("FORCE_COLOR", "1")
+        .arg("--no-color")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        fs::read_to_string(bad_pkg.join("color.out")).unwrap(),
+        "|true"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&mono);
+    let _ = fs::remove_dir_all(&bad_pkg);
+}

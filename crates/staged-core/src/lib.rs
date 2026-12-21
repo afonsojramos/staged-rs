@@ -450,9 +450,9 @@ pub fn run(
                 task_results: sched.results,
             }
         }
-        ApplyOutcome::EmptyCommit => RunOutcome {
+        ApplyOutcome::EmptyCommit { modified_files } => RunOutcome {
             status: RunStatus::EmptyCommit,
-            modified_files: Vec::new(),
+            modified_files,
             recovery: None,
             task_results: sched.results,
         },

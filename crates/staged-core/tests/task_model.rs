@@ -206,6 +206,7 @@ impl CommandResolver for CallbackResolver {
             steps: vec![vec![TaskAction::Callback {
                 title: "edit in JS".to_owned(),
                 callback: self.0.clone(),
+                cwd: None,
             }]],
             files: ctx
                 .staged_files
@@ -901,4 +902,70 @@ fn diff_filter_without_diff_and_all_mode() {
         .collect();
     seen.sort();
     assert_eq!(seen, ["a.txt", "existing.txt", "fresh.txt"]);
+}
+
+/// Regression tests for review findings P1 #2, P2 #11, P2 #12:
+/// - staged symlinks (`AD`, `AT`) are excluded by Git index mode rather than `lstat`;
+/// - `--all` skips tracked files deleted in the working tree;
+/// - `--diff --diff-filter=D` excludes deleted symlinks.
+#[cfg(unix)]
+#[test]
+fn symlink_index_mode_and_deleted_files_in_all_and_diff() {
+    let repo = Repo::new("symlink-and-deleted");
+    fs::write(repo.root.join("real.txt"), "real\n").unwrap();
+    fs::write(repo.root.join("gone.txt"), "gone\n").unwrap();
+    std::os::unix::fs::symlink("real.txt", repo.root.join("old-link.txt")).unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "init"]);
+
+    // 1. Stage a symlink, then delete it in worktree (`AD`), and stage another symlink then
+    // replace it with a regular file (`AT`). Neither should be handed to tasks!
+    std::os::unix::fs::symlink("real.txt", repo.root.join("ad-link.txt")).unwrap();
+    std::os::unix::fs::symlink("real.txt", repo.root.join("at-link.txt")).unwrap();
+    fs::write(repo.root.join("real.txt"), "real-v2\n").unwrap();
+    repo.git(&["add", "ad-link.txt", "at-link.txt", "real.txt"]);
+    fs::remove_file(repo.root.join("ad-link.txt")).unwrap();
+    fs::remove_file(repo.root.join("at-link.txt")).unwrap();
+    fs::write(repo.root.join("at-link.txt"), "regular-replacement\n").unwrap();
+
+    let log_file = repo.root.join("seen.log");
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.txt",
+        vec![sh(&format!(
+            r#"for f in "$@"; do basename "$f" >> {}; done"#,
+            quote(&log_file)
+        ))],
+    )]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&log_file).unwrap(), "real.txt\n");
+
+    // 2. `--all` skips tracked files deleted in the working tree (`gone.txt`) and symlinks.
+    let _ = fs::remove_file(&log_file);
+    repo.git(&["reset", "--hard", "HEAD"]);
+    fs::remove_file(repo.root.join("gone.txt")).unwrap();
+    let mut all_opts = repo.options();
+    all_opts.all = true;
+    let outcome = staged_core::run(&all_opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    let mut seen: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    seen.sort();
+    assert_eq!(seen, ["a.txt", "real.txt"]);
+
+    // 3. `--diff --diff-filter=D` excludes deleted symlinks (`old-link.txt`).
+    let _ = fs::remove_file(&log_file);
+    repo.git(&["rm", "old-link.txt", "gone.txt"]);
+    repo.git(&["commit", "-m", "delete-link-and-file"]);
+    let mut diff_opts = repo.options();
+    diff_opts.diff = Some("HEAD~1..HEAD".into());
+    diff_opts.diff_filter = Some("D".into());
+    let outcome =
+        staged_core::run(&diff_opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&log_file).unwrap(), "gone.txt\n");
 }

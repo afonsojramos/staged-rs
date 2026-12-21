@@ -793,9 +793,9 @@ fn match_one_or_more(
     false
 }
 
-/// Strip lint-staged-style single-value braces (`*.{js}` -> `*.js`, `*.{js,{ts}}` -> `*.{js,ts}`)
-/// and redundant double braces (`*.{{js,ts}}` -> `*.{js,ts}`), while leaving escaped braces
-/// (`*.\{js\}`), `${var}`, and escaped commas (`*.{a\,b}`) untouched.
+/// Strip lint-staged-style single-value braces (`*.{js}` -> `*.js`, `*.{js,{ts}}` -> `*.{js,ts}`,
+/// `*.{js\,ts}` -> `*.js\,ts`) and redundant double braces (`*.{{js,ts}}` -> `*.{js,ts}`), while
+/// leaving escaped braces (`*.\{js\}`) and `${var}` untouched.
 ///
 /// Matches `lint-staged`'s `validateBraces` helper so callers can warn and rewrite mistaken globs.
 #[must_use]
@@ -853,27 +853,36 @@ fn find_innermost_single_value_brace(s: &str) -> Option<(usize, usize)> {
 }
 
 fn strip_double_braces(pattern: &str) -> String {
-    let bytes = pattern.as_bytes();
+    let mut output = pattern.to_owned();
+    while let Some((open, close)) = find_double_braces(&output) {
+        let mut next = String::with_capacity(output.len().saturating_sub(2));
+        next.push_str(&output[..open]);
+        next.push('{');
+        next.push_str(&output[open + 2..close]);
+        next.push('}');
+        next.push_str(&output[close + 2..]);
+        output = next;
+    }
+    output
+}
+
+fn find_double_braces(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
     let mut i = 0;
     while i + 3 < bytes.len() {
-        if bytes[i] == b'{' && bytes[i + 1] == b'{' {
+        let preceded = i > 0 && matches!(bytes[i - 1], b'\\' | b'$');
+        if !preceded && bytes[i] == b'{' && bytes[i + 1] == b'{' {
             let mut j = i + 2;
             while j + 1 < bytes.len() && bytes[j] != b'{' && bytes[j] != b'}' {
                 j += 1;
             }
             if j + 1 < bytes.len() && bytes[j] == b'}' && bytes[j + 1] == b'}' {
-                let mut next = String::with_capacity(pattern.len().saturating_sub(2));
-                next.push_str(&pattern[..i]);
-                next.push('{');
-                next.push_str(&pattern[i + 2..j]);
-                next.push('}');
-                next.push_str(&pattern[j + 2..]);
-                return next;
+                return Some((i, j));
             }
         }
         i += 1;
     }
-    pattern.to_owned()
+    None
 }
 
 #[cfg(test)]
@@ -1013,6 +1022,10 @@ mod tests {
         assert_eq!(fix_incorrect_braces("*.{js}"), "*.js");
         assert_eq!(fix_incorrect_braces("*.{js,{ts}}"), "*.{js,ts}");
         assert_eq!(fix_incorrect_braces("*.{{js,ts}}"), "*.{js,ts}");
+        assert_eq!(
+            fix_incorrect_braces("{{src,lib}}/*.{{js,ts}}"),
+            "{src,lib}/*.{js,ts}"
+        );
         assert_eq!(fix_incorrect_braces("*.{js,ts}"), "*.{js,ts}");
         assert_eq!(fix_incorrect_braces("file_{1..10}.css"), "file_{1..10}.css");
         assert_eq!(fix_incorrect_braces(r"*.\{js\}"), r"*.\{js\}");

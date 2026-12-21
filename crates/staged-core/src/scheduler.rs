@@ -235,6 +235,7 @@ pub(crate) fn run_tasks(
                                         handle.join().unwrap_or_else(|_| ExecOutcome::SpawnError {
                                             command: String::from("task step"),
                                             error: std::io::Error::other("task step panicked"),
+                                            outputs: Vec::new(),
                                         })
                                     })
                                     .collect()
@@ -263,7 +264,12 @@ pub(crate) fn run_tasks(
                                     step_failed = true;
                                     was_cancelled |= !sibling_failed || cancel.is_cancelled();
                                 }
-                                ExecOutcome::SpawnError { command, error } => {
+                                ExecOutcome::SpawnError {
+                                    command,
+                                    error,
+                                    outputs,
+                                } => {
+                                    all_outputs.extend(outputs);
                                     step_failed = true;
                                     spawn_error.get_or_insert(format!(
                                         "failed to spawn `{command}`: {error}"
@@ -383,6 +389,7 @@ fn run_action(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
     .unwrap_or_else(|_| ExecOutcome::SpawnError {
         command: action.title().to_owned(),
         error: std::io::Error::other("the action panicked"),
+        outputs: Vec::new(),
     });
     if !ctx.continue_on_error
         && matches!(
@@ -410,7 +417,11 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
             );
             execute_command_spec(spec, &files, ctx.task_index, exec)
         }
-        TaskAction::Callback { title, callback } => {
+        TaskAction::Callback {
+            title,
+            callback,
+            cwd,
+        } => {
             if exec.cancel.is_cancelled() || exec.abort.load(Ordering::Acquire) {
                 exec.sink.on_event(Event::CommandSkipped {
                     task_index: ctx.task_index,
@@ -418,11 +429,12 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
                 });
                 return ExecOutcome::Cancelled(Vec::new());
             }
+            let callback_cwd = cwd.as_deref().unwrap_or(exec.default_cwd);
             let files = format_command_files(
                 ctx.repo_paths,
                 ctx.repo_to_file,
                 exec.repo_root,
-                exec.default_cwd,
+                callback_cwd,
                 exec.default_cwd,
                 ctx.relative_paths,
             );

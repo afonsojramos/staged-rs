@@ -34,6 +34,7 @@ pub enum ExecOutcome {
     SpawnError {
         command: String,
         error: std::io::Error,
+        outputs: Vec<CommandOutput>,
     },
 }
 
@@ -239,6 +240,7 @@ pub(crate) fn execute_command_spec(
                     return ExecOutcome::SpawnError {
                         command: display,
                         error,
+                        outputs,
                     };
                 }
                 first_spawn_error.get_or_insert(error);
@@ -250,6 +252,7 @@ pub(crate) fn execute_command_spec(
         ExecOutcome::SpawnError {
             command: display,
             error,
+            outputs,
         }
     } else if any_failed {
         ExecOutcome::Failed(outputs)
@@ -290,7 +293,13 @@ fn spawn_and_wait_cancellable(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    cmd.envs(task_env.iter().map(|(key, value)| (key, value)));
+    for (key, value) in task_env {
+        if value.is_empty() {
+            cmd.env_remove(key);
+        } else {
+            cmd.env(key, value);
+        }
+    }
     if let Some(path_val) = augmented_path {
         cmd.env("PATH", path_val);
     }

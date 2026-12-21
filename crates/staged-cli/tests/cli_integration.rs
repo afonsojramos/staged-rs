@@ -227,3 +227,92 @@ fn commit_only_leaves_no_diff_after_task_fixes() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+/// Covers standalone lint-staged 17 CLI parity: `--all`, `package.yaml`, single-value brace
+/// rewriting with warning, empty config rejection, `--quiet` still reporting task error output,
+/// and `↓` lines for skipped commands.
+#[cfg(unix)]
+#[test]
+fn standalone_cli_lint_staged_parity() {
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    // 1. `package.yaml` + single-value brace rewriting (`*.{txt}` -> `*.txt`) + `--all`.
+    let repo = temp_repo("cli-parity");
+    fs::write(
+        repo.join("package.yaml"),
+        "name: demo\nlint-staged:\n  '*.{txt}':\n    - sh -c 'for f in \"$@\"; do echo ok >> \"$f\"; done' sh\n",
+    )
+    .unwrap();
+    fs::write(repo.join("a.txt"), "one\n").unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // Nothing is staged, so `--all` runs on all tracked files and rewrites `*.{txt}`.
+    let out = Command::new(bin)
+        .current_dir(&repo)
+        .arg("--all")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "staged --all failed:\n{stderr}");
+    assert!(
+        stderr.contains("Detected incorrect braces"),
+        "expected brace warning in stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("Skipping backup because `--all`"),
+        "expected --all backup warning in stderr: {stderr}"
+    );
+    assert_eq!(run_git(&repo, &["show", ":a.txt"]), "one\nok\n");
+
+    // 2. Empty config `{}` fails cleanly.
+    fs::write(repo.join(".stagedrc.json"), "{}\n").unwrap();
+    let out = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--config", ".stagedrc.json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is empty"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = fs::remove_file(repo.join(".stagedrc.json"));
+
+    // 3. `--quiet` suppresses runner chrome but keeps failing task output; normal mode prints
+    // `↓ <command>` for skipped commands after a failure.
+    fs::write(
+        repo.join(".stagedrc.json"),
+        r#"{ "*.txt": ["sh -c 'echo LINT_ERR >&2; exit 1' sh", "sh -c 'echo SHOULD_NOT_RUN' sh"] }"#,
+    )
+    .unwrap();
+    fs::write(repo.join("a.txt"), "two\n").unwrap();
+    run_git(&repo, &["add", "a.txt"]);
+
+    let quiet_out = Command::new(bin)
+        .current_dir(&repo)
+        .arg("--quiet")
+        .output()
+        .unwrap();
+    assert!(!quiet_out.status.success());
+    let quiet_err = String::from_utf8_lossy(&quiet_out.stderr);
+    assert!(
+        quiet_err.contains("LINT_ERR"),
+        "--quiet must still print failing task stderr: {quiet_err}"
+    );
+    assert!(
+        !quiet_err.contains("▶"),
+        "--quiet must suppress runner progress lines: {quiet_err}"
+    );
+
+    let loud_out = Command::new(bin).current_dir(&repo).output().unwrap();
+    assert!(!loud_out.status.success());
+    let loud_err = String::from_utf8_lossy(&loud_out.stderr);
+    assert!(
+        loud_err.contains("↓ sh -c 'echo SHOULD_NOT_RUN' sh"),
+        "expected skipped command line in stderr: {loud_err}"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}

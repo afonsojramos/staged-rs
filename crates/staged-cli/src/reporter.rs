@@ -36,40 +36,41 @@ impl TerminalReporter {
 
 impl EventSink for TerminalReporter {
     fn on_event(&self, event: Event<'_>) {
-        if self.quiet && !self.debug {
-            return;
-        }
-
         let _guard = self
             .lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pfx = self.debug_prefix();
+        let show_info = !self.quiet || self.debug;
 
         match event {
             Event::RepoInspected {
                 staged_count,
                 partial_count,
             } => {
-                if self.verbose || self.debug {
+                if show_info && (self.verbose || self.debug) {
                     say!(
                         "{pfx}staged: found {staged_count} staged file(s) ({partial_count} partially staged)"
                     );
                 }
             }
             Event::NoStagedFiles => {
-                say!("{pfx}staged: no staged files found.");
+                if show_info {
+                    say!("{pfx}staged: no staged files found.");
+                }
             }
             Event::NoMatchingTasks => {
-                say!("{pfx}staged: no staged files match any configured task.");
+                if show_info {
+                    say!("{pfx}staged: no staged files match any configured task.");
+                }
             }
             Event::BackupCreated { backup_ref } => {
-                if self.verbose || self.debug {
+                if show_info && (self.verbose || self.debug) {
                     say!("{pfx}staged: backup pinned at {backup_ref}");
                 }
             }
             Event::UnstagedHidden { file_count } => {
-                if self.debug || (self.verbose && file_count > 0) {
+                if show_info && (self.debug || (self.verbose && file_count > 0)) {
                     say!("{pfx}staged: hid unstaged changes for {file_count} file(s)");
                 }
             }
@@ -85,7 +86,9 @@ impl EventSink for TerminalReporter {
             Event::TaskStarted {
                 label, file_count, ..
             } => {
-                say!("{pfx}▶ {label} ({file_count} file(s))");
+                if show_info {
+                    say!("{pfx}▶ {label} ({file_count} file(s))");
+                }
             }
             Event::CommandStarted {
                 command,
@@ -93,7 +96,7 @@ impl EventSink for TerminalReporter {
                 chunk_total,
                 ..
             } => {
-                if self.verbose || self.debug {
+                if show_info && (self.verbose || self.debug) {
                     if chunk_total > 1 {
                         say!(
                             "{pfx}  $ {command} [chunk {}/{chunk_total}]",
@@ -113,11 +116,15 @@ impl EventSink for TerminalReporter {
                 ..
             } => {
                 let failed = exit_code != Some(0);
+                // Like lint-staged, `--quiet` suppresses runner chrome, never task failure output
+                // or explicit `--verbose` task output.
                 if failed || self.verbose || self.debug {
                     let ms = duration.as_millis();
                     if failed {
-                        say!("{pfx}  ✖ `{command}` failed (exit {exit_code:?}, {ms}ms)");
-                    } else {
+                        if show_info {
+                            say!("{pfx}  ✖ `{command}` failed (exit {exit_code:?}, {ms}ms)");
+                        }
+                    } else if show_info {
                         say!("{pfx}  ✓ `{command}` ({ms}ms)");
                     }
                     if !stdout.is_empty() {
@@ -131,21 +138,28 @@ impl EventSink for TerminalReporter {
             Event::CommandSpawnFailed { command, error, .. } => {
                 say!("{pfx}  ✖ `{command}` failed to start: {error}");
             }
+            Event::CommandSkipped { command, .. } => {
+                if show_info {
+                    say!("{pfx}  ↓ {command}");
+                }
+            }
             Event::TaskFinished {
                 label,
                 success,
                 duration,
                 ..
             } => {
-                let ms = duration.as_millis();
-                if success {
-                    say!("{pfx}✓ {label} ({ms}ms)");
-                } else {
-                    say!("{pfx}✖ {label} failed ({ms}ms)");
+                if show_info {
+                    let ms = duration.as_millis();
+                    if success {
+                        say!("{pfx}✓ {label} ({ms}ms)");
+                    } else {
+                        say!("{pfx}✖ {label} failed ({ms}ms)");
+                    }
                 }
             }
             Event::ApplyingChanges { targeted_count } => {
-                if self.verbose || self.debug {
+                if show_info && (self.verbose || self.debug) {
                     say!("{pfx}staged: applying modifications across {targeted_count} file(s)");
                 }
             }
@@ -157,24 +171,30 @@ impl EventSink for TerminalReporter {
                 print_recovery(recovery);
             }
             Event::RollbackStarted { reason } => {
-                let why = match reason {
-                    RollbackReason::TaskFailed => "task failure",
-                    RollbackReason::FailedOnChanges => "--fail-on-changes",
-                    RollbackReason::EmptyCommit => "empty staged diff",
-                    RollbackReason::MergeConflict => "merge conflict",
-                    RollbackReason::Cancelled => "interrupted",
-                    RollbackReason::ResolveFailed => "resolver failure",
-                };
-                say!("{pfx}↩ Rolling back working tree and index ({why})...");
-            }
-            Event::RollbackFinished { preserved_recovery } => {
-                if preserved_recovery {
-                    say!("{pfx}↩ Restored original repository state (recovery patch preserved).");
-                } else {
-                    say!("{pfx}↩ Restored original repository state.");
+                if show_info {
+                    let why = match reason {
+                        RollbackReason::TaskFailed => "task failure",
+                        RollbackReason::FailedOnChanges => "--fail-on-changes",
+                        RollbackReason::EmptyCommit => "empty staged diff",
+                        RollbackReason::MergeConflict => "merge conflict",
+                        RollbackReason::Cancelled => "interrupted",
+                        RollbackReason::ResolveFailed => "resolver failure",
+                    };
+                    say!("{pfx}↩ Rolling back working tree and index ({why})...");
                 }
             }
-            Event::Completed { status, duration } if self.verbose || self.debug => {
+            Event::RollbackFinished { preserved_recovery } => {
+                if show_info {
+                    if preserved_recovery {
+                        say!(
+                            "{pfx}↩ Restored original repository state (recovery patch preserved)."
+                        );
+                    } else {
+                        say!("{pfx}↩ Restored original repository state.");
+                    }
+                }
+            }
+            Event::Completed { status, duration } if show_info && (self.verbose || self.debug) => {
                 say!(
                     "{pfx}staged: completed with {status:?} in {}ms",
                     duration.as_millis()

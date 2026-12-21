@@ -14,6 +14,9 @@ use staged_core::{
 #[derive(Debug)]
 pub enum ConfigError {
     NotFound,
+    Empty {
+        path: PathBuf,
+    },
     Io {
         path: PathBuf,
         source: std::io::Error,
@@ -29,8 +32,11 @@ impl fmt::Display for ConfigError {
         match self {
             Self::NotFound => write!(
                 f,
-                "no staged configuration found (looked for .stagedrc*, staged.{{json,toml,yaml,yml}}, .lintstagedrc*, package.json)"
+                "no staged configuration found (looked for .stagedrc*, staged.{{json,toml,yaml,yml}}, .lintstagedrc*, package.{{json,yaml,yml}})"
             ),
+            Self::Empty { path } => {
+                write!(f, "staged configuration in `{}` is empty", path.display())
+            }
             Self::Io { path, source } => {
                 write!(f, "failed to read config `{}`: {source}", path.display())
             }
@@ -47,6 +53,7 @@ pub struct LoadedConfig {
     pub path: PathBuf,
     pub dir: PathBuf,
     pub rules: StaticRules,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -147,26 +154,31 @@ const CANDIDATE_FILES: &[&str] = &[
     ".lintstagedrc.yml",
     ".lintstagedrc",
     "package.json",
+    "package.yaml",
+    "package.yml",
 ];
 
 pub fn load_explicit_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
-    parse_file(path)
+    parse_file(path, true)
 }
 
-/// Discover a single config walking up from `start_dir` to `stop_dir` (or `.git` boundary).
+/// Discover a single config in `dir` (ignoring invalid `package.{json,yaml,yml}` during
+/// auto-discovery, matching `lint-staged`).
 pub fn find_config_in_dir(dir: &Path) -> Result<Option<LoadedConfig>, ConfigError> {
     for name in CANDIDATE_FILES {
         let candidate = dir.join(name);
         if !candidate.is_file() {
             continue;
         }
-        if *name == "package.json" {
-            if let Some(cfg) = parse_package_json(&candidate)? {
-                return Ok(Some(cfg));
+        if matches!(*name, "package.json" | "package.yaml" | "package.yml") {
+            match parse_package_manifest(&candidate) {
+                Ok(Some(cfg)) => return Ok(Some(cfg)),
+                // Matching lint-staged: skip manifests without a staged key or with broken syntax.
+                Ok(None) | Err(ConfigError::Parse { .. }) => continue,
+                Err(err) => return Err(err),
             }
-            continue;
         }
-        return parse_file(&candidate).map(Some);
+        return parse_file(&candidate, false).map(Some);
     }
     Ok(None)
 }
@@ -174,7 +186,9 @@ pub fn find_config_in_dir(dir: &Path) -> Result<Option<LoadedConfig>, ConfigErro
 /// Multi-directory monorepo config resolver (matching `lint-staged` 17):
 /// each staged file is matched against its closest ancestor config directory up to `repo_root`,
 /// with commands executed in that config's directory.
-pub struct MultiDirConfigResolver;
+pub struct MultiDirConfigResolver {
+    pub quiet: bool,
+}
 
 /// A loaded config plus `(repo_path, path_relative_to_config_dir)` pairs in its scope.
 type ConfigScope = (Arc<LoadedConfig>, Vec<(String, String)>);
@@ -221,6 +235,11 @@ impl CommandResolver for MultiDirConfigResolver {
         let multiple_configs = grouped.len() > 1;
 
         for (_cfg_path, (cfg, files)) in grouped {
+            if !self.quiet {
+                for warning in &cfg.warnings {
+                    say!("{warning}");
+                }
+            }
             let cfg_rel_prefix = if multiple_configs {
                 let rel = relative_slash_path(&cfg.dir, &canonical_root);
                 if rel == "." {
@@ -313,22 +332,75 @@ fn find_closest_config(
     Ok(found)
 }
 
-fn parse_file(path: &Path) -> Result<LoadedConfig, ConfigError> {
+fn finalize_loaded_config(path: &Path, ordered: OrderedRules) -> Result<LoadedConfig, ConfigError> {
+    if ordered.0.is_empty() {
+        return Err(ConfigError::Empty {
+            path: path.to_path_buf(),
+        });
+    }
+    let mut warnings = Vec::new();
+    let mut uses_git_add = false;
+    let mut rules = Vec::with_capacity(ordered.0.len());
+    for mut rule in ordered.0 {
+        let fixed = staged_core::glob::fix_incorrect_braces(&rule.pattern);
+        if fixed != rule.pattern {
+            warnings.push(format!(
+                "⚠ Detected incorrect braces with only single value: `{}`. Reformatted as: `{fixed}`",
+                rule.pattern
+            ));
+            rule.pattern = fixed;
+        }
+        if rule
+            .steps
+            .iter()
+            .any(|step| step.iter().any(|cmd| cmd.title.contains("git add")))
+        {
+            uses_git_add = true;
+        }
+        rules.push(rule);
+    }
+    if uses_git_add {
+        warnings.push(
+            "⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index."
+                .to_owned(),
+        );
+    }
+
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = canonical
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+
+    Ok(LoadedConfig {
+        path: canonical,
+        dir,
+        rules: StaticRules::new(rules),
+        warnings,
+    })
+}
+
+fn parse_file(path: &Path, explicit: bool) -> Result<LoadedConfig, ConfigError> {
+    if path.file_name().is_some_and(|name| {
+        matches!(
+            name.to_str(),
+            Some("package.json" | "package.yaml" | "package.yml")
+        )
+    }) {
+        return parse_package_manifest(path)?.ok_or_else(|| ConfigError::Parse {
+            path: path.to_path_buf(),
+            message: format!(
+                "{} contains neither a `staged` nor a `lint-staged` field",
+                path.file_name()
+                    .map_or("package manifest".into(), |n| n.to_string_lossy())
+            ),
+        });
+    }
+
+    let _ = explicit;
     let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-
-    if path
-        .file_name()
-        .is_some_and(|name| name.to_string_lossy() == "package.json")
-    {
-        return parse_package_json(path)?.ok_or_else(|| ConfigError::Parse {
-            path: path.to_path_buf(),
-            message: "package.json contains neither a `staged` nor a `lint-staged` field"
-                .to_owned(),
-        });
-    }
 
     let ext = path
         .extension()
@@ -365,40 +437,32 @@ fn parse_file(path: &Path) -> Result<LoadedConfig, ConfigError> {
         }
     };
 
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let dir = canonical
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-
-    Ok(LoadedConfig {
-        path: canonical,
-        dir,
-        rules: StaticRules::new(ordered.0),
-    })
+    finalize_loaded_config(path, ordered)
 }
 
-fn parse_package_json(path: &Path) -> Result<Option<LoadedConfig>, ConfigError> {
+fn parse_package_manifest(path: &Path) -> Result<Option<LoadedConfig>, ConfigError> {
     let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let pkg: PackageJsonConfig =
+    let is_yaml = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+    let pkg: PackageJsonConfig = if is_yaml {
+        serde_yaml_ng::from_str(&contents).map_err(|e| ConfigError::Parse {
+            path: path.to_path_buf(),
+            message: e.to_string(),
+        })?
+    } else {
         serde_json::from_str(&contents).map_err(|e| ConfigError::Parse {
             path: path.to_path_buf(),
             message: e.to_string(),
-        })?;
+        })?
+    };
     let Some(ordered) = pkg.staged.or(pkg.lint_staged) else {
         return Ok(None);
     };
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let dir = canonical
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    Ok(Some(LoadedConfig {
-        path: canonical,
-        dir,
-        rules: StaticRules::new(ordered.0),
-    }))
+    finalize_loaded_config(path, ordered).map(Some)
 }
 
 fn relative_slash_path(target: &Path, base: &Path) -> String {

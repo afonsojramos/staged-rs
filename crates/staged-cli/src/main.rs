@@ -52,6 +52,7 @@ mod signals {
     pub fn keep_ignored(_signals: &[i32]) {}
 }
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -99,9 +100,21 @@ struct Cli {
     #[arg(long = "repo-root")]
     repo_root: Option<PathBuf>,
 
+    /// Run tasks on all files tracked in Git instead of only staged files.
+    #[arg(short = 'a', long = "all")]
+    all: bool,
+
     /// Allow tasks to leave an empty staged diff without failing.
     #[arg(long = "allow-empty")]
     allow_empty: bool,
+
+    /// Force ANSI color output in tasks (`--no-color` disables it).
+    #[arg(long = "color", overrides_with = "no_color")]
+    color: bool,
+
+    /// Disable ANSI color output in tasks.
+    #[arg(long = "no-color")]
+    no_color: bool,
 
     /// Run tasks concurrently (positive integer, `true`, or `false` for serial).
     #[arg(
@@ -200,11 +213,16 @@ fn main() -> ExitCode {
 
     let explicit_cfg = match cli.config.as_deref() {
         Some(path) => match load_explicit_config(path) {
-            Ok(cfg) => Some(cfg),
-            Err(err) => {
+            Ok(cfg) => {
                 if !cli.quiet {
-                    say!("staged: {err}");
+                    for warning in &cfg.warnings {
+                        say!("{warning}");
+                    }
                 }
+                Some(cfg)
+            }
+            Err(err) => {
+                say!("staged: {err}");
                 return ExitCode::from(1);
             }
         },
@@ -213,36 +231,68 @@ fn main() -> ExitCode {
 
     let effective_cwd = cwd;
 
-    let hide_partially_staged = if cli.no_hide_partially_staged {
+    let hide_partially_staged = if cli.no_hide_partially_staged || cli.hide_unstaged {
         false
     } else {
-        // Enabled by default unless explicitly disabled.
+        // Enabled by default unless explicitly disabled or superseded by `--hide-unstaged`.
         let _ = cli.hide_partially_staged;
         true
     };
+    let stash = !cli.no_stash && cli.diff.is_none() && !cli.all;
     // lint-staged keeps a `--fail-on-changes` run's fixes in the working tree for review unless
-    // `--revert` is passed.
-    let revert = if cli.no_revert {
+    // `--revert` is passed, and disables revert whenever backup stash is disabled.
+    let revert = if cli.no_revert || !stash {
         false
     } else {
         cli.revert || !cli.fail_on_changes
     };
 
+    let colors = if cli.no_color {
+        false
+    } else if cli.color {
+        true
+    } else {
+        colors_enabled()
+    };
+
+    if !cli.quiet {
+        if cli.diff.is_some() {
+            say!("⚠ Skipping backup because `--diff` was used.");
+        } else if cli.all {
+            say!("⚠ Skipping backup because `--all` was used. This might result in data loss.");
+        } else if cli.no_stash {
+            say!(
+                "⚠ Skipping backup because `--no-stash` was used. This might result in data loss."
+            );
+        }
+        if !hide_partially_staged && !cli.hide_unstaged && cli.diff.is_none() && !cli.all {
+            say!(
+                "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used."
+            );
+        }
+    }
+
     let mut options = RunOptions {
         cwd: effective_cwd,
         repo_root: cli.repo_root,
-        stash: !cli.no_stash,
+        all: cli.all,
+        stash,
         hide_partially_staged,
         hide_unstaged: cli.hide_unstaged,
         revert,
         fail_on_changes: cli.fail_on_changes,
-        allow_empty: cli.allow_empty,
+        allow_empty: cli.allow_empty || cli.all,
         relative: cli.relative,
         continue_on_error: cli.continue_on_error,
         diff: cli.diff,
         diff_filter: cli.diff_filter,
         max_arg_length: cli.max_arg_length,
         verbose: cli.verbose,
+        task_env: vec![if colors {
+            ("FORCE_COLOR".into(), "true".into())
+        } else {
+            ("NO_COLOR".into(), "true".into())
+        }],
         ..RunOptions::default()
     };
 
@@ -268,9 +318,10 @@ fn main() -> ExitCode {
 
     let reporter = TerminalReporter::new(options.verbose, cli.quiet, cli.debug);
 
+    let multi_resolver = MultiDirConfigResolver { quiet: cli.quiet };
     let resolver: &dyn CommandResolver = match explicit_cfg.as_ref() {
         Some(cfg) => &cfg.rules,
-        None => &MultiDirConfigResolver,
+        None => &multi_resolver,
     };
 
     match staged_core::run(&options, resolver, &reporter, &cancel) {
@@ -307,10 +358,24 @@ fn main() -> ExitCode {
             }
         }
         Err(err) => {
-            if !cli.quiet {
-                say!("staged: {err}");
-            }
+            say!("staged: {err}");
             ExitCode::from(1)
         }
     }
+}
+
+/// Node.js's color rules, which lint-staged follows: `FORCE_COLOR` decides first (empty, `1`,
+/// `true`, `2`, and `3` turn colors on, any other value off), then `NO_COLOR`,
+/// `NODE_DISABLE_COLORS`, and `TERM=dumb` turn them off, else colors follow whether stdout is a
+/// terminal.
+fn colors_enabled() -> bool {
+    if let Some(force) = std::env::var_os("FORCE_COLOR") {
+        return ["", "1", "true", "2", "3"]
+            .iter()
+            .any(|value| force == *value);
+    }
+    let disabled = std::env::var_os("NO_COLOR").is_some()
+        || std::env::var_os("NODE_DISABLE_COLORS").is_some()
+        || std::env::var_os("TERM").is_some_and(|term| term == "dumb");
+    !disabled && std::io::stdout().is_terminal()
 }

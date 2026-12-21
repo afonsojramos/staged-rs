@@ -1,0 +1,103 @@
+# Architecture
+
+This document explains how `staged-core` and `staged-cli` work under the hood, why the engine avoids `git stash` and `git reset --hard`, and how partial-staging merges, concurrency, and cancellation stay safe.
+
+## Two-crate split
+
+`staged-rs` separates the execution engine from CLI concerns:
+
+- **`staged-core`** owns Git inspection, backup and rollback, partial-staging hiding and 3-way merging, glob matching, overlap DAG scheduling, argument chunking, and process-tree cancellation. It depends only on `thiserror` and standard library threads, with no C libraries and no async runtime.
+- **`staged-cli`** owns argument parsing (`clap`), config discovery (JSON, YAML, TOML, `package.{json,yaml,yml}`, and an on-demand Node.js worker for JS/TS configs), signal bridging (`ctrlc`), and terminal output.
+
+Embedders such as `vite-plus` depend only on `staged-core`, implement `CommandResolver` and `EventSink`, and link the engine directly into their existing binary.
+
+## Git plumbing state machine
+
+Every run executes six phases inside a per-worktree lock:
+
+### 1. Per-worktree locking
+
+Before inspecting Git state, `GitSession` acquires an exclusive non-blocking OS file lock (`flock` on Unix, `LockFileEx` on Windows) on `<git-dir>/staged.lock` plus an in-process registry keyed by canonical `<git-dir>`.
+
+- Because the lock lives in `<git-dir>` (which is unique per linked worktree), two worktrees of the same repository run concurrently without blocking each other.
+- Because the kernel releases the file lock automatically on process exit or `SIGKILL`, a hard crash never leaves a stale lock behind.
+- On filesystems without OS file locks (`ENOSYS`/`EOPNOTSUPP`), `staged-core` falls back to an `O_CREAT | O_EXCL` marker file and reports clear cleanup instructions if a crashed run left it behind.
+
+### 2. Inspection and pure-resolver fast path
+
+`inspect_repo_locked` reads the Git index and working tree via `git status --porcelain=v2 -z` (or `git diff --raw -z` in `--diff` / `--diff-filter` mode, or `git ls-files -z` in `--all` mode).
+
+- Authoritative Git index modes filter out submodules (`160000`) and symlinks (`120000`), even when `core.symlinks=false` on Windows or when a symlink is deleted in the working tree (`AD`/`MD`).
+- Every internal Git command sets `GIT_LITERAL_PATHSPECS=1` and `-c core.quotepath=false` so route paths such as `src/routes/[id]/page.tsx`, spaces, and non-ASCII filenames never trigger pathspec globbing or octal quoting.
+- If `resolver.is_pure_for(&ctx)` returns `true` and zero tasks match the staged files, the session exits immediately before creating any backup or touching disk.
+- If `resolver.is_pure_for(&ctx)` returns `false` (for example, when any staged file's closest config is a JS/TS file with dynamic functions), resolution waits until Phase 4 so unstaged edits are backed up and hidden first.
+
+### 3. Isolated backup snapshots (`O` and `B`)
+
+Instead of touching `refs/stash`, `staged-core` builds two tree objects using an isolated temporary `GIT_INDEX_FILE` inside `<git-dir>/staged-run-<id>/`:
+
+1. **`O` (original index tree)**: `git write-tree` on the live index.
+2. **`B` (original working-tree snapshot)**: copies the live index to `<run-dir>/backup.index`, updates it with every tracked working-tree modification and deletion (`git update-index`), and runs `git write-tree`.
+
+When `stash` is enabled, `staged-core` writes a stash-compatible merge commit (parent 1 = `HEAD`, parent 2 = `O`, tree = `B` when `HEAD` exists) and pins it at a private ref `refs/staged-backup/<id>`. When `--no-stash` is passed and partially staged files still need hiding, `staged-core` builds `backup.index`, `O`, and `B` without writing any ref.
+
+### 4. Hiding unstaged edits
+
+When `hide_partially_staged` or `hide_unstaged` is active, `staged-core` sets `self.hidden = true` before mutating the working tree, then runs:
+
+```sh
+git checkout-index -f -z --stdin
+```
+
+If `checkout-index` fails partway through, `Drop` still observes `self.hidden == true` and restores the pre-run state instead of deleting the backup.
+
+### 5. Overlap DAG scheduling and execution
+
+`scheduler.rs` builds a directed acyclic graph over the resolved tasks in declaration order:
+
+- If task B shares any matched file with an earlier task A, B gets a dependency edge from A.
+- Tasks with disjoint file sets have no dependency edges and run concurrently on a bounded `std::thread::scope` pool.
+- Inside a single task, steps run sequentially; actions inside a nested array step (`["a", ["b", "c"], "d"]`) run concurrently.
+- Commands whose arguments exceed `max_arg_length` (128 KB on Unix, 24 KB on Windows) are chunked automatically.
+- `git` commands always execute with `repo_root` as their working directory so repository-relative pathspecs match `lint-staged`.
+- Each spawned process runs in its own Unix process group (`setpgid(0, 0)`) or Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Cancellation or abort kills the entire process tree, including grandchildren that inherited stdout/stderr pipes.
+
+### 6. Staging and batched parallel 3-way merge
+
+After tasks finish, `staged-core` detects tracked files modified during the run and handles two cases:
+
+- **Untouched hidden files**: Restored in one `GIT_INDEX_FILE=backup.index git checkout-index -f -z --stdin` call (and `AD`/`MD` worktree deletions re-applied).
+- **Hidden files modified by tasks**: Merged via `merge_partial_files` in `crates/staged-core/src/git/merge.rs`:
+  1. Two parallel `git ls-tree -z` calls (chunked to 64 paths) fetch pre-run modes for `O` and `B` to preserve executable bits (`100755`) and reject symlinks/submodules/typechanges.
+  2. For a single file, two parallel `git cat-file --filters` calls extract `base` (`O`) and `theirs` (`B`) with `core.autocrlf` and smudge filters applied. For two or more files, two parallel `git checkout-index --prefix=<dir>/ -f -z --stdin` calls materialize all filtered `base` and `theirs` blobs at once.
+  3. A bounded worker pool (up to 8 threads) runs `git merge-file -p <ours> <base> <theirs>` in parallel across all candidates, mapping exit code `0` to a clean merge and `1..=127` or binary `255` to a conflict.
+
+If any file conflicts:
+
+1. `staged-core` writes a neutral binary-safe diff (`git diff --no-ext-diff --no-color --binary`) from `O` to `B` for the conflicted paths before modifying the index or clearing `self.hidden`.
+2. When rollback is enabled (`stash && revert`), `staged-core` rolls back atomically and leaves the conflict patch at `<git-dir>/staged-unstaged-conflict.patch`.
+3. When rollback is disabled (`--no-revert` or `--no-stash`), `staged-core` stages task fixes, writes all clean merges back, restores untouched unstaged files, and reports the saved conflict patch path.
+
+### Atomic rollback without `git reset --hard`
+
+Rollback never invokes `git reset --hard`:
+
+1. Restores the live index to `O` via `git read-tree --reset <O>`.
+2. Restores tracked working-tree contents to `B` via `GIT_INDEX_FILE=backup.index git checkout-index -a -f`, removes paths created during the run that were absent from `B`, and replays pre-run worktree deletions (`AD`/`MD`).
+3. Leaves `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, and untracked files untouched.
+
+## Hook `GIT_INDEX_FILE` handling
+
+During `git commit -a` or `git commit --only <files>`, Git passes a temporary index in `GIT_INDEX_FILE` (such as `.git/index.lock` or `.git/next-index-*`).
+
+- `staged-core` reads from and stages into the exact index Git provided.
+- For `git commit --only <files>`, `staged-core` stages only matched files into Git's temporary commit index and also keeps the repository's default `.git/index` in sync so post-commit `git status` shows no stray diff.
+- If Git deletes the temporary index mid-run, `staged-core` aborts without recreating it.
+
+## On-demand JS/TS worker (`staged-cli`)
+
+To keep static configs free of Node.js startup overhead while supporting `lint-staged` JS and TS configs:
+
+- `MultiDirConfigResolver::is_pure_for` walks each staged file's ancestor directories up to `repo_root` using cached `stat` checks without parsing configs or spawning Node.js.
+- Only when an active config has a `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, or `.cts` extension does `staged-cli` spawn a Node.js bridge (`js_config.rs`).
+- The bridge isolates its JSON-RPC protocol channel from `console.log` and `process.stdout.write`, drains `stderr` on a background thread so large logs cannot deadlock pipe buffers, unwraps transpiled CJS `__esModule` default exports, and multiplexes concurrent `{ title, task }` callbacks by request ID with `CancelToken` polling.

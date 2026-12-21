@@ -1,32 +1,287 @@
+<div align="center">
+
 # staged-rs
 
-Fast, library-first, zero-C Rust engine and CLI for running tasks on Git staged files, designed for direct embedding in `vite-plus` (`vp staged`) and standalone pre-commit hook use.
+**Fast, zero-C Rust engine and CLI for running tasks on Git staged files.**
 
-## Architecture
+Drop-in replacement for `lint-staged` 17 and embeddable native engine for [`vite-plus`](https://github.com/voidzero-dev/vite-plus) (`vp staged`).
 
-- [`crates/staged-core`](crates/staged-core): Embeddable pure-Rust library crate with minimal dependencies (`thiserror` only; no `tokio`, no `libgit2`, no `clap`).
-  - **Config-agnostic resolver API**: `CommandResolver` trait supports both zero-Node `StaticRules` and dynamic callback resolvers (such as `vite-plus` evaluating JS config functions via N-API after unstaged hunks are safely backed up).
-  - **`lint-staged` glob parity**: Custom picomatch-compatible matcher supporting `!pattern`, extglobs (`!(a|b)`, `?(...)`, `*(...)`, `+(...)`, `@(...)`), brace expansion (`{a,b}`, `{1..5}`), dotfiles, and basename matching when a pattern has no `/`.
-  - **Overlap dependency DAG**: Automatically serializes tasks with overlapping matched files in declaration order while running disjoint file sets in parallel via `std::thread::scope`.
-  - **Safe Git plumbing state machine**: Uses `write-tree`, an isolated `GIT_INDEX_FILE` backup index, `checkout-index`, and `git merge-file` 3-way merges instead of `git stash` or `git reset --hard`. Preserves `MERGE_HEAD`/`REBASE_HEAD`, works on initial commits with no `HEAD`, honors hook `GIT_INDEX_FILE` (`git commit -a` / `--only`), and preserves recovery patches on merge conflict.
-  - **Structured lifecycle events**: Emits `Event` values to a caller-supplied `EventSink` with zero hardcoded stdout.
-- [`crates/staged-cli`](crates/staged-cli): Thin standalone `staged` binary providing JSON/TOML/`package.json` config discovery, SIGINT cancellation, and terminal reporting.
+<p>
+  <a href="https://github.com/afonsojramos/staged-rs/blob/main/LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
+  <img src="https://img.shields.io/badge/rust-edition%202024-orange.svg" alt="Rust Edition 2024" />
+  <img src="https://img.shields.io/badge/staged--core%20deps-thiserror%20only-brightgreen.svg" alt="staged-core dependencies: thiserror only" />
+  <img src="https://img.shields.io/badge/git-%3E%3D%202.32-f05032.svg" alt="Git >= 2.32" />
+  <img src="https://img.shields.io/badge/lint--staged-v17%20parity-6366f1.svg" alt="lint-staged v17 parity" />
+</p>
 
-## Development
+<p>
+  <a href="#quick-start">Quick start</a>
+  &middot;
+  <a href="#benchmarks">Benchmarks</a>
+  &middot;
+  <a href="#configuration">Configuration</a>
+  &middot;
+  <a href="#cli-reference">CLI reference</a>
+  &middot;
+  <a href="#embedding-staged-core">Library API</a>
+  &middot;
+  <a href="#how-it-works">How it works</a>
+  &middot;
+  <a href="docs/architecture.md">Architecture</a>
+</p>
 
-Toolchain and build caching are managed with `mise` and `mr-boxington` (`mbx` 2.x):
+</div>
+
+---
+
+`staged-rs` splits staged-file task execution into two crates:
+
+- **[`staged-core`](crates/staged-core/README.md)** is a pure-Rust library crate with a single dependency (`thiserror`). It has no async runtime, no `libgit2`, no C toolchain, and no config parser. Hosts such as `vite-plus` link it directly into an existing binary or N-API addon.
+- **[`staged-cli`](crates/staged-cli/README.md)** is the standalone `staged` binary. It reads existing `lint-staged` and `staged` configs (JSON, TOML, YAML, `package.json`, `package.yaml`, and JS/TS modules on demand), discovers per-package configs in monorepos, and runs hooks without starting Node.js unless a JS or TS config is present.
+
+## Quick start
+
+### Requirements
+
+- Git `2.32.0` or later on `PATH`
+- Rust toolchain (managed via [`mise`](https://mise.jdx.dev/) and [`mr-boxington`](https://github.com/afonsojramos/mr-boxington) in this repository)
+- Node.js only if you use `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, or `.cts` config files
+
+### Build the standalone CLI
 
 ```sh
-mise install
-mise run check
+git clone https://github.com/afonsojramos/staged-rs.git
+cd staged-rs
+cargo build --release -p staged-cli
 ```
 
-Run the wall-clock overhead benchmark (zero-match, 1 staged file, and 10 partially staged files in a 1,000-file repository):
+The compiled binary is written to `target/release/staged` (~2.7 MB on Linux x86_64).
+
+### Add a config and run
+
+Create `.stagedrc.json` (or reuse an existing `.lintstagedrc.json`, `package.json`, or `lint-staged.config.mjs`):
+
+```json
+{
+	"*.{ts,tsx,js,jsx}": ["oxlint --fix", "oxfmt"],
+	"*.{json,md,yaml,yml}": "oxfmt"
+}
+```
+
+Run it against your currently staged files:
+
+```sh
+staged
+```
+
+To run before every commit, invoke `staged` from your `pre-commit` hook:
+
+```sh
+#!/usr/bin/env sh
+staged
+```
+
+## Benchmarks
+
+Measured with `hyperfine 2.0.0` in a 1,000-file TypeScript Git repository (20 directories, 50 files each) on Linux x86_64, Node.js `v26.15.1`, and Git `2.56.1`.
+
+Every scenario compares standalone `staged` against `lint-staged@17.7.0`, and `vp staged` backed by `staged-core` against stock `vp staged` (`vite-plus@1.11.1`, which bundles `lint-staged@17.7.0`).
+
+| Scenario | `staged` | `lint-staged 17.7` | Speedup | `vp staged` (native) | `vp staged` (bundled) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Zero-match fast exit (1 staged `.md`, rule `*.ts`) | **11.2 ms** | 66.4 ms | **5.9x** | **40.5 ms** | 60.3 ms | **1.5x** |
+| 1 fully staged `.ts` file (no-op task) | **28.5 ms** | 99.4 ms | **3.5x** | **62.4 ms** | 95.4 ms | **1.5x** |
+| 10 partially staged `.ts` files (no-op task) | **38.9 ms** | 111.7 ms | **2.9x** | **73.7 ms** | 110.9 ms | **1.5x** |
+| 100 partially staged `.ts` files (no-op task) | **57.0 ms** | 133.3 ms | **2.3x** | **90.7 ms** | 128.1 ms | **1.4x** |
+| 10 partially staged `.ts` files + formatter edit & 3-way merge | **51.8 ms** | 118.3 ms | **2.3x** | **84.0 ms** | 117.0 ms | **1.4x** |
+| Dynamic JS config (`lint-staged.config.mjs`, 10 partial `.ts`) | **60.4 ms** | 114.0 ms | **1.9x** | - | - | - |
+
+### Median peak memory (RSS, 10 partially staged files)
+
+| Runner | Median peak RSS | Relative to baseline |
+| --- | ---: | ---: |
+| `staged` (static config) | **5.9 MiB** | **12.5x less** than `lint-staged` |
+| `staged` (dynamic JS config) | **57.7 MiB** | **1.3x less** than `lint-staged` |
+| `lint-staged 17.7.0` | 73.8 MiB | 1.0x |
+| `vp staged` (native `staged-core`) | **83.9 MiB** | 6.0 MiB less than bundled `vp staged` |
+| `vp staged` (bundled `lint-staged`) | 89.9 MiB | 1.0x |
+
+### Reproducing benchmarks
+
+Run the built-in Rust overhead benchmark (zero-match, 1 staged file, and 10 partially staged files in a temporary 1,000-file repository):
 
 ```sh
 cargo run --release --example vs_lint_staged -p staged-core
 ```
 
+## Configuration
+
+`staged` discovers configs from each staged file's directory up to the Git repository root, matching `lint-staged` 17 monorepo behavior. Each config runs its commands with that config's directory as the working directory.
+
+### Discovery order
+
+Within each directory, `staged` checks these files in order:
+
+1. `.stagedrc.json`, `staged.json`
+2. `.stagedrc.toml`, `staged.toml`
+3. `.stagedrc.yaml`, `.stagedrc.yml`, `staged.yaml`, `staged.yml`, `.stagedrc`
+4. `.stagedrc.{mjs,mts,js,ts,cjs,cts}`, `staged.config.{mjs,mts,js,ts,cjs,cts}`
+5. `.lintstagedrc.json`, `.lintstagedrc.yaml`, `.lintstagedrc.yml`, `.lintstagedrc`
+6. `.lintstagedrc.{mjs,mts,js,ts,cjs,cts}`, `lint-staged.config.{mjs,mts,js,ts,cjs,cts}`
+7. `package.json`, `package.yaml`, `package.yml` (`staged` key first, then `lint-staged`)
+
+Static JSON, YAML, TOML, and manifest configs never spawn Node.js. A lightweight Node.js worker starts only when an active config file has a JS or TS extension.
+
+### Rule formats
+
+Commands in an array run sequentially. Nested arrays run their commands in parallel, matching `lint-staged` 17. Rules whose matched files overlap run sequentially in declaration order, while rules with disjoint file sets run concurrently.
+
+```json
+{
+	"*.ts": ["oxlint --fix", ["oxfmt", "tsc --noEmit"]],
+	"*.md": "oxfmt"
+}
+```
+
+Dynamic JS and TS configs support synchronous or async command functions and `{ title, task }` objects:
+
+```js
+// lint-staged.config.mjs
+export default {
+	'*.ts': (files) => `oxlint --fix ${files.join(' ')}`,
+	'*.json': {
+		title: 'Validate JSON',
+		async task(files) {
+			// runs in Node.js after unstaged changes are safely hidden
+		},
+	},
+};
+```
+
+### Glob matching
+
+`staged-core` includes a zero-dependency `picomatch`-compatible glob engine supporting:
+
+- Negated patterns (`!*.min.js`)
+- Extglobs (`!(a|b)`, `?(...)`, `*(...)`, `+(...)`, `@(...)`)
+- Brace and numeric/alpha ranges (`*.{ts,tsx}`, `file{1..5}.js`)
+- Single-value brace normalization with warnings (for example, `*.{ts}` to `*.ts`)
+- Basename matching when a pattern contains no `/`
+- Dotfile matching
+
+## CLI reference
+
+| Flag | Description |
+| --- | --- |
+| `-c, --config <PATH>` | Load an explicit JSON, YAML, TOML, JS, or TS config file. |
+| `--cwd <DIR>` | Anchor glob patterns and relative paths in `<DIR>`. |
+| `--repo-root <DIR>` | Override Git repository root detection. |
+| `-a, --all` | Run tasks on all Git-tracked files instead of only staged files (conflicts with `--diff`). |
+| `--allow-empty` | Allow tasks to revert all staged changes without failing. |
+| `--color` / `--no-color` | Force or disable ANSI colors in child task output. |
+| `-p, --concurrent <N\|BOOL>` | Concurrency limit (positive integer, `true`, or `false` for serial). Alias: `--concurrency`. |
+| `--no-concurrent` | Run one task at a time (same as `--concurrent=false`). |
+| `--continue-on-error` | Run all tasks to completion before rolling back on failure. |
+| `-d, --debug` | Print per-phase and per-command timing trace. |
+| `--diff <RANGE>` | Run on files from `git diff <RANGE>` (for example `origin/main...HEAD`) without touching the index. |
+| `--diff-filter <FILTER>` | Override `git diff --diff-filter=ACMR` in staged or `--diff` mode. |
+| `--fail-on-changes` | Exit with code `1` if tasks modify tracked files. |
+| `--hide-partially-staged` / `--no-hide-partially-staged` | Hide unstaged hunks of partially staged files before running tasks (default: enabled). |
+| `--hide-unstaged` | Hide all unstaged tracked changes before running tasks. |
+| `--no-stash` | Disable the backup ref and rollback on error (partially staged hunks are still hidden unless `--no-hide-partially-staged` is set). |
+| `-q, --quiet` | Suppress progress output while keeping failures and `--verbose` output. |
+| `-r, --relative` | Pass file paths relative to `--cwd` (or each monorepo config's directory) instead of absolute paths. |
+| `--revert` / `--no-revert` | Roll back on error or conflict (default: enabled, or disabled under `--fail-on-changes`). |
+| `-v, --verbose` | Show task stdout and stderr even when tasks succeed. |
+| `--max-arg-length <BYTES>` | Override command-line argument chunking threshold (default: 128 KB Unix, 24 KB Windows). |
+
+## Embedding `staged-core`
+
+Add `staged-core` to run staged-file tasks directly from Rust without shelling out to Node.js or another CLI:
+
+```rust
+use staged_core::{
+	CancelToken, CommandSpec, NoopEventSink, RunOptions, StaticRule, StaticRules,
+};
+
+let rules = StaticRules::new(vec![StaticRule::new(
+	"*.rs",
+	vec![CommandSpec::parse_command_string("rustfmt").unwrap()],
+)]);
+
+let options = RunOptions {
+	cwd: std::env::current_dir()?,
+	..RunOptions::default()
+};
+
+let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())?;
+```
+
+To drive custom configs (such as JavaScript rules over N-API in `vite-plus`), implement [`CommandResolver`](crates/staged-core/src/resolver.rs) and [`EventSink`](crates/staged-core/src/events.rs). Pure resolvers (`is_pure_for() == true`) run before creating backups so zero-match commits exit with zero repository mutation. Impure resolvers run after unstaged changes are backed up and hidden.
+
+See [`crates/staged-core/README.md`](crates/staged-core/README.md) for the full library guide.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["1. Lock & inspect index"] --> B{"Pure resolver<br/>matches 0 files?"}
+    B -- Yes --> Z["Fast exit (~11 ms)"]
+    B -- No --> C["2. Backup O & B<br/>(refs/staged-backup/&lt;id&gt;)"]
+    C --> D["3. Hide unstaged hunks<br/>(checkout-index)"]
+    D --> E["4. Run overlap DAG<br/>(parallel disjoint, serial overlap)"]
+    E --> F{"Tasks succeeded?"}
+    F -- No --> R["Rollback via read-tree --reset<br/>(or keep changes with --no-revert)"]
+    F -- Yes --> G["5. Stage fixes + batched<br/>parallel 3-way merge"]
+    G --> H{"Clean merge?"}
+    H -- Yes --> Done["Clean up backup &amp; exit 0"]
+    H -- Conflict --> Patch["Write conflict patch &amp;<br/>rollback (or preserve)"]
+```
+
+<details>
+<summary>Safety invariants and crash recovery</summary>
+
+- **No `git stash` pollution**: Backups live in a private ref (`refs/staged-backup/<id>`) built from an isolated `GIT_INDEX_FILE`. Concurrent runs in sibling worktrees never collide with each other or with user stashes.
+- **No `git reset --hard`**: Rollback uses `git read-tree --reset` and targeted `checkout-index` restores, so `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, and untracked files survive intact.
+- **Initial commits and hook indexes**: Works with unborn `HEAD` and honors the temporary `GIT_INDEX_FILE` Git passes during `git commit -a` and `git commit --only`.
+- **Literal pathspecs**: Every internal Git command runs with `GIT_LITERAL_PATHSPECS=1` and `core.quotepath=false`, so filenames with brackets (`src/routes/[id]/page.tsx`), spaces, or non-ASCII characters work reliably.
+- **Process-tree cancellation**: `SIGINT`, `SIGTERM`, and `SIGHUP` terminate the entire child process group (Unix `setpgid`/`killpg`) or Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before rolling back.
+- **Crash recovery**: If the process is killed with `SIGKILL`, the backup commit remains at `refs/staged-backup/<id>` in a `git stash apply --index`-compatible format. List leftover backups with `git for-each-ref refs/staged-backup/`.
+
+</details>
+
+See [`docs/architecture.md`](docs/architecture.md) for a full walkthrough of the Git state machine, batched 3-way merge, overlap scheduler, and concurrency model.
+
+## Workspace layout
+
+```text
+staged-rs/
+├── crates/
+│   ├── staged-core/     # Embeddable library (thiserror only, zero C deps)
+│   └── staged-cli/      # Standalone `staged` CLI binary
+├── docs/
+│   └── architecture.md  # State machine, merge, and concurrency design
+├── mise.toml            # Pinned Rust + mr-boxington (mbx 2.x) tasks
+└── Cargo.toml           # Workspace manifest (Rust Edition 2024, resolver 3)
+```
+
+## Development
+
+Toolchain and compilation caching are configured with `mise` and `mr-boxington` (`mbx` 2.x):
+
+```sh
+mise install
+mise run check   # cargo fmt --check, cargo clippy -D warnings, cargo test --workspace
+```
+
+Individual tasks:
+
+```sh
+mise run fmt     # format workspace
+mise run clippy  # pedantic clippy with -D warnings
+mise run test    # run all 74 unit, Git torture, concurrency, and CLI integration tests
+```
+
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE).
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

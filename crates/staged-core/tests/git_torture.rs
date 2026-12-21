@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::thread;
@@ -9,8 +10,9 @@ use std::time::{Duration, Instant};
 
 use staged_core::git::inspect::RepoLock;
 use staged_core::{
-    CancelToken, CommandResolver, CommandSpec, EngineError, GitError, NoopEventSink,
-    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules,
+    CallbackResult, CancelToken, CommandResolver, CommandSpec, EngineError, GitError,
+    NoopEventSink, ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule,
+    StaticRules, TaskAction, TaskCallback,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +32,16 @@ impl TempRepo {
         fs::create_dir_all(&dir).expect("create temp repo dir");
         #[cfg(unix)]
         let dir = fs::canonicalize(&dir).unwrap_or(dir);
+        #[cfg(windows)]
+        let dir = {
+            let c = fs::canonicalize(&dir).unwrap_or(dir);
+            let s = c.to_string_lossy();
+            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                PathBuf::from(stripped)
+            } else {
+                c
+            }
+        };
 
         let repo = Self { dir };
         repo.git(&["init", "-b", "main"]);
@@ -133,6 +145,48 @@ impl Drop for TempRepo {
 
 fn sh_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
+}
+
+struct ReplaceTextCallback {
+    from: &'static str,
+    to: &'static str,
+}
+
+impl TaskCallback for ReplaceTextCallback {
+    fn run(&self, files: &[String]) -> CallbackResult {
+        for f in files {
+            let bytes = fs::read(f).expect("read file");
+            let text = String::from_utf8(bytes).expect("utf8");
+            fs::write(f, text.replace(self.from, self.to)).expect("write file");
+        }
+        CallbackResult {
+            success: true,
+            output: String::new(),
+        }
+    }
+}
+
+struct CallbackResolver {
+    pattern: &'static str,
+    callback: Arc<dyn TaskCallback>,
+}
+
+impl CommandResolver for CallbackResolver {
+    fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+        let matched = ctx.matching_files(self.pattern)?;
+        if matched.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(vec![ResolvedTask {
+            label: self.pattern.to_owned(),
+            steps: vec![vec![TaskAction::Callback {
+                title: "replace".to_owned(),
+                callback: Arc::clone(&self.callback),
+                cwd: None,
+            }]],
+            files: matched.into_iter().map(|f| f.repo_path.clone()).collect(),
+        }])
+    }
 }
 
 fn sh_cmd(script: &str) -> CommandSpec {
@@ -588,12 +642,14 @@ fn crlf_partial_merge_and_1500_file_chunking() {
     let worktree = staged.replace("line 18: orig", "line 18: unstaged");
     crlf_repo.write_bytes("win.ts", worktree.as_bytes());
 
-    let fmt_rules = StaticRules::new(vec![StaticRule::new(
-        "*.ts",
-        vec![sh_cmd(
-            r#"for f in "$@"; do sed 's/line 02: staged/line 02: FIXED/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
-        )],
-    )]);
+    // Use an in-process callback so CRLF bytes stay untouched (MSYS2 `sed` on Windows strips `\r`).
+    let fmt_rules = CallbackResolver {
+        pattern: "*.ts",
+        callback: Arc::new(ReplaceTextCallback {
+            from: "line 02: staged",
+            to: "line 02: FIXED",
+        }),
+    };
     let outcome = staged_core::run(
         &crlf_repo.options(),
         &fmt_rules,
@@ -1036,12 +1092,14 @@ fn review_regressions_no_revert_literal_pathspecs_no_stash_and_binary() {
     bracket_repo.git(&["add", "src/routes/[id]/page.tsx"]);
     bracket_repo.write("src/routes/i/page.tsx", "sibling-unstaged\n");
 
-    let bracket_rules = StaticRules::new(vec![StaticRule::new(
-        "*.tsx",
-        vec![sh_cmd(
-            r#"for f in "$@"; do sed 's/raw/FORMATTED/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
-        )],
-    )]);
+    // Use an in-process callback so MSYS2 `sh.exe` on Windows does not glob-expand `[id]` in argv.
+    let bracket_rules = CallbackResolver {
+        pattern: "*.tsx",
+        callback: Arc::new(ReplaceTextCallback {
+            from: "raw",
+            to: "FORMATTED",
+        }),
+    };
     let b_res = staged_core::run(
         &bracket_repo.options(),
         &bracket_rules,

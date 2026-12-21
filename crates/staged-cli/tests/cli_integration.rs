@@ -17,6 +17,7 @@ fn temp_repo(label: &str) -> PathBuf {
     run_git(&dir, &["config", "user.name", "Test"]);
     run_git(&dir, &["config", "user.email", "test@example.com"]);
     run_git(&dir, &["config", "commit.gpgsign", "false"]);
+    run_git(&dir, &["config", "core.autocrlf", "false"]);
     dir
 }
 

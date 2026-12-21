@@ -67,6 +67,7 @@ impl Repo {
         git(&root, &["config", "user.name", "Test User"]);
         git(&root, &["config", "user.email", "test@example.com"]);
         git(&root, &["config", "commit.gpgsign", "false"]);
+        git(&root, &["config", "core.autocrlf", "false"]);
         fs::write(root.join("README.md"), "base\n").unwrap();
         git(&root, &["add", "-A"]);
         git(&root, &["commit", "-q", "-m", "init"]);
@@ -103,6 +104,7 @@ impl Repo {
         .collect()
     }
 
+    #[cfg(unix)]
     fn stash_list(&self) -> Vec<String> {
         git(&self.root, &["stash", "list", "--format=%H"])
             .lines()
@@ -162,6 +164,7 @@ fn sh(script: &str) -> CommandSpec {
     }
 }
 
+#[cfg(unix)]
 fn wait_for(path: &Path, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !path.exists() {
@@ -170,6 +173,7 @@ fn wait_for(path: &Path, what: &str) {
     }
 }
 
+#[cfg(unix)]
 fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }

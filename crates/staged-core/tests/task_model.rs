@@ -2,17 +2,22 @@
 //! host callback steps (`{ title, task }` objects), command titles, task environment, and the
 //! repository-root working directory for `git` commands.
 
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(unix)]
+use staged_core::NoopEventSink;
 use staged_core::{
-    CallbackResult, CancelToken, CommandResolver, CommandSpec, Event, EventSink, NoopEventSink,
-    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules,
-    TaskAction, TaskCallback,
+    CallbackResult, CancelToken, CommandResolver, CommandSpec, Event, EventSink, ResolveContext,
+    ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules, TaskAction,
+    TaskCallback,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +43,7 @@ impl Repo {
         repo.git(&["config", "user.name", "Test"]);
         repo.git(&["config", "user.email", "test@example.com"]);
         repo.git(&["config", "commit.gpgsign", "false"]);
+        repo.git(&["config", "core.autocrlf", "false"]);
         fs::write(repo.root.join("a.txt"), "base\n").unwrap();
         repo.git(&["add", "-A"]);
         repo.git(&["commit", "-q", "-m", "init"]);
@@ -81,6 +87,7 @@ impl Drop for Repo {
     }
 }
 
+#[cfg(unix)]
 fn sh(script: &str) -> CommandSpec {
     CommandSpec {
         program: "sh".to_owned(),
@@ -91,6 +98,7 @@ fn sh(script: &str) -> CommandSpec {
     }
 }
 
+#[cfg(unix)]
 fn quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }

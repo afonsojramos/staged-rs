@@ -1,3 +1,14 @@
+//! Embeddable, zero-C Rust engine for running tasks on Git staged files.
+//!
+//! Call [`run`] with [`RunOptions`], a [`CommandResolver`] (such as [`StaticRules`] or a host
+//! callback bridge), an [`EventSink`] for structured progress events, and a [`CancelToken`] wired
+//! to signal handling.
+//!
+//! `staged-core` uses low-level Git plumbing (`write-tree`, an isolated `GIT_INDEX_FILE`,
+//! `checkout-index`, batched parallel `git merge-file`, and `read-tree --reset`) instead of
+//! `git stash` or `git reset --hard`, keeping `MERGE_HEAD`, `REBASE_HEAD`, untracked files, and
+//! concurrent worktrees safe.
+
 pub mod events;
 pub mod exec;
 pub mod git;
@@ -143,6 +154,7 @@ pub struct RunOutcome {
 }
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum EngineError {
     #[error(transparent)]
     Git(#[from] GitError),

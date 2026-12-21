@@ -9,6 +9,7 @@ use std::process::{Command, Output, Stdio};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum GitError {
     #[error("failed to spawn git: {0}")]
     Spawn(#[from] std::io::Error),

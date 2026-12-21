@@ -5,8 +5,11 @@ members = ["crates/staged-core", "crates/staged-cli"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/afonsojramos/staged-rs"
+keywords = ["git", "hooks", "lint-staged", "pre-commit", "staged"]
+categories = ["development-tools", "command-line-utilities"]
 
 [workspace.dependencies]
 thiserror = "2"

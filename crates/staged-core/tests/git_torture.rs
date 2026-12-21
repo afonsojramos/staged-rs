@@ -1327,7 +1327,7 @@ fn batched_parallel_partial_merge_preserves_contents_exec_bits_and_conflicts() {
     let fmt_rules = StaticRules::new(vec![StaticRule::new(
         "*.{ts,sh}",
         vec![sh_cmd(
-            r#"for f in "$@"; do sed -i '1s/STAGED/FORMATTED/' "$f"; done"#,
+            r#"for f in "$@"; do sed '1s/STAGED/FORMATTED/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
         )],
     )]);
     let outcome = staged_core::run(
@@ -1374,7 +1374,7 @@ fn batched_parallel_partial_merge_preserves_contents_exec_bits_and_conflicts() {
     let conflict_rules = StaticRules::new(vec![StaticRule::new(
         "*.ts",
         vec![sh_cmd(
-            r#"for f in "$@"; do sed -i '1s/STAGED_/FMT_/' "$f"; done"#,
+            r#"for f in "$@"; do sed '1s/STAGED_/FMT_/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
         )],
     )]);
     let mut no_revert = repo.options();

@@ -7,6 +7,7 @@
 Drop-in replacement for `lint-staged` 17 and embeddable native engine for [`vite-plus`](https://github.com/voidzero-dev/vite-plus) (`vp staged`).
 
 <p>
+  <a href="https://github.com/afonsojramos/staged-rs/actions/workflows/ci.yml"><img src="https://github.com/afonsojramos/staged-rs/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/afonsojramos/staged-rs/blob/main/LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-edition%202024-orange.svg" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/staged--core%20deps-thiserror%20only-brightgreen.svg" alt="staged-core dependencies: thiserror only" />

@@ -2,8 +2,11 @@
 name = "staged-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
 readme = "README.md"
 description = "Fast native CLI for running tasks on Git staged files"
 
@@ -12,7 +15,7 @@ name = "staged"
 path = "src/main.rs"
 
 [dependencies]
-staged-core = { path = "../staged-core" }
+staged-core = { version = "0.1.0", path = "../staged-core" }
 clap.workspace = true
 ctrlc.workspace = true
 serde.workspace = true

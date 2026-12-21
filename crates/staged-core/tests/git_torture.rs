@@ -1289,3 +1289,110 @@ fn diff_mode_continue_on_error_and_hide_partially_staged_parity() {
     assert_eq!(repo.read("one.ts"), "staged-one\nunstaged-extra\n");
     repo.assert_no_leftover_artifacts();
 }
+
+#[test]
+fn batched_parallel_partial_merge_preserves_contents_exec_bits_and_conflicts() {
+    let repo = TempRepo::new("batched-partial-merge");
+    let paths = [
+        "src/a.ts",
+        "src/sub dir/b [1].ts",
+        "scripts/run.sh",
+        "src/c.ts",
+    ];
+    for p in paths {
+        repo.write(p, "line1\nline2\nline3\nline4\nline5\n");
+    }
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "init"]);
+
+    // Stage top-line edits and leave non-overlapping bottom-line unstaged edits across all 4 files
+    // (plus an unstaged chmod +x on scripts/run.sh).
+    for p in paths {
+        repo.write(p, "STAGED\nline2\nline3\nline4\nline5\n");
+    }
+    repo.git(&["add", "-A"]);
+    for p in paths {
+        repo.write(p, "STAGED\nline2\nline3\nline4\nUNSTAGED\n");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let script = repo.path().join("scripts/run.sh");
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+    }
+
+    // Formatter mutates line 1 of all 4 files -> exercises the multi-file batched merge path.
+    let fmt_rules = StaticRules::new(vec![StaticRule::new(
+        "*.{ts,sh}",
+        vec![sh_cmd(
+            r#"for f in "$@"; do sed -i '1s/STAGED/FORMATTED/' "$f"; done"#,
+        )],
+    )]);
+    let outcome = staged_core::run(
+        &repo.options(),
+        &fmt_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    for p in paths {
+        assert_eq!(
+            repo.git_index_content(p),
+            "FORMATTED\nline2\nline3\nline4\nline5\n",
+            "index mismatch for {p}"
+        );
+        assert_eq!(
+            repo.read(p),
+            "FORMATTED\nline2\nline3\nline4\nUNSTAGED\n",
+            "worktree mismatch for {p}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(repo.path().join("scripts/run.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "unstaged executable bit should survive");
+    }
+
+    // Now test a mixed batch: src/a.ts merges cleanly while src/c.ts has an overlapping conflict
+    // under `--no-revert` (clean merge written, conflict patch saved for src/c.ts).
+    repo.write("src/a.ts", "STAGED_A\nline2\nline3\nline4\nline5\n");
+    repo.write("src/c.ts", "STAGED_C\nline2\nline3\nline4\nline5\n");
+    repo.git(&["add", "src/a.ts", "src/c.ts"]);
+    repo.write("src/a.ts", "STAGED_A\nline2\nline3\nline4\nUNSTAGED_A\n");
+    repo.write(
+        "src/c.ts",
+        "UNSTAGED_CONFLICT_C\nline2\nline3\nline4\nline5\n",
+    );
+
+    let conflict_rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(
+            r#"for f in "$@"; do sed -i '1s/STAGED_/FMT_/' "$f"; done"#,
+        )],
+    )]);
+    let mut no_revert = repo.options();
+    no_revert.revert = false;
+    let res = staged_core::run(
+        &no_revert,
+        &conflict_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(res.status, RunStatus::MergeConflict);
+    let recovery = res.recovery.expect("recovery info");
+    assert_eq!(recovery.conflicted_files, vec!["src/c.ts"]);
+    assert!(recovery.patch_path.as_ref().is_some_and(|p| p.is_file()));
+    assert_eq!(
+        repo.read("src/a.ts"),
+        "FMT_A\nline2\nline3\nline4\nUNSTAGED_A\n"
+    );
+    assert_eq!(repo.read("src/c.ts"), "FMT_C\nline2\nline3\nline4\nline5\n");
+}

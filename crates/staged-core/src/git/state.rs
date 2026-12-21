@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::inspect::{RepoLock, RepoSnapshot};
-use super::merge::{MergeFileResult, merge_partial_file, write_conflict_patch};
+use super::merge::{MergeFileResult, PartialMergeBatch, merge_partial_files, write_conflict_patch};
 use super::{Git, GitError, encode_nul_paths};
 
 /// Well-known SHA-1 OID of Git's empty tree object (`git hash-object -t tree /dev/null`).
@@ -660,25 +660,37 @@ impl GitSession {
             .iter()
             .map(String::as_str)
             .collect();
+        let merge_paths: Vec<&str> = changed
+            .iter()
+            .map(String::as_str)
+            .filter(|path| hidden.contains(path))
+            .collect();
+        if merge_paths.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
         let merge_dir = backup.run_dir.join("merge");
         fs::create_dir_all(&merge_dir)?;
 
+        let merge_results = merge_partial_files(&PartialMergeBatch {
+            git: &self.git,
+            repo_root: &self.snapshot.repo_root,
+            merge_dir: &merge_dir,
+            backup_index: &backup.backup_index,
+            orig_index_tree: &backup.orig_index_tree,
+            orig_worktree_tree: &backup.orig_worktree_tree,
+            paths: &merge_paths,
+            worktree_deleted: &deleted,
+        })?;
+
         let mut merged = Vec::new();
         let mut conflicted = Vec::new();
-        for path in changed.iter().filter(|path| hidden.contains(path.as_str())) {
-            match merge_partial_file(
-                &self.git,
-                &self.snapshot.repo_root,
-                &merge_dir,
-                &backup.orig_index_tree,
-                &backup.orig_worktree_tree,
-                path,
-                deleted.contains(path.as_str()),
-            )? {
+        for (path, outcome) in merge_paths.into_iter().zip(merge_results) {
+            match outcome {
                 MergeFileResult::Clean { bytes, executable } => {
-                    merged.push((path.clone(), bytes, executable));
+                    merged.push((path.to_owned(), bytes, executable));
                 }
-                MergeFileResult::Conflict => conflicted.push(path.clone()),
+                MergeFileResult::Conflict => conflicted.push(path.to_owned()),
             }
         }
         Ok((merged, conflicted))

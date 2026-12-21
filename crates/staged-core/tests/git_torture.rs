@@ -851,6 +851,8 @@ fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
     );
 
     // 3. Empty commit rejection when formatter reverts staged file back to HEAD.
+    // Like lint-staged, the formatter's revert stays staged (no rollback) so the user is not
+    // trapped re-committing the same formatting-only diff, and unstaged edits stay intact.
     let revert_to_head = StaticRules::new(vec![StaticRule::new(
         "a.ts",
         vec![sh_cmd(r#"echo "orig" > a.ts"#)],
@@ -863,9 +865,13 @@ fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
     )
     .unwrap();
     assert_eq!(empty_res.status, RunStatus::EmptyCommit);
-    assert_eq!(repo.git_index_content("a.ts"), "formatted-a\n");
+    assert_eq!(repo.git_index_content("a.ts"), "orig\n");
+    assert_eq!(repo.read("b.ts"), "b-unstaged\n");
+    repo.assert_no_leftover_artifacts();
 
-    // With allow_empty: true, succeeds!
+    // With allow_empty: true, re-stage a change and verify reverting it succeeds.
+    repo.write("a.ts", "formatted-a\n");
+    repo.git(&["add", "a.ts"]);
     let mut allow_empty_opts = repo.options();
     allow_empty_opts.allow_empty = true;
     let ok_empty = staged_core::run(
@@ -876,6 +882,7 @@ fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
     )
     .unwrap();
     assert_eq!(ok_empty.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content("a.ts"), "orig\n");
 
     // 4. --no-stash mode: re-stages targeted edits directly.
     repo.write("a.ts", "v2\n");
@@ -1004,8 +1011,10 @@ fn review_regressions_no_revert_literal_pathspecs_no_stash_and_binary() {
     opts.revert = false;
     let res = staged_core::run(&opts, &fail_rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(res.status, RunStatus::TaskFailed);
-    // Task edit kept on a.ts because revert=false, AND unrelated unstaged work on other.ts restored!
+    // Task edit kept and staged on a.ts because revert=false (matching lint-staged), AND
+    // unrelated unstaged work on other.ts restored!
     assert_eq!(repo.read("a.ts"), "task-edit\n");
+    assert_eq!(repo.git_index_content("a.ts"), "task-edit\n");
     assert_eq!(repo.read("other.ts"), "precious-unstaged-work\n");
 
     // B. Literal pathspecs: staging `src/routes/[id]/page.tsx` must NEVER stage `src/routes/i/page.tsx`.

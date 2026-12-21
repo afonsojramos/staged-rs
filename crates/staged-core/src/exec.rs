@@ -79,6 +79,7 @@ pub(crate) struct ExecContext<'a> {
     pub repo_root: &'a Path,
     pub default_cwd: &'a Path,
     pub max_arg_length: usize,
+    pub continue_on_error: bool,
     /// Extra environment variables for every spawned command.
     pub task_env: &'a [(OsString, OsString)],
     pub cancel: &'a CancelToken,
@@ -113,6 +114,7 @@ pub(crate) fn execute_command_spec(
         repo_root,
         default_cwd,
         max_arg_length,
+        continue_on_error,
         task_env,
         cancel,
         abort,
@@ -136,9 +138,17 @@ pub(crate) fn execute_command_spec(
 
     let chunk_total = chunks.len();
     let mut outputs = Vec::with_capacity(chunk_total);
+    let mut any_failed = false;
+    let mut first_spawn_error: Option<std::io::Error> = None;
 
     for (chunk_index, chunk) in chunks.into_iter().enumerate() {
         if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
+            for _ in chunk_index..chunk_total {
+                sink.on_event(Event::CommandSkipped {
+                    task_index,
+                    command: &display,
+                });
+            }
             return ExecOutcome::Cancelled(outputs);
         }
 
@@ -177,7 +187,16 @@ pub(crate) fn execute_command_spec(
                     duration,
                 });
                 if !success {
-                    return ExecOutcome::Failed(outputs);
+                    any_failed = true;
+                    if !continue_on_error {
+                        for _ in (chunk_index + 1)..chunk_total {
+                            sink.on_event(Event::CommandSkipped {
+                                task_index,
+                                command: &display,
+                            });
+                        }
+                        return ExecOutcome::Failed(outputs);
+                    }
                 }
             }
             Ok(SpawnWaitResult::Cancelled { stdout, stderr }) => {
@@ -196,6 +215,12 @@ pub(crate) fn execute_command_spec(
                     stderr,
                     duration,
                 });
+                for _ in (chunk_index + 1)..chunk_total {
+                    sink.on_event(Event::CommandSkipped {
+                        task_index,
+                        command: &display,
+                    });
+                }
                 return ExecOutcome::Cancelled(outputs);
             }
             Err(error) => {
@@ -204,15 +229,33 @@ pub(crate) fn execute_command_spec(
                     command: &display,
                     error: &error,
                 });
-                return ExecOutcome::SpawnError {
-                    command: display,
-                    error,
-                };
+                if !continue_on_error {
+                    for _ in (chunk_index + 1)..chunk_total {
+                        sink.on_event(Event::CommandSkipped {
+                            task_index,
+                            command: &display,
+                        });
+                    }
+                    return ExecOutcome::SpawnError {
+                        command: display,
+                        error,
+                    };
+                }
+                first_spawn_error.get_or_insert(error);
             }
         }
     }
 
-    ExecOutcome::Success(outputs)
+    if let Some(error) = first_spawn_error {
+        ExecOutcome::SpawnError {
+            command: display,
+            error,
+        }
+    } else if any_failed {
+        ExecOutcome::Failed(outputs)
+    } else {
+        ExecOutcome::Success(outputs)
+    }
 }
 
 enum SpawnWaitResult {

@@ -63,9 +63,11 @@ pub enum ApplyOutcome {
 struct BackupState {
     run_dir: PathBuf,
     backup_index: PathBuf,
-    backup_ref: String,
+    /// Pinned under `refs/staged-backup/<id>` when backup stashing is enabled; `None` when
+    /// `--no-stash` only created a scratch snapshot to hide and restore unstaged edits.
+    backup_ref: Option<String>,
     /// Commit `backup_ref` was created at; cleanup deletes the ref only while it still points here.
-    backup_commit: String,
+    backup_commit: Option<String>,
     /// Exact pre-run staged index tree (Base O).
     orig_index_tree: String,
     /// Exact pre-run tracked working tree (Theirs B).
@@ -164,7 +166,11 @@ impl GitSession {
     }
 
     pub fn backup_ref(&self) -> Option<&str> {
-        self.backup.as_ref().map(|b| b.backup_ref.as_str())
+        self.backup.as_ref().and_then(|b| b.backup_ref.as_deref())
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.hidden
     }
 
     /// The index file Git passed as `GIT_INDEX_FILE`, if Git has since deleted it.
@@ -191,15 +197,15 @@ impl GitSession {
             return Ok(None);
         }
         if let Some(ref b) = self.backup {
-            return Ok(Some(b.backup_ref.clone()));
+            return Ok(b.backup_ref.clone());
         }
 
         let (run_id, run_dir) = create_run_dir(&self.snapshot.git_dir)?;
-        match self.write_backup(&run_id, &run_dir) {
+        match self.write_backup(&run_id, &run_dir, true) {
             Ok(backup) => {
                 let backup_ref = backup.backup_ref.clone();
                 self.backup = Some(backup);
-                Ok(Some(backup_ref))
+                Ok(backup_ref)
             }
             Err(err) => {
                 // Nothing is hidden yet, so the scratch directory holds no user data.
@@ -209,7 +215,32 @@ impl GitSession {
         }
     }
 
-    fn write_backup(&self, run_id: &str, run_dir: &Path) -> Result<BackupState, GitError> {
+    /// Create an unpinned scratch snapshot (`backup.index`, Base O, Theirs B) without writing any
+    /// Git ref. Used under `--no-stash` so partially-staged unstaged edits can still be hidden
+    /// before tasks run and 3-way merged back afterward, matching `lint-staged` 17.
+    fn create_unpinned_backup(&mut self) -> Result<(), GitError> {
+        if self.backup.is_some() {
+            return Ok(());
+        }
+        let (run_id, run_dir) = create_run_dir(&self.snapshot.git_dir)?;
+        match self.write_backup(&run_id, &run_dir, false) {
+            Ok(backup) => {
+                self.backup = Some(backup);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&run_dir);
+                Err(err)
+            }
+        }
+    }
+
+    fn write_backup(
+        &self,
+        run_id: &str,
+        run_dir: &Path,
+        pin_ref: bool,
+    ) -> Result<BackupState, GitError> {
         // Base O: exact pre-run staged index (operates on GIT_INDEX_FILE when set).
         let orig_index_tree = self.git.run_string(&["write-tree"])?;
 
@@ -227,29 +258,34 @@ impl GitSession {
             backup_git.run_string(&["write-tree"])?
         };
 
-        // Shape the backup like `git stash create` output so a user can restore it from any
-        // worktree with `git stash apply --index <ref>` after an interrupted run: the worktree
-        // commit (tree B) has parents [HEAD, I], and the index commit I (tree O) has parent HEAD.
-        // Without HEAD (initial commit) there is nothing for `git stash` to apply onto, so the
-        // commits are parentless and only pin the trees against `git gc`.
-        let message = format!("staged automatic backup ({run_id})");
-        let index_message = format!("index on {message}");
-        let head = self.snapshot.head_oid.as_deref();
-        let backup_commit = if let Some(head) = head {
-            let index_commit = self.commit_tree(&orig_index_tree, &[head], &index_message)?;
-            self.commit_tree(&orig_worktree_tree, &[head, &index_commit], &message)?
-        } else if orig_worktree_tree == orig_index_tree {
-            self.commit_tree(&orig_index_tree, &[], &message)?
-        } else {
-            let index_commit = self.commit_tree(&orig_index_tree, &[], &index_message)?;
-            self.commit_tree(&orig_worktree_tree, &[&index_commit], &message)?
-        };
+        let (backup_ref, backup_commit, stash_compatible) = if pin_ref {
+            // Shape the backup like `git stash create` output so a user can restore it from any
+            // worktree with `git stash apply --index <ref>` after an interrupted run: the worktree
+            // commit (tree B) has parents [HEAD, I], and the index commit I (tree O) has parent HEAD.
+            // Without HEAD (initial commit) there is nothing for `git stash` to apply onto, so the
+            // commits are parentless and only pin the trees against `git gc`.
+            let message = format!("staged automatic backup ({run_id})");
+            let index_message = format!("index on {message}");
+            let head = self.snapshot.head_oid.as_deref();
+            let backup_commit = if let Some(head) = head {
+                let index_commit = self.commit_tree(&orig_index_tree, &[head], &index_message)?;
+                self.commit_tree(&orig_worktree_tree, &[head, &index_commit], &message)?
+            } else if orig_worktree_tree == orig_index_tree {
+                self.commit_tree(&orig_index_tree, &[], &message)?
+            } else {
+                let index_commit = self.commit_tree(&orig_index_tree, &[], &index_message)?;
+                self.commit_tree(&orig_worktree_tree, &[&index_commit], &message)?
+            };
 
-        // The empty <old-oid> makes `update-ref` refuse to overwrite an existing ref, so an ID
-        // collision with a run in any worktree fails safely before anything is hidden.
-        let backup_ref = format!("{BACKUP_REF_PREFIX}{run_id}");
-        self.git
-            .run(&["update-ref", "--no-deref", &backup_ref, &backup_commit, ""])?;
+            // The empty <old-oid> makes `update-ref` refuse to overwrite an existing ref, so an ID
+            // collision with a run in any worktree fails safely before anything is hidden.
+            let backup_ref = format!("{BACKUP_REF_PREFIX}{run_id}");
+            self.git
+                .run(&["update-ref", "--no-deref", &backup_ref, &backup_commit, ""])?;
+            (Some(backup_ref), Some(backup_commit), head.is_some())
+        } else {
+            (None, None, false)
+        };
 
         Ok(BackupState {
             run_dir: run_dir.to_path_buf(),
@@ -258,7 +294,7 @@ impl GitSession {
             backup_commit,
             orig_index_tree,
             orig_worktree_tree,
-            stash_compatible: head.is_some(),
+            stash_compatible,
         })
     }
 
@@ -282,19 +318,15 @@ impl GitSession {
     /// Phase 3: Check out exact staged snapshots for tracked files that have unstaged changes.
     /// When `hide_all_unstaged` is `true`, hides all `unstaged_tracked` files; when `false` and
     /// `hide_partially_staged` is `true`, hides only partially-staged files.
+    /// Works even when `stash_enabled` is `false` (`--no-stash`), using an unpinned scratch
+    /// snapshot so tasks still see only the staged hunks of partially-staged files.
     pub fn hide_unstaged(
         &mut self,
         hide_partially_staged: bool,
         hide_all_unstaged: bool,
     ) -> Result<usize, GitError> {
-        if !self.stash_enabled || self.hidden {
+        if self.hidden || (!hide_partially_staged && !hide_all_unstaged) {
             return Ok(0);
-        }
-        if !hide_partially_staged && !hide_all_unstaged {
-            return Ok(0);
-        }
-        if self.backup.is_none() {
-            self.create_backup()?;
         }
 
         let paths_to_hide: Vec<String> = if hide_all_unstaged {
@@ -304,15 +336,25 @@ impl GitSession {
         };
 
         let count = paths_to_hide.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        if self.backup.is_none() {
+            if self.stash_enabled {
+                self.create_backup()?;
+            } else {
+                self.create_unpinned_backup()?;
+            }
+        }
+
         self.hidden_paths.clone_from(&paths_to_hide);
         // Mark hidden BEFORE mutating the working tree so a midway checkout-index error still
         // triggers atomic rollback in Drop instead of deleting the backup.
         self.hidden = true;
-        if count > 0 {
-            let stdin = encode_nul_paths(paths_to_hide.iter().map(String::as_str));
-            self.git
-                .run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
-        }
+        let stdin = encode_nul_paths(paths_to_hide.iter().map(String::as_str));
+        self.git
+            .run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
         Ok(count)
     }
 
@@ -365,16 +407,13 @@ impl GitSession {
             });
         }
 
-        // `--no-stash` or `--no-hide-partially-staged` (without `--hide-unstaged`): skip 3-way
-        // merge and stage the changed files directly.
-        if !self.stash_enabled || !self.hidden {
+        // No hidden files to merge: stage the changed files directly.
+        if !self.hidden {
             self.stage_paths(&modified)?;
             if !allow_empty && self.is_staged_diff_empty()? {
-                if revert_on_error && self.stash_enabled {
-                    self.rollback(false)?;
-                } else {
-                    self.cleanup_artifacts(false);
-                }
+                // Like lint-staged, keep the formatter's revert staged so the user is not stuck
+                // re-committing the same formatting-only diff, and clean up the backup.
+                self.cleanup_artifacts(false);
                 return Ok(ApplyOutcome::EmptyCommit);
             }
             self.cleanup_artifacts(false);
@@ -387,7 +426,7 @@ impl GitSession {
         let backup = self
             .backup
             .as_ref()
-            .expect("backup must exist when stash_enabled is true");
+            .expect("backup must exist when hidden is true");
         let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         let deleted_set: HashSet<&str> = self
             .snapshot
@@ -397,18 +436,50 @@ impl GitSession {
             .collect();
 
         if !conflicted_files.is_empty() {
+            let can_rollback = revert_on_error && self.stash_enabled;
             let backup_ref = backup.backup_ref.clone();
             let backup_commit = backup.backup_commit.clone();
             let backup_dir = backup.run_dir.clone();
             let stash_compatible = backup.stash_compatible;
-            // The patch must still exist when the caller reports it (vite-plus#3356). After a
-            // full rollback it is the only artifact left, so it goes to one fixed path per
-            // worktree that the next conflict overwrites; the run lock serializes writers.
-            // Otherwise it stays beside the preserved backup.
-            let patch_destination = if revert_on_error {
-                self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME)
-            } else {
+            if can_rollback {
+                // The patch must still exist when the caller reports it (vite-plus#3356). After a
+                // full rollback it is the only artifact left, so it goes to one fixed path per
+                // worktree that the next conflict overwrites; the run lock serializes writers.
+                let patch_destination = self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME);
+                let patch_path = write_conflict_patch(
+                    &self.git,
+                    &patch_destination,
+                    &backup.orig_index_tree,
+                    &backup.orig_worktree_tree,
+                    &conflicted_files,
+                )?;
+                let backup_kept = self.rollback(false)?;
+                return Ok(ApplyOutcome::Conflict(RecoveryInfo {
+                    patch_path: Some(patch_path),
+                    backup_ref: backup_kept.then_some(backup_ref).flatten(),
+                    backup_commit: backup_kept.then_some(backup_commit).flatten(),
+                    stash_compatible,
+                    restored: true,
+                    backup_dir: backup_kept.then_some(backup_dir),
+                    conflicted_files,
+                }));
+            }
+
+            // Cannot/will not roll back (`--no-revert` or `--no-stash`): stage the task changes,
+            // merge back every unstaged edit that applies cleanly, and save the conflicting
+            // unstaged edits to a patch file.
+            self.stage_paths(&modified)?;
+            self.write_merged(merged_outputs)?;
+            let skip: HashSet<&str> = modified.iter().map(String::as_str).collect();
+            self.restore_untouched_unstaged(&skip)?;
+            self.hidden = false;
+
+            let backup = self.backup.as_ref().expect("checked above");
+            let has_pinned_backup = backup.backup_ref.is_some();
+            let patch_destination = if has_pinned_backup {
                 backup.run_dir.join(RUN_PATCH_FILE_NAME)
+            } else {
+                self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME)
             };
             let patch_path = write_conflict_patch(
                 &self.git,
@@ -417,23 +488,17 @@ impl GitSession {
                 &backup.orig_worktree_tree,
                 &conflicted_files,
             )?;
-            if !revert_on_error {
-                // Leave the task changes unstaged with every unstaged edit that merges cleanly.
-                if let Some(recovery) = self.keep_changes(&changed)? {
-                    return Ok(ApplyOutcome::Conflict(recovery));
-                }
-            }
-            // The original index and working tree are back, so the backup is redundant.
-            let backup_kept = self.rollback(false)?;
-            return Ok(ApplyOutcome::Conflict(RecoveryInfo {
+            let recovery = RecoveryInfo {
                 patch_path: Some(patch_path),
-                backup_ref: backup_kept.then_some(backup_ref),
-                backup_commit: backup_kept.then_some(backup_commit),
+                backup_ref,
+                backup_commit,
                 stash_compatible,
-                restored: revert_on_error,
-                backup_dir: backup_kept.then_some(backup_dir),
+                restored: false,
+                backup_dir: has_pinned_backup.then_some(backup_dir),
                 conflicted_files,
-            }));
+            };
+            self.cleanup_artifacts(has_pinned_backup);
+            return Ok(ApplyOutcome::Conflict(recovery));
         }
 
         // 1. Stage `ours` (staged content + task changes) for every changed file.
@@ -463,14 +528,12 @@ impl GitSession {
                 let _ = fs::remove_file(self.snapshot.repo_root.join(del));
             }
         }
+        self.hidden = false;
 
-        // 4. Reject empty commits unless `allow_empty` is enabled.
+        // 4. Reject empty commits unless `allow_empty` is enabled. Like lint-staged, do not roll
+        // back: the staged diff is already empty and unstaged edits are back in the working tree.
         if !allow_empty && self.is_staged_diff_empty()? {
-            if revert_on_error {
-                self.rollback(false)?;
-            } else {
-                self.cleanup_artifacts(false);
-            }
+            self.cleanup_artifacts(false);
             return Ok(ApplyOutcome::EmptyCommit);
         }
 
@@ -478,6 +541,28 @@ impl GitSession {
         Ok(ApplyOutcome::Clean {
             modified_files: modified,
         })
+    }
+
+    /// Stage changes made by tasks that ran before a failure when rollback is disabled
+    /// (`--no-stash` or `--no-revert`), then merge back any hidden unstaged edits (matching
+    /// `lint-staged`'s `updateIndex` + `restoreUnstagedChanges`).
+    pub fn apply_after_task_failure(
+        &mut self,
+        targeted_files: &BTreeSet<String>,
+    ) -> Result<(Vec<String>, Option<RecoveryInfo>), GitError> {
+        let changed = self.task_changes()?;
+        let modified: Vec<String> = if self.pending_default_index().is_some() {
+            changed
+                .iter()
+                .filter(|path| targeted_files.contains(*path))
+                .cloned()
+                .collect()
+        } else {
+            changed.clone()
+        };
+        self.stage_paths(&modified)?;
+        let recovery = self.keep_changes(&changed)?;
+        Ok((modified, recovery))
     }
 
     /// End a run without reverting (`--no-revert`, or `--fail-on-changes` without `--revert`):
@@ -510,23 +595,29 @@ impl GitSession {
             return Ok(None);
         }
         let backup = self.backup.as_ref().expect("checked above");
+        let has_pinned_backup = backup.backup_ref.is_some();
+        let patch_destination = if has_pinned_backup {
+            backup.run_dir.join(RUN_PATCH_FILE_NAME)
+        } else {
+            self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME)
+        };
         let patch_path = write_conflict_patch(
             &self.git,
-            &backup.run_dir.join(RUN_PATCH_FILE_NAME),
+            &patch_destination,
             &backup.orig_index_tree,
             &backup.orig_worktree_tree,
             &conflicted,
         )?;
         let recovery = RecoveryInfo {
             patch_path: Some(patch_path),
-            backup_ref: Some(backup.backup_ref.clone()),
-            backup_commit: Some(backup.backup_commit.clone()),
+            backup_ref: backup.backup_ref.clone(),
+            backup_commit: backup.backup_commit.clone(),
             stash_compatible: backup.stash_compatible,
             restored: false,
-            backup_dir: Some(backup.run_dir.clone()),
+            backup_dir: has_pinned_backup.then(|| backup.run_dir.clone()),
             conflicted_files: conflicted,
         };
-        self.cleanup_artifacts(true);
+        self.cleanup_artifacts(has_pinned_backup);
         Ok(Some(recovery))
     }
 
@@ -649,6 +740,10 @@ impl GitSession {
     }
 
     fn is_staged_diff_empty(&self) -> Result<bool, GitError> {
+        // A merge commit records a second parent even when its tree matches HEAD.
+        if self.snapshot.git_dir.join("MERGE_HEAD").is_file() {
+            return Ok(false);
+        }
         if self.snapshot.has_head {
             let diff_cached = self.git.raw(&["diff", "--cached", "--quiet"], None)?;
             Ok(diff_cached.status.success())
@@ -753,16 +848,14 @@ impl GitSession {
         {
             // Compare-and-delete: once something else repoints the ref, it no longer holds this
             // run's backup, so leave it to whoever owns it now.
-            let _ = self.git.raw(
-                &[
-                    "update-ref",
-                    "--no-deref",
-                    "-d",
-                    &backup.backup_ref,
-                    &backup.backup_commit,
-                ],
-                None,
-            );
+            if let (Some(backup_ref), Some(backup_commit)) =
+                (&backup.backup_ref, &backup.backup_commit)
+            {
+                let _ = self.git.raw(
+                    &["update-ref", "--no-deref", "-d", backup_ref, backup_commit],
+                    None,
+                );
+            }
             let _ = fs::remove_dir_all(&backup.run_dir);
         }
         self.finalized = true;
@@ -814,7 +907,7 @@ fn new_run_id() -> String {
 
 impl Drop for GitSession {
     fn drop(&mut self) {
-        if !self.finalized && self.hidden {
+        if !self.finalized && (self.hidden || (self.stash_enabled && self.backup.is_some())) {
             let _ = self.rollback(false);
         } else if !self.finalized {
             self.cleanup_artifacts(false);

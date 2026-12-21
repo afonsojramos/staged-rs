@@ -52,6 +52,9 @@ pub struct RunOptions {
     pub cwd: PathBuf,
     /// Optional explicit repo root (for monorepo sub-package invocations, e.g. vite-plus#2177).
     pub repo_root: Option<PathBuf>,
+    /// Run tasks against all tracked files in the repository instead of only staged files (`--all`).
+    /// Implies `stash = false` and `allow_empty = true`, matching `lint-staged --all`.
+    pub all: bool,
     /// Create backup snapshot before running tasks (`false` for `--no-stash`).
     pub stash: bool,
     /// Hide unstaged changes of partially-staged files before running tasks (`true` by default).
@@ -91,6 +94,7 @@ impl Default for RunOptions {
         Self {
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             repo_root: None,
+            all: false,
             stash: true,
             hide_partially_staged: true,
             hide_unstaged: false,
@@ -160,14 +164,22 @@ pub fn run(
     let (repo_root, git_dir) = git::inspect::resolve_repo_paths(search_dir)?;
     let lock = git::inspect::RepoLock::acquire(&git_dir)?;
     let is_diff_mode = options.diff.is_some();
-    let effective_stash = options.stash && !is_diff_mode;
+    let effective_stash = options.stash && !is_diff_mode && !options.all;
+    let effective_allow_empty = options.allow_empty || options.all;
 
-    let snapshot = if let Some(ref diff_spec) = options.diff {
+    let snapshot = if options.all {
+        git::inspect::inspect_all_locked(repo_root, git_dir, &options.cwd)?
+    } else if let Some(ref diff_spec) = options.diff {
         let diff_args = resolver::split_shell_words(diff_spec);
         let filter = options.diff_filter.as_deref().unwrap_or("ACMR");
         git::inspect::inspect_diff_locked(repo_root, git_dir, &options.cwd, &diff_args, filter)?
     } else {
-        git::inspect::inspect_repo_locked(repo_root, git_dir, &options.cwd)?
+        git::inspect::inspect_repo_locked(
+            repo_root,
+            git_dir,
+            &options.cwd,
+            options.diff_filter.as_deref(),
+        )?
     };
 
     let partial_count = snapshot.partially_staged.len();
@@ -226,18 +238,22 @@ pub fn run(
         resolved_tasks = Some(tasks);
     }
 
-    // Phase 2 & 3: Backup O + B and hide unstaged working-tree edits.
-    if effective_stash {
-        if let Some(backup_ref) = session.create_backup()? {
-            sink.on_event(Event::BackupCreated {
-                backup_ref: &backup_ref,
-            });
-        }
+    // Phase 2 & 3: Backup O + B (when stash is enabled) and hide unstaged working-tree edits.
+    // Even with `--no-stash`, partially-staged unstaged edits are still hidden and restored
+    // unless `--no-hide-partially-staged` is set, matching lint-staged 17.
+    if effective_stash && let Some(backup_ref) = session.create_backup()? {
+        sink.on_event(Event::BackupCreated {
+            backup_ref: &backup_ref,
+        });
+    }
+    if !is_diff_mode && !options.all {
         let hidden_count =
             session.hide_unstaged(options.hide_partially_staged, options.hide_unstaged)?;
-        sink.on_event(Event::UnstagedHidden {
-            file_count: hidden_count,
-        });
+        if effective_stash || hidden_count > 0 {
+            sink.on_event(Event::UnstagedHidden {
+                file_count: hidden_count,
+            });
+        }
     }
 
     // Phase 4a: Impure resolvers (e.g. arbitrary JS functions) execute after unstaged work
@@ -254,7 +270,7 @@ pub fn run(
         };
         match resolver.resolve(&ctx) {
             Ok(tasks) if tasks.is_empty() => {
-                if effective_stash {
+                if effective_stash || session.is_hidden() {
                     session.rollback(false)?;
                 } else {
                     session.mark_finalized();
@@ -306,6 +322,7 @@ pub fn run(
         repo_root: &session.snapshot().repo_root,
         default_cwd: &options.cwd,
         max_arg_length,
+        continue_on_error: options.continue_on_error,
         task_env: &options.task_env,
         cancel,
         abort: &abort,
@@ -346,7 +363,7 @@ pub fn run(
     }
 
     if sched.any_failed {
-        let recovery = if effective_stash && options.revert {
+        let (modified_files, recovery) = if effective_stash && options.revert {
             sink.on_event(Event::RollbackStarted {
                 reason: RollbackReason::TaskFailed,
             });
@@ -354,9 +371,17 @@ pub fn run(
             sink.on_event(Event::RollbackFinished {
                 preserved_recovery: false,
             });
-            None
+            (Vec::new(), None)
+        } else if !is_diff_mode && !options.fail_on_changes && session.discarded_index().is_none() {
+            // Like lint-staged (`updateIndexSkipped`), when rollback is disabled (`--no-stash` or
+            // `--no-revert`), still stage fixes from tasks that ran before the failure and restore
+            // any hidden unstaged edits.
+            sink.on_event(Event::ApplyingChanges {
+                targeted_count: targeted_files.len(),
+            });
+            session.apply_after_task_failure(&targeted_files)?
         } else {
-            session.keep_task_changes()?
+            (Vec::new(), session.keep_task_changes()?)
         };
         sink.on_event(Event::Completed {
             status: RunStatus::TaskFailed,
@@ -364,7 +389,7 @@ pub fn run(
         });
         return Ok(RunOutcome {
             status: RunStatus::TaskFailed,
-            modified_files: Vec::new(),
+            modified_files,
             recovery,
             task_results: sched.results,
         });
@@ -376,7 +401,7 @@ pub fn run(
     if !is_diff_mode && let Some(index) = session.discarded_index().map(Path::to_path_buf) {
         if effective_stash && options.revert {
             session.rollback(false)?;
-        } else if effective_stash {
+        } else if effective_stash || session.is_hidden() {
             session.keep_task_changes()?;
         } else {
             session.mark_finalized();
@@ -393,7 +418,7 @@ pub fn run(
         &targeted_files,
         ApplyOptions {
             fail_on_changes: options.fail_on_changes,
-            allow_empty: options.allow_empty,
+            allow_empty: effective_allow_empty,
             revert_on_error: options.revert,
             stage_changes: !is_diff_mode,
         },
@@ -425,22 +450,12 @@ pub fn run(
                 task_results: sched.results,
             }
         }
-        ApplyOutcome::EmptyCommit => {
-            if effective_stash && options.revert {
-                sink.on_event(Event::RollbackStarted {
-                    reason: RollbackReason::EmptyCommit,
-                });
-                sink.on_event(Event::RollbackFinished {
-                    preserved_recovery: false,
-                });
-            }
-            RunOutcome {
-                status: RunStatus::EmptyCommit,
-                modified_files: Vec::new(),
-                recovery: None,
-                task_results: sched.results,
-            }
-        }
+        ApplyOutcome::EmptyCommit => RunOutcome {
+            status: RunStatus::EmptyCommit,
+            modified_files: Vec::new(),
+            recovery: None,
+            task_results: sched.results,
+        },
         ApplyOutcome::Conflict(recovery) => {
             sink.on_event(Event::MergeConflict {
                 recovery: &recovery,

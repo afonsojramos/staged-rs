@@ -743,3 +743,162 @@ fn task_stopped_by_another_tasks_failure_is_cancelled() {
     assert!(!failed.success && !failed.cancelled);
     assert!(!stopped.success && stopped.cancelled);
 }
+
+/// `--no-stash` still hides partially-staged unstaged hunks during task runs, merges them back
+/// cleanly (without creating any `refs/staged-backup/`), and on task failure stages fixes from
+/// tasks that already succeeded while restoring hidden unstaged hunks.
+#[cfg(unix)]
+#[test]
+fn no_stash_hides_partial_and_stages_succeeded_fixes_on_failure() {
+    let repo = Repo::new("no-stash-partial-and-fail");
+    let base = "line1\nline2\nline3\nline4\nline5\n";
+    fs::write(repo.root.join("a.txt"), base).unwrap();
+    fs::write(repo.root.join("b.md"), "b-base\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "base"]);
+
+    // Partially stage a.txt (line 1 staged, line 5 unstaged) and stage b.md.
+    fs::write(
+        repo.root.join("a.txt"),
+        "line1-staged\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    fs::write(repo.root.join("b.md"), "b-staged\n").unwrap();
+    repo.git(&["add", "a.txt", "b.md"]);
+    fs::write(
+        repo.root.join("a.txt"),
+        "line1-staged\nline2\nline3\nline4\nline5-unstaged\n",
+    )
+    .unwrap();
+
+    // Task 1 formats a.txt (verifying line5-unstaged is hidden) and succeeds.
+    // Task 2 runs after it (serial concurrency=1) and fails.
+    let saw_unstaged = repo.root.join("saw_unstaged");
+    let rules = StaticRules::new(vec![
+        StaticRule::new(
+            "*.txt",
+            vec![sh(&format!(
+                "if grep -q line5-unstaged a.txt; then touch {}; fi; sed 's/line1-staged/line1-FIXED/' a.txt > a.txt.tmp && mv a.txt.tmp a.txt",
+                quote(&saw_unstaged)
+            ))],
+        ),
+        StaticRule::new("*.md", vec![sh("exit 1")]),
+    ]);
+    let mut opts = repo.options();
+    opts.stash = false;
+    opts.revert = false;
+    opts.concurrency = 1;
+
+    let outcome = staged_core::run(&opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert!(
+        !saw_unstaged.exists(),
+        "--no-stash must still hide unstaged hunks of partially-staged files"
+    );
+    assert_eq!(outcome.modified_files, ["a.txt"]);
+    // Succeeded task's fix is staged in the index, and unstaged line 5 is merged back on disk.
+    assert_eq!(
+        repo.git(&["show", ":a.txt"]),
+        "line1-FIXED\nline2\nline3\nline4\nline5\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.root.join("a.txt")).unwrap(),
+        "line1-FIXED\nline2\nline3\nline4\nline5-unstaged\n"
+    );
+    assert!(
+        repo.git(&["for-each-ref", "refs/staged-backup/"])
+            .is_empty(),
+        "--no-stash must not create backup refs"
+    );
+}
+
+/// Skipped commands (later steps in the failing task and unstarted tasks) emit `CommandSkipped`.
+#[cfg(unix)]
+#[test]
+fn skipped_commands_emit_command_skipped_events() {
+    #[derive(Default)]
+    struct SkippedRecorder {
+        skipped: Mutex<Vec<String>>,
+    }
+    impl EventSink for SkippedRecorder {
+        fn on_event(&self, event: Event<'_>) {
+            if let Event::CommandSkipped { command, .. } = event {
+                self.skipped.lock().unwrap().push(command.to_owned());
+            }
+        }
+    }
+
+    let repo = Repo::new("skipped-events");
+    fs::write(repo.root.join("a.txt"), "a\n").unwrap();
+    fs::write(repo.root.join("b.md"), "b\n").unwrap();
+    repo.git(&["add", "a.txt", "b.md"]);
+
+    let mut step1 = sh("exit 1");
+    step1.title = "step-1-fail".into();
+    let mut step2 = sh("true");
+    step2.title = "step-2-skipped".into();
+    let mut task2_cmd = sh("true");
+    task2_cmd.title = "task-2-skipped".into();
+
+    let rules = StaticRules::new(vec![
+        StaticRule::new("*.txt", vec![step1, step2]),
+        StaticRule::new("*.md", vec![task2_cmd]),
+    ]);
+    let mut opts = repo.options();
+    opts.concurrency = 1;
+
+    let sink = SkippedRecorder::default();
+    let outcome = staged_core::run(&opts, &rules, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert_eq!(
+        *sink.skipped.lock().unwrap(),
+        ["step-2-skipped", "task-2-skipped"]
+    );
+}
+
+/// `--diff-filter` works without `--diff`, and `--all` runs against all tracked files without
+/// needing staged changes.
+#[cfg(unix)]
+#[test]
+fn diff_filter_without_diff_and_all_mode() {
+    let repo = Repo::new("diff-filter-and-all");
+    fs::write(repo.root.join("existing.txt"), "v1\n").unwrap();
+    repo.git(&["add", "-A"]);
+    repo.git(&["commit", "-m", "base"]);
+
+    // Modify existing.txt (M) and add fresh.txt (A).
+    fs::write(repo.root.join("existing.txt"), "v2\n").unwrap();
+    fs::write(repo.root.join("fresh.txt"), "new\n").unwrap();
+    repo.git(&["add", "existing.txt", "fresh.txt"]);
+
+    let log_file = repo.root.join("seen.log");
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.txt",
+        vec![sh(&format!(
+            r#"for f in "$@"; do basename "$f" >> {}; done"#,
+            quote(&log_file)
+        ))],
+    )]);
+
+    // `--diff-filter=A` selects only newly added files.
+    let mut opts = repo.options();
+    opts.diff_filter = Some("A".into());
+    let outcome = staged_core::run(&opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&log_file).unwrap(), "fresh.txt\n");
+
+    // Commit everything so nothing is staged, then run with `--all`.
+    let _ = fs::remove_file(&log_file);
+    repo.git(&["commit", "-m", "all-committed"]);
+    let mut all_opts = repo.options();
+    all_opts.all = true;
+    let outcome = staged_core::run(&all_opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    let mut seen: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    seen.sort();
+    assert_eq!(seen, ["a.txt", "existing.txt", "fresh.txt"]);
+}

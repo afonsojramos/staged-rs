@@ -36,6 +36,7 @@ struct DagNode {
 struct SchedulerState {
     ready: VecDeque<usize>,
     in_degree: Vec<usize>,
+    started: Vec<bool>,
     in_flight: usize,
     completed: usize,
     failed: bool,
@@ -138,6 +139,7 @@ pub(crate) fn run_tasks(
     let state = Mutex::new(SchedulerState {
         ready,
         in_degree,
+        started: vec![false; total],
         in_flight: 0,
         completed: 0,
         failed: false,
@@ -166,6 +168,7 @@ pub(crate) fn run_tasks(
                                 return;
                             }
                             if let Some(idx) = guard.ready.pop_front() {
+                                guard.started[idx] = true;
                                 guard.in_flight += 1;
                                 break idx;
                             }
@@ -214,7 +217,7 @@ pub(crate) fn run_tasks(
                         continue_on_error,
                         exec,
                     };
-                    for step in &task.steps {
+                    for (step_idx, step) in task.steps.iter().enumerate() {
                         let outcomes: Vec<ExecOutcome> = if let [action] = step.as_slice() {
                             vec![run_action(action, &step_ctx)]
                         } else {
@@ -271,6 +274,14 @@ pub(crate) fn run_tasks(
                         if step_failed {
                             success = false;
                             if was_cancelled || cancel.is_cancelled() || !continue_on_error {
+                                for skipped_step in &task.steps[step_idx + 1..] {
+                                    for action in skipped_step {
+                                        sink.on_event(Event::CommandSkipped {
+                                            task_index,
+                                            command: action.title(),
+                                        });
+                                    }
+                                }
                                 break;
                             }
                         }
@@ -328,6 +339,18 @@ pub(crate) fn run_tasks(
     let guard = state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (task_index, task) in tasks.iter().enumerate() {
+        if !guard.started[task_index] {
+            for step in &task.steps {
+                for action in step {
+                    sink.on_event(Event::CommandSkipped {
+                        task_index,
+                        command: action.title(),
+                    });
+                }
+            }
+        }
+    }
     let results: Vec<TaskResult> = guard.results.iter().flatten().cloned().collect();
     let cancelled = cancel.is_cancelled();
     let any_failed = !cancelled && (guard.failed || results.iter().any(|r| !r.success));
@@ -389,6 +412,10 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
         }
         TaskAction::Callback { title, callback } => {
             if exec.cancel.is_cancelled() || exec.abort.load(Ordering::Acquire) {
+                exec.sink.on_event(Event::CommandSkipped {
+                    task_index: ctx.task_index,
+                    command: title,
+                });
                 return ExecOutcome::Cancelled(Vec::new());
             }
             let files = format_command_files(

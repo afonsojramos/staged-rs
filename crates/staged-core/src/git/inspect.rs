@@ -227,6 +227,7 @@ pub fn inspect_repo_locked(
     repo_root: PathBuf,
     git_dir: PathBuf,
     cwd: &Path,
+    diff_filter: Option<&str>,
 ) -> Result<RepoSnapshot, GitError> {
     let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
 
@@ -259,12 +260,21 @@ pub fn inspect_repo_locked(
     let canonical_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
 
     let mut parsed = parse_porcelain_z(&raw_status, &repo_root, &canonical_root, &canonical_cwd)?;
-    let partially_staged = parsed
-        .staged_files
-        .iter()
-        .filter(|file| file.state == StagedState::PartiallyStaged)
-        .map(|file| file.repo_path.clone())
-        .collect();
+    let partially_staged = parsed.partially_staged;
+
+    // If the caller supplied `--diff-filter`, filter staged files through `git diff --staged`
+    // so Git's own filter semantics (including lowercase exclusions) apply identically.
+    if let Some(filter) = diff_filter
+        && !parsed.staged_files.is_empty()
+    {
+        let filter_flag = format!("--diff-filter={}", filter.trim());
+        let raw = git.run(&["diff", "--staged", &filter_flag, "--raw", "-z"])?;
+        let allowed: std::collections::HashSet<String> =
+            parse_git_diff_raw_z(&raw)?.into_iter().collect();
+        parsed
+            .staged_files
+            .retain(|file| allowed.contains(&file.repo_path));
+    }
 
     // While a merge is in progress, run tasks only on files that also differ from MERGE_HEAD,
     // like lint-staged: a file taken unchanged from the merged branch was checked there.
@@ -304,6 +314,77 @@ pub fn inspect_repo_locked(
     })
 }
 
+/// Inspect all files tracked in the Git index (`--all` mode, matching `lint-staged --all`).
+/// Excludes submodules (`160000`) and symlinks (`120000`), and fails on unmerged entries.
+pub fn inspect_all_locked(
+    repo_root: PathBuf,
+    git_dir: PathBuf,
+    cwd: &Path,
+) -> Result<RepoSnapshot, GitError> {
+    let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
+    let mut git = Git::new(&repo_root);
+    if let Some(ref idx) = explicit_index_env {
+        git = git.with_index(idx);
+    }
+
+    let head_oid = resolve_head(&git)?;
+    let raw = git.run(&["ls-files", "--full-name", "--stage", "-z"])?;
+
+    let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let canonical_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+
+    let mut staged_files = Vec::new();
+    let mut unmerged = Vec::new();
+    for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let meta = std::str::from_utf8(&entry[..tab]).unwrap_or("");
+        let mut parts = meta.split_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let _oid = parts.next();
+        let stage = parts.next().unwrap_or("0");
+        let repo_path = String::from_utf8(entry[tab + 1..].to_vec())?;
+        if stage != "0" {
+            if !unmerged.contains(&repo_path) {
+                unmerged.push(repo_path);
+            }
+            continue;
+        }
+        if mode == "160000" || mode == "120000" {
+            continue;
+        }
+        let abs_path = repo_root.join(&repo_path);
+        let canonical_abs = canonical_root.join(&repo_path);
+        let cwd_rel_path = relative_slash_path(&canonical_abs, &canonical_cwd);
+        staged_files.push(StagedFile {
+            repo_path,
+            abs_path,
+            cwd_rel_path,
+            state: StagedState::FullyStaged,
+        });
+    }
+
+    if !unmerged.is_empty() {
+        return Err(GitError::UnmergedEntries(unmerged));
+    }
+
+    Ok(RepoSnapshot {
+        repo_root,
+        git_dir,
+        index_file,
+        explicit_index_env,
+        has_head: head_oid.is_some(),
+        partially_staged: Vec::new(),
+        head_oid,
+        in_merge_or_rebase: false,
+        staged_files,
+        unstaged_tracked: Vec::new(),
+        worktree_deleted: Vec::new(),
+        intent_to_add: Vec::new(),
+    })
+}
+
 /// Inspect files changed in a `--diff <spec>` range (e.g. `origin/main...HEAD`) instead of the
 /// Git index. Matches `lint-staged --diff` and `--diff-filter` (default `ACMR`).
 pub fn inspect_diff_locked(
@@ -321,8 +402,8 @@ pub fn inspect_diff_locked(
 
     let head_oid = resolve_head(&git)?;
 
-    let filter_flag = format!("--diff-filter={diff_filter}");
-    let mut args: Vec<&str> = vec!["diff", "--name-only", "-z", &filter_flag];
+    let filter_flag = format!("--diff-filter={}", diff_filter.trim());
+    let mut args: Vec<&str> = vec!["diff", "--raw", "-z", &filter_flag];
     args.extend(diff_args.iter().map(String::as_str));
     let raw = git.run(&args)?;
 
@@ -330,8 +411,7 @@ pub fn inspect_diff_locked(
     let canonical_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
 
     let mut staged_files = Vec::new();
-    for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        let repo_path = String::from_utf8(entry.to_vec())?;
+    for repo_path in parse_git_diff_raw_z(&raw)? {
         let abs_path = repo_root.join(&repo_path);
         let canonical_abs = canonical_root.join(&repo_path);
         let cwd_rel_path = relative_slash_path(&canonical_abs, &canonical_cwd);
@@ -359,11 +439,50 @@ pub fn inspect_diff_locked(
     })
 }
 
+/// Parse `git diff --raw -z` output, returning destination repo-relative paths while
+/// filtering out submodules (`160000`) and symlinks (`120000`).
+fn parse_git_diff_raw_z(raw: &[u8]) -> Result<Vec<String>, GitError> {
+    let mut paths = Vec::new();
+    let mut iter = raw.split(|&b| b == 0).filter(|entry| !entry.is_empty());
+
+    while let Some(header_bytes) = iter.next() {
+        let header = std::str::from_utf8(header_bytes).unwrap_or("");
+        let Some(rest) = header.strip_prefix(':') else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let _src_mode = parts.next();
+        let dst_mode = parts.next().unwrap_or("");
+        let _src_oid = parts.next();
+        let _dst_oid = parts.next();
+        let status = parts.next().unwrap_or("");
+
+        let Some(src_bytes) = iter.next() else {
+            break;
+        };
+        let target_bytes = if status.starts_with('R') || status.starts_with('C') {
+            match iter.next() {
+                Some(dst_bytes) => dst_bytes,
+                None => break,
+            }
+        } else {
+            src_bytes
+        };
+
+        if dst_mode == "160000" || dst_mode == "120000" {
+            continue;
+        }
+        paths.push(String::from_utf8(target_bytes.to_vec())?);
+    }
+
+    Ok(paths)
+}
+
 /// Convenience helper that resolves repo paths and inspects without acquiring a lock
 /// (useful for read-only inspection or unit tests).
 pub fn inspect_repo(search_dir: &Path, cwd: &Path) -> Result<RepoSnapshot, GitError> {
     let (repo_root, git_dir) = resolve_repo_paths(search_dir)?;
-    inspect_repo_locked(repo_root, git_dir, cwd)
+    inspect_repo_locked(repo_root, git_dir, cwd, None)
 }
 
 fn resolve_head(git: &Git) -> Result<Option<String>, GitError> {
@@ -395,6 +514,7 @@ fn resolve_index_file(git_dir: &Path, repo_root: &Path) -> (PathBuf, Option<Path
 
 struct ParsedStatus {
     staged_files: Vec<StagedFile>,
+    partially_staged: Vec<String>,
     unstaged_tracked: Vec<String>,
     worktree_deleted: Vec<String>,
     intent_to_add: Vec<String>,
@@ -407,6 +527,7 @@ fn parse_porcelain_z(
     canonical_cwd: &Path,
 ) -> Result<ParsedStatus, GitError> {
     let mut staged_files = Vec::new();
+    let mut partially_staged = Vec::new();
     let mut unstaged_tracked = Vec::new();
     let mut worktree_deleted = Vec::new();
     let mut intent_to_add = Vec::new();
@@ -450,19 +571,27 @@ fn parse_porcelain_z(
 
         if staged_present {
             let state = if unstaged_modified || unstaged_deleted {
+                partially_staged.push(repo_path.clone());
                 StagedState::PartiallyStaged
             } else {
                 StagedState::FullyStaged
             };
             let abs_path = repo_root.join(&repo_path);
-            let canonical_abs = canonical_root.join(&repo_path);
-            let cwd_rel_path = relative_slash_path(&canonical_abs, canonical_cwd);
-            staged_files.push(StagedFile {
-                repo_path: repo_path.clone(),
-                abs_path,
-                cwd_rel_path,
-                state,
-            });
+            // Skip staged symlinks (mode 120000) from task execution, matching lint-staged 17 so
+            // formatters do not overwrite or follow symlinks. When `y == 'T'`, the worktree type
+            // differs from the index so we only skip when the index entry itself is a symlink.
+            let is_staged_symlink = y != b'T'
+                && fs::symlink_metadata(&abs_path).is_ok_and(|meta| meta.file_type().is_symlink());
+            if !is_staged_symlink {
+                let canonical_abs = canonical_root.join(&repo_path);
+                let cwd_rel_path = relative_slash_path(&canonical_abs, canonical_cwd);
+                staged_files.push(StagedFile {
+                    repo_path: repo_path.clone(),
+                    abs_path,
+                    cwd_rel_path,
+                    state,
+                });
+            }
         }
 
         if unstaged_modified || unstaged_deleted {
@@ -479,6 +608,7 @@ fn parse_porcelain_z(
 
     Ok(ParsedStatus {
         staged_files,
+        partially_staged,
         unstaged_tracked,
         worktree_deleted,
         intent_to_add,

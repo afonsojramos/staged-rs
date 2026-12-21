@@ -60,6 +60,11 @@ pub enum Event<'a> {
         command: &'a str,
         error: &'a std::io::Error,
     },
+    /// A command or callback was skipped because an earlier step failed or the run was cancelled.
+    CommandSkipped {
+        task_index: usize,
+        command: &'a str,
+    },
     TaskFinished {
         task_index: usize,
         label: &'a str,

@@ -26,6 +26,8 @@ impl TempRepo {
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp repo dir");
+        #[cfg(unix)]
+        let dir = fs::canonicalize(&dir).unwrap_or(dir);
 
         let repo = Self { dir };
         repo.git(&["init", "-b", "main"]);
@@ -124,6 +126,10 @@ impl Drop for TempRepo {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+fn sh_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
 }
 
 fn sh_cmd(script: &str) -> CommandSpec {
@@ -438,21 +444,21 @@ fn overlapping_globs_serialize_and_disjoint_run_concurrently() {
     // then rewrite app.ts to "step1" and log "ts1".
     let task0_script = format!(
         r#"touch "{ts1}"; i=0; while [ ! -f "{css}" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; echo "step1" > app.ts; echo "ts1" >> "{log}""#,
-        ts1 = ts1_started.display(),
-        css = css_started.display(),
-        log = order_log.display(),
+        ts1 = sh_path(&ts1_started),
+        css = sh_path(&css_started),
+        log = sh_path(&order_log),
     );
     // Task 1 (*.ts): must run strictly AFTER Task 0; asserts app.ts is "step1", writes "step2", logs "ts2".
     let task1_script = format!(
         r#"grep -q "step1" app.ts || exit 42; echo "step2" > app.ts; echo "ts2" >> "{log}""#,
-        log = order_log.display(),
+        log = sh_path(&order_log),
     );
     // Task 2 (*.css): disjoint from *.ts; signals css_started and waits for ts1_started!
     // If Task 0 and Task 2 did NOT run concurrently, this rendezvous would time out.
     let task2_script = format!(
         r#"touch "{css}"; i=0; while [ ! -f "{ts1}" ] && [ $i -lt 100 ]; do sleep 0.02; i=$((i+1)); done; test -f "{ts1}""#,
-        css = css_started.display(),
-        ts1 = ts1_started.display(),
+        css = sh_path(&css_started),
+        ts1 = sh_path(&ts1_started),
     );
 
     let rules = StaticRules::new(vec![
@@ -509,7 +515,7 @@ fn non_ascii_spaces_symlinks_and_submodules() {
     let received_log = repo.path().join("received.log");
     let script = format!(
         r#"for f in "$@"; do printf '%s\n' "$f" >> "{}"; done; sed 's/hello/HELLO/' "café file (1).ts" > "café file (1).ts.tmp" && mv "café file (1).ts.tmp" "café file (1).ts""#,
-        received_log.display()
+        sh_path(&received_log)
     );
     let rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd(&script)])]);
 
@@ -519,9 +525,9 @@ fn non_ascii_spaces_symlinks_and_submodules() {
     assert_eq!(repo.git_index_content(fancy), "HELLO\n");
 
     let seen = fs::read_to_string(&received_log).unwrap();
-    let expected_abs = repo.path().join(fancy).to_string_lossy().into_owned();
+    let expected_abs = sh_path(&repo.path().join(fancy));
     assert!(
-        seen.lines().any(|l| l == expected_abs),
+        seen.lines().any(|l| l.replace('\\', "/") == expected_abs),
         "missing fancy absolute path `{expected_abs}` in: {seen}"
     );
     assert!(
@@ -540,7 +546,7 @@ fn non_ascii_spaces_symlinks_and_submodules() {
     rel_opts.relative = true;
     let rel_script = format!(
         r#"for f in "$@"; do printf '%s\n' "$f" >> "{}"; done"#,
-        received_log.display()
+        sh_path(&received_log)
     );
     let rel_rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd(&rel_script)])]);
     let rel_out =
@@ -618,7 +624,7 @@ fn crlf_partial_merge_and_1500_file_chunking() {
     let _ = fs::remove_file(&count_file);
     let count_script = format!(
         r#"for f in "$@"; do echo "$f" >> "{}"; done"#,
-        count_file.display()
+        sh_path(&count_file)
     );
     let chunk_rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd(&count_script)])]);
 
@@ -1223,7 +1229,7 @@ fn diff_mode_continue_on_error_and_hide_partially_staged_parity() {
         "*.ts",
         vec![sh_cmd(&format!(
             r#"for f in "$@"; do printf '%s\n' "$f" >> "{}"; done"#,
-            diff_log.display()
+            sh_path(&diff_log)
         ))],
     )]);
     let mut diff_opts = repo.options();
@@ -1247,14 +1253,14 @@ fn diff_mode_continue_on_error_and_hide_partially_staged_parity() {
             "one.ts",
             vec![sh_cmd(&format!(
                 r#"echo "task0" >> "{}"; exit 1"#,
-                ran_log.display()
+                sh_path(&ran_log)
             ))],
         ),
         StaticRule::new(
             "two.ts",
             vec![sh_cmd(&format!(
                 r#"echo "task1" >> "{}""#,
-                ran_log.display()
+                sh_path(&ran_log)
             ))],
         ),
     ]);

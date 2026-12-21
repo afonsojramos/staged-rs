@@ -414,6 +414,20 @@ fn terminate_process_tree(child: &mut Child) {
 }
 
 #[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateJobObjectW(attrs: *const core::ffi::c_void, name: *const u16) -> isize;
+    fn SetInformationJobObject(
+        job: isize,
+        class: u32,
+        info: *const core::ffi::c_void,
+        len: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+    fn CloseHandle(handle: isize) -> i32;
+}
+
+#[cfg(windows)]
 struct WindowsJobGuard(isize);
 
 #[cfg(windows)]
@@ -465,18 +479,6 @@ fn attach_windows_job(child: &Child) -> Option<WindowsJobGuard> {
         job_memory_limit: usize,
         peak_process_memory_used: usize,
         peak_job_memory_used: usize,
-    }
-
-    unsafe extern "system" {
-        fn CreateJobObjectW(attrs: *const core::ffi::c_void, name: *const u16) -> isize;
-        fn SetInformationJobObject(
-            job: isize,
-            class: u32,
-            info: *const core::ffi::c_void,
-            len: u32,
-        ) -> i32;
-        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
-        fn CloseHandle(handle: isize) -> i32;
     }
 
     unsafe {

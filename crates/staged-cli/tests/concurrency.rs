@@ -58,6 +58,9 @@ impl Fixture {
         let control = unique_dir(&format!("{}-control", label.replace(' ', "-")));
         fs::create_dir_all(&root).unwrap();
         fs::create_dir_all(&control).unwrap();
+        // Canonicalize so macOS `/var` -> `/private/var` matches `git rev-parse --show-toplevel`.
+        let root = fs::canonicalize(&root).unwrap();
+        let control = fs::canonicalize(&control).unwrap();
         git(&root, &["init", "-q", "-b", "main"]);
         git(&root, &["config", "user.name", "Test"]);
         git(&root, &["config", "user.email", "test@example.com"]);

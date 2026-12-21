@@ -1,0 +1,4 @@
+{
+  "crates/staged-core": "0.1.0",
+  "crates/staged-cli": "0.1.0"
+}

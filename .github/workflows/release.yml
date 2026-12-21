@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-please:
+    name: Release Please
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      core_released: ${{ steps.release.outputs['crates/staged-core--release_created'] }}
+      cli_released: ${{ steps.release.outputs['crates/staged-cli--release_created'] }}
+      core_version: ${{ steps.release.outputs['crates/staged-core--version'] }}
+      cli_version: ${{ steps.release.outputs['crates/staged-cli--version'] }}
+    steps:
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        id: release
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  publish:
+    name: Publish to crates.io
+    needs: release-please
+    if: >-
+      needs.release-please.outputs.core_released == 'true' ||
+      needs.release-please.outputs.cli_released == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Authenticate with crates.io (Trusted Publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish staged-core
+        if: needs.release-please.outputs.core_released == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked -p staged-core
+      - name: Wait for staged-core on crates.io index
+        if: >-
+          needs.release-please.outputs.core_released == 'true' &&
+          needs.release-please.outputs.cli_released == 'true'
+        env:
+          CORE_VERSION: ${{ needs.release-please.outputs.core_version }}
+        run: |
+          for _ in $(seq 1 24); do
+            if cargo info --quiet "staged-core@${CORE_VERSION}" >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Timed out waiting for staged-core@${CORE_VERSION} on crates.io" >&2
+          exit 1
+      - name: Publish staged-cli
+        if: needs.release-please.outputs.cli_released == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo publish --locked -p staged-cli

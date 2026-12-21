@@ -11,6 +11,8 @@ use staged_core::{
     StaticRules, TaskAction,
 };
 
+use crate::js_config::{ExplicitJsResolver, LoadedJsConfig, is_js_config_path};
+
 #[derive(Debug)]
 pub enum ConfigError {
     NotFound,
@@ -49,11 +51,37 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+pub enum ConfigRules {
+    Static(StaticRules),
+    Js(LoadedJsConfig),
+}
+
 pub struct LoadedConfig {
     pub path: PathBuf,
     pub dir: PathBuf,
-    pub rules: StaticRules,
+    pub rules: ConfigRules,
     pub warnings: Vec<String>,
+}
+
+/// Resolver wrapper for an explicitly passed `--config <path>` (static or JS/TS).
+pub struct ExplicitConfigResolver<'a> {
+    pub config: &'a LoadedConfig,
+    pub relative: bool,
+    pub quiet: bool,
+}
+
+impl CommandResolver for ExplicitConfigResolver<'_> {
+    fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+        match &self.config.rules {
+            ConfigRules::Static(rules) => rules.resolve(ctx),
+            ConfigRules::Js(js) => ExplicitJsResolver {
+                config: js,
+                relative: self.relative,
+                quiet: self.quiet,
+            }
+            .resolve(ctx),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -149,10 +177,34 @@ const CANDIDATE_FILES: &[&str] = &[
     "staged.yaml",
     "staged.yml",
     ".stagedrc",
+    ".stagedrc.mjs",
+    ".stagedrc.mts",
+    ".stagedrc.js",
+    ".stagedrc.ts",
+    ".stagedrc.cjs",
+    ".stagedrc.cts",
+    "staged.config.mjs",
+    "staged.config.mts",
+    "staged.config.js",
+    "staged.config.ts",
+    "staged.config.cjs",
+    "staged.config.cts",
     ".lintstagedrc.json",
     ".lintstagedrc.yaml",
     ".lintstagedrc.yml",
     ".lintstagedrc",
+    ".lintstagedrc.mjs",
+    ".lintstagedrc.mts",
+    ".lintstagedrc.js",
+    ".lintstagedrc.ts",
+    ".lintstagedrc.cjs",
+    ".lintstagedrc.cts",
+    "lint-staged.config.mjs",
+    "lint-staged.config.mts",
+    "lint-staged.config.js",
+    "lint-staged.config.ts",
+    "lint-staged.config.cjs",
+    "lint-staged.config.cts",
     "package.json",
     "package.yaml",
     "package.yml",
@@ -187,11 +239,12 @@ pub fn find_config_in_dir(dir: &Path) -> Result<Option<LoadedConfig>, ConfigErro
 /// each staged file is matched against its closest ancestor config directory up to `repo_root`,
 /// with commands executed in that config's directory.
 pub struct MultiDirConfigResolver {
+    pub relative: bool,
     pub quiet: bool,
 }
 
-/// A loaded config plus `(repo_path, path_relative_to_config_dir)` pairs in its scope.
-type ConfigScope = (Arc<LoadedConfig>, Vec<(String, String)>);
+/// A loaded config plus `(repo_path, path_relative_to_config_dir, abs_path)` tuples in its scope.
+type ConfigScope = (Arc<LoadedConfig>, Vec<(String, String, PathBuf)>);
 
 impl CommandResolver for MultiDirConfigResolver {
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
@@ -216,7 +269,7 @@ impl CommandResolver for MultiDirConfigResolver {
                     .entry(cfg.path.clone())
                     .or_insert_with(|| (Arc::clone(&cfg), Vec::new()))
                     .1
-                    .push((file.repo_path.clone(), rel_to_cfg));
+                    .push((file.repo_path.clone(), rel_to_cfg, file.abs_path.clone()));
             }
         }
 
@@ -251,46 +304,98 @@ impl CommandResolver for MultiDirConfigResolver {
                 String::new()
             };
 
-            for rule in &cfg.rules.rules {
-                let compiled = ctx.matcher.compile(&rule.pattern).map_err(|source| {
-                    ResolveError::InvalidGlob {
-                        pattern: rule.pattern.clone(),
-                        source,
-                    }
-                })?;
+            match &cfg.rules {
+                ConfigRules::Static(static_rules) => {
+                    for rule in &static_rules.rules {
+                        let compiled = ctx.matcher.compile(&rule.pattern).map_err(|source| {
+                            ResolveError::InvalidGlob {
+                                pattern: rule.pattern.clone(),
+                                source,
+                            }
+                        })?;
 
-                let allow_outside = rule.pattern.starts_with("..");
-                let matched_repo_paths: Vec<String> = files
-                    .iter()
-                    .filter(|(_, rel)| {
-                        if !allow_outside && (rel.starts_with("../") || rel == "..") {
-                            return false;
-                        }
-                        compiled.is_match(rel)
-                    })
-                    .map(|(repo_path, _)| repo_path.clone())
-                    .collect();
+                        let allow_outside = rule.pattern.starts_with("..");
+                        let matched_repo_paths: Vec<String> = files
+                            .iter()
+                            .filter(|(_, rel, _)| {
+                                if !allow_outside && (rel.starts_with("../") || rel == "..") {
+                                    return false;
+                                }
+                                compiled.is_match(rel)
+                            })
+                            .map(|(repo_path, _, _)| repo_path.clone())
+                            .collect();
 
-                if !matched_repo_paths.is_empty() {
-                    let steps = rule
-                        .steps
-                        .iter()
-                        .map(|step| {
-                            step.iter()
-                                .map(|cmd| {
-                                    let mut c = cmd.clone();
-                                    c.cwd = Some(cfg.dir.clone());
-                                    TaskAction::Command(c)
+                        if !matched_repo_paths.is_empty() {
+                            let steps = rule
+                                .steps
+                                .iter()
+                                .map(|step| {
+                                    step.iter()
+                                        .map(|cmd| {
+                                            let mut c = cmd.clone();
+                                            c.cwd = Some(cfg.dir.clone());
+                                            TaskAction::Command(c)
+                                        })
+                                        .collect()
                                 })
-                                .collect()
-                        })
-                        .collect();
+                                .collect();
 
-                    tasks.push(ResolvedTask {
-                        label: format!("{cfg_rel_prefix}{}", rule.pattern),
-                        steps,
-                        files: matched_repo_paths,
-                    });
+                            tasks.push(ResolvedTask {
+                                label: format!("{cfg_rel_prefix}{}", rule.pattern),
+                                steps,
+                                files: matched_repo_paths,
+                            });
+                        }
+                    }
+                }
+                ConfigRules::Js(js_cfg) => {
+                    for (index, rule) in js_cfg.rules.iter().enumerate() {
+                        let compiled = ctx.matcher.compile(&rule.pattern).map_err(|source| {
+                            ResolveError::InvalidGlob {
+                                pattern: rule.pattern.clone(),
+                                source,
+                            }
+                        })?;
+
+                        let allow_outside = rule.pattern.starts_with("..");
+                        let mut matched_repo_paths = Vec::new();
+                        let mut fn_files = Vec::new();
+                        for (repo_path, rel, abs) in &files {
+                            if !allow_outside && (rel.starts_with("../") || rel == "..") {
+                                continue;
+                            }
+                            if compiled.is_match(rel) {
+                                matched_repo_paths.push(repo_path.clone());
+                                if self.relative {
+                                    fn_files.push(rel.clone());
+                                } else {
+                                    let p = abs.to_string_lossy();
+                                    fn_files.push(if cfg!(windows) {
+                                        p.replace('\\', "/")
+                                    } else {
+                                        p.into_owned()
+                                    });
+                                }
+                            }
+                        }
+
+                        if !matched_repo_paths.is_empty() {
+                            let steps = js_cfg.resolve_rule(
+                                index,
+                                &fn_files,
+                                ctx.max_arg_length,
+                                self.quiet,
+                            )?;
+                            if !steps.is_empty() {
+                                tasks.push(ResolvedTask {
+                                    label: format!("{cfg_rel_prefix}{}", rule.pattern),
+                                    steps,
+                                    files: matched_repo_paths,
+                                });
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -374,12 +479,21 @@ fn finalize_loaded_config(path: &Path, ordered: OrderedRules) -> Result<LoadedCo
     Ok(LoadedConfig {
         path: canonical,
         dir,
-        rules: StaticRules::new(rules),
+        rules: ConfigRules::Static(StaticRules::new(rules)),
         warnings,
     })
 }
 
 fn parse_file(path: &Path, explicit: bool) -> Result<LoadedConfig, ConfigError> {
+    if is_js_config_path(path) {
+        let loaded = LoadedJsConfig::load(path)?;
+        return Ok(LoadedConfig {
+            path: loaded.path.clone(),
+            dir: loaded.dir.clone(),
+            warnings: loaded.warnings.clone(),
+            rules: ConfigRules::Js(loaded),
+        });
+    }
     if path.file_name().is_some_and(|name| {
         matches!(
             name.to_str(),

@@ -8,6 +8,7 @@ macro_rules! say {
 }
 
 mod config;
+mod js_config;
 mod reporter;
 
 /// `ctrlc` installs its handler even for signals the parent process told us to ignore. Honor
@@ -59,7 +60,7 @@ use std::process::ExitCode;
 use clap::Parser;
 use staged_core::{CancelToken, CommandResolver, RunOptions, RunStatus};
 
-use crate::config::{MultiDirConfigResolver, load_explicit_config};
+use crate::config::{ExplicitConfigResolver, MultiDirConfigResolver, load_explicit_config};
 use crate::reporter::TerminalReporter;
 
 #[derive(Debug, Clone)]
@@ -318,9 +319,17 @@ fn main() -> ExitCode {
 
     let reporter = TerminalReporter::new(options.verbose, cli.quiet, cli.debug);
 
-    let multi_resolver = MultiDirConfigResolver { quiet: cli.quiet };
-    let resolver: &dyn CommandResolver = match explicit_cfg.as_ref() {
-        Some(cfg) => &cfg.rules,
+    let explicit_resolver = explicit_cfg.as_ref().map(|cfg| ExplicitConfigResolver {
+        config: cfg,
+        relative: options.relative,
+        quiet: cli.quiet,
+    });
+    let multi_resolver = MultiDirConfigResolver {
+        relative: options.relative,
+        quiet: cli.quiet,
+    };
+    let resolver: &dyn CommandResolver = match explicit_resolver.as_ref() {
+        Some(res) => res,
         None => &multi_resolver,
     };
 

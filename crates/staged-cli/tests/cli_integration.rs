@@ -316,3 +316,82 @@ fn standalone_cli_lint_staged_parity() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+/// Standalone `staged` evaluates `.lintstagedrc.mjs` / `lint-staged.config.mjs` on demand via
+/// Node.js (supporting command functions, nested parallel arrays, and `{ title, task }` objects)
+/// while keeping zero Node overhead for JSON/YAML/TOML configs.
+#[cfg(unix)]
+#[test]
+fn js_config_functions_and_task_objects_work_standalone() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let repo = temp_repo("js-config");
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    fs::write(
+        repo.join("lint-staged.config.mjs"),
+        r#"
+import fs from 'node:fs';
+
+export default {
+  '*.txt': (files) => files.map((f) => `sh -c 'sed "s/line1-staged/line1-FIXED/" "${f}" > "${f}.tmp" && mv "${f}.tmp" "${f}"'`),
+  '*.md': {
+    title: 'inline md task',
+    async task(files, { log }) {
+      log('processed %d md file(s)', files.length);
+      for (const f of files) {
+        fs.appendFileSync(f, 'js-task-edited\n');
+      }
+    },
+  },
+};
+"#,
+    )
+    .unwrap();
+
+    fs::write(repo.join("a.txt"), "line1\nline2\nline3\nline4\nline5\n").unwrap();
+    fs::write(repo.join("doc.md"), "# title\n").unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    fs::write(
+        repo.join("a.txt"),
+        "line1-staged\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    fs::write(repo.join("doc.md"), "# updated\n").unwrap();
+    run_git(&repo, &["add", "a.txt", "doc.md"]);
+    fs::write(
+        repo.join("a.txt"),
+        "line1-staged\nline2\nline3\nline4\nline5-unstaged\n",
+    )
+    .unwrap();
+
+    let out = Command::new(bin)
+        .current_dir(&repo)
+        .arg("--verbose")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "staged js config failed:\n{stderr}");
+    assert!(
+        stderr.contains("processed 1 md file(s)"),
+        "expected task object log output in stderr: {stderr}"
+    );
+    assert_eq!(
+        run_git(&repo, &["show", ":a.txt"]),
+        "line1-FIXED\nline2\nline3\nline4\nline5\n"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("a.txt")).unwrap(),
+        "line1-FIXED\nline2\nline3\nline4\nline5-unstaged\n"
+    );
+    assert_eq!(
+        run_git(&repo, &["show", ":doc.md"]),
+        "# updated\njs-task-edited\n"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}

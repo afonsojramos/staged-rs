@@ -7,12 +7,12 @@
 Drop-in replacement for `lint-staged` 17 and embeddable native engine for [`vite-plus`](https://github.com/voidzero-dev/vite-plus) (`vp staged`).
 
 <p>
+  <a href="https://crates.io/crates/staged-core"><img src="https://img.shields.io/crates/v/staged-core.svg?label=staged-core" alt="staged-core on crates.io" /></a>
+  <a href="https://crates.io/crates/staged-cli"><img src="https://img.shields.io/crates/v/staged-cli.svg?label=staged-cli" alt="staged-cli on crates.io" /></a>
+  <a href="https://docs.rs/staged-core"><img src="https://img.shields.io/docsrs/staged-core" alt="staged-core docs" /></a>
   <a href="https://github.com/afonsojramos/staged-rs/actions/workflows/ci.yml"><img src="https://github.com/afonsojramos/staged-rs/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/afonsojramos/staged-rs/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/rust-edition%202024-orange.svg" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/staged--core%20deps-thiserror%20only-brightgreen.svg" alt="staged-core dependencies: thiserror only" />
-  <img src="https://img.shields.io/badge/git-%3E%3D%202.32-f05032.svg" alt="Git >= 2.32" />
-  <img src="https://img.shields.io/badge/lint--staged-v17%20parity-6366f1.svg" alt="lint-staged v17 parity" />
 </p>
 
 <p>
@@ -48,7 +48,13 @@ Drop-in replacement for `lint-staged` 17 and embeddable native engine for [`vite
 - Rust toolchain (managed via [`mise`](https://mise.jdx.dev/) and [`mr-boxington`](https://github.com/afonsojramos/mr-boxington) in this repository)
 - Node.js only if you use `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, or `.cts` config files
 
-### Build the standalone CLI
+### Install the standalone CLI
+
+```sh
+cargo install staged-cli
+```
+
+Or build from source:
 
 ```sh
 git clone https://github.com/afonsojramos/staged-rs.git
@@ -56,7 +62,7 @@ cd staged-rs
 cargo build --release -p staged-cli
 ```
 
-The compiled binary is written to `target/release/staged` (~2.7 MB on Linux x86_64).
+The release binary (`target/release/staged`) is ~2.7 MB on Linux x86_64.
 
 ### Add a config and run
 
@@ -86,26 +92,38 @@ staged
 
 Measured with `hyperfine 2.0.0` in a 1,000-file TypeScript Git repository (20 directories, 50 files each) on Linux x86_64, Node.js `v26.15.1`, and Git `2.56.1`.
 
-Every scenario compares standalone `staged` against `lint-staged@17.7.0`, and `vp staged` backed by `staged-core` against stock `vp staged` (`vite-plus@1.11.1`, which bundles `lint-staged@17.7.0`).
+### Standalone CLI: `staged` vs `lint-staged 17.7.0`
 
-| Scenario | `staged` | `lint-staged 17.7` | Speedup | `vp staged` (native) | `vp staged` (bundled) | Speedup |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Zero-match fast exit (1 staged `.md`, rule `*.ts`) | **11.2 ms** | 66.4 ms | **5.9x** | **40.5 ms** | 60.3 ms | **1.5x** |
-| 1 fully staged `.ts` file (no-op task) | **28.5 ms** | 99.4 ms | **3.5x** | **62.4 ms** | 95.4 ms | **1.5x** |
-| 10 partially staged `.ts` files (no-op task) | **38.9 ms** | 111.7 ms | **2.9x** | **73.7 ms** | 110.9 ms | **1.5x** |
-| 100 partially staged `.ts` files (no-op task) | **57.0 ms** | 133.3 ms | **2.3x** | **90.7 ms** | 128.1 ms | **1.4x** |
-| 10 partially staged `.ts` files + formatter edit & 3-way merge | **51.8 ms** | 118.3 ms | **2.3x** | **84.0 ms** | 117.0 ms | **1.4x** |
-| Dynamic JS config (`lint-staged.config.mjs`, 10 partial `.ts`) | **60.4 ms** | 114.0 ms | **1.9x** | - | - | - |
+| Scenario | `staged` | `lint-staged` | Speedup |
+| --- | ---: | ---: | ---: |
+| Zero-match fast exit (1 staged `.md`, rule `*.ts`) | **11.2 ms** | 66.4 ms | **5.9x** |
+| 1 fully staged `.ts` file (no-op task) | **28.5 ms** | 99.4 ms | **3.5x** |
+| 10 partially staged `.ts` files (no-op task) | **38.9 ms** | 111.7 ms | **2.9x** |
+| 100 partially staged `.ts` files (no-op task) | **57.0 ms** | 133.3 ms | **2.3x** |
+| 10 partially staged `.ts` files + formatter edit and 3-way merge | **51.8 ms** | 118.3 ms | **2.3x** |
+| Dynamic JS config (`lint-staged.config.mjs`, 10 partial `.ts`) | **60.4 ms** | 114.0 ms | **1.9x** |
 
-### Median peak memory (RSS, 10 partially staged files)
+### Embedded in Vite+: `vp staged` (`staged-core` vs bundled `lint-staged`)
 
-| Runner | Median peak RSS | Relative to baseline |
+Both columns run `vp staged` (`vite-plus@1.11.1`), which starts Node.js once to load `vite.config.ts` ([voidzero-dev/vite-plus#4003](https://github.com/voidzero-dev/vite-plus/pull/4003)):
+
+| Scenario | `vp staged` (`staged-core`) | `vp staged` (`lint-staged`) | Speedup |
+| --- | ---: | ---: | ---: |
+| Zero-match fast exit (1 staged `.md`, rule `*.ts`) | **40.5 ms** | 60.3 ms | **1.5x** |
+| 1 fully staged `.ts` file (no-op task) | **62.4 ms** | 95.4 ms | **1.5x** |
+| 10 partially staged `.ts` files (no-op task) | **73.7 ms** | 110.9 ms | **1.5x** |
+| 100 partially staged `.ts` files (no-op task) | **90.7 ms** | 128.1 ms | **1.4x** |
+| 10 partially staged `.ts` files + formatter edit and 3-way merge | **84.0 ms** | 117.0 ms | **1.4x** |
+
+### Peak memory (median RSS, 10 partially staged files)
+
+| Runner | Median peak RSS | vs baseline |
 | --- | ---: | ---: |
-| `staged` (static config) | **5.9 MiB** | **12.5x less** than `lint-staged` |
-| `staged` (dynamic JS config) | **57.7 MiB** | **1.3x less** than `lint-staged` |
-| `lint-staged 17.7.0` | 73.8 MiB | 1.0x |
-| `vp staged` (native `staged-core`) | **83.9 MiB** | 6.0 MiB less than bundled `vp staged` |
-| `vp staged` (bundled `lint-staged`) | 89.9 MiB | 1.0x |
+| `staged` (static config) | **5.9 MiB** | **12.5x lower** than `lint-staged` |
+| `staged` (dynamic JS config) | **57.7 MiB** | **1.3x lower** than `lint-staged` |
+| `lint-staged 17.7.0` | 73.8 MiB | baseline |
+| `vp staged` (native `staged-core`) | **83.9 MiB** | **6.0 MiB lower** than bundled |
+| `vp staged` (bundled `lint-staged`) | 89.9 MiB | baseline |
 
 ### Reproducing benchmarks
 
@@ -166,6 +184,7 @@ export default {
 - Negated patterns (`!*.min.js`)
 - Extglobs (`!(a|b)`, `?(...)`, `*(...)`, `+(...)`, `@(...)`)
 - Brace and numeric/alpha ranges (`*.{ts,tsx}`, `file{1..5}.js`)
+- Character classes and POSIX classes (`[a-z]`, `[!0-9]`, `[[:alpha:]]`, `[[:digit:]]`, `[[:space:]]`)
 - Single-value brace normalization with warnings (for example, `*.{ts}` to `*.ts`)
 - Basename matching when a pattern contains no `/`
 - Dotfile matching
@@ -199,7 +218,7 @@ export default {
 
 ## Embedding `staged-core`
 
-Add `staged-core` to run staged-file tasks directly from Rust without shelling out to Node.js or another CLI:
+Add `staged-core` (`cargo add staged-core`) to run staged-file tasks directly from Rust without shelling out to Node.js or another CLI:
 
 ```rust
 use staged_core::{
@@ -281,7 +300,7 @@ Individual tasks:
 ```sh
 mise run fmt     # format workspace
 mise run clippy  # pedantic clippy with -D warnings
-mise run test    # run all 74 unit, Git torture, concurrency, and CLI integration tests
+mise run test    # run unit, Git torture, concurrency, CLI, and Windows tests
 ```
 
 ## License

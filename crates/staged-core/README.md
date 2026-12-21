@@ -70,4 +70,4 @@ Requires Git `2.32.0` or later on `PATH`. See [`docs/architecture.md`](../../doc
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE).
+Licensed under the [MIT License](../../LICENSE).

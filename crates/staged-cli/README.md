@@ -64,4 +64,4 @@ Run `staged --help` or see the root [README](../../README.md#cli-reference) for 
 
 ## License
 
-Dual-licensed under [MIT](../../LICENSE-MIT) or [Apache-2.0](../../LICENSE-APACHE).
+Licensed under the [MIT License](../../LICENSE).

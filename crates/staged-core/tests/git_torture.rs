@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use staged_core::git::inspect::RepoLock;
 use staged_core::{
-    CallbackResult, CancelToken, CommandResolver, CommandSpec, EngineError, GitError,
-    NoopEventSink, ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule,
-    StaticRules, TaskAction, TaskCallback,
+    ApplyOptions, ApplyOutcome, CallbackResult, CancelToken, CommandResolver, CommandSpec,
+    EngineError, Event, EventSink, GitError, GitSession, NoopEventSink, ResolveContext,
+    ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules, TaskAction,
+    TaskCallback, inspect_repo,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -36,7 +37,9 @@ impl TempRepo {
         let dir = {
             let c = fs::canonicalize(&dir).unwrap_or(dir);
             let s = c.to_string_lossy();
-            if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                PathBuf::from(format!(r"\\{unc}"))
+            } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
                 PathBuf::from(stripped)
             } else {
                 c
@@ -1462,4 +1465,1094 @@ fn batched_parallel_partial_merge_preserves_contents_exec_bits_and_conflicts() {
         "FMT_A\nline2\nline3\nline4\nUNSTAGED_A\n"
     );
     assert_eq!(repo.read("src/c.ts"), "FMT_C\nline2\nline3\nline4\nline5\n");
+}
+
+#[test]
+fn hide_all_hides_and_restores_untracked_files_and_handles_collisions() {
+    struct CheckUntrackedHiddenCallback {
+        untracked_abs: PathBuf,
+        fail: bool,
+        recreate_collision: bool,
+    }
+    impl TaskCallback for CheckUntrackedHiddenCallback {
+        fn run(&self, files: &[String]) -> CallbackResult {
+            assert!(
+                !self.untracked_abs.exists(),
+                "untracked file should be hidden during --hide-all: {}",
+                self.untracked_abs.display()
+            );
+            for f in files {
+                let text = fs::read_to_string(f).expect("read staged");
+                fs::write(f, text.replace("staged", "FORMATTED")).expect("write staged");
+            }
+            if self.recreate_collision {
+                if let Some(parent) = self.untracked_abs.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(&self.untracked_abs, "task-generated\n").unwrap();
+            }
+            CallbackResult {
+                success: !self.fail,
+                output: String::new(),
+            }
+        }
+    }
+
+    let repo = TempRepo::new("hide-all-untracked");
+    repo.write("a.ts", "base\n");
+    repo.write("other.ts", "other-base\n");
+    repo.commit_all("init");
+
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    // Unstaged edit to another tracked file + nested untracked file.
+    repo.write("other.ts", "other-unstaged\n");
+    repo.write("scratch/draft.ts", "untracked-precious\n");
+
+    // 1. Success path: untracked file is hidden while task runs, then restored cleanly.
+    let mut opts = repo.options();
+    opts.hide_all = true;
+    opts.hide_partially_staged = false;
+    let res = staged_core::run(
+        &opts,
+        &CallbackResolver {
+            pattern: "*.ts",
+            callback: Arc::new(CheckUntrackedHiddenCallback {
+                untracked_abs: repo.path().join("scratch/draft.ts"),
+                fail: false,
+                recreate_collision: false,
+            }),
+        },
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(res.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content("a.ts"), "FORMATTED\n");
+    assert_eq!(repo.read("other.ts"), "other-unstaged\n");
+    assert_eq!(repo.read("scratch/draft.ts"), "untracked-precious\n");
+    repo.assert_no_leftover_artifacts();
+
+    // 2. Failure rollback path: task fails after hiding untracked file -> rollback restores it.
+    repo.write("a.ts", "staged-2\n");
+    repo.git(&["add", "a.ts"]);
+    let fail_res = staged_core::run(
+        &opts,
+        &CallbackResolver {
+            pattern: "*.ts",
+            callback: Arc::new(CheckUntrackedHiddenCallback {
+                untracked_abs: repo.path().join("scratch/draft.ts"),
+                fail: true,
+                recreate_collision: false,
+            }),
+        },
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(fail_res.status, RunStatus::TaskFailed);
+    assert_eq!(repo.git_index_content("a.ts"), "staged-2\n");
+    assert_eq!(repo.read("other.ts"), "other-unstaged\n");
+    assert_eq!(repo.read("scratch/draft.ts"), "untracked-precious\n");
+    repo.assert_no_leftover_artifacts();
+
+    // 3. Collision path: task creates a file at the same path as a hidden untracked file ->
+    //    reports MergeConflict with a recovery patch containing the original untracked file and
+    //    rolls back cleanly.
+    let col_res = staged_core::run(
+        &opts,
+        &CallbackResolver {
+            pattern: "*.ts",
+            callback: Arc::new(CheckUntrackedHiddenCallback {
+                untracked_abs: repo.path().join("scratch/draft.ts"),
+                fail: false,
+                recreate_collision: true,
+            }),
+        },
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(col_res.status, RunStatus::MergeConflict);
+    let recovery = col_res.recovery.expect("recovery info");
+    assert_eq!(recovery.conflicted_files, vec!["scratch/draft.ts"]);
+    let patch_path = recovery.patch_path.expect("conflict patch");
+    let patch_text = fs::read_to_string(&patch_path).unwrap();
+    assert!(
+        patch_text.contains("untracked-precious"),
+        "expected untracked content in conflict patch: {patch_text}"
+    );
+    assert_eq!(repo.read("scratch/draft.ts"), "untracked-precious\n");
+}
+
+// ---------------------------------------------------------------------------
+// Hardening review regressions (P1 #1..#7, P2 #1..#2)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn hide_all_preserves_raw_crlf_permissions_and_symlinks_under_filters_and_config() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct NoopOrFail(bool);
+    impl TaskCallback for NoopOrFail {
+        fn run(&self, _files: &[String]) -> CallbackResult {
+            CallbackResult {
+                success: !self.0,
+                output: String::new(),
+            }
+        }
+    }
+
+    // 1. `*.txt text eol=lf` + CRLF untracked file at mode 0600 (success + failure rollback).
+    let repo = TempRepo::new("p1-1-filters");
+    repo.write(".gitattributes", "*.txt text eol=lf\n");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    let crlf_bytes = b"line1\r\nline2\r\n";
+    let secret_path = repo.path().join("secret.txt");
+    fs::write(&secret_path, crlf_bytes).unwrap();
+    fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 2. `core.filemode=false` + untracked 0755 script.
+    repo.git(&["config", "core.filemode", "false"]);
+    let script_path = repo.path().join("run.sh");
+    fs::write(&script_path, "#!/bin/sh\necho hi\n").unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 3. `core.symlinks=false` + untracked symlink to `a.ts`.
+    repo.git(&["config", "core.symlinks", "false"]);
+    let link_path = repo.path().join("alias.link");
+    std::os::unix::fs::symlink("a.ts", &link_path).unwrap();
+
+    let mut opts = repo.options();
+    opts.hide_all = true;
+    opts.hide_partially_staged = false;
+
+    for fail in [false, true] {
+        let outcome = staged_core::run(
+            &opts,
+            &CallbackResolver {
+                pattern: "*.ts",
+                callback: Arc::new(NoopOrFail(fail)),
+            },
+            &NoopEventSink,
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.status,
+            if fail {
+                RunStatus::TaskFailed
+            } else {
+                RunStatus::Success
+            }
+        );
+        assert_eq!(fs::read(&secret_path).unwrap(), crlf_bytes);
+        assert_eq!(
+            fs::symlink_metadata(&secret_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::symlink_metadata(&script_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        let link_meta = fs::symlink_metadata(&link_path).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert_eq!(fs::read_link(&link_path).unwrap(), PathBuf::from("a.ts"));
+        repo.assert_no_leftover_artifacts();
+    }
+}
+
+#[test]
+fn hide_refuses_tracked_deletion_obstructed_by_directory_with_ignored_files() {
+    struct NoopCb;
+    impl TaskCallback for NoopCb {
+        fn run(&self, _files: &[String]) -> CallbackResult {
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+
+    for with_non_ignored_sibling in [false, true] {
+        let label = if with_non_ignored_sibling {
+            "p1-2-dir-sibling"
+        } else {
+            "p1-2-dir-ignored"
+        };
+        let repo = TempRepo::new(label);
+        repo.write(".gitignore", "*.cache\n");
+        repo.write("a.ts", "base\n");
+        repo.write("thing", "original tracked file\n");
+        repo.commit_all("init");
+
+        repo.write("a.ts", "staged\n");
+        repo.git(&["add", "a.ts"]);
+
+        // Replace tracked file `thing` on disk with directory `thing/` containing `ignored.cache`.
+        fs::remove_file(repo.path().join("thing")).unwrap();
+        fs::create_dir(repo.path().join("thing")).unwrap();
+        fs::write(
+            repo.path().join("thing/ignored.cache"),
+            "precious-ignored\n",
+        )
+        .unwrap();
+        if with_non_ignored_sibling {
+            fs::write(repo.path().join("thing/sibling.txt"), "precious-sibling\n").unwrap();
+        }
+
+        let mut opts = repo.options();
+        opts.hide_all = true;
+        opts.hide_partially_staged = false;
+
+        let err = staged_core::run(
+            &opts,
+            &CallbackResolver {
+                pattern: "*.ts",
+                callback: Arc::new(NoopCb),
+            },
+            &NoopEventSink,
+            &CancelToken::new(),
+        )
+        .expect_err("hiding must refuse to clobber a directory occupying a tracked path");
+        assert!(
+            matches!(err, EngineError::Git(GitError::UnsafeHideObstruction { ref path, .. }) if path == "thing"),
+            "unexpected error: {err:?}"
+        );
+        assert!(repo.path().join("thing").is_dir());
+        assert_eq!(repo.read("thing/ignored.cache"), "precious-ignored\n");
+        if with_non_ignored_sibling {
+            assert_eq!(repo.read("thing/sibling.txt"), "precious-sibling\n");
+        }
+        repo.assert_no_leftover_artifacts();
+    }
+}
+
+#[test]
+fn hide_all_preserves_untracked_save_between_backup_and_hide_and_partial_hide_failure() {
+    struct SaveOnBackupSink {
+        draft_path: PathBuf,
+    }
+    impl EventSink for SaveOnBackupSink {
+        fn on_event(&self, event: Event<'_>) {
+            if matches!(event, Event::BackupCreated { .. }) {
+                fs::write(&self.draft_path, "updated\n").unwrap();
+            }
+        }
+    }
+    struct ShouldNotRunCb;
+    impl TaskCallback for ShouldNotRunCb {
+        fn run(&self, _files: &[String]) -> CallbackResult {
+            panic!("tasks must not run after concurrent modification during hide");
+        }
+    }
+
+    // Part A: Editor saves `draft` between `BackupCreated` and `hide_unstaged()`.
+    let repo = TempRepo::new("p1-3-save-between");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    repo.write("draft", "original\n");
+
+    let mut opts = repo.options();
+    opts.hide_all = true;
+    opts.hide_partially_staged = false;
+    let sink = SaveOnBackupSink {
+        draft_path: repo.path().join("draft"),
+    };
+    let err = staged_core::run(
+        &opts,
+        &CallbackResolver {
+            pattern: "*.ts",
+            callback: Arc::new(ShouldNotRunCb),
+        },
+        &sink,
+        &CancelToken::new(),
+    )
+    .expect_err("expected concurrent modification error");
+    assert!(
+        matches!(err, EngineError::Git(GitError::ConcurrentModification { ref path }) if path == "draft"),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(repo.read("draft"), "updated\n");
+    repo.assert_no_leftover_artifacts();
+
+    // Part B: Failure halfway through hiding untracked files restores only the hidden entry and
+    // leaves the unhidden file untouched (Unix read-only parent dir).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo2 = TempRepo::new("p1-3-partial-hide");
+        repo2.write("a.ts", "base\n");
+        repo2.commit_all("init");
+        repo2.write("a.ts", "staged\n");
+        repo2.git(&["add", "a.ts"]);
+        repo2.write("a_first.txt", "first-precious\n");
+        repo2.write("locked_dir/z_second.txt", "second-precious\n");
+
+        let locked_dir = repo2.path().join("locked_dir");
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // Skip if running as root (where 0555 still allows rename).
+        let can_unlink_in_readonly = fs::rename(
+            locked_dir.join("z_second.txt"),
+            locked_dir.join("z_second.txt"),
+        )
+        .is_ok();
+        if can_unlink_in_readonly {
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        } else {
+            let snap = inspect_repo(repo2.path(), repo2.path()).unwrap();
+            let lock = RepoLock::acquire(&snap.git_dir).unwrap();
+            let mut session = GitSession::begin(snap, lock, true).with_hide_untracked(true);
+            session.create_backup().unwrap();
+            let hide_err = session.hide_unstaged(false, true);
+            assert!(
+                hide_err.is_err(),
+                "hiding inside 0555 directory should fail"
+            );
+            drop(session);
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(repo2.read("a_first.txt"), "first-precious\n");
+            assert_eq!(repo2.read("locked_dir/z_second.txt"), "second-precious\n");
+            repo2.assert_no_leftover_artifacts();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hide_all_detects_post_index_change_hook_collision_without_losing_original() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct EditAndMarkCb {
+        marker: PathBuf,
+    }
+    impl TaskCallback for EditAndMarkCb {
+        fn run(&self, files: &[String]) -> CallbackResult {
+            for f in files {
+                let text = fs::read_to_string(f).unwrap();
+                fs::write(f, text.replace("staged", "FORMATTED")).unwrap();
+            }
+            fs::write(&self.marker, "ready\n").unwrap();
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+
+    for revert in [true, false] {
+        let label = if revert {
+            "p1-4-hook-revert"
+        } else {
+            "p1-4-hook-no-revert"
+        };
+        let repo = TempRepo::new(label);
+        repo.write("a.ts", "base\n");
+        repo.commit_all("init");
+
+        // Install a `post-index-change` hook that creates `draft` during `stage_paths()`.
+        let marker = repo.git_dir().join("trigger-hook");
+        let hook_path = repo.git_dir().join("hooks/post-index-change");
+        fs::create_dir_all(hook_path.parent().unwrap()).unwrap();
+        fs::write(
+            &hook_path,
+            format!(
+                "#!/bin/sh\nif [ -f '{}' ]; then\n  printf 'hook\\n' > draft\nfi\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        repo.write("a.ts", "staged\n");
+        repo.git(&["add", "a.ts"]);
+        repo.write("draft", "user\n");
+
+        let mut opts = repo.options();
+        opts.hide_all = true;
+        opts.hide_partially_staged = false;
+        opts.revert = revert;
+
+        let outcome = staged_core::run(
+            &opts,
+            &CallbackResolver {
+                pattern: "*.ts",
+                callback: Arc::new(EditAndMarkCb { marker }),
+            },
+            &NoopEventSink,
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+        assert_eq!(outcome.status, RunStatus::MergeConflict);
+        let recovery = outcome.recovery.expect("recovery info");
+        assert_eq!(recovery.conflicted_files, vec!["draft"]);
+        let patch_path = recovery.patch_path.expect("patch path");
+        assert!(patch_path.is_file());
+        let patch = fs::read_to_string(&patch_path).unwrap();
+        assert!(patch.contains("user"), "patch missing original:\n{patch}");
+
+        if revert {
+            assert!(recovery.restored);
+            assert_eq!(repo.read("draft"), "user\n");
+            assert_eq!(repo.git_index_content("a.ts"), "staged\n");
+        } else {
+            assert!(!recovery.restored);
+            assert_eq!(repo.read("draft"), "hook\n");
+            let backup_dir = recovery.backup_dir.expect("backup dir preserved");
+            assert!(backup_dir.join("untracked-vault").is_dir());
+            assert!(patch_path.starts_with(&backup_dir));
+        }
+    }
+}
+
+#[test]
+fn conflict_patch_ignores_textconv_and_applies_cleanly_including_binary() {
+    struct RecreateFilesCb {
+        repo_root: PathBuf,
+    }
+    impl TaskCallback for RecreateFilesCb {
+        fn run(&self, _files: &[String]) -> CallbackResult {
+            fs::write(self.repo_root.join("draft.txt"), "task-text\n").unwrap();
+            fs::write(self.repo_root.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+
+    let repo = TempRepo::new("p1-5-textconv");
+    repo.write(".gitattributes", "*.txt diff=wc\n");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    repo.git(&["config", "diff.wc.textconv", "wc -c"]);
+
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    let orig_txt = b"precious\n";
+    let orig_bin: Vec<u8> = vec![0x00, 0xff, 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+    fs::write(repo.path().join("draft.txt"), orig_txt).unwrap();
+    fs::write(repo.path().join("blob.bin"), &orig_bin).unwrap();
+
+    let mut opts = repo.options();
+    opts.hide_all = true;
+    opts.hide_partially_staged = false;
+    opts.stash = false;
+
+    let outcome = staged_core::run(
+        &opts,
+        &CallbackResolver {
+            pattern: "*.ts",
+            callback: Arc::new(RecreateFilesCb {
+                repo_root: repo.path().to_path_buf(),
+            }),
+        },
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::MergeConflict);
+    let recovery = outcome.recovery.expect("recovery");
+    let patch_path = recovery.patch_path.expect("patch path");
+    assert!(patch_path.is_file());
+
+    // Apply the patch inside a clean disposable Git repo and verify exact byte-for-byte recovery.
+    let verify = TempRepo::new("p1-5-verify-apply");
+    verify.git(&["apply", &patch_path.to_string_lossy()]);
+    assert_eq!(fs::read(verify.path().join("draft.txt")).unwrap(), orig_txt);
+    assert_eq!(fs::read(verify.path().join("blob.bin")).unwrap(), orig_bin);
+}
+
+#[test]
+fn repeated_no_stash_collisions_preserve_each_unique_recovery_patch() {
+    struct WriteDraftCb {
+        path: PathBuf,
+        content: &'static str,
+    }
+    impl TaskCallback for WriteDraftCb {
+        fn run(&self, _files: &[String]) -> CallbackResult {
+            fs::write(&self.path, self.content).unwrap();
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+
+    let repo = TempRepo::new("p1-6-unique-patches");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    repo.write("draft", "precious1\n");
+
+    let mut opts = repo.options();
+    opts.hide_all = true;
+    opts.hide_partially_staged = false;
+    opts.stash = false;
+
+    let run1 = staged_core::run(
+        &opts,
+        &CallbackResolver {
+            pattern: "*.ts",
+            callback: Arc::new(WriteDraftCb {
+                path: repo.path().join("draft"),
+                content: "task1\n",
+            }),
+        },
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(run1.status, RunStatus::MergeConflict);
+    let rec1 = run1.recovery.expect("recovery 1");
+    let patch1 = rec1.patch_path.expect("patch 1");
+    assert!(rec1.backup_dir.is_some());
+    assert_eq!(repo.read("draft"), "task1\n");
+
+    let run2 = staged_core::run(
+        &opts,
+        &CallbackResolver {
+            pattern: "*.ts",
+            callback: Arc::new(WriteDraftCb {
+                path: repo.path().join("draft"),
+                content: "task2\n",
+            }),
+        },
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(run2.status, RunStatus::MergeConflict);
+    let rec2 = run2.recovery.expect("recovery 2");
+    let patch2 = rec2.patch_path.expect("patch 2");
+    assert!(rec2.backup_dir.is_some());
+    assert_ne!(
+        patch1, patch2,
+        "repeated --no-stash runs must not overwrite"
+    );
+
+    assert!(patch1.is_file(), "first patch disappeared");
+    assert!(patch2.is_file(), "second patch missing");
+
+    let v1 = TempRepo::new("p1-6-apply-1");
+    v1.git(&["apply", &patch1.to_string_lossy()]);
+    assert_eq!(v1.read("draft"), "precious1\n");
+
+    let v2 = TempRepo::new("p1-6-apply-2");
+    v2.git(&["apply", &patch2.to_string_lossy()]);
+    assert_eq!(v2.read("draft"), "task1\n");
+}
+
+#[test]
+fn public_session_api_handles_late_hide_untracked_and_no_stage_when_hidden() {
+    // Part A: Calling `create_backup()` BEFORE `with_hide_untracked(true)` and `hide_unstaged()`
+    // must still back up, vault, and restore untracked files on Drop.
+    let repo = TempRepo::new("p1-7-late-opt");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    repo.write("draft", "precious\n");
+
+    let snap = inspect_repo(repo.path(), repo.path()).unwrap();
+    let lock = RepoLock::acquire(&snap.git_dir).unwrap();
+    let mut session = GitSession::begin(snap, lock, true);
+    session.create_backup().unwrap();
+    let mut session = session.with_hide_untracked(true);
+    session.hide_unstaged(false, true).unwrap();
+    assert!(!repo.path().join("draft").exists());
+    drop(session);
+
+    assert_eq!(repo.read("draft"), "precious\n");
+    repo.assert_no_leftover_artifacts();
+
+    // Part B: Calling `apply_and_merge(..., stage_changes: false)` on an already-hidden session
+    // must restore hidden edits instead of discarding the vault/backup.
+    let snap2 = inspect_repo(repo.path(), repo.path()).unwrap();
+    let lock2 = RepoLock::acquire(&snap2.git_dir).unwrap();
+    let mut session2 = GitSession::begin(snap2, lock2, true).with_hide_untracked(true);
+    session2.create_backup().unwrap();
+    session2.hide_unstaged(false, true).unwrap();
+    assert!(!repo.path().join("draft").exists());
+    let outcome = session2
+        .apply_and_merge(
+            &std::collections::BTreeSet::new(),
+            ApplyOptions {
+                fail_on_changes: false,
+                allow_empty: true,
+                revert_on_error: true,
+                stage_changes: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(outcome, ApplyOutcome::Clean { .. }));
+    drop(session2);
+    assert_eq!(repo.read("draft"), "precious\n");
+    repo.assert_no_leftover_artifacts();
+}
+
+#[test]
+fn no_revert_detects_obstructing_parent_file_symlink_and_inaccessible_dir() {
+    enum Obstruction {
+        RegularFile,
+        #[cfg(unix)]
+        Symlink,
+        #[cfg(unix)]
+        InaccessibleDir,
+    }
+    struct ObstructParentCb {
+        data_path: PathBuf,
+        kind: Obstruction,
+    }
+    impl TaskCallback for ObstructParentCb {
+        fn run(&self, _files: &[String]) -> CallbackResult {
+            match self.kind {
+                Obstruction::RegularFile => {
+                    fs::write(&self.data_path, "task-file\n").unwrap();
+                }
+                #[cfg(unix)]
+                Obstruction::Symlink => {
+                    std::os::unix::fs::symlink("a.ts", &self.data_path).unwrap();
+                }
+                #[cfg(unix)]
+                Obstruction::InaccessibleDir => {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::create_dir(&self.data_path).unwrap();
+                    fs::set_permissions(&self.data_path, fs::Permissions::from_mode(0o000))
+                        .unwrap();
+                }
+            }
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+
+    let cases = [
+        ("p2-1-file", Obstruction::RegularFile),
+        #[cfg(unix)]
+        ("p2-1-symlink", Obstruction::Symlink),
+        #[cfg(unix)]
+        ("p2-1-inaccessible", Obstruction::InaccessibleDir),
+    ];
+
+    for (label, kind) in cases {
+        let repo = TempRepo::new(label);
+        repo.write("a.ts", "base\n");
+        repo.commit_all("init");
+        repo.write("a.ts", "staged\n");
+        repo.git(&["add", "a.ts"]);
+        repo.write("data/draft", "original-draft\n");
+
+        // Skip inaccessible dir check when running as root (chmod 000 still allows access).
+        #[cfg(unix)]
+        let check_inaccessible = matches!(kind, Obstruction::InaccessibleDir);
+        #[cfg(unix)]
+        if check_inaccessible {
+            use std::os::unix::fs::PermissionsExt;
+            let probe = repo.path().join("_probe_000");
+            fs::create_dir(&probe).unwrap();
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o000)).unwrap();
+            let root_bypass = fs::write(probe.join("x"), "y").is_ok();
+            fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&probe);
+            if root_bypass {
+                continue;
+            }
+        }
+
+        let mut opts = repo.options();
+        opts.hide_all = true;
+        opts.hide_partially_staged = false;
+        opts.revert = false;
+
+        let is_file = matches!(kind, Obstruction::RegularFile);
+        #[cfg(unix)]
+        let is_symlink = matches!(kind, Obstruction::Symlink);
+        let outcome = staged_core::run(
+            &opts,
+            &CallbackResolver {
+                pattern: "*.ts",
+                callback: Arc::new(ObstructParentCb {
+                    data_path: repo.path().join("data"),
+                    kind,
+                }),
+            },
+            &NoopEventSink,
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+        // Restore permissions before drop so TempRepo cleanup always succeeds.
+        #[cfg(unix)]
+        if check_inaccessible {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                fs::set_permissions(repo.path().join("data"), fs::Permissions::from_mode(0o755));
+        }
+
+        assert_eq!(outcome.status, RunStatus::MergeConflict, "case {label}");
+        let recovery = outcome.recovery.expect("recovery");
+        assert_eq!(recovery.conflicted_files, vec!["data/draft"]);
+        let patch_path = recovery.patch_path.expect("patch path");
+        assert!(patch_path.is_file());
+        let patch = fs::read_to_string(&patch_path).unwrap();
+        assert!(patch.contains("original-draft"));
+        let backup_dir = recovery.backup_dir.expect("backup dir");
+        assert!(backup_dir.join("untracked-vault").is_dir());
+
+        if is_file {
+            assert_eq!(repo.read("data"), "task-file\n");
+        }
+        #[cfg(unix)]
+        if is_symlink {
+            assert!(
+                fs::symlink_metadata(repo.path().join("data"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_batched_partial_merge_handles_overlong_prefixed_paths() {
+    struct FormatTwoCb;
+    impl TaskCallback for FormatTwoCb {
+        fn run(&self, files: &[String]) -> CallbackResult {
+            for f in files {
+                let text = fs::read_to_string(f).unwrap();
+                fs::write(f, text.replace("STAGED", "FORMATTED")).unwrap();
+            }
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+
+    let repo = TempRepo::new("p2-2-unix-long");
+    // Size two partially-staged files so their working paths fit under the OS PATH_MAX while
+    // `<git_dir>/staged-run-<id>/merge/b/<repo_path>` exceeds PATH_MAX (4096 on Linux, 1024 on
+    // macOS), exercising the flat merge fallback on Unix.
+    let target_live_len: usize = if cfg!(target_os = "macos") { 995 } else { 4065 };
+    let root_len = repo.path().as_os_str().len();
+    let filename = "file_1.ts";
+    let needed_dir_len = target_live_len.saturating_sub(root_len + 1 + filename.len() + 1);
+    let mut segments = Vec::new();
+    let mut current = 0usize;
+    let mut idx = 0usize;
+    while current < needed_dir_len {
+        let remaining = needed_dir_len - current;
+        let seg_len = remaining.min(180);
+        let seg = format!("d{idx:03}_{}", "x".repeat(seg_len.saturating_sub(5)));
+        current += seg.len() + 1;
+        segments.push(seg);
+        idx += 1;
+    }
+    let deep_dir = segments.join("/");
+    let paths = [
+        format!("{deep_dir}/file_1.ts"),
+        format!("{deep_dir}/file_2.ts"),
+    ];
+
+    let live_len = repo.path().join(&paths[0]).as_os_str().len();
+    let prefixed_len = repo
+        .git_dir()
+        .join("staged-run-0123456789abcdef")
+        .join("merge")
+        .join("b")
+        .join(&paths[0])
+        .as_os_str()
+        .len();
+    let os_limit = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    };
+    assert!(live_len < os_limit, "live_len={live_len} >= {os_limit}");
+    assert!(
+        prefixed_len > os_limit,
+        "prefixed_len={prefixed_len} <= {os_limit}"
+    );
+
+    for p in &paths {
+        repo.write(p, "line1\nline2\nline3\nline4\nline5\n");
+    }
+    repo.commit_all("init long unix");
+
+    for p in &paths {
+        repo.write(p, "STAGED\nline2\nline3\nline4\nline5\n");
+    }
+    repo.git(&["add", "-A"]);
+    for p in &paths {
+        repo.write(p, "STAGED\nline2\nline3\nline4\nUNSTAGED\n");
+    }
+
+    let outcome = staged_core::run(
+        &repo.options(),
+        &CallbackResolver {
+            pattern: "*.ts",
+            callback: Arc::new(FormatTwoCb),
+        },
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::Success, "{outcome:?}");
+    for p in &paths {
+        assert_eq!(
+            repo.git_index_content(p),
+            "FORMATTED\nline2\nline3\nline4\nline5\n"
+        );
+        assert_eq!(repo.read(p), "FORMATTED\nline2\nline3\nline4\nUNSTAGED\n");
+    }
+    repo.assert_no_leftover_artifacts();
+}
+
+#[cfg(unix)]
+#[test]
+fn refusing_symlink_obstructed_hide_preserves_outside_file() {
+    struct ShouldNotRunCb;
+    impl TaskCallback for ShouldNotRunCb {
+        fn run(&self, _files: &[String]) -> CallbackResult {
+            panic!("tasks must not run when tracked hide is obstructed by a symlink");
+        }
+    }
+
+    let parent = std::env::temp_dir().join(format!(
+        "staged-recheck-p1-1-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&parent);
+    let outside = parent.join("outside");
+    let repo_dir = parent.join("repo");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    fs::write(outside.join("x"), "precious-outside\n").unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "t@e.com"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+    fs::create_dir_all(repo_dir.join("sub")).unwrap();
+    fs::write(repo_dir.join("sub/x"), "tracked\n").unwrap();
+    fs::write(repo_dir.join("a.ts"), "base\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "init"]);
+
+    fs::write(repo_dir.join("a.ts"), "staged\n").unwrap();
+    run_git(&["add", "a.ts"]);
+
+    // Replace tracked directory `sub` with a symlink pointing outside the repo.
+    fs::remove_dir_all(repo_dir.join("sub")).unwrap();
+    std::os::unix::fs::symlink("../outside", repo_dir.join("sub")).unwrap();
+
+    let mut opts = RunOptions {
+        cwd: repo_dir.clone(),
+        hide_all: true,
+        hide_partially_staged: false,
+        ..RunOptions::default()
+    };
+    opts.stash = true;
+
+    let err = staged_core::run(
+        &opts,
+        &CallbackResolver {
+            pattern: "*.ts",
+            callback: Arc::new(ShouldNotRunCb),
+        },
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .expect_err("expected UnsafeHideObstruction");
+    assert!(
+        matches!(
+            err,
+            EngineError::Git(GitError::UnsafeHideObstruction { ref path, ref obstruction })
+                if path == "sub/x" && obstruction == "sub"
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("x")).unwrap(),
+        "precious-outside\n",
+        "rollback must never delete a file outside the repository through a symlink"
+    );
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[cfg(unix)]
+#[test]
+fn hide_all_rejects_unreadable_untracked_file_and_cross_device_remove_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct ShouldNotRunCb;
+    impl TaskCallback for ShouldNotRunCb {
+        fn run(&self, _files: &[String]) -> CallbackResult {
+            panic!("tasks must not run when hiding an untracked file fails");
+        }
+    }
+
+    // Part A: Unreadable `0000` untracked file must fail instead of silently bypassing hiding.
+    let repo = TempRepo::new("recheck-unreadable");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    let secret = repo.path().join("secret.txt");
+    fs::write(&secret, "top-secret\n").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let root_can_read = fs::read(&secret).is_ok();
+    if !root_can_read {
+        let mut opts = repo.options();
+        opts.hide_all = true;
+        opts.hide_partially_staged = false;
+        let err = staged_core::run(
+            &opts,
+            &CallbackResolver {
+                pattern: "*.ts",
+                callback: Arc::new(ShouldNotRunCb),
+            },
+            &NoopEventSink,
+            &CancelToken::new(),
+        );
+        assert!(err.is_err(), "expected unreadable untracked file to fail");
+    }
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(fs::read_to_string(&secret).unwrap(), "top-secret\n");
+
+    // Part B: Cross-device `--separate-git-dir` under `/dev/shm` (when mounted separately from
+    // `/tmp`) must fail BEFORE launching tasks when removing the source from a `0555` dir fails.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let shm = Path::new("/dev/shm");
+        if let (Ok(tmp_meta), Ok(shm_meta)) =
+            (fs::metadata(std::env::temp_dir()), fs::metadata(shm))
+            && tmp_meta.dev() != shm_meta.dev()
+            && !root_can_read
+        {
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let work =
+                std::env::temp_dir().join(format!("staged-xdev-work-{}-{id}", std::process::id()));
+            let git_dir = shm.join(format!("staged-xdev-git-{}-{id}", std::process::id()));
+            let _ = fs::remove_dir_all(&work);
+            let _ = fs::remove_dir_all(&git_dir);
+            fs::create_dir_all(&work).unwrap();
+
+            let init = Command::new("git")
+                .current_dir(&work)
+                .args([
+                    "init",
+                    "-b",
+                    "main",
+                    &format!("--separate-git-dir={}", git_dir.display()),
+                ])
+                .output()
+                .unwrap();
+            assert!(init.status.success());
+            for args in [
+                &["config", "user.name", "Test"][..],
+                &["config", "user.email", "t@e.com"],
+                &["config", "commit.gpgsign", "false"],
+            ] {
+                let out = Command::new("git")
+                    .current_dir(&work)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+            }
+            fs::write(work.join("a.ts"), "base\n").unwrap();
+            assert!(
+                Command::new("git")
+                    .current_dir(&work)
+                    .args(["add", "-A"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("git")
+                    .current_dir(&work)
+                    .args(["commit", "-m", "init"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            fs::write(work.join("a.ts"), "staged\n").unwrap();
+            assert!(
+                Command::new("git")
+                    .current_dir(&work)
+                    .args(["add", "a.ts"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            fs::create_dir_all(work.join("sub")).unwrap();
+            fs::write(work.join("sub/draft"), "precious\n").unwrap();
+            fs::set_permissions(work.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+
+            let opts = RunOptions {
+                cwd: work.clone(),
+                hide_all: true,
+                hide_partially_staged: false,
+                ..RunOptions::default()
+            };
+            let err = staged_core::run(
+                &opts,
+                &CallbackResolver {
+                    pattern: "*.ts",
+                    callback: Arc::new(ShouldNotRunCb),
+                },
+                &NoopEventSink,
+                &CancelToken::new(),
+            );
+            fs::set_permissions(work.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                err.is_err(),
+                "expected cross-device source removal failure to abort before tasks"
+            );
+            assert_eq!(
+                fs::read_to_string(work.join("sub/draft")).unwrap(),
+                "precious\n"
+            );
+            let _ = fs::remove_dir_all(&work);
+            let _ = fs::remove_dir_all(&git_dir);
+        }
+    }
 }

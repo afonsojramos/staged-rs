@@ -48,6 +48,8 @@ pub struct RepoSnapshot {
     pub worktree_deleted: Vec<String>,
     /// Intent-to-add files (`git add -N`, porcelain ` A`) that `read-tree --reset` would strip.
     pub intent_to_add: Vec<String>,
+    /// Untracked non-ignored files (`??`) present before the run (used when `--hide-all` is set).
+    pub untracked_files: Vec<String>,
 }
 
 /// Exclusive per-worktree run lock on `<git_dir>/staged.lock`.
@@ -76,8 +78,8 @@ pub struct RepoLock {
 
 #[derive(Debug)]
 enum Held {
-    /// Advisory lock on the persistent lock file, released when the handle closes.
-    Os(#[allow(dead_code)] File),
+    /// Advisory lock on the persistent lock file, explicitly unlocked on drop.
+    Os(File),
     /// Fallback for filesystems without working advisory locks: an exclusively created marker
     /// file, deleted on release.
     Marker(PathBuf),
@@ -85,8 +87,16 @@ enum Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if let Self::Marker(path) = self {
-            let _ = fs::remove_file(path);
+        match self {
+            Self::Os(file) => {
+                // Explicitly unlock before closing the descriptor: on Unix a concurrent thread
+                // between `fork()` and `exec()` transiently inherits the open file description
+                // even with `O_CLOEXEC`, which can keep an `flock` held across `close()` alone.
+                let _ = file.unlock();
+            }
+            Self::Marker(path) => {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -317,6 +327,7 @@ pub fn inspect_repo_locked(
         unstaged_tracked: parsed.unstaged_tracked,
         worktree_deleted: parsed.worktree_deleted,
         intent_to_add: parsed.intent_to_add,
+        untracked_files: parsed.untracked_files,
     })
 }
 
@@ -392,6 +403,7 @@ pub fn inspect_all_locked(
         unstaged_tracked: Vec::new(),
         worktree_deleted: Vec::new(),
         intent_to_add: Vec::new(),
+        untracked_files: Vec::new(),
     })
 }
 
@@ -446,6 +458,7 @@ pub fn inspect_diff_locked(
         unstaged_tracked: Vec::new(),
         worktree_deleted: Vec::new(),
         intent_to_add: Vec::new(),
+        untracked_files: Vec::new(),
     })
 }
 
@@ -550,6 +563,7 @@ struct ParsedStatus {
     unstaged_tracked: Vec<String>,
     worktree_deleted: Vec<String>,
     intent_to_add: Vec<String>,
+    untracked_files: Vec<String>,
 }
 
 fn parse_porcelain_z(
@@ -563,6 +577,7 @@ fn parse_porcelain_z(
     let mut unstaged_tracked = Vec::new();
     let mut worktree_deleted = Vec::new();
     let mut intent_to_add = Vec::new();
+    let mut untracked_files = Vec::new();
     let mut unmerged = Vec::new();
 
     let mut iter = raw.split(|&b| b == 0).filter(|entry| !entry.is_empty());
@@ -580,8 +595,15 @@ fn parse_porcelain_z(
             let _orig_path = iter.next();
         }
 
-        // Skip untracked and ignored files.
-        if matches!((x, y), (b'?', b'?') | (b'!', b'!')) {
+        // Record untracked non-ignored files for `--hide-all` (skip nested git repos ending with
+        // `/` and directory entries); skip ignored files.
+        if (x, y) == (b'?', b'?') {
+            if !repo_path.ends_with('/') {
+                untracked_files.push(repo_path);
+            }
+            continue;
+        }
+        if (x, y) == (b'!', b'!') {
             continue;
         }
 
@@ -637,6 +659,7 @@ fn parse_porcelain_z(
         unstaged_tracked,
         worktree_deleted,
         intent_to_add,
+        untracked_files,
     })
 }
 
@@ -715,6 +738,33 @@ mod tests {
         ));
         drop(held);
         drop(InProcessRegistration::claim(&other_spelling, &lock_path).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Dropping `Held::Os` must explicitly unlock the OS lock, not rely on closing the last fd.
+    /// On Unix a concurrent `fork()` before `exec()` transiently duplicates the open file
+    /// description; `try_clone()` models that deterministically.
+    #[test]
+    fn dropping_os_lock_unlocks_even_with_duplicated_handle() {
+        let dir = scratch_dir("dup-unlock");
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        let (file, _) = open_lock_file(&lock_path).unwrap();
+        file.try_lock().unwrap();
+        let dup_handle = file.try_clone().unwrap();
+        let held = Held::Os(file);
+
+        let independent = File::open(&lock_path).unwrap();
+        assert!(matches!(
+            independent.try_lock(),
+            Err(TryLockError::WouldBlock)
+        ));
+
+        drop(held);
+        // `dup_handle` is still open (like a child between fork and exec), yet the lock must be
+        // released immediately because `Held::drop` called `file.unlock()`.
+        independent.try_lock().unwrap();
+        let _ = independent.unlock();
+        drop(dup_handle);
         let _ = fs::remove_dir_all(&dir);
     }
 }

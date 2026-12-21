@@ -307,7 +307,22 @@ fn spawn_and_wait_cancellable(
     configure_process_group(&mut cmd);
 
     let mut child = cmd.spawn()?;
-    let mut job_guard = attach_windows_job(&child);
+    let mut job_guard = match attach_windows_job(&child) {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            // Never resume a child that could not be placed in the Job Object: cancellation
+            // would otherwise fail to kill grandchildren holding inherited pipes.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+    };
+    if let Err(err) = resume_windows_process(&mut child) {
+        let _ = job_guard.take();
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
 
     let mut child_stdout = child.stdout.take();
     let mut child_stderr = child.stderr.take();
@@ -367,7 +382,16 @@ fn configure_process_group(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn configure_process_group(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    // Start the child with its primary thread suspended so `attach_windows_job` can place it in
+    // the Job Object BEFORE the process can execute a single instruction or spawn grandchildren.
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    cmd.creation_flags(CREATE_SUSPENDED);
+}
+
+#[cfg(not(any(unix, windows)))]
 fn configure_process_group(_cmd: &mut Command) {}
 
 #[cfg(unix)]
@@ -424,7 +448,24 @@ unsafe extern "system" {
         len: u32,
     ) -> i32;
     fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+    fn Thread32First(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
+    fn Thread32Next(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
+    fn OpenThread(access: u32, inherit_handle: i32, thread_id: u32) -> isize;
+    fn ResumeThread(thread: isize) -> u32;
     fn CloseHandle(handle: isize) -> i32;
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ThreadEntry32 {
+    dw_size: u32,
+    cnt_usage: u32,
+    th32_thread_id: u32,
+    th32_owner_process_id: u32,
+    tp_base_pri: i32,
+    tp_delta_pri: i32,
+    dw_flags: u32,
 }
 
 #[cfg(windows)]
@@ -442,9 +483,13 @@ impl Drop for WindowsJobGuard {
 }
 
 #[cfg(windows)]
-fn attach_windows_job(child: &Child) -> Option<WindowsJobGuard> {
+fn attach_windows_job(child: &Child) -> std::io::Result<WindowsJobGuard> {
     use std::os::windows::io::AsRawHandle;
+    attach_windows_job_to_handle(child.as_raw_handle() as isize)
+}
 
+#[cfg(windows)]
+fn attach_windows_job_to_handle(proc_handle: isize) -> std::io::Result<WindowsJobGuard> {
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
 
@@ -484,29 +529,92 @@ fn attach_windows_job(child: &Child) -> Option<WindowsJobGuard> {
     unsafe {
         let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
         if job == 0 {
-            return None;
+            return Err(std::io::Error::last_os_error());
         }
         let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
         info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let info_len = u32::try_from(std::mem::size_of::<JobObjectExtendedLimitInformation>())
+            .expect("JobObjectExtendedLimitInformation fits in u32");
         let ok = SetInformationJobObject(
             job,
             JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
             (&raw const info).cast(),
-            u32::try_from(std::mem::size_of::<JobObjectExtendedLimitInformation>()).ok()?,
+            info_len,
         );
         if ok == 0 {
+            let err = std::io::Error::last_os_error();
             CloseHandle(job);
-            return None;
+            return Err(err);
         }
-        let proc_handle = child.as_raw_handle() as isize;
-        let _ = AssignProcessToJobObject(job, proc_handle);
-        Some(WindowsJobGuard(job))
+        if AssignProcessToJobObject(job, proc_handle) == 0 {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(job);
+            return Err(err);
+        }
+        Ok(WindowsJobGuard(job))
+    }
+}
+
+#[cfg(windows)]
+fn resume_windows_process(child: &mut Child) -> std::io::Result<()> {
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    let pid = child.id();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap == 0 || snap == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut entry: ThreadEntry32 = std::mem::zeroed();
+        entry.dw_size =
+            u32::try_from(std::mem::size_of::<ThreadEntry32>()).expect("ThreadEntry32 fits in u32");
+        let mut resumed_any = false;
+        let mut last_err = None;
+        if Thread32First(snap, &raw mut entry) != 0 {
+            loop {
+                if entry.th32_owner_process_id == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id);
+                    if thread != 0 {
+                        if ResumeThread(thread) != u32::MAX {
+                            resumed_any = true;
+                        } else {
+                            last_err = Some(std::io::Error::last_os_error());
+                        }
+                        CloseHandle(thread);
+                    } else {
+                        last_err = Some(std::io::Error::last_os_error());
+                    }
+                }
+                if Thread32Next(snap, &raw mut entry) == 0 {
+                    break;
+                }
+            }
+        } else {
+            last_err = Some(std::io::Error::last_os_error());
+        }
+        CloseHandle(snap);
+        if resumed_any {
+            Ok(())
+        } else {
+            Err(last_err.unwrap_or_else(|| {
+                std::io::Error::other(format!("failed to resume suspended process {pid}"))
+            }))
+        }
     }
 }
 
 #[cfg(not(windows))]
-fn attach_windows_job(_child: &Child) -> Option<()> {
-    None
+#[allow(clippy::unnecessary_wraps)]
+fn attach_windows_job(_child: &Child) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
+#[allow(clippy::unnecessary_wraps)]
+fn resume_windows_process(_child: &mut Child) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Collect existing `node_modules/.bin` directories walking upward from `cwd` through `repo_root`
@@ -580,12 +688,23 @@ fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
-    let direct = dir.join(program);
-    if direct.is_file() {
-        return Some(direct);
-    }
     let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-    for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+    let pathext_entries: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
+    // npm installs an extensionless POSIX shell script (e.g. `node_modules/.bin/eslint`) beside
+    // `eslint.cmd`. Prefer runnable `PATHEXT` entries unless `program` already carries one.
+    let program_has_pathext = Path::new(program).extension().is_some_and(|ext| {
+        let dotted = format!(".{}", ext.to_string_lossy());
+        pathext_entries
+            .iter()
+            .any(|pe| pe.eq_ignore_ascii_case(&dotted))
+    });
+    if program_has_pathext {
+        let direct = dir.join(program);
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+    for ext in &pathext_entries {
         let candidate = dir.join(format!("{program}{ext}"));
         if candidate.is_file() {
             return Some(candidate);
@@ -618,5 +737,33 @@ mod tests {
         let single = chunk_files(10, &huge, 50);
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_assignment_failure_returns_err() {
+        // Assigning an invalid process handle (0) must fail with an OS error and close the job.
+        assert!(attach_windows_job_to_handle(0).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_find_executable_prefers_cmd_over_extensionless_posix_shim() {
+        let dir = std::env::temp_dir().join(format!("staged-pathext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("my-tool"), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(dir.join("my-tool.cmd"), "@ECHO OFF\r\n").unwrap();
+        let found = find_executable_in_dir(&dir, "my-tool").expect("should find .cmd");
+        assert!(
+            found
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("my-tool.cmd"),
+            "expected my-tool.cmd, got {}",
+            found.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

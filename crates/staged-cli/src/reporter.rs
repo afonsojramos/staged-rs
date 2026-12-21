@@ -231,5 +231,14 @@ pub fn print_recovery(recovery: &RecoveryInfo) {
             say!("  and delete this directory:");
             say!("    {}", dir.display());
         }
+    } else if let Some(ref dir) = recovery.backup_dir {
+        if !recovery.restored {
+            say!(
+                "  Unstaged changes to {} were not restored.",
+                recovery.conflicted_files.join(", ")
+            );
+        }
+        say!("  After recovering, delete this directory:");
+        say!("    {}", dir.display());
     }
 }

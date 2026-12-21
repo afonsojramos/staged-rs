@@ -54,10 +54,70 @@ enum ExtGlobKind {
     ExactlyOne, // @(...)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PosixClass {
+    Alnum,
+    Alpha,
+    Ascii,
+    Blank,
+    Cntrl,
+    Digit,
+    Graph,
+    Lower,
+    Print,
+    Punct,
+    Space,
+    Upper,
+    Word,
+    Xdigit,
+}
+
+impl PosixClass {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "alnum" => Some(Self::Alnum),
+            "alpha" => Some(Self::Alpha),
+            "ascii" => Some(Self::Ascii),
+            "blank" => Some(Self::Blank),
+            "cntrl" => Some(Self::Cntrl),
+            "digit" => Some(Self::Digit),
+            "graph" => Some(Self::Graph),
+            "lower" => Some(Self::Lower),
+            "print" => Some(Self::Print),
+            "punct" => Some(Self::Punct),
+            "space" => Some(Self::Space),
+            "upper" => Some(Self::Upper),
+            "word" => Some(Self::Word),
+            "xdigit" => Some(Self::Xdigit),
+            _ => None,
+        }
+    }
+
+    fn matches(self, ch: char) -> bool {
+        match self {
+            Self::Alnum => ch.is_ascii_alphanumeric(),
+            Self::Alpha => ch.is_ascii_alphabetic(),
+            Self::Ascii => ch.is_ascii(),
+            Self::Blank => matches!(ch, ' ' | '\t'),
+            Self::Cntrl => ch.is_ascii_control(),
+            Self::Digit => ch.is_ascii_digit(),
+            Self::Graph => ch.is_ascii_graphic(),
+            Self::Lower => ch.is_ascii_lowercase(),
+            Self::Print => ch.is_ascii_graphic() || ch == ' ',
+            Self::Punct => ch.is_ascii_punctuation(),
+            Self::Space => ch.is_ascii_whitespace() || ch == '\x0b',
+            Self::Upper => ch.is_ascii_uppercase(),
+            Self::Word => ch.is_ascii_alphanumeric() || ch == '_',
+            Self::Xdigit => ch.is_ascii_hexdigit(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ClassItem {
     Single(char),
     Range(char, char),
+    Posix(PosixClass),
 }
 
 #[derive(Debug, Clone)]
@@ -167,6 +227,18 @@ fn expand_top_level_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     Ok(out)
 }
 
+/// If `chars[i..]` starts with a valid POSIX character class atom (`[:alpha:]`, etc.),
+/// return `(class, next_index_after_closing_bracket)`.
+fn parse_posix_class(chars: &[char], i: usize) -> Option<(PosixClass, usize)> {
+    if i + 4 >= chars.len() || chars[i] != '[' || chars[i + 1] != ':' {
+        return None;
+    }
+    let rel_end = chars[i + 2..].windows(2).position(|w| w == [':', ']'])?;
+    let name: String = chars[i + 2..i + 2 + rel_end].iter().collect();
+    let class = PosixClass::from_name(&name)?;
+    Some((class, i + 2 + rel_end + 2))
+}
+
 fn expand_top_level_braces_bounded(pattern: &str, out: &mut Vec<String>) -> Result<(), GlobError> {
     if out.len() >= MAX_BRACE_EXPANSIONS {
         return Ok(());
@@ -174,6 +246,7 @@ fn expand_top_level_braces_bounded(pattern: &str, out: &mut Vec<String>) -> Resu
     let chars: Vec<char> = pattern.chars().collect();
     let mut paren_depth = 0usize;
     let mut bracket = false;
+    let mut bracket_first = false;
     let mut escaped = false;
 
     let mut i = 0;
@@ -190,14 +263,27 @@ fn expand_top_level_braces_bounded(pattern: &str, out: &mut Vec<String>) -> Resu
             continue;
         }
         if bracket {
-            if c == ']' {
+            if let Some((_, next_i)) = parse_posix_class(&chars, i) {
+                bracket_first = false;
+                i = next_i;
+                continue;
+            }
+            if c == ']' && !bracket_first {
                 bracket = false;
+            } else {
+                bracket_first = false;
             }
             i += 1;
             continue;
         }
         match c {
-            '[' => bracket = true,
+            '[' => {
+                bracket = true;
+                bracket_first = true;
+                if i + 1 < chars.len() && (chars[i + 1] == '!' || chars[i + 1] == '^') {
+                    i += 1;
+                }
+            }
             '(' => paren_depth += 1,
             ')' => paren_depth = paren_depth.saturating_sub(1),
             '{' if paren_depth == 0 => {
@@ -232,6 +318,7 @@ fn find_brace_group(
     let mut depth = 0usize;
     let mut paren_depth = 0usize;
     let mut bracket = false;
+    let mut bracket_first = false;
     let mut escaped = false;
     let mut parts = Vec::new();
     let mut cur = String::new();
@@ -253,9 +340,17 @@ fn find_brace_group(
             continue;
         }
         if bracket {
+            if let Some((_, next_i)) = parse_posix_class(chars, i) {
+                cur.extend(&chars[i..next_i]);
+                bracket_first = false;
+                i = next_i;
+                continue;
+            }
             cur.push(c);
-            if c == ']' {
+            if c == ']' && !bracket_first {
                 bracket = false;
+            } else {
+                bracket_first = false;
             }
             i += 1;
             continue;
@@ -263,7 +358,12 @@ fn find_brace_group(
         match c {
             '[' => {
                 bracket = true;
+                bracket_first = true;
                 cur.push(c);
+                if i + 1 < chars.len() && (chars[i + 1] == '!' || chars[i + 1] == '^') {
+                    i += 1;
+                    cur.push(chars[i]);
+                }
             }
             '(' => {
                 paren_depth += 1;
@@ -522,13 +622,23 @@ fn parse_char_class(
             return Ok((Token::CharClass { negated, items }, i + 1));
         }
         first = false;
+        // POSIX character class `[:alpha:]`, `[:digit:]`, etc.
+        if let Some((class, next_i)) = parse_posix_class(chars, i) {
+            items.push(ClassItem::Posix(class));
+            i = next_i;
+            continue;
+        }
         let ch = if chars[i] == '\\' && i + 1 < chars.len() {
             i += 1;
             chars[i]
         } else {
             chars[i]
         };
-        if i + 2 < chars.len() && chars[i + 1] == '-' && chars[i + 2] != ']' {
+        if i + 2 < chars.len()
+            && chars[i + 1] == '-'
+            && chars[i + 2] != ']'
+            && parse_posix_class(chars, i + 2).is_none()
+        {
             let end = if chars[i + 2] == '\\' && i + 3 < chars.len() {
                 i += 3;
                 chars[i]
@@ -595,6 +705,7 @@ fn match_dp(
                     let in_set = items.iter().any(|item| match *item {
                         ClassItem::Single(c) => ch == c,
                         ClassItem::Range(a, b) => ch >= a && ch <= b,
+                        ClassItem::Posix(class) => class.matches(ch),
                     });
                     let ok = if *negated { !in_set } else { in_set };
                     ok && match_dp(tokens, chars, ti + 1, ci + 1, cols, memo)
@@ -985,6 +1096,57 @@ mod tests {
         let cls = GlobPattern::compile("file[!0-9].ts").unwrap();
         assert!(cls.is_match("fileA.ts"));
         assert!(!cls.is_match("file5.ts"));
+
+        let posix_digit = GlobPattern::compile("log-[[:digit:]][[:digit:]].txt").unwrap();
+        assert!(posix_digit.is_match("log-09.txt"));
+        assert!(!posix_digit.is_match("log-ab.txt"));
+
+        let posix_alpha = GlobPattern::compile("[[:upper:]][[:lower:]]*.ts").unwrap();
+        assert!(posix_alpha.is_match("App.ts"));
+        assert!(!posix_alpha.is_match("app.ts"));
+
+        let posix_neg = GlobPattern::compile("file[![:xdigit:]].txt").unwrap();
+        assert!(posix_neg.is_match("filez.txt"));
+        assert!(!posix_neg.is_match("filea.txt"));
+        assert!(!posix_neg.is_match("fileF.txt"));
+
+        // P3 #2: POSIX `[:...:]` inside bracket classes must not terminate bracket mode early
+        // during brace scanning, and `[a-[:digit:]]` must not consume `[` as a range endpoint.
+        let posix_brace_lit = GlobPattern::compile("[[:alpha:]{]").unwrap();
+        assert!(posix_brace_lit.is_match("a"));
+        assert!(posix_brace_lit.is_match("{"));
+        assert!(!posix_brace_lit.is_match("1"));
+
+        let posix_brace_set = GlobPattern::compile("[[:alpha:]{1,2}]").unwrap();
+        assert!(posix_brace_set.is_match("a"));
+        assert!(posix_brace_set.is_match("{"));
+        assert!(posix_brace_set.is_match(","));
+        assert!(posix_brace_set.is_match("}"));
+        assert!(posix_brace_set.is_match("1"));
+        assert!(posix_brace_set.is_match("2"));
+        assert!(!posix_brace_set.is_match("3"));
+
+        let posix_in_brace_alt = GlobPattern::compile("{[[:alpha:]{],9}").unwrap();
+        assert!(posix_in_brace_alt.is_match("{"));
+        assert!(posix_in_brace_alt.is_match("z"));
+        assert!(posix_in_brace_alt.is_match("9"));
+        assert!(!posix_in_brace_alt.is_match("8"));
+
+        let range_before_posix = GlobPattern::compile("[a-[:digit:]]").unwrap();
+        assert!(range_before_posix.is_match("a"));
+        assert!(range_before_posix.is_match("-"));
+        assert!(range_before_posix.is_match("7"));
+        assert!(!range_before_posix.is_match("["));
+
+        // P3 #3: POSIX `[:space:]` matches all 6 ASCII whitespace characters including `\x0b`.
+        let posix_space = GlobPattern::compile("[[:space:]]").unwrap();
+        for ws in [" ", "\t", "\n", "\x0b", "\x0c", "\r"] {
+            assert!(
+                posix_space.is_match(ws),
+                "expected [[:space:]] to match {ws:?}"
+            );
+        }
+        assert!(!posix_space.is_match("a"));
 
         let star = GlobPattern::compile("*").unwrap();
         assert!(star.is_match(".gitignore"));

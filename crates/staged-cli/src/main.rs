@@ -166,6 +166,10 @@ struct Cli {
     #[arg(long = "hide-unstaged")]
     hide_unstaged: bool,
 
+    /// Hide ALL unstaged tracked changes and untracked files before running tasks.
+    #[arg(long = "hide-all")]
+    hide_all: bool,
+
     /// Disable the backup snapshot and rollback on error (partially-staged hunks are still hidden
     /// unless `--no-hide-partially-staged` is also passed).
     #[arg(long = "no-stash")]
@@ -243,10 +247,12 @@ fn main() -> ExitCode {
 
     let effective_cwd = cwd;
 
-    let hide_partially_staged = if cli.no_hide_partially_staged || cli.hide_unstaged {
+    let hide_partially_staged = if cli.no_hide_partially_staged || cli.hide_unstaged || cli.hide_all
+    {
         false
     } else {
-        // Enabled by default unless explicitly disabled or superseded by `--hide-unstaged`.
+        // Enabled by default unless explicitly disabled or superseded by `--hide-unstaged`
+        // or `--hide-all`.
         let _ = cli.hide_partially_staged;
         true
     };
@@ -277,7 +283,12 @@ fn main() -> ExitCode {
                 "⚠ Skipping backup because `--no-stash` was used. This might result in data loss."
             );
         }
-        if !hide_partially_staged && !cli.hide_unstaged && cli.diff.is_none() && !cli.all {
+        if cli.no_hide_partially_staged
+            && !cli.hide_unstaged
+            && !cli.hide_all
+            && cli.diff.is_none()
+            && !cli.all
+        {
             say!(
                 "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used."
             );
@@ -290,7 +301,8 @@ fn main() -> ExitCode {
         all: cli.all,
         stash,
         hide_partially_staged,
-        hide_unstaged: cli.hide_unstaged,
+        hide_unstaged: cli.hide_unstaged && !cli.hide_all,
+        hide_all: cli.hide_all,
         revert,
         fail_on_changes: cli.fail_on_changes,
         allow_empty: cli.allow_empty || cli.all,

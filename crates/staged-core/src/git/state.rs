@@ -1,8 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fmt::Write as _;
+use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -63,8 +64,17 @@ pub enum ApplyOutcome {
 }
 
 struct BackupState {
+    run_id: String,
     run_dir: PathBuf,
     backup_index: PathBuf,
+    /// Isolated index containing hidden untracked files when `--hide-all` is enabled.
+    untracked_index: Option<PathBuf>,
+    /// Tree OID of hidden untracked files (`U`), pinned as the 3rd parent of the stash-compatible
+    /// backup commit when `HEAD` exists.
+    orig_untracked_tree: Option<String>,
+    /// Exact raw filesystem fingerprints captured for each untracked file at backup time so
+    /// `hide_unstaged` detects concurrent saves between `create_backup` and hiding.
+    untracked_fingerprints: HashMap<String, RawEntryFingerprint>,
     /// Pinned under `refs/staged-backup/<id>` when backup stashing is enabled; `None` when
     /// `--no-stash` only created a scratch snapshot to hide and restore unstaged edits.
     backup_ref: Option<String>,
@@ -77,6 +87,20 @@ struct BackupState {
     stash_compatible: bool,
 }
 
+/// An untracked filesystem entry moved into `<run_dir>/untracked-vault/` while hidden.
+/// Keeping the real entry in private storage preserves raw bytes (no clean/smudge filters),
+/// exact Unix permissions (e.g. `0600` or `core.filemode=false`), and symlinks
+/// (`core.symlinks=false`), while `untracked.index` + the 3rd parent commit preserve
+/// `git stash apply --index` compatibility.
+#[derive(Debug, Clone)]
+struct VaultedFile {
+    repo_path: String,
+    vault_path: PathBuf,
+    is_symlink: bool,
+    #[cfg(windows)]
+    is_symlink_dir: bool,
+}
+
 /// Manages the lifecycle of a single staged-file run.
 /// Dropping before `apply_and_merge()` or `rollback()` triggers a best-effort rollback automatically.
 pub struct GitSession {
@@ -84,12 +108,19 @@ pub struct GitSession {
     snapshot: RepoSnapshot,
     _lock: RepoLock,
     stash_enabled: bool,
+    include_untracked: bool,
     backup: Option<BackupState>,
     /// Pre-task disk fingerprints used in `--no-stash` mode so pre-existing unstaged edits on
     /// partially-staged files are not mistaken for task mutations.
     pre_task_fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
-    /// Exact repo-relative paths hidden during `hide_unstaged()`, which restoring follows.
+    /// Exact tracked repo-relative paths hidden during `hide_unstaged()`, which restoring follows.
     hidden_paths: Vec<String>,
+    /// Untracked files actually moved into `<run_dir>/untracked-vault/` during `--hide-all`.
+    hidden_untracked: Vec<VaultedFile>,
+    /// True once this session has mutated the working tree or entered task execution; prevents
+    /// `Drop` from running a destructive rollback when `hide_unstaged` refused before touching
+    /// disk.
+    worktree_touched: bool,
     hidden: bool,
     finalized: bool,
 }
@@ -105,12 +136,22 @@ impl GitSession {
             snapshot,
             _lock: lock,
             stash_enabled,
+            include_untracked: false,
             backup: None,
             pre_task_fingerprints: None,
             hidden_paths: Vec::new(),
+            hidden_untracked: Vec::new(),
+            worktree_touched: false,
             hidden: false,
             finalized: false,
         }
+    }
+
+    /// Enable backing up, hiding, and restoring untracked non-ignored files (`--hide-all`).
+    #[must_use]
+    pub fn with_hide_untracked(mut self, include_untracked: bool) -> Self {
+        self.include_untracked = include_untracked;
+        self
     }
 
     /// Record which tracked files differ from the index right before the tasks run, and their
@@ -125,6 +166,7 @@ impl GitSession {
             map.insert(path, fingerprint);
         }
         self.pre_task_fingerprints = Some(map);
+        self.worktree_touched = true;
         Ok(())
     }
 
@@ -260,44 +302,183 @@ impl GitSession {
             backup_git.run_string(&["write-tree"])?
         };
 
-        let (backup_ref, backup_commit, stash_compatible) = if pin_ref {
-            // Shape the backup like `git stash create` output so a user can restore it from any
-            // worktree with `git stash apply --index <ref>` after an interrupted run: the worktree
-            // commit (tree B) has parents [HEAD, I], and the index commit I (tree O) has parent HEAD.
-            // Without HEAD (initial commit) there is nothing for `git stash` to apply onto, so the
-            // commits are parentless and only pin the trees against `git gc`.
-            let message = format!("staged automatic backup ({run_id})");
-            let index_message = format!("index on {message}");
-            let head = self.snapshot.head_oid.as_deref();
-            let backup_commit = if let Some(head) = head {
-                let index_commit = self.commit_tree(&orig_index_tree, &[head], &index_message)?;
-                self.commit_tree(&orig_worktree_tree, &[head, &index_commit], &message)?
-            } else if orig_worktree_tree == orig_index_tree {
-                self.commit_tree(&orig_index_tree, &[], &message)?
-            } else {
-                let index_commit = self.commit_tree(&orig_index_tree, &[], &index_message)?;
-                self.commit_tree(&orig_worktree_tree, &[&index_commit], &message)?
-            };
+        let UntrackedBackupSnapshot {
+            index_path: untracked_index,
+            tree_oid: orig_untracked_tree,
+            fingerprints: untracked_fingerprints,
+        } = if self.include_untracked && !self.snapshot.untracked_files.is_empty() {
+            self.snapshot_untracked_backup(run_dir)?
+        } else {
+            UntrackedBackupSnapshot::default()
+        };
 
+        let (backup_ref, backup_commit, stash_compatible) = if pin_ref {
+            let backup_commit = self.create_backup_commit(
+                run_id,
+                &orig_index_tree,
+                &orig_worktree_tree,
+                orig_untracked_tree.as_deref(),
+            )?;
             // The empty <old-oid> makes `update-ref` refuse to overwrite an existing ref, so an ID
             // collision with a run in any worktree fails safely before anything is hidden.
             let backup_ref = format!("{BACKUP_REF_PREFIX}{run_id}");
             self.git
                 .run(&["update-ref", "--no-deref", &backup_ref, &backup_commit, ""])?;
-            (Some(backup_ref), Some(backup_commit), head.is_some())
+            (
+                Some(backup_ref),
+                Some(backup_commit),
+                self.snapshot.head_oid.is_some(),
+            )
         } else {
             (None, None, false)
         };
 
         Ok(BackupState {
+            run_id: run_id.to_owned(),
             run_dir: run_dir.to_path_buf(),
             backup_index,
+            untracked_index,
+            orig_untracked_tree,
+            untracked_fingerprints,
             backup_ref,
             backup_commit,
             orig_index_tree,
             orig_worktree_tree,
             stash_compatible,
         })
+    }
+
+    fn snapshot_untracked_backup(
+        &self,
+        run_dir: &Path,
+    ) -> Result<UntrackedBackupSnapshot, GitError> {
+        let mut fingerprints = HashMap::with_capacity(self.snapshot.untracked_files.len());
+        let mut present = Vec::with_capacity(self.snapshot.untracked_files.len());
+        for rel in &self.snapshot.untracked_files {
+            if let Some(fp) = raw_entry_fingerprint(&self.snapshot.repo_root.join(rel))? {
+                fingerprints.insert(rel.clone(), fp);
+                present.push(rel.as_str());
+            }
+        }
+        if present.is_empty() {
+            return Ok(UntrackedBackupSnapshot {
+                index_path: None,
+                tree_oid: None,
+                fingerprints,
+            });
+        }
+        let idx = run_dir.join("untracked.index");
+        let untracked_git = self.git.with_index(&idx);
+        let stdin = encode_nul_paths(present);
+        untracked_git.run_with_stdin(
+            &["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            Some(&stdin),
+        )?;
+        let tree = untracked_git.run_string(&["write-tree"])?;
+        Ok(UntrackedBackupSnapshot {
+            index_path: Some(idx),
+            tree_oid: Some(tree),
+            fingerprints,
+        })
+    }
+
+    fn create_backup_commit(
+        &self,
+        run_id: &str,
+        orig_index_tree: &str,
+        orig_worktree_tree: &str,
+        orig_untracked_tree: Option<&str>,
+    ) -> Result<String, GitError> {
+        // Shape the backup like `git stash create` (or `git stash push --include-untracked`
+        // with a 3rd parent commit for untracked files) so a user can restore it from any
+        // worktree with `git stash apply --index <ref>` after an interrupted run: the worktree
+        // commit (tree B) has parents [HEAD, I] (or [HEAD, I, U]), and the index commit I
+        // (tree O) has parent HEAD. Without HEAD (initial commit) there is nothing for
+        // `git stash` to apply onto, so the commits only pin the trees against `git gc`.
+        let message = format!("staged automatic backup ({run_id})");
+        let index_message = format!("index on {message}");
+        let untracked_message = format!("untracked files on {message}");
+        let head = self.snapshot.head_oid.as_deref();
+        let untracked_commit = if let Some(utree) = orig_untracked_tree {
+            Some(self.commit_tree(utree, &[], &untracked_message)?)
+        } else {
+            None
+        };
+        if let Some(head) = head {
+            let index_commit = self.commit_tree(orig_index_tree, &[head], &index_message)?;
+            if let Some(ref ucommit) = untracked_commit {
+                self.commit_tree(
+                    orig_worktree_tree,
+                    &[head, &index_commit, ucommit],
+                    &message,
+                )
+            } else {
+                self.commit_tree(orig_worktree_tree, &[head, &index_commit], &message)
+            }
+        } else if orig_worktree_tree == orig_index_tree {
+            if let Some(ref ucommit) = untracked_commit {
+                self.commit_tree(orig_index_tree, &[ucommit], &message)
+            } else {
+                self.commit_tree(orig_index_tree, &[], &message)
+            }
+        } else {
+            let index_commit = self.commit_tree(orig_index_tree, &[], &index_message)?;
+            if let Some(ref ucommit) = untracked_commit {
+                self.commit_tree(orig_worktree_tree, &[&index_commit, ucommit], &message)
+            } else {
+                self.commit_tree(orig_worktree_tree, &[&index_commit], &message)
+            }
+        }
+    }
+
+    /// Populate `untracked.index` and (if pinned) upgrade `backup_ref` to include the 3rd parent
+    /// commit when a caller enabled `with_hide_untracked(true)` after `create_backup()`.
+    fn ensure_untracked_backup(&mut self) -> Result<(), GitError> {
+        let needs_untracked = self
+            .backup
+            .as_ref()
+            .is_some_and(|b| b.untracked_index.is_none());
+        if !needs_untracked || self.snapshot.untracked_files.is_empty() {
+            return Ok(());
+        }
+        let (run_id, run_dir, orig_index_tree, orig_worktree_tree, backup_ref, old_commit) = {
+            let b = self.backup.as_ref().expect("checked above");
+            (
+                b.run_id.clone(),
+                b.run_dir.clone(),
+                b.orig_index_tree.clone(),
+                b.orig_worktree_tree.clone(),
+                b.backup_ref.clone(),
+                b.backup_commit.clone(),
+            )
+        };
+        let UntrackedBackupSnapshot {
+            index_path: untracked_index,
+            tree_oid: orig_untracked_tree,
+            fingerprints: untracked_fingerprints,
+        } = self.snapshot_untracked_backup(&run_dir)?;
+        let mut new_commit = old_commit.clone();
+        if let (Some(utree), Some(ref_name), Some(prev_oid)) = (
+            orig_untracked_tree.as_deref(),
+            backup_ref.as_deref(),
+            old_commit.as_deref(),
+        ) {
+            let upgraded = self.create_backup_commit(
+                &run_id,
+                &orig_index_tree,
+                &orig_worktree_tree,
+                Some(utree),
+            )?;
+            self.git
+                .run(&["update-ref", "--no-deref", ref_name, &upgraded, prev_oid])?;
+            new_commit = Some(upgraded);
+        }
+        let b = self.backup.as_mut().expect("checked above");
+        b.untracked_index = untracked_index;
+        b.orig_untracked_tree = orig_untracked_tree;
+        b.untracked_fingerprints = untracked_fingerprints;
+        b.backup_commit = new_commit;
+        Ok(())
     }
 
     fn commit_tree(&self, tree: &str, parents: &[&str], message: &str) -> Result<String, GitError> {
@@ -327,19 +508,31 @@ impl GitSession {
         hide_partially_staged: bool,
         hide_all_unstaged: bool,
     ) -> Result<usize, GitError> {
-        if self.hidden || (!hide_partially_staged && !hide_all_unstaged) {
+        let hide_tracked = hide_partially_staged || hide_all_unstaged || self.include_untracked;
+        if self.hidden || !hide_tracked {
             return Ok(0);
         }
 
-        let paths_to_hide: Vec<String> = if hide_all_unstaged {
+        let paths_to_hide: Vec<String> = if hide_all_unstaged || self.include_untracked {
             self.snapshot.unstaged_tracked.clone()
         } else {
             self.snapshot.partially_staged.clone()
         };
+        let untracked_to_hide: Vec<String> = if self.include_untracked {
+            self.snapshot.untracked_files.clone()
+        } else {
+            Vec::new()
+        };
 
-        let count = paths_to_hide.len();
+        let count = paths_to_hide.len() + untracked_to_hide.len();
         if count == 0 {
             return Ok(0);
+        }
+
+        // Check every tracked path for directory or ancestor obstructions BEFORE mutating anything,
+        // so `checkout-index -f` can never delete a directory containing ignored files.
+        for rel in &paths_to_hide {
+            check_tracked_hide_safe(&self.snapshot.repo_root, rel)?;
         }
 
         if self.backup.is_none() {
@@ -349,15 +542,99 @@ impl GitSession {
                 self.create_unpinned_backup()?;
             }
         }
+        if self.include_untracked && !untracked_to_hide.is_empty() {
+            self.ensure_untracked_backup()?;
+        }
 
-        self.hidden_paths.clone_from(&paths_to_hide);
-        // Mark hidden BEFORE mutating the working tree so a midway checkout-index error still
-        // triggers atomic rollback in Drop instead of deleting the backup.
-        self.hidden = true;
-        let stdin = encode_nul_paths(paths_to_hide.iter().map(String::as_str));
-        self.git
-            .run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
-        Ok(count)
+        // Verify every untracked file still matches its backup fingerprint BEFORE mutating any
+        // tracked or untracked file, so a save made between `create_backup` and `hide_unstaged`
+        // (e.g. during `Event::BackupCreated`) is never silently discarded.
+        let planned_untracked: Vec<(String, RawEntryFingerprint)> = if untracked_to_hide.is_empty()
+        {
+            Vec::new()
+        } else {
+            let backup = self
+                .backup
+                .as_ref()
+                .expect("backup must exist before hiding");
+            let mut planned = Vec::with_capacity(untracked_to_hide.len());
+            for rel in &untracked_to_hide {
+                let Some(expected) = backup.untracked_fingerprints.get(rel) else {
+                    // File was already absent when backup ran; nothing to hide.
+                    continue;
+                };
+                let abs = self.snapshot.repo_root.join(rel);
+                if raw_entry_fingerprint(&abs)?.as_ref() != Some(expected) {
+                    return Err(GitError::ConcurrentModification { path: rel.clone() });
+                }
+                planned.push((rel.clone(), expected.clone()));
+            }
+            planned
+        };
+
+        if !paths_to_hide.is_empty() {
+            self.hidden_paths.clone_from(&paths_to_hide);
+            // Mark hidden BEFORE mutating tracked files so a midway checkout-index error still
+            // triggers atomic rollback in Drop instead of deleting the backup.
+            self.worktree_touched = true;
+            self.hidden = true;
+            let stdin = encode_nul_paths(paths_to_hide.iter().map(String::as_str));
+            self.git
+                .run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
+        }
+
+        if !planned_untracked.is_empty() {
+            let vault_dir = self
+                .backup
+                .as_ref()
+                .expect("backup must exist before vaulting")
+                .run_dir
+                .join(UNTRACKED_VAULT_DIR_NAME);
+            fs::create_dir_all(&vault_dir)?;
+            let mut manifest = String::new();
+            for (idx, (rel, expected)) in planned_untracked.into_iter().enumerate() {
+                let abs = self.snapshot.repo_root.join(&rel);
+                let meta = fs::symlink_metadata(&abs)?;
+                let is_symlink = meta.file_type().is_symlink();
+                #[cfg(windows)]
+                let is_symlink_dir = {
+                    use std::os::windows::fs::FileTypeExt;
+                    meta.file_type().is_symlink_dir()
+                };
+                let vault_path = vault_dir.join(idx.to_string());
+                move_entry_to_vault(&abs, &vault_path)?;
+                if raw_entry_fingerprint(&vault_path)?.as_ref() != Some(&expected) {
+                    // File changed in the microsecond before rename: put the newer version back
+                    // immediately and abort rather than discarding it.
+                    if move_entry_to_vault(&vault_path, &abs).is_err() {
+                        self.worktree_touched = true;
+                        self.hidden = true;
+                        self.hidden_untracked.push(VaultedFile {
+                            repo_path: rel.clone(),
+                            vault_path,
+                            is_symlink,
+                            #[cfg(windows)]
+                            is_symlink_dir,
+                        });
+                    }
+                    return Err(GitError::ConcurrentModification { path: rel });
+                }
+                self.worktree_touched = true;
+                self.hidden = true;
+                self.hidden_untracked.push(VaultedFile {
+                    repo_path: rel.clone(),
+                    vault_path,
+                    is_symlink,
+                    #[cfg(windows)]
+                    is_symlink_dir,
+                });
+                let _ = writeln!(manifest, "{idx}\t{rel}");
+                prune_empty_parents(abs.parent(), &self.snapshot.repo_root);
+            }
+            let _ = fs::write(vault_dir.join("manifest.txt"), manifest);
+        }
+
+        Ok(self.hidden_paths.len() + self.hidden_untracked.len())
     }
 
     /// Phase 5: Stage the tasks' changes, 3-way merge the hidden files they changed, and restore
@@ -401,9 +678,16 @@ impl GitSession {
             });
         }
 
-        // `--diff` mode: never mutate the index or stash.
+        // `--diff` mode: never mutate the index. If a direct caller hid changes before passing
+        // `stage_changes = false`, still restore hidden edits instead of discarding the vault.
         if !stage_changes {
-            self.cleanup_artifacts(false);
+            if self.hidden {
+                if let Some(recovery) = self.keep_changes(&changed)? {
+                    return Ok(ApplyOutcome::Conflict(recovery));
+                }
+            } else {
+                self.cleanup_artifacts(false);
+            }
             return Ok(ApplyOutcome::Clean {
                 modified_files: modified,
             });
@@ -426,11 +710,9 @@ impl GitSession {
             });
         }
 
-        let (merged_outputs, conflicted_files) = self.merge_hidden_changes(&modified)?;
-        let backup = self
-            .backup
-            .as_ref()
-            .expect("backup must exist when hidden is true");
+        let (merged_outputs, conflicted_tracked) = self.merge_hidden_changes(&modified)?;
+        let pre_collided_untracked = self.collided_hidden_untracked();
+        let can_rollback = revert_on_error && self.stash_enabled;
         let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         let deleted_set: HashSet<&str> = self
             .snapshot
@@ -439,23 +721,47 @@ impl GitSession {
             .map(String::as_str)
             .collect();
 
-        if !conflicted_files.is_empty() {
-            let can_rollback = revert_on_error && self.stash_enabled;
-            let backup_ref = backup.backup_ref.clone();
-            let backup_commit = backup.backup_commit.clone();
-            let backup_dir = backup.run_dir.clone();
-            let stash_compatible = backup.stash_compatible;
+        if !conflicted_tracked.is_empty() || !pre_collided_untracked.is_empty() {
+            let (backup_ref, backup_commit, backup_dir, stash_compatible, orig_index, orig_wt) = {
+                let backup = self
+                    .backup
+                    .as_ref()
+                    .expect("backup must exist when hidden is true");
+                (
+                    backup.backup_ref.clone(),
+                    backup.backup_commit.clone(),
+                    backup.run_dir.clone(),
+                    backup.stash_compatible,
+                    backup.orig_index_tree.clone(),
+                    backup.orig_worktree_tree.clone(),
+                )
+            };
+            let orig_untracked_tree = self
+                .backup
+                .as_ref()
+                .and_then(|b| b.orig_untracked_tree.clone());
+
             if can_rollback {
+                let mut conflicted_files = conflicted_tracked.clone();
+                conflicted_files.extend(pre_collided_untracked.iter().cloned());
                 // The patch must still exist when the caller reports it (vite-plus#3356). After a
                 // full rollback it is the only artifact left, so it goes to one fixed path per
                 // worktree that the next conflict overwrites; the run lock serializes writers.
                 let patch_destination = self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME);
+                let untracked_diff = orig_untracked_tree.as_deref().and_then(|utree| {
+                    (!pre_collided_untracked.is_empty()).then_some((
+                        empty_tree_for(utree),
+                        utree,
+                        pre_collided_untracked.as_slice(),
+                    ))
+                });
                 let patch_path = write_conflict_patch(
                     &self.git,
                     &patch_destination,
-                    &backup.orig_index_tree,
-                    &backup.orig_worktree_tree,
-                    &conflicted_files,
+                    &orig_index,
+                    &orig_wt,
+                    &conflicted_tracked,
+                    untracked_diff,
                 )?;
                 let backup_kept = self.rollback(false)?;
                 return Ok(ApplyOutcome::Conflict(RecoveryInfo {
@@ -469,29 +775,56 @@ impl GitSession {
                 }));
             }
 
-            // Write the conflict patch BEFORE mutating the index/worktree or clearing
-            // `self.hidden`: if writing the patch fails, `Drop` still sees `self.hidden == true`
-            // and restores the hidden unstaged edits instead of deleting `run_dir`.
-            let has_pinned_backup = backup.backup_ref.is_some();
-            let patch_destination = if has_pinned_backup {
-                backup.run_dir.join(RUN_PATCH_FILE_NAME)
-            } else {
-                self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME)
-            };
-            let patch_path = write_conflict_patch(
+            // Cannot/will not roll back (`--no-revert` or `--no-stash`): always write the recovery
+            // patch to a unique per-run destination inside `backup_dir` and keep `backup_dir`
+            // (including `untracked-vault/`) so repeated `--no-stash` conflicts never overwrite
+            // earlier recovery data. Write the initial patch BEFORE mutating disk so a patch write
+            // error still triggers Drop recovery.
+            let patch_destination = backup_dir.join(RUN_PATCH_FILE_NAME);
+            let initial_untracked_diff = orig_untracked_tree.as_deref().and_then(|utree| {
+                (!pre_collided_untracked.is_empty()).then_some((
+                    empty_tree_for(utree),
+                    utree,
+                    pre_collided_untracked.as_slice(),
+                ))
+            });
+            let mut patch_path = write_conflict_patch(
                 &self.git,
                 &patch_destination,
-                &backup.orig_index_tree,
-                &backup.orig_worktree_tree,
-                &conflicted_files,
+                &orig_index,
+                &orig_wt,
+                &conflicted_tracked,
+                initial_untracked_diff,
             )?;
 
-            // Cannot/will not roll back (`--no-revert` or `--no-stash`): stage the task changes,
-            // merge back every unstaged edit that applies cleanly, and return the saved patch.
             self.stage_paths(&modified)?;
             self.write_merged(merged_outputs)?;
             let skip: HashSet<&str> = modified.iter().map(String::as_str).collect();
             self.restore_untouched_unstaged(&skip)?;
+            let actual_collided_untracked = self.restore_hidden_untracked_no_overwrite()?;
+
+            let all_collided_untracked =
+                merge_unique_paths(&pre_collided_untracked, &actual_collided_untracked);
+            if all_collided_untracked != pre_collided_untracked {
+                let updated_untracked_diff = orig_untracked_tree.as_deref().and_then(|utree| {
+                    (!all_collided_untracked.is_empty()).then_some((
+                        empty_tree_for(utree),
+                        utree,
+                        all_collided_untracked.as_slice(),
+                    ))
+                });
+                patch_path = write_conflict_patch(
+                    &self.git,
+                    &patch_destination,
+                    &orig_index,
+                    &orig_wt,
+                    &conflicted_tracked,
+                    updated_untracked_diff,
+                )?;
+            }
+
+            let mut conflicted_files = conflicted_tracked;
+            conflicted_files.extend(all_collided_untracked);
             self.hidden = false;
 
             let recovery = RecoveryInfo {
@@ -500,10 +833,10 @@ impl GitSession {
                 backup_commit,
                 stash_compatible,
                 restored: false,
-                backup_dir: has_pinned_backup.then_some(backup_dir),
+                backup_dir: Some(backup_dir),
                 conflicted_files,
             };
-            self.cleanup_artifacts(has_pinned_backup);
+            self.cleanup_artifacts(true);
             return Ok(ApplyOutcome::Conflict(recovery));
         }
 
@@ -524,19 +857,103 @@ impl GitSession {
             .collect();
 
         if !untouched_restore.is_empty() {
-            let backup_git = self.git.with_index(&backup.backup_index);
+            let backup_index = self
+                .backup
+                .as_ref()
+                .expect("backup must exist when hidden is true")
+                .backup_index
+                .clone();
+            let backup_git = self.git.with_index(&backup_index);
             let stdin = encode_nul_paths(untouched_restore);
             backup_git.run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
         }
 
         for del in &self.snapshot.worktree_deleted {
             if hidden_set.contains(del.as_str()) && !modified_set.contains(del.as_str()) {
-                let _ = fs::remove_file(self.snapshot.repo_root.join(del));
+                remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
             }
         }
+
+        // 4. Restore vaulted untracked files without overwriting existing entries. A file created
+        //    during `stage_paths` (e.g. via a `post-index-change` hook) surfaces here as a late
+        //    collision instead of silently discarding the original.
+        let late_collided = self.restore_hidden_untracked_no_overwrite()?;
+        if !late_collided.is_empty() {
+            let (
+                backup_ref,
+                backup_commit,
+                backup_dir,
+                stash_compatible,
+                orig_index,
+                orig_wt,
+                orig_untracked_tree,
+            ) = {
+                let backup = self
+                    .backup
+                    .as_ref()
+                    .expect("backup must exist when hidden is true");
+                (
+                    backup.backup_ref.clone(),
+                    backup.backup_commit.clone(),
+                    backup.run_dir.clone(),
+                    backup.stash_compatible,
+                    backup.orig_index_tree.clone(),
+                    backup.orig_worktree_tree.clone(),
+                    backup.orig_untracked_tree.clone(),
+                )
+            };
+            let untracked_diff = orig_untracked_tree
+                .as_deref()
+                .map(|utree| (empty_tree_for(utree), utree, late_collided.as_slice()));
+
+            if can_rollback {
+                let patch_destination = self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME);
+                let patch_path = write_conflict_patch(
+                    &self.git,
+                    &patch_destination,
+                    &orig_index,
+                    &orig_wt,
+                    &[],
+                    untracked_diff,
+                )?;
+                let backup_kept = self.rollback(false)?;
+                return Ok(ApplyOutcome::Conflict(RecoveryInfo {
+                    patch_path: Some(patch_path),
+                    backup_ref: backup_kept.then_some(backup_ref).flatten(),
+                    backup_commit: backup_kept.then_some(backup_commit).flatten(),
+                    stash_compatible,
+                    restored: true,
+                    backup_dir: backup_kept.then_some(backup_dir),
+                    conflicted_files: late_collided,
+                }));
+            }
+
+            let patch_destination = backup_dir.join(RUN_PATCH_FILE_NAME);
+            let patch_path = write_conflict_patch(
+                &self.git,
+                &patch_destination,
+                &orig_index,
+                &orig_wt,
+                &[],
+                untracked_diff,
+            )?;
+            self.hidden = false;
+            let recovery = RecoveryInfo {
+                patch_path: Some(patch_path),
+                backup_ref,
+                backup_commit,
+                stash_compatible,
+                restored: false,
+                backup_dir: Some(backup_dir),
+                conflicted_files: late_collided,
+            };
+            self.cleanup_artifacts(true);
+            return Ok(ApplyOutcome::Conflict(recovery));
+        }
+
         self.hidden = false;
 
-        // 4. Reject empty commits unless `allow_empty` is enabled. Like lint-staged, do not roll
+        // 5. Reject empty commits unless `allow_empty` is enabled. Like lint-staged, do not roll
         // back: the staged diff is already empty and unstaged edits are back in the working tree.
         if !allow_empty && self.is_staged_diff_empty()? {
             self.cleanup_artifacts(false);
@@ -592,55 +1009,100 @@ impl GitSession {
             self.cleanup_artifacts(false);
             return Ok(None);
         }
-        let (merged, conflicted) = self.merge_hidden_changes(changed)?;
+        let (merged, conflicted_tracked) = self.merge_hidden_changes(changed)?;
+        let pre_collided_untracked = self.collided_hidden_untracked();
 
-        // Write the conflict patch BEFORE writing merged files or clearing `self.hidden`: if
-        // writing the patch fails, `Drop` still sees `self.hidden == true` and recovers.
-        let recovery = if conflicted.is_empty() {
-            None
-        } else {
+        let (
+            backup_ref,
+            backup_commit,
+            backup_dir,
+            stash_compatible,
+            orig_index,
+            orig_wt,
+            orig_untracked_tree,
+        ) = {
             let backup = self.backup.as_ref().expect("checked above");
-            let has_pinned_backup = backup.backup_ref.is_some();
-            let patch_destination = if has_pinned_backup {
-                backup.run_dir.join(RUN_PATCH_FILE_NAME)
-            } else {
-                self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME)
-            };
-            let patch_path = write_conflict_patch(
+            (
+                backup.backup_ref.clone(),
+                backup.backup_commit.clone(),
+                backup.run_dir.clone(),
+                backup.stash_compatible,
+                backup.orig_index_tree.clone(),
+                backup.orig_worktree_tree.clone(),
+                backup.orig_untracked_tree.clone(),
+            )
+        };
+        let patch_destination = backup_dir.join(RUN_PATCH_FILE_NAME);
+
+        // Write the initial conflict patch BEFORE writing merged files or clearing `self.hidden`:
+        // if writing the patch fails, `Drop` still sees `self.hidden == true` and recovers.
+        let mut patch_path = if !conflicted_tracked.is_empty() || !pre_collided_untracked.is_empty()
+        {
+            let untracked_diff = orig_untracked_tree.as_deref().and_then(|utree| {
+                (!pre_collided_untracked.is_empty()).then_some((
+                    empty_tree_for(utree),
+                    utree,
+                    pre_collided_untracked.as_slice(),
+                ))
+            });
+            Some(write_conflict_patch(
                 &self.git,
                 &patch_destination,
-                &backup.orig_index_tree,
-                &backup.orig_worktree_tree,
-                &conflicted,
-            )?;
-            Some((
-                has_pinned_backup,
-                RecoveryInfo {
-                    patch_path: Some(patch_path),
-                    backup_ref: backup.backup_ref.clone(),
-                    backup_commit: backup.backup_commit.clone(),
-                    stash_compatible: backup.stash_compatible,
-                    restored: false,
-                    backup_dir: has_pinned_backup.then(|| backup.run_dir.clone()),
-                    conflicted_files: conflicted,
-                },
-            ))
+                &orig_index,
+                &orig_wt,
+                &conflicted_tracked,
+                untracked_diff,
+            )?)
+        } else {
+            None
         };
 
         self.write_merged(merged)?;
         let skip: HashSet<&str> = changed.iter().map(String::as_str).collect();
         self.restore_untouched_unstaged(&skip)?;
+        let actual_collided_untracked = self.restore_hidden_untracked_no_overwrite()?;
+
+        let all_collided_untracked =
+            merge_unique_paths(&pre_collided_untracked, &actual_collided_untracked);
+        if !all_collided_untracked.is_empty()
+            && (patch_path.is_none() || all_collided_untracked != pre_collided_untracked)
+        {
+            let untracked_diff = orig_untracked_tree.as_deref().map(|utree| {
+                (
+                    empty_tree_for(utree),
+                    utree,
+                    all_collided_untracked.as_slice(),
+                )
+            });
+            patch_path = Some(write_conflict_patch(
+                &self.git,
+                &patch_destination,
+                &orig_index,
+                &orig_wt,
+                &conflicted_tracked,
+                untracked_diff,
+            )?);
+        }
+
         self.hidden = false;
 
-        match recovery {
-            None => {
-                self.cleanup_artifacts(false);
-                Ok(None)
-            }
-            Some((has_pinned_backup, info)) => {
-                self.cleanup_artifacts(has_pinned_backup);
-                Ok(Some(info))
-            }
+        let mut conflicted = conflicted_tracked;
+        conflicted.extend(all_collided_untracked);
+        if conflicted.is_empty() {
+            self.cleanup_artifacts(false);
+            Ok(None)
+        } else {
+            let info = RecoveryInfo {
+                patch_path,
+                backup_ref,
+                backup_commit,
+                stash_compatible,
+                restored: false,
+                backup_dir: Some(backup_dir),
+                conflicted_files: conflicted,
+            };
+            self.cleanup_artifacts(true);
+            Ok(Some(info))
         }
     }
 
@@ -731,7 +1193,68 @@ impl GitSession {
         let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         for del in &self.snapshot.worktree_deleted {
             if hidden_set.contains(del.as_str()) && !skip.contains(del.as_str()) {
-                let _ = fs::remove_file(self.snapshot.repo_root.join(del));
+                remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
+            }
+        }
+        Ok(())
+    }
+
+    fn collided_hidden_untracked(&self) -> Vec<String> {
+        self.hidden_untracked
+            .iter()
+            .filter(|entry| {
+                is_untracked_path_obstructed(&self.snapshot.repo_root, &entry.repo_path)
+            })
+            .map(|entry| entry.repo_path.clone())
+            .collect()
+    }
+
+    /// Restore every vaulted untracked file without overwriting any existing entry or obstructing
+    /// ancestor. Entries that could not be restored remain in `self.hidden_untracked` (and in
+    /// `<run_dir>/untracked-vault/`) and their repo-relative paths are returned as collisions.
+    fn restore_hidden_untracked_no_overwrite(&mut self) -> Result<Vec<String>, GitError> {
+        if self.hidden_untracked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut remaining = Vec::new();
+        let mut collided = Vec::new();
+        let entries = std::mem::take(&mut self.hidden_untracked);
+        let mut iter = entries.into_iter();
+        while let Some(entry) = iter.next() {
+            match restore_vaulted_no_overwrite(&self.snapshot.repo_root, &entry) {
+                Ok(RestoreStatus::Restored) => {}
+                Ok(RestoreStatus::Collided) => {
+                    collided.push(entry.repo_path.clone());
+                    remaining.push(entry);
+                }
+                Err(err) => {
+                    remaining.push(entry);
+                    remaining.extend(iter);
+                    self.hidden_untracked = remaining;
+                    return Err(err.into());
+                }
+            }
+        }
+        self.hidden_untracked = remaining;
+        Ok(collided)
+    }
+
+    /// Force-restore all vaulted untracked files during rollback, clearing any task-created files
+    /// or obstructing non-directory ancestors along the way.
+    fn restore_hidden_untracked_force(&mut self, keep_vault_copy: bool) -> Result<(), GitError> {
+        if self.hidden_untracked.is_empty() {
+            return Ok(());
+        }
+        let entries = std::mem::take(&mut self.hidden_untracked);
+        let mut iter = entries.into_iter();
+        while let Some(entry) = iter.next() {
+            if let Err(err) =
+                restore_vaulted_force(&self.snapshot.repo_root, &entry, keep_vault_copy)
+            {
+                let mut remaining = vec![entry];
+                remaining.extend(iter);
+                self.hidden_untracked = remaining;
+                return Err(err.into());
             }
         }
         Ok(())
@@ -866,13 +1389,15 @@ impl GitSession {
             }
 
             for del in &self.snapshot.worktree_deleted {
-                let _ = fs::remove_file(self.snapshot.repo_root.join(del));
+                remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
             }
         }
 
+        let keep = preserve_recovery || !restore_set_complete;
+        self.restore_hidden_untracked_force(keep)?;
+
         self.hidden = false;
         self.hidden_paths.clear();
-        let keep = preserve_recovery || !restore_set_complete;
         self.cleanup_artifacts(keep);
         Ok(keep)
     }
@@ -902,10 +1427,432 @@ impl GitSession {
 /// positional indexes shift under concurrent writers (lint-staged#1877).
 pub const BACKUP_REF_PREFIX: &str = "refs/staged-backup/";
 
+fn empty_tree_for(oid: &str) -> &'static str {
+    if oid.len() == 64 {
+        EMPTY_TREE_OID_SHA256
+    } else {
+        EMPTY_TREE_OID_SHA1
+    }
+}
+
+fn prune_empty_parents(mut dir: Option<&Path>, stop_at: &Path) {
+    while let Some(d) = dir {
+        if d == stop_at {
+            break;
+        }
+        if fs::remove_dir(d).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
+}
+
 /// Patch of the conflicting unstaged changes after a rollback, in the worktree's `git_dir`.
 pub const CONFLICT_PATCH_FILE_NAME: &str = "staged-unstaged.patch";
 /// Patch of conflicting unstaged changes kept inside a preserved run directory.
 const RUN_PATCH_FILE_NAME: &str = "unstaged-conflict.patch";
+/// Private vault directory inside `run_dir` storing exact hidden untracked entries.
+const UNTRACKED_VAULT_DIR_NAME: &str = "untracked-vault";
+
+fn merge_unique_paths(first: &[String], second: &[String]) -> Vec<String> {
+    let mut out = first.to_vec();
+    for path in second {
+        if !out.contains(path) {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
+/// Refuse hiding a tracked path if it is occupied on disk by a directory (which could hold ignored
+/// files) or if any ancestor inside `repo_root` is a non-directory, symlink, or inaccessible.
+fn check_tracked_hide_safe(repo_root: &Path, rel: &str) -> Result<(), GitError> {
+    let rel_path = Path::new(rel);
+    let mut cur = repo_root.to_path_buf();
+    let mut cur_rel = PathBuf::new();
+    let comps: Vec<Component<'_>> = rel_path.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        cur_rel.push(comp);
+        let is_leaf = idx + 1 == comps.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_leaf {
+                    if meta.file_type().is_dir() {
+                        return Err(GitError::UnsafeHideObstruction {
+                            path: rel.to_owned(),
+                            obstruction: cur_rel.to_string_lossy().into_owned(),
+                        });
+                    }
+                } else if !meta.file_type().is_dir() {
+                    return Err(GitError::UnsafeHideObstruction {
+                        path: rel.to_owned(),
+                        obstruction: cur_rel.to_string_lossy().into_owned(),
+                    });
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(_) => {
+                return Err(GitError::UnsafeHideObstruction {
+                    path: rel.to_owned(),
+                    obstruction: cur_rel.to_string_lossy().into_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove a tracked file that was deleted in the pre-run working tree ONLY when every ancestor
+/// inside `repo_root` is a real directory (never following a symlink outside the repository) and
+/// the leaf itself is not a directory.
+fn remove_worktree_deleted_safe(repo_root: &Path, rel: &str) {
+    let rel_path = Path::new(rel);
+    let mut cur = repo_root.to_path_buf();
+    let comps: Vec<Component<'_>> = rel_path.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        let is_leaf = idx + 1 == comps.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_leaf {
+                    if !meta.file_type().is_dir() {
+                        let _ = fs::remove_file(&cur);
+                    }
+                } else if !meta.file_type().is_dir() {
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Check whether restoring an untracked file at `rel` is blocked by an existing entry, an
+/// obstructing non-directory/symlink ancestor, or an inaccessible parent directory.
+fn is_untracked_path_obstructed(repo_root: &Path, rel: &str) -> bool {
+    let rel_path = Path::new(rel);
+    let mut cur = repo_root.to_path_buf();
+    let comps: Vec<Component<'_>> = rel_path.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        let is_leaf = idx + 1 == comps.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_leaf || !meta.file_type().is_dir() {
+                    return true;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+enum RestoreStatus {
+    Restored,
+    Collided,
+}
+
+fn is_cross_device_or_unsupported(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::CrossesDevices | ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(18) {
+        // EXDEV
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        // ERROR_NOT_SAME_DEVICE
+        return true;
+    }
+    false
+}
+
+fn is_obstruction_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        ErrorKind::AlreadyExists
+            | ErrorKind::PermissionDenied
+            | ErrorKind::IsADirectory
+            | ErrorKind::NotADirectory
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(err.raw_os_error(), Some(17 | 20 | 21 | 13)) {
+        // EEXIST, ENOTDIR, EISDIR, EACCES
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(5 | 80 | 183 | 267)) {
+        // ERROR_ACCESS_DENIED, ERROR_FILE_EXISTS, ERROR_ALREADY_EXISTS, ERROR_DIRECTORY
+        return true;
+    }
+    false
+}
+
+fn create_symlink_exact(
+    target: &Path,
+    dst: &Path,
+    #[cfg(windows)] is_symlink_dir: bool,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dst)
+    }
+    #[cfg(windows)]
+    {
+        if is_symlink_dir {
+            std::os::windows::fs::symlink_dir(target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(target, dst)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, dst);
+        Err(std::io::Error::new(
+            ErrorKind::Unsupported,
+            "symlinks unsupported on this platform",
+        ))
+    }
+}
+
+fn copy_entry_exact(
+    src: &Path,
+    dst: &Path,
+    create_new: bool,
+    #[cfg(windows)] is_symlink_dir: bool,
+) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src)?;
+        if !create_new {
+            let _ = remove_path_if_exists(dst);
+        }
+        return create_symlink_exact(
+            &target,
+            dst,
+            #[cfg(windows)]
+            is_symlink_dir,
+        );
+    }
+    let bytes = fs::read(src)?;
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if create_new {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    let mut file = opts.open(dst)?;
+    std::io::Write::write_all(&mut file, &bytes)?;
+    drop(file);
+    fs::set_permissions(dst, meta.permissions())?;
+    Ok(())
+}
+
+fn remove_entry_checked(path: &Path) -> std::io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() && !meta.file_type().is_symlink() {
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(path, perms);
+                    return fs::remove_file(path);
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn remove_vault_file(path: &Path) {
+    let _ = remove_entry_checked(path);
+}
+
+fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                fs::remove_dir_all(path)
+            } else {
+                #[cfg(windows)]
+                if meta.permissions().readonly() && !meta.file_type().is_symlink() {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(path, perms);
+                }
+                fs::remove_file(path)
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Move a file or symlink between the working tree and `<run_dir>/untracked-vault/`, falling back
+/// to an exact copy + remove across mount boundaries. Propagates source removal errors and rolls
+/// back the destination copy so a file that could not be removed from the worktree is never left
+/// half-hidden.
+fn move_entry_to_vault(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(err) if is_cross_device_or_unsupported(&err) => {
+            #[cfg(windows)]
+            let is_symlink_dir = {
+                use std::os::windows::fs::FileTypeExt;
+                fs::symlink_metadata(src)?.file_type().is_symlink_dir()
+            };
+            copy_entry_exact(
+                src,
+                dst,
+                true,
+                #[cfg(windows)]
+                is_symlink_dir,
+            )?;
+            if let Err(rm_err) = remove_entry_checked(src) {
+                let _ = remove_path_if_exists(dst);
+                return Err(rm_err);
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Restore a vaulted entry without overwriting any existing entry or obstructing ancestor.
+fn restore_vaulted_no_overwrite(
+    repo_root: &Path,
+    entry: &VaultedFile,
+) -> std::io::Result<RestoreStatus> {
+    if is_untracked_path_obstructed(repo_root, &entry.repo_path) {
+        return Ok(RestoreStatus::Collided);
+    }
+    let abs = repo_root.join(&entry.repo_path);
+    if let Some(parent) = abs.parent()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        return if is_obstruction_error(&err) {
+            Ok(RestoreStatus::Collided)
+        } else {
+            Err(err)
+        };
+    }
+
+    if entry.is_symlink {
+        let target = fs::read_link(&entry.vault_path)?;
+        match create_symlink_exact(
+            &target,
+            &abs,
+            #[cfg(windows)]
+            entry.is_symlink_dir,
+        ) {
+            Ok(()) => {
+                remove_vault_file(&entry.vault_path);
+                return Ok(RestoreStatus::Restored);
+            }
+            Err(err) if is_obstruction_error(&err) => {
+                prune_empty_parents(abs.parent(), repo_root);
+                return Ok(RestoreStatus::Collided);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    // On Windows, unlinking a hard-linked read-only vault file fails unless readonly is cleared,
+    // which would clear readonly on the restored link too. Use atomic `create_new` copy for
+    // read-only regular files on Windows; use atomic `hard_link` everywhere else.
+    #[cfg(windows)]
+    let prefer_copy =
+        fs::symlink_metadata(&entry.vault_path).is_ok_and(|m| m.permissions().readonly());
+    #[cfg(not(windows))]
+    let prefer_copy = false;
+
+    if !prefer_copy {
+        match fs::hard_link(&entry.vault_path, &abs) {
+            Ok(()) => {
+                remove_vault_file(&entry.vault_path);
+                return Ok(RestoreStatus::Restored);
+            }
+            Err(err) if is_obstruction_error(&err) => {
+                prune_empty_parents(abs.parent(), repo_root);
+                return Ok(RestoreStatus::Collided);
+            }
+            Err(err) if is_cross_device_or_unsupported(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    match copy_entry_exact(
+        &entry.vault_path,
+        &abs,
+        true,
+        #[cfg(windows)]
+        entry.is_symlink_dir,
+    ) {
+        Ok(()) => {
+            remove_vault_file(&entry.vault_path);
+            Ok(RestoreStatus::Restored)
+        }
+        Err(err) if is_obstruction_error(&err) => {
+            prune_empty_parents(abs.parent(), repo_root);
+            Ok(RestoreStatus::Collided)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Force-restore a vaulted entry during rollback, clearing any task-created obstructions.
+fn restore_vaulted_force(
+    repo_root: &Path,
+    entry: &VaultedFile,
+    keep_vault_copy: bool,
+) -> std::io::Result<()> {
+    let rel_path = Path::new(&entry.repo_path);
+    let mut cur = repo_root.to_path_buf();
+    let comps: Vec<Component<'_>> = rel_path.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        if idx + 1 < comps.len() {
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    remove_path_if_exists(&cur)?;
+                    fs::create_dir(&cur)?;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    fs::create_dir(&cur)?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    let abs = repo_root.join(&entry.repo_path);
+    remove_path_if_exists(&abs)?;
+    if keep_vault_copy {
+        copy_entry_exact(
+            &entry.vault_path,
+            &abs,
+            false,
+            #[cfg(windows)]
+            entry.is_symlink_dir,
+        )
+    } else {
+        move_entry_to_vault(&entry.vault_path, &abs)
+    }
+}
 
 /// Create this run's scratch directory inside the per-worktree `git_dir`.
 ///
@@ -942,7 +1889,10 @@ fn new_run_id() -> String {
 
 impl Drop for GitSession {
     fn drop(&mut self) {
-        if !self.finalized && (self.hidden || (self.stash_enabled && self.backup.is_some())) {
+        if !self.finalized
+            && (self.hidden
+                || (self.worktree_touched && self.stash_enabled && self.backup.is_some()))
+        {
             let _ = self.rollback(false);
         } else if !self.finalized {
             self.cleanup_artifacts(false);
@@ -973,6 +1923,77 @@ fn apply_executable_bit(_path: &std::path::Path, _executable: bool) {}
 
 /// `(length, FNV-1a hash, executable)` of a file's content.
 type Fingerprint = (u64, u64, bool);
+
+/// Snapshot of untracked files captured for `--hide-all`.
+#[derive(Default)]
+struct UntrackedBackupSnapshot {
+    index_path: Option<PathBuf>,
+    tree_oid: Option<String>,
+    fingerprints: HashMap<String, RawEntryFingerprint>,
+}
+
+/// Raw filesystem fingerprint (type, full mode, length, 128-bit dual hash) for detecting
+/// concurrent saves or chmods on untracked files between `create_backup` and `hide_unstaged`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawEntryFingerprint {
+    is_symlink: bool,
+    mode: u32,
+    len: u64,
+    hash_fwd: u64,
+    hash_rev: u64,
+}
+
+fn raw_entry_fingerprint(path: &Path) -> Result<Option<RawEntryFingerprint>, GitError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let is_symlink = meta.file_type().is_symlink();
+    let bytes = if is_symlink {
+        let target = fs::read_link(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            target.as_os_str().as_bytes().to_vec()
+        }
+        #[cfg(not(unix))]
+        {
+            target.to_string_lossy().into_owned().into_bytes()
+        }
+    } else if meta.file_type().is_file() {
+        fs::read(path)?
+    } else {
+        return Ok(None);
+    };
+
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode()
+    };
+    #[cfg(not(unix))]
+    let mode = u32::from(meta.permissions().readonly());
+
+    let mut hash_fwd: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in &bytes {
+        hash_fwd ^= u64::from(*b);
+        hash_fwd = hash_fwd.wrapping_mul(0x0100_0000_01b3);
+    }
+    let mut hash_rev: u64 = 0x8422_2325_cbf2_9ce4;
+    for b in bytes.iter().rev() {
+        hash_rev ^= u64::from(*b);
+        hash_rev = hash_rev.wrapping_mul(0x0100_0000_01b3);
+    }
+
+    Ok(Some(RawEntryFingerprint {
+        is_symlink,
+        mode,
+        len: bytes.len() as u64,
+        hash_fwd,
+        hash_rev,
+    }))
+}
 
 /// A 3-way merge result to write back: path, merged content, and executable bit.
 type MergedFile = (String, Vec<u8>, bool);
@@ -1009,4 +2030,66 @@ fn is_executable(meta: &fs::Metadata) -> bool {
 #[cfg(not(unix))]
 fn is_executable(_meta: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::inspect::{RepoLock, inspect_repo};
+
+    #[test]
+    fn no_overwrite_restore_error_preserves_all_subsequent_vaulted_entries() {
+        let dir = std::env::temp_dir().join(format!("staged-vault-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-b", "main"]).unwrap();
+        git.run(&["config", "user.name", "Test"]).unwrap();
+        git.run(&["config", "user.email", "t@e.com"]).unwrap();
+        fs::write(dir.join("a.ts"), "base\n").unwrap();
+        git.run(&["add", "a.ts"]).unwrap();
+        git.run(&["commit", "-m", "init"]).unwrap();
+
+        fs::write(dir.join("a.ts"), "staged\n").unwrap();
+        git.run(&["add", "a.ts"]).unwrap();
+        fs::write(dir.join("first.txt"), "first\n").unwrap();
+        fs::write(dir.join("second.txt"), "second\n").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/third.txt"), "third\n").unwrap();
+
+        let snap = inspect_repo(&dir, &dir).unwrap();
+        let lock = RepoLock::acquire(&snap.git_dir).unwrap();
+        let mut session = GitSession::begin(snap, lock, true).with_hide_untracked(true);
+        session.create_backup().unwrap();
+        session.hide_unstaged(false, true).unwrap();
+        assert_eq!(session.hidden_untracked.len(), 3);
+
+        // Inject an unexpected I/O error on the first vaulted entry by pointing its vault path
+        // to a missing file (NotFound is not an obstruction error, so restore returns Err).
+        let saved_vault_path = session.hidden_untracked[0].vault_path.clone();
+        session.hidden_untracked[0].vault_path = dir.join("missing-vault-entry");
+        let err = session.restore_hidden_untracked_no_overwrite();
+        assert!(err.is_err(), "expected unexpected I/O error to surface");
+
+        // All 3 entries (failed entry + both subsequent unprocessed entries) MUST still be
+        // preserved in `session.hidden_untracked` so rollback restores every single one.
+        assert_eq!(session.hidden_untracked.len(), 3);
+        session.hidden_untracked[0].vault_path = saved_vault_path;
+        session.rollback(false).unwrap();
+        drop(session);
+
+        assert_eq!(
+            fs::read_to_string(dir.join("first.txt")).unwrap(),
+            "first\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("second.txt")).unwrap(),
+            "second\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("sub/third.txt")).unwrap(),
+            "third\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

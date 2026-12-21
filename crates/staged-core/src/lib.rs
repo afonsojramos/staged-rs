@@ -72,6 +72,9 @@ pub struct RunOptions {
     pub hide_partially_staged: bool,
     /// Hide ALL unstaged tracked changes before running tasks (`--hide-unstaged`, `false` by default).
     pub hide_unstaged: bool,
+    /// Hide ALL unstaged tracked changes AND untracked non-ignored files before running tasks
+    /// (`--hide-all`, `false` by default). Supersedes `hide_partially_staged` and `hide_unstaged`.
+    pub hide_all: bool,
     /// Roll back to pre-run snapshot on task failure, conflict, or SIGINT.
     pub revert: bool,
     /// Fail the run if any task changes a tracked file (`--fail-on-changes`).
@@ -109,6 +112,7 @@ impl Default for RunOptions {
             stash: true,
             hide_partially_staged: true,
             hide_unstaged: false,
+            hide_all: false,
             revert: true,
             fail_on_changes: false,
             allow_empty: false,
@@ -201,7 +205,8 @@ pub fn run(
         partial_count,
     });
 
-    let mut session = GitSession::begin(snapshot, lock, effective_stash);
+    let mut session = GitSession::begin(snapshot, lock, effective_stash)
+        .with_hide_untracked(options.hide_all && !is_diff_mode && !options.all);
 
     if session.snapshot().staged_files.is_empty() {
         session.mark_finalized();
@@ -259,8 +264,10 @@ pub fn run(
         });
     }
     if !is_diff_mode && !options.all {
-        let hidden_count =
-            session.hide_unstaged(options.hide_partially_staged, options.hide_unstaged)?;
+        let hidden_count = session.hide_unstaged(
+            options.hide_partially_staged,
+            options.hide_unstaged || options.hide_all,
+        )?;
         if effective_stash || hidden_count > 0 {
             sink.on_event(Event::UnstagedHidden {
                 file_count: hidden_count,

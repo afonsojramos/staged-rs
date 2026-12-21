@@ -628,3 +628,64 @@ export default {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn cli_hide_all_suppresses_no_hide_partially_staged_warning() {
+    let bin = env!("CARGO_BIN_EXE_staged");
+    let repo = temp_repo("hide-all-stderr");
+
+    fs::write(repo.join(".stagedrc.json"), r#"{"*.txt": "git --version"}"#).unwrap();
+    fs::write(repo.join("a.txt"), "base\n").unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    fs::write(repo.join("a.txt"), "staged\n").unwrap();
+    run_git(&repo, &["add", "a.txt"]);
+    fs::write(repo.join("draft.txt"), "untracked\n").unwrap();
+
+    // 1. `--hide-all` must NOT warn that `--no-hide-partially-staged` was used.
+    let out_hide_all = Command::new(bin)
+        .current_dir(&repo)
+        .arg("--hide-all")
+        .output()
+        .unwrap();
+    assert!(out_hide_all.status.success());
+    let stderr_hide_all = String::from_utf8_lossy(&out_hide_all.stderr);
+    assert!(
+        !stderr_hide_all.contains("--no-hide-partially-staged"),
+        "unexpected warning on --hide-all:\n{stderr_hide_all}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("draft.txt")).unwrap(),
+        "untracked\n"
+    );
+
+    // 2. `--no-hide-partially-staged --hide-all` also suppresses the warning because `--hide-all`
+    //    supersedes partial hiding.
+    let out_both = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--no-hide-partially-staged", "--hide-all"])
+        .output()
+        .unwrap();
+    assert!(out_both.status.success());
+    let stderr_both = String::from_utf8_lossy(&out_both.stderr);
+    assert!(
+        !stderr_both.contains("--no-hide-partially-staged"),
+        "unexpected warning when --hide-all supersedes --no-hide-partially-staged:\n{stderr_both}"
+    );
+
+    // 3. Explicit `--no-hide-partially-staged` alone DOES emit the warning.
+    let out_no_hide = Command::new(bin)
+        .current_dir(&repo)
+        .arg("--no-hide-partially-staged")
+        .output()
+        .unwrap();
+    assert!(out_no_hide.status.success());
+    let stderr_no_hide = String::from_utf8_lossy(&out_no_hide.stderr);
+    assert!(
+        stderr_no_hide.contains("--no-hide-partially-staged"),
+        "expected warning when --no-hide-partially-staged is passed alone:\n{stderr_no_hide}"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}

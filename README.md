@@ -189,6 +189,7 @@ export default {
 | `--fail-on-changes` | Exit with code `1` if tasks modify tracked files. |
 | `--hide-partially-staged` / `--no-hide-partially-staged` | Hide unstaged hunks of partially staged files before running tasks (default: enabled). |
 | `--hide-unstaged` | Hide all unstaged tracked changes before running tasks. |
+| `--hide-all` | Hide all unstaged tracked changes and untracked files before running tasks. |
 | `--no-stash` | Disable the backup ref and rollback on error (partially staged hunks are still hidden unless `--no-hide-partially-staged` is set). |
 | `-q, --quiet` | Suppress progress output while keeping failures and `--verbose` output. |
 | `-r, --relative` | Pass file paths relative to `--cwd` (or each monorepo config's directory) instead of absolute paths. |

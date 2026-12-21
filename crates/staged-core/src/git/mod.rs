@@ -35,6 +35,15 @@ pub enum GitError {
     IndexDiscarded(PathBuf),
     #[error("repository has unmerged index entries; resolve conflicts before running: {0:?}")]
     UnmergedEntries(Vec<String>),
+    #[error(
+        "cannot hide tracked path `{path}` because `{obstruction}` obstructs it on disk; \
+         move or remove the obstruction before retrying"
+    )]
+    UnsafeHideObstruction { path: String, obstruction: String },
+    #[error(
+        "untracked file `{path}` changed between backup and hiding; aborting to preserve the newer version"
+    )]
+    ConcurrentModification { path: String },
     #[error("git command failed (`git {cmd}` exited with {code:?}): {stderr}")]
     CommandFailed {
         cmd: String,

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.1](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.0...staged-core-v0.2.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **core:** let Git finish writing the index before a task is killed ([cf45033](https://github.com/afonsojramos/staged-rs/commit/cf450331004277ac02eeb986ada00e017c201ef4))
+* **core:** restore the files when the index is locked ([1c8bbe9](https://github.com/afonsojramos/staged-rs/commit/1c8bbe916c37483456f8fe3b4b59cb63d773b402))
+
 ## [0.2.0](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.1.0...staged-core-v0.2.0) (2026-12-22)
 
 

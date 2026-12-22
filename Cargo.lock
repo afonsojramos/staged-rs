@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "staged-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "ctrlc",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "staged-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "thiserror",
 ]

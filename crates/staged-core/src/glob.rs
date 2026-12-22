@@ -131,6 +131,8 @@ enum Token {
     GlobStar,
     /// `**/` matching zero or more complete path segments (so `**/a` matches both `a` and `x/a`).
     GlobStarSlash,
+    /// `/**` at the end: nothing more, or a `/` and anything after it.
+    ItselfOrBelow,
     CharClass {
         negated: bool,
         items: Vec<ClassItem>,
@@ -165,18 +167,26 @@ impl GlobPattern {
             return Err(GlobError::EmptyPattern);
         }
 
-        // Expand top-level `{a,b}` (outside extglob parens) into independent branches so
-        // `{*.ts,src/*.js}` can apply basename matching to `*.ts` and path matching to `src/*.js`.
+        // lint-staged looks at the whole pattern: in `{*.ts,src/*.js}`, `*.ts` only matches at the top.
+        let match_base = !contains_unescaped_slash(rest);
+        let ends_in_braces = strip_globstar_end(rest).is_some_and(|start| start.ends_with('}'));
+        // Expand top-level `{a,b}` (outside extglob parens) into independent branches.
         let expanded = expand_top_level_braces(rest)?;
         let mut branches = Vec::with_capacity(expanded.len());
         for raw_branch in expanded {
-            let has_slash = contains_unescaped_slash(&raw_branch);
             let normalized = raw_branch.strip_prefix("./").unwrap_or(&raw_branch);
-            let tokens = parse_tokens(normalized, &raw_branch)?;
-            branches.push(CompiledBranch {
-                match_base: !has_slash,
-                tokens,
-            });
+            // As in picomatch, `src/**` matches `src` itself, which can be a file, and `s*/**` does not.
+            let itself = strip_globstar_end(normalized)
+                .filter(|start| ends_in_braces || !ends_in_star(start));
+            let tokens = match itself {
+                Some(start) => {
+                    let mut tokens = parse_tokens(start, &raw_branch)?;
+                    tokens.push(Token::ItselfOrBelow);
+                    tokens
+                }
+                None => parse_tokens(normalized, &raw_branch)?,
+            };
+            branches.push(CompiledBranch { match_base, tokens });
         }
 
         Ok(Self { negated, branches })
@@ -198,6 +208,24 @@ impl GlobPattern {
 
         if self.negated { !matched } else { matched }
     }
+}
+
+/// What comes before `/**` at the end of the pattern. More of them mean the same as one.
+fn strip_globstar_end(pattern: &str) -> Option<&str> {
+    let mut start = pattern.strip_suffix("/**")?;
+    while let Some(shorter) = start.strip_suffix("/**") {
+        start = shorter;
+    }
+    (!start.is_empty()).then_some(start)
+}
+
+/// Whether the last character is a `*` with its special meaning.
+fn ends_in_star(pattern: &str) -> bool {
+    let Some(start) = pattern.strip_suffix('*') else {
+        return false;
+    };
+    let escapes = start.chars().rev().take_while(|&c| c == '\\').count();
+    escapes % 2 == 0
 }
 
 fn contains_unescaped_slash(s: &str) -> bool {
@@ -728,6 +756,8 @@ fn match_dp(
                 match_dp(tokens, chars, ti + 1, ci, cols, memo)
                     || (ci < chars.len() && match_dp(tokens, chars, ti, ci + 1, cols, memo))
             }
+            // Always the last token.
+            Token::ItselfOrBelow => ci == chars.len() || chars[ci] == '/',
             Token::GlobStarSlash => {
                 // Match zero segments (`**/foo` -> `foo`), or consume up to and including a `/`.
                 if match_dp(tokens, chars, ti + 1, ci, cols, memo) {
@@ -1041,8 +1071,10 @@ mod tests {
         assert!(p.is_match("index.js"));
         assert!(!p.is_match("style.css"));
 
+        // With a slash anywhere, nothing matches by name only.
         let mixed = GlobPattern::compile("{*.rs,docs/*.md}").unwrap();
-        assert!(mixed.is_match("crates/core/lib.rs"));
+        assert!(mixed.is_match("build.rs"));
+        assert!(!mixed.is_match("crates/core/lib.rs"));
         assert!(mixed.is_match("docs/README.md"));
         assert!(!mixed.is_match("README.md"));
 
@@ -1181,6 +1213,30 @@ mod tests {
         // Mixed-case `{A..z}` is not expanded through `[` `\` `]`.
         let mixed = GlobPattern::compile("file{A..z}.ts").unwrap();
         assert!(mixed.is_match("file{A..z}.ts"));
+    }
+
+    /// Checked against picomatch 4.0.7.
+    #[test]
+    fn a_globstar_at_the_end_matches_the_path_before_it() {
+        for (pattern, path, matches) in [
+            ("src/**", "src", true),
+            ("src/**", "src/a/b.ts", true),
+            ("src/**", "srcs", false),
+            ("src/**/**", "src", true),
+            ("{src,vite.config.ts}/**", "vite.config.ts", true),
+            ("{src/*,tests}/**", "src/a.ts", true),
+            ("src/a?/**", "src/ab", true),
+            ("src/@(ab|cd)/**", "src/ab", true),
+            ("**/a.ts/**", "x/a.ts", true),
+            (r"src/\*/**", "src/*", true),
+            ("s*/**", "src", false),
+            ("src/*/**", "src/a.ts", false),
+            ("src/*/**", "src/lib/a.ts", true),
+            ("src/**/*", "src", false),
+        ] {
+            let glob = GlobPattern::compile(pattern).unwrap();
+            assert_eq!(glob.is_match(path), matches, "{pattern}: {path}");
+        }
     }
 
     /// Leaving some out would silently skip files.

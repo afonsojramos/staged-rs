@@ -88,8 +88,13 @@ fn monorepo_subpackage_config_discovery_and_toml_order() {
     fs::write(
         repo.join("staged.toml"),
         r#"
-"*" = "sh -c 'for f in \"$@\"; do sed \"s/v0/v1/\" \"$f\" > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; done' sh"
-"*.ts" = "sh -c 'for f in \"$@\"; do sed \"s/v1/v2/\" \"$f\" > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; done' sh"
+[zz-first]
+files = "*"
+fix = "sh -c 'for f in \"$@\"; do sed \"s/v0/v1/\" \"$f\" > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; done' sh"
+
+[aa-second]
+files = "*.ts"
+fix = "sh -c 'for f in \"$@\"; do sed \"s/v1/v2/\" \"$f\" > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; done' sh"
 "#,
     )
     .unwrap();
@@ -102,10 +107,9 @@ fn monorepo_subpackage_config_discovery_and_toml_order() {
     run_git(&repo, &["add", "packages/app/index.ts"]);
 
     // Run `staged` from inside `packages/app` with no explicit `--config`. Both rules rewrite
-    // the same file, so they need `--serialize-overlapping` to run in config order.
+    // the same file, so they run in config order.
     let out = Command::new(bin)
         .current_dir(repo.join("packages/app"))
-        .arg("--serialize-overlapping")
         .output()
         .unwrap();
     assert!(
@@ -689,5 +693,312 @@ fn cli_hide_all_suppresses_no_hide_partially_staged_warning() {
         "expected warning when --no-hide-partially-staged is passed alone:\n{stderr_no_hide}"
     );
 
+    let _ = fs::remove_dir_all(&repo);
+}
+
+/// A repository with `a.ts` and `b.md` committed, and a shell script that logs how it was called.
+#[cfg(unix)]
+fn named_rules_repo(label: &str) -> std::path::PathBuf {
+    let repo = temp_repo(label);
+    fs::write(repo.join("a.ts"), "base\n").unwrap();
+    fs::write(repo.join("b.md"), "base\n").unwrap();
+    fs::write(repo.join(".gitignore"), "log\n.env\n").unwrap();
+    // Logs its first argument and how many files follow. `fix` replaces `raw` in them, and
+    // `check` fails when it finds it.
+    write_executable(
+        &repo.join("tool.sh"),
+        r#"#!/bin/sh
+mode=$1; shift
+echo "$mode $#" >> log
+for f in "$@"; do
+  case $mode in
+    fix*) sed 's/raw/fixed/' "$f" > "$f.new" && mv "$f.new" "$f" ;;
+    check*) if grep -q raw "$f"; then echo "raw in $f"; exit 1; fi ;;
+  esac
+done
+"#,
+    );
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    repo
+}
+
+#[cfg(unix)]
+fn run_staged(repo: &std::path::Path, args: &[&str]) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code(), stderr)
+}
+
+/// Lines that the tool logged since the last call.
+#[cfg(unix)]
+fn take_log(repo: &std::path::Path) -> Vec<String> {
+    let log = fs::read_to_string(repo.join("log")).unwrap_or_default();
+    let _ = fs::remove_file(repo.join("log"));
+    let mut lines: Vec<String> = log.lines().map(str::to_owned).collect();
+    lines.sort();
+    lines
+}
+
+/// The same rules in a static config, and in a JavaScript config where one is a function.
+#[cfg(unix)]
+#[test]
+fn named_rules_fix_check_and_remember() {
+    let configs = [
+        (
+            "staged.toml",
+            r#"
+[types]
+files = "*.ts"
+check = "./tool.sh types"
+passFiles = false
+inputs = ["*.ts", ".env"]
+
+[format]
+files = ["*", "!tool.sh", "!staged*"]
+fix = "./tool.sh fix"
+check = "./tool.sh check"
+"#,
+        ),
+        (
+            "staged.config.mjs",
+            r"
+export default {
+    types: {
+        files: '*.ts',
+        check: './tool.sh types',
+        passFiles: false,
+        inputs: ['*.ts', '.env'],
+    },
+    format: {
+        files: ['*', '!tool.sh', '!staged*'],
+        fix: (files) => `./tool.sh fix ${files.join(' ')}`,
+        check: './tool.sh check',
+    },
+};
+",
+        ),
+    ];
+    for (name, config) in configs {
+        let repo = named_rules_repo("named");
+        fs::write(repo.join(name), config).unwrap();
+        fs::write(repo.join(".env"), "A=0\n").unwrap();
+        fs::write(repo.join("a.ts"), "raw\n").unwrap();
+        fs::write(repo.join("b.md"), "raw\n").unwrap();
+        run_git(&repo, &["add", "a.ts", "b.md"]);
+
+        // `--check` finds the problem and changes nothing.
+        let (code, stderr) = run_staged(&repo, &["--check"]);
+        assert_eq!(code, Some(1), "{name}: {stderr}");
+        assert!(stderr.contains("format failed"), "{name}: {stderr}");
+        assert!(take_log(&repo).contains(&"check 2".to_owned()), "{name}");
+        assert_eq!(run_git(&repo, &["show", ":a.ts"]), "raw\n", "{name}");
+
+        // On commit, the fixer runs, and the check sees its result.
+        let (code, stderr) = run_staged(&repo, &[]);
+        assert_eq!(code, Some(0), "{name}: {stderr}");
+        assert_eq!(take_log(&repo), ["fix 2", "types 0"], "{name}");
+        assert_eq!(run_git(&repo, &["show", ":a.ts"]), "fixed\n", "{name}");
+
+        // `types` is remembered. `format` declares no inputs.
+        let (code, stderr) = run_staged(&repo, &["--check"]);
+        assert_eq!(code, Some(0), "{name}: {stderr}");
+        assert!(
+            stderr.contains("types (1 file(s), already passed)"),
+            "{name}: {stderr}"
+        );
+        assert_eq!(take_log(&repo), ["check 2"], "{name}");
+        // An input counts although Git ignores it.
+        fs::write(repo.join(".env"), "A=1\n").unwrap();
+        run_staged(&repo, &["--check"]);
+        assert_eq!(take_log(&repo), ["check 2", "types 0"], "{name}");
+        run_staged(&repo, &["--check", "--no-cache"]);
+        assert_eq!(take_log(&repo), ["check 2", "types 0"], "{name}");
+        run_staged(&repo, &["--check", "--all"]);
+        assert_eq!(take_log(&repo), ["check 3"], "{name}");
+        let _ = fs::remove_dir_all(&repo);
+    }
+}
+
+/// A rule without `check` runs its fixer, which must not change anything, and is undone.
+#[cfg(unix)]
+#[test]
+fn check_mode_fails_when_a_fixer_changes_something() {
+    let repo = named_rules_repo("check-fixer");
+    let config = r#"{ "format": { "files": "*.ts", "fix": "./tool.sh fix" } }"#;
+    fs::write(repo.join("staged.json"), config).unwrap();
+    fs::write(repo.join("a.ts"), "raw\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+    let (code, stderr) = run_staged(&repo, &["--check"]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("staged: these files need fixing: a.ts"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(repo.join("a.ts")).unwrap(), "raw\n");
+    assert_eq!(run_git(&repo, &["show", ":a.ts"]), "raw\n");
+
+    assert_eq!(run_staged(&repo, &[]).0, Some(0));
+    assert_eq!(run_staged(&repo, &["--check"]).0, Some(0));
+    let _ = fs::remove_dir_all(&repo);
+}
+
+/// lint-staged rules and named rules can share a file, so a config can be converted step by step.
+#[cfg(unix)]
+#[test]
+fn lint_staged_rules_and_named_rules_mix() {
+    let repo = named_rules_repo("mixed");
+    let config = r#"{
+        "*.md": "./tool.sh fix",
+        "types": { "files": "*.ts", "check": "./tool.sh check" }
+    }"#;
+    fs::write(repo.join(".lintstagedrc.json"), config).unwrap();
+    fs::write(repo.join("a.ts"), "good\n").unwrap();
+    fs::write(repo.join("b.md"), "raw\n").unwrap();
+    run_git(&repo, &["add", "a.ts", "b.md"]);
+    let (code, stderr) = run_staged(&repo, &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(take_log(&repo), ["check 1", "fix 1"]);
+    assert_eq!(run_git(&repo, &["show", ":b.md"]), "fixed\n");
+    let _ = fs::remove_dir_all(&repo);
+}
+
+/// The JavaScript loader and the static one agree on what a rule is.
+#[cfg(unix)]
+#[test]
+fn both_loaders_treat_a_named_rule_alike() {
+    // Each rule, whether it is valid, and what the tool logs for a normal run and with `--check`.
+    let cases = [
+        (
+            r#"{ "files": "*.ts", "fix": "", "check": "./tool.sh check" }"#,
+            true,
+            "check 1",
+            "check 1",
+        ),
+        (
+            r#"{ "files": "*.ts", "fix": [], "check": "./tool.sh check" }"#,
+            true,
+            "check 1",
+            "check 1",
+        ),
+        (
+            r#"{ "files": "*.ts", "fix": "./tool.sh fix", "check": null }"#,
+            true,
+            "fix 1",
+            "fix 1",
+        ),
+        (
+            r#"{ "files": "*.ts", "fix": "./tool.sh fix", "inputs": [] }"#,
+            true,
+            "fix 1",
+            "fix 1",
+        ),
+        (
+            r#"{ "files": "*.ts", "fix": ["./tool.sh fix", ["./tool.sh a"]], "passFiles": false }"#,
+            true,
+            "a 0,fix 0",
+            "a 0,fix 0",
+        ),
+        (
+            r#"{ "files": "*.ts", "fix": "./tool.sh fix", "inputs": "*.ts" }"#,
+            false,
+            "",
+            "",
+        ),
+        (
+            r#"{ "files": "*.ts", "check": "./tool.sh check", "inputs": "/src" }"#,
+            false,
+            "",
+            "",
+        ),
+        (
+            r#"{ "files": "*.ts", "fix": [null], "check": "./tool.sh check" }"#,
+            false,
+            "",
+            "",
+        ),
+        (r#"{ "files": "*.ts", "fix": "" }"#, false, "", ""),
+        (r#"{ "files": "*.ts", "fix": [[]] }"#, false, "", ""),
+        (
+            r#"{ "files": "*.ts", "fix": "./tool.sh fix", "check": 123 }"#,
+            false,
+            "",
+            "",
+        ),
+    ];
+    let repo = named_rules_repo("alike");
+    fs::write(repo.join("a.ts"), "good\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+    for (rule, valid, normal, check) in cases {
+        for (name, text) in [
+            ("staged.json", format!(r#"{{ "rule": {rule} }}"#)),
+            (
+                "staged.config.mjs",
+                format!("export default {{ rule: {rule} }};"),
+            ),
+        ] {
+            fs::write(repo.join(name), text).unwrap();
+            for (args, expected) in [(&[][..], normal), (&["--check"][..], check)] {
+                let (code, stderr) = run_staged(&repo, args);
+                assert_eq!(code, Some(i32::from(!valid)), "{name} {rule}: {stderr}");
+                assert_eq!(
+                    take_log(&repo).join(","),
+                    expected,
+                    "{name} {args:?} {rule}"
+                );
+            }
+            fs::remove_file(repo.join(name)).unwrap();
+        }
+    }
+    // Only JavaScript has functions. `passFiles` applies to the other commands of the list.
+    let text = "export default { rule: { files: '*.ts', passFiles: false, \
+                check: [() => './tool.sh a', './tool.sh b'] } };";
+    fs::write(repo.join("staged.config.mjs"), text).unwrap();
+    assert_eq!(run_staged(&repo, &[]).0, Some(0));
+    assert_eq!(take_log(&repo), ["a 0", "b 0"]);
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[cfg(unix)]
+#[test]
+fn mistakes_in_a_javascript_rule_are_explained() {
+    let repo = named_rules_repo("js-mistakes");
+    fs::write(repo.join("a.ts"), "good\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+    for (rule, message) in [
+        (
+            "{ files: '*.ts' }",
+            "rule `lint` needs a `fix` or a `check` command",
+        ),
+        (
+            "{ files: '*.ts', fix: 3 }",
+            "`fix` in rule `lint` must be a command",
+        ),
+        (
+            "{ files: [], fix: 'x' }",
+            "`files` in rule `lint` must be a glob or a list of globs",
+        ),
+        (
+            "{ files: '*', fix: 'x', input: 'a' }",
+            "unknown option `input` in rule `lint`",
+        ),
+        (
+            "{ fix: 'x' }",
+            "must be a rule with `files`, or a function task",
+        ),
+    ] {
+        fs::write(
+            repo.join("staged.config.mjs"),
+            format!("export default {{ lint: {rule} }};\n"),
+        )
+        .unwrap();
+        let (code, stderr) = run_staged(&repo, &[]);
+        assert_eq!(code, Some(1), "{rule}: {stderr}");
+        assert!(stderr.contains(message), "{rule}: {stderr}");
+    }
     let _ = fs::remove_dir_all(&repo);
 }

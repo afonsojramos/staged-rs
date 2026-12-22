@@ -27,7 +27,21 @@ Pass `-c, --config <PATH>` to load one explicit config file instead of auto-disc
 
 ### Example configs
 
-JSON (`.stagedrc.json` or `.lintstagedrc.json`):
+Named rules in `staged.toml`:
+
+```toml
+[format]
+files = "*.rs"
+fix = "rustfmt"
+
+[clippy]
+files = "*.rs"
+check = "cargo clippy --workspace -- -D warnings"
+passFiles = false
+inputs = ["*.rs", "Cargo.toml", "Cargo.lock"]
+```
+
+`lint-staged` rules in `.lintstagedrc.json`:
 
 ```json
 {
@@ -36,28 +50,23 @@ JSON (`.stagedrc.json` or `.lintstagedrc.json`):
 }
 ```
 
-TOML (`.stagedrc.toml`):
-
-```toml
-"*.rs" = ["cargo fmt --"]
-"*.toml" = "taplo fmt"
-```
-
-JavaScript (`lint-staged.config.mjs`):
+Both in a JavaScript config, `staged.config.mjs`:
 
 ```js
 export default {
-	'*.ts': (files) => `oxlint --fix ${files.join(' ')}`,
-	'*.md': ['oxfmt', { title: 'Check links', task: async (files) => {} }],
+	lint: { files: '*.ts', fix: (files) => `oxlint --fix ${files.join(' ')}`, check: 'oxlint' },
+	'*.md': 'oxfmt',
 };
 ```
+
+See the root [README](../../README.md#configuration) for every option.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
 | `0` | All matching tasks passed, no files were staged, or no tasks matched. |
-| `1` | A task failed, `--fail-on-changes` detected tracked edits, tasks left an empty commit without `--allow-empty`, a partial-staging merge conflicted, or config/Git setup failed. |
+| `1` | A task failed, `--check` or `--fail-on-changes` detected tracked edits, tasks left an empty commit without `--allow-empty`, a partial-staging merge conflicted, or config/Git setup failed. |
 | `130` | Interrupted by `SIGINT`, `SIGTERM`, or `SIGHUP` (index and working tree restored). |
 
 Run `staged --help` or see the root [README](../../README.md#cli-reference) for the complete flag reference.

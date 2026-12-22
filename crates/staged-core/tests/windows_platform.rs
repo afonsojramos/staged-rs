@@ -16,9 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use staged_core::{
-    CallbackResult, CancelToken, CommandResolver, CommandSpec, NoopEventSink, ResolveContext,
-    ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules, TaskAction,
-    TaskCallback,
+    CallbackResult, CancelToken, CommandResolver, CommandSpec, FilePatterns, NoopEventSink,
+    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules,
+    TaskAction, TaskCallback,
 };
 
 static WIN_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -341,16 +341,14 @@ fn windows_batched_partial_merge_handles_short_and_overlong_prefixed_paths() {
     struct DeepResolver;
     impl CommandResolver for DeepResolver {
         fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
-            let matched = ctx.matching_files("*.ts")?;
-            Ok(vec![ResolvedTask {
-                label: "*.ts".to_owned(),
-                steps: vec![vec![TaskAction::Callback {
-                    title: "deep-fmt".to_owned(),
-                    callback: Arc::new(ReplaceCallback),
-                    cwd: None,
-                }]],
-                files: matched.into_iter().map(|f| f.repo_path.clone()).collect(),
-            }])
+            let matched = ctx.matching_files(&FilePatterns::glob("*.ts"))?;
+            let steps = vec![vec![TaskAction::Callback {
+                title: "deep-fmt".to_owned(),
+                callback: Arc::new(ReplaceCallback),
+                cwd: None,
+            }]];
+            let files = matched.into_iter().map(|f| f.repo_path.clone()).collect();
+            Ok(vec![ResolvedTask::new("*.ts", steps, files)])
         }
     }
 

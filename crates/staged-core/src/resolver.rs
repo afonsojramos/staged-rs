@@ -3,8 +3,10 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+use crate::access::Access;
 use crate::git::inspect::StagedFile;
-use crate::glob::{GlobError, GlobMatcher};
+use crate::glob::{GlobError, GlobMatcher, GlobPattern};
+use crate::inputs::Inputs;
 
 #[derive(Debug, Error)]
 pub enum ResolveError {
@@ -14,6 +16,8 @@ pub enum ResolveError {
         #[source]
         source: GlobError,
     },
+    #[error("invalid entry `{pattern}` in `inputs`: {reason}")]
+    InvalidInput { pattern: String, reason: String },
     #[error("command resolution failed: {0}")]
     Custom(String),
 }
@@ -31,27 +35,98 @@ pub struct ResolveContext<'a> {
 }
 
 impl<'a> ResolveContext<'a> {
-    /// Staged files that `pattern` matches, with lint-staged semantics: the pattern applies to
-    /// paths relative to `cwd`, matches a file's basename when it has no `/`, and only reaches
-    /// files outside `cwd` when it starts with `..`.
-    pub fn matching_files(&self, pattern: &str) -> Result<Vec<&'a StagedFile>, ResolveError> {
-        let compiled =
-            self.matcher
-                .compile(pattern)
-                .map_err(|source| ResolveError::InvalidGlob {
-                    pattern: pattern.to_owned(),
-                    source,
-                })?;
-        let allow_outside_cwd = pattern.starts_with("..");
+    /// Staged files that `patterns` match, relative to `cwd`.
+    pub fn matching_files(
+        &self,
+        patterns: &FilePatterns,
+    ) -> Result<Vec<&'a StagedFile>, ResolveError> {
+        let compiled = patterns.compile()?;
         Ok(self
             .staged_files
             .iter()
-            .filter(|file| {
-                (allow_outside_cwd
-                    || !(file.cwd_rel_path.starts_with("../") || file.cwd_rel_path == ".."))
-                    && compiled.is_match(&file.cwd_rel_path)
-            })
+            .filter(|file| compiled.matches(&file.cwd_rel_path))
             .collect())
+    }
+}
+
+/// Globs that select files relative to one directory, with lint-staged's matching: a glob without
+/// a `/` matches the base name, and a glob only reaches files outside the directory when it starts
+/// with `..`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilePatterns {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl FilePatterns {
+    /// One lint-staged glob. A leading `!` negates it: it matches every other file.
+    pub fn glob(pattern: impl Into<String>) -> Self {
+        Self {
+            include: vec![pattern.into()],
+            exclude: Vec::new(),
+        }
+    }
+
+    /// Files that match any of the globs, except those that match a glob after a leading `!`.
+    /// With only such exceptions, every other file matches.
+    pub fn list<S: Into<String>>(patterns: impl IntoIterator<Item = S>) -> Self {
+        let mut list = Self::default();
+        for pattern in patterns {
+            let pattern = pattern.into();
+            match pattern.strip_prefix('!') {
+                // `!(a|b)` is an extended glob.
+                Some(excluded) if !excluded.starts_with('(') => {
+                    list.exclude.push(excluded.to_owned());
+                }
+                _ => list.include.push(pattern),
+            }
+        }
+        if list.include.is_empty() && !list.exclude.is_empty() {
+            list.include.push("**".to_owned());
+        }
+        list
+    }
+
+    pub fn compile(&self) -> Result<CompiledPatterns, ResolveError> {
+        let compile = |patterns: &[String]| {
+            patterns
+                .iter()
+                .map(|pattern| {
+                    let glob = GlobPattern::compile(pattern).map_err(|source| {
+                        ResolveError::InvalidGlob {
+                            pattern: pattern.clone(),
+                            source,
+                        }
+                    })?;
+                    Ok((glob, pattern.starts_with("..")))
+                })
+                .collect::<Result<Vec<_>, ResolveError>>()
+        };
+        Ok(CompiledPatterns {
+            include: compile(&self.include)?,
+            exclude: compile(&self.exclude)?,
+        })
+    }
+}
+
+/// [`FilePatterns`] ready to match.
+#[derive(Debug, Clone)]
+pub struct CompiledPatterns {
+    /// Each glob, and whether it may match files outside the directory.
+    include: Vec<(GlobPattern, bool)>,
+    exclude: Vec<(GlobPattern, bool)>,
+}
+
+impl CompiledPatterns {
+    /// `path` is relative to the directory of the patterns, with forward slashes.
+    pub fn matches(&self, path: &str) -> bool {
+        let outside = path.starts_with("../") || path == "..";
+        let any = |globs: &[(GlobPattern, bool)]| {
+            globs.iter().any(|(glob, reaches_outside)| {
+                (*reaches_outside || !outside) && glob.is_match(path)
+            })
+        };
+        any(&self.include) && !any(&self.exclude)
     }
 }
 
@@ -164,34 +239,52 @@ impl From<CommandSpec> for TaskAction {
     }
 }
 
-/// One logical task in declaration order.
-/// `files` are the task's arguments, and order overlapping tasks when
-/// [`RunOptions::serialize_overlapping`](crate::RunOptions::serialize_overlapping) is set.
+/// One task, in declaration order.
 #[derive(Debug, Clone)]
 pub struct ResolvedTask {
     pub label: String,
     /// Steps run in order. The actions inside one step run in parallel, like a nested array in a
     /// lint-staged config: `["a", ["b", "c"], "d"]` is three steps, the second with two actions.
     pub steps: Vec<Vec<TaskAction>>,
-    /// Repo-relative paths (forward-slash normalized) owned by this task.
+    /// Repo-relative paths (with forward slashes) that the task matched.
     pub files: Vec<String>,
+    /// Decides which tasks wait for each other.
+    pub access: Access,
+    /// What the task reads, when the user says so. See [`Inputs`].
+    pub inputs: Option<Inputs>,
 }
 
 impl ResolvedTask {
+    /// A task that says nothing about what it does to `files`, like a lint-staged rule.
+    pub fn new(label: impl Into<String>, steps: Vec<Vec<TaskAction>>, files: Vec<String>) -> Self {
+        Self {
+            label: label.into(),
+            access: Access::guess(&steps),
+            steps,
+            files,
+            inputs: None,
+        }
+    }
+
+    /// The inputs of a task that can be skipped because of them. A task that writes can change
+    /// files that nobody declared, so it always runs.
+    pub(crate) fn skippable_by(&self) -> Option<&Inputs> {
+        self.inputs
+            .as_ref()
+            .filter(|_| self.access == Access::Reads)
+    }
+
     /// A task that runs `commands` one after another.
     pub fn sequential(
         label: impl Into<String>,
         commands: Vec<CommandSpec>,
         files: Vec<String>,
     ) -> Self {
-        Self {
-            label: label.into(),
-            steps: commands
-                .into_iter()
-                .map(|command| vec![TaskAction::Command(command)])
-                .collect(),
-            files,
-        }
+        let steps = commands
+            .into_iter()
+            .map(|command| vec![TaskAction::Command(command)])
+            .collect();
+        Self::new(label, steps, files)
     }
 }
 
@@ -216,28 +309,61 @@ pub trait CommandResolver: Send + Sync {
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError>;
 }
 
+/// A rule whose commands are known up front.
 #[derive(Debug, Clone)]
 pub struct StaticRule {
-    pub pattern: String,
+    pub label: String,
+    pub files: FilePatterns,
     /// Steps run in order; the commands inside one step run in parallel.
     pub steps: Vec<Vec<CommandSpec>>,
+    /// `None` for a lint-staged rule, which does not say.
+    pub access: Option<Access>,
+    /// Globs of the files that decide the result, or empty when the rule does not say.
+    pub inputs: Vec<String>,
 }
 
 impl StaticRule {
-    /// A rule that runs `commands` one after another.
+    /// A lint-staged rule that runs `commands` one after another.
     pub fn new(pattern: impl Into<String>, commands: Vec<CommandSpec>) -> Self {
         Self::with_steps(pattern, commands.into_iter().map(|c| vec![c]).collect())
     }
 
+    /// A lint-staged rule.
     pub fn with_steps(pattern: impl Into<String>, steps: Vec<Vec<CommandSpec>>) -> Self {
+        let label = pattern.into();
         Self {
-            pattern: pattern.into(),
+            files: FilePatterns::glob(label.clone()),
+            label,
             steps,
+            access: None,
+            inputs: Vec::new(),
         }
+    }
+
+    /// The task of this rule for `files`. Its inputs are relative to `dir`.
+    pub fn task(
+        &self,
+        repo_root: &Path,
+        dir: &Path,
+        files: Vec<String>,
+    ) -> Result<ResolvedTask, ResolveError> {
+        let steps = self
+            .steps
+            .iter()
+            .map(|step| step.iter().cloned().map(TaskAction::Command).collect())
+            .collect();
+        let mut task = ResolvedTask::new(self.label.clone(), steps, files);
+        if let Some(access) = self.access {
+            task.access = access;
+        }
+        if !self.inputs.is_empty() {
+            task.inputs = Some(Inputs::new(repo_root, dir, self.inputs.clone())?);
+        }
+        Ok(task)
     }
 }
 
-/// Built-in zero-Node resolver for static configs (`{ "*.ts": ["vp check --fix"] }`).
+/// Built-in resolver for rules that need no host code.
 #[derive(Debug, Clone, Default)]
 pub struct StaticRules {
     pub rules: Vec<StaticRule>,
@@ -252,27 +378,16 @@ impl StaticRules {
 impl CommandResolver for StaticRules {
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
         let mut tasks = Vec::new();
-
         for rule in &self.rules {
             let matched: Vec<String> = ctx
-                .matching_files(&rule.pattern)?
+                .matching_files(&rule.files)?
                 .into_iter()
                 .map(|file| file.repo_path.clone())
                 .collect();
-
             if !matched.is_empty() {
-                tasks.push(ResolvedTask {
-                    label: rule.pattern.clone(),
-                    steps: rule
-                        .steps
-                        .iter()
-                        .map(|step| step.iter().cloned().map(TaskAction::Command).collect())
-                        .collect(),
-                    files: matched,
-                });
+                tasks.push(rule.task(ctx.repo_root, ctx.cwd, matched)?);
             }
         }
-
         Ok(tasks)
     }
 }

@@ -58,9 +58,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use staged_core::{CancelToken, CommandResolver, RunOptions, RunStatus};
+use staged_core::{CacheMode, CancelToken, CommandResolver, RunOptions, RunStatus};
 
-use crate::config::{ExplicitConfigResolver, MultiDirConfigResolver, load_explicit_config};
+use crate::config::{
+    ExplicitConfigResolver, LoadOptions, MultiDirConfigResolver, load_explicit_config,
+};
 use crate::reporter::TerminalReporter;
 
 #[derive(Debug, Clone)]
@@ -131,18 +133,19 @@ struct Cli {
     #[arg(long = "no-concurrent")]
     no_concurrent: bool,
 
-    /// Run rules that match the same file one after another, in config order, instead of in
-    /// parallel. Use it when overlapping rules write the same files.
-    #[arg(long = "serialize-overlapping")]
-    serialize_overlapping: bool,
+    /// Only verify: run the `check` command of each rule instead of `fix`, and fail if a rule
+    /// changes a file. Combine it with `--all` or `--diff` in CI.
+    #[arg(long = "check")]
+    check: bool,
 
-    /// Skip rules that already passed in exactly this state, for example when you retry a commit.
+    /// Also skip rules without `inputs` that already passed, when nothing in the repository changed
+    /// since, for example when you retry a commit.
     /// Changes to ignored files, to files outside the repository, to most environment variables,
     /// and on the network go unnoticed, so a pass counts for one day.
     #[arg(long = "cache", overrides_with = "no_cache")]
     cache: bool,
 
-    /// Run every matching rule, even with an earlier `--cache`. A failure forgets all passes.
+    /// Skip nothing, not even rules with unchanged `inputs`. A failure forgets all passes.
     #[arg(long = "no-cache")]
     no_cache: bool,
 
@@ -242,8 +245,13 @@ fn main() -> ExitCode {
     });
     signals::keep_ignored(&ignored);
 
+    let load = LoadOptions {
+        cancel: cancel.clone(),
+        quiet: cli.quiet,
+        check: cli.check,
+    };
     let explicit_cfg = match cli.config.as_deref() {
-        Some(path) => match load_explicit_config(path, &cwd, cancel.clone(), cli.quiet) {
+        Some(path) => match load_explicit_config(path, &cwd, &load) {
             Ok(cfg) => {
                 if !cli.quiet {
                     for warning in &cfg.warnings {
@@ -291,7 +299,7 @@ fn main() -> ExitCode {
     if !cli.quiet {
         if cli.diff.is_some() {
             say!("⚠ Skipping backup because `--diff` was used.");
-        } else if cli.all {
+        } else if cli.all && !cli.check {
             say!("⚠ Skipping backup because `--all` was used. This might result in data loss.");
         } else if cli.no_stash {
             say!(
@@ -299,7 +307,9 @@ fn main() -> ExitCode {
             );
         }
         if cli.cache && (cli.all || cli.diff.is_some()) {
-            say!("⚠ `--cache` has no effect with `--all` or `--diff`.");
+            say!(
+                "⚠ With `--all` or `--diff`, only rules with `inputs` are skipped, also with `--cache`."
+            );
         }
         if cli.no_hide_partially_staged
             && !cli.hide_unstaged
@@ -322,12 +332,17 @@ fn main() -> ExitCode {
         hide_unstaged: cli.hide_unstaged && !cli.hide_all,
         hide_all: cli.hide_all,
         revert,
-        fail_on_changes: cli.fail_on_changes,
+        fail_on_changes: cli.fail_on_changes || cli.check,
         allow_empty: cli.allow_empty || cli.all,
         relative: cli.relative,
         continue_on_error: cli.continue_on_error,
-        serialize_overlapping: cli.serialize_overlapping,
-        cache: cli.cache && !cli.no_cache,
+        cache: if cli.no_cache {
+            CacheMode::Off
+        } else if cli.cache {
+            CacheMode::All
+        } else {
+            CacheMode::Inputs
+        },
         diff: cli.diff,
         diff_filter: cli.diff_filter,
         max_arg_length: cli.max_arg_length,
@@ -364,12 +379,10 @@ fn main() -> ExitCode {
     let explicit_resolver = explicit_cfg.as_ref().map(|cfg| ExplicitConfigResolver {
         config: cfg,
         relative: options.relative,
-        quiet: cli.quiet,
     });
     let multi_resolver = MultiDirConfigResolver {
         relative: options.relative,
-        quiet: cli.quiet,
-        cancel: cancel.clone(),
+        load,
     };
     let resolver: &dyn CommandResolver = match explicit_resolver.as_ref() {
         Some(res) => res,
@@ -389,10 +402,12 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 RunStatus::FailedOnChanges => {
-                    say!(
-                        "staged: tasks modified files with --fail-on-changes enabled: {}",
-                        outcome.modified_files.join(", ")
-                    );
+                    let reason = if cli.check {
+                        "these files need fixing"
+                    } else {
+                        "tasks modified files with --fail-on-changes enabled"
+                    };
+                    say!("staged: {reason}: {}", outcome.modified_files.join(", "));
                     ExitCode::from(1)
                 }
                 RunStatus::EmptyCommit => {

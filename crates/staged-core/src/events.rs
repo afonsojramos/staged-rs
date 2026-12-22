@@ -51,6 +51,12 @@ pub enum Event<'a> {
     CacheUnavailable {
         reason: &'a str,
     },
+    /// The task declares inputs, but it can never be skipped.
+    InputsUnusable {
+        task_index: usize,
+        label: &'a str,
+        reason: &'a str,
+    },
     /// The task was skipped because it already passed in exactly this state.
     TaskCached {
         task_index: usize,

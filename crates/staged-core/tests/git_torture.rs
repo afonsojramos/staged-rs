@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 
 use staged_core::git::inspect::RepoLock;
 use staged_core::{
-    ApplyOptions, ApplyOutcome, CallbackResult, CancelToken, CommandResolver, CommandSpec,
-    EngineError, Event, EventSink, GitError, GitSession, NoopEventSink, ResolveContext,
-    ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules, TaskAction,
-    TaskCallback, inspect_repo,
+    Access, ApplyOptions, ApplyOutcome, CallbackResult, CancelToken, CommandResolver, CommandSpec,
+    EngineError, Event, EventSink, FilePatterns, GitError, GitSession, NoopEventSink,
+    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules,
+    TaskAction, TaskCallback, inspect_repo,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -176,19 +176,25 @@ struct CallbackResolver {
 
 impl CommandResolver for CallbackResolver {
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
-        let matched = ctx.matching_files(self.pattern)?;
+        let matched = ctx.matching_files(&FilePatterns::glob(self.pattern))?;
         if matched.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(vec![ResolvedTask {
-            label: self.pattern.to_owned(),
-            steps: vec![vec![TaskAction::Callback {
-                title: "replace".to_owned(),
-                callback: Arc::clone(&self.callback),
-                cwd: None,
-            }]],
-            files: matched.into_iter().map(|f| f.repo_path.clone()).collect(),
-        }])
+        let steps = vec![vec![TaskAction::Callback {
+            title: "replace".to_owned(),
+            callback: Arc::clone(&self.callback),
+            cwd: None,
+        }]];
+        let files = matched.into_iter().map(|f| f.repo_path.clone()).collect();
+        Ok(vec![ResolvedTask::new(self.pattern, steps, files)])
+    }
+}
+
+/// A rule that says that it writes.
+fn writer(pattern: &str, script: &str) -> StaticRule {
+    StaticRule {
+        access: Some(Access::Writes),
+        ..StaticRule::new(pattern, vec![sh_cmd(script)])
     }
 }
 
@@ -479,10 +485,10 @@ fn staged_plus_worktree_deleted_preserves_deletion() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Overlapping vs. disjoint globs with `serialize_overlapping`
+// 6. Rules that write the same file, and rules that do not
 // ---------------------------------------------------------------------------
 #[test]
-fn serialize_overlapping_orders_shared_files_and_runs_disjoint_concurrently() {
+fn writers_of_a_file_take_turns_while_others_run_concurrently() {
     let repo = TempRepo::new("overlap-dag");
     repo.write("app.ts", "raw\n");
     repo.write("style.css", "body {}\n");
@@ -522,14 +528,13 @@ fn serialize_overlapping_orders_shared_files_and_runs_disjoint_concurrently() {
     );
 
     let rules = StaticRules::new(vec![
-        StaticRule::new("*.ts", vec![sh_cmd(&task0_script)]),
-        StaticRule::new("*.ts", vec![sh_cmd(&task1_script)]),
-        StaticRule::new("*.css", vec![sh_cmd(&task2_script)]),
+        writer("*.ts", &task0_script),
+        writer("*.ts", &task1_script),
+        writer("*.css", &task2_script),
     ]);
 
     let mut opts = repo.options();
     opts.concurrency = 4;
-    opts.serialize_overlapping = true;
     let outcome = staged_core::run(&opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
     assert_eq!(repo.git_index_content("app.ts"), "step2\n");

@@ -58,8 +58,8 @@ If `checkout-index` fails partway through, `Drop` still observes `self.hidden ==
 
 `scheduler.rs` runs the resolved tasks on a bounded `std::thread::scope` pool:
 
-- By default every task runs in parallel, also when tasks match the same files. `lint-staged` does the same, and users split read-only checks into separate rules to get that parallelism. Tasks that write the same files belong in one rule's command list.
-- With `RunOptions::serialize_overlapping` (`--serialize-overlapping`), the scheduler builds a directed acyclic graph in declaration order: if task B shares any matched file with an earlier task A, B waits for A. Tasks with disjoint file sets still run in parallel.
+- A task has an `Access`. Tasks with `Writes` that match the same file run one after another, in declaration order. A task with `Reads` waits for every writer of its files and inputs, wherever it is declared. Writers never wait for readers, so there is no cycle. A `check` rule therefore sees the content that is committed.
+- A `lint-staged` rule does not declare its access. `Access::guess` (`access.rs`) looks for the signs of a fixer in the command: options such as `--fix`, script names such as `format`, and known formatters. A match makes it a writer, so two fixers cannot overwrite each other's changes, which `lint-staged` allows. Everything else is `Unknown` and waits for nothing, because users split checks into rules to run them in parallel.
 - Inside a single task, steps run sequentially; actions inside a nested array step (`["a", ["b", "c"], "d"]`) run concurrently.
 - Commands whose arguments exceed `max_arg_length` (128 KB on Unix, 24 KB on Windows) are chunked automatically.
 - `git` commands always execute with `repo_root` as their working directory so repository-relative pathspecs match `lint-staged`.
@@ -104,7 +104,24 @@ One gap remains: a task that still writes after two more runs can overwrite an e
 
 ## Skipping tasks that already passed
 
-With `RunOptions::cache` (`--cache`), a run records the tasks that passed in `<git-dir>/staged-cache`, and a later run skips a task whose digest is recorded. A wrong skip lets a bad commit through, so `cache.rs` prefers to run a task when it is not sure:
+A run records the tasks that passed in `<git-dir>/staged-cache`, and a later run skips a task whose digest is recorded. A wrong skip lets a bad commit through, so the engine prefers to run a task when it is not sure. There are two kinds of digest.
+
+### Tasks that declare their inputs
+
+`cache/inputs.rs` handles tasks with `Reads` access and `inputs`. Their digest covers the content of the matched inputs and of the task's own files, plus the command, the program file, the `node_modules` install state, and a few environment variables.
+
+- Tasks that write are never skipped. They can change files that nobody declared, such as generated code or the index, and a skip would leave those changes out.
+- The scheduler computes the digest right before the task starts, because the writers that it waits for can change its files. It computes it again after the task, and records the pass only when both are equal.
+- A writer can also change files that it did not match, which a skipped task did not wait for. When all tasks are done, the engine looks at the digests of the skipped tasks again. If one changed, it runs every task again in the usual order, without skipping.
+- Before anything is hidden, the content on disk is not what the task will see. When a hidden file is among the inputs, also behind a link, the decision waits until the file is hidden. Otherwise a run in which every task is skipped exits before the backup.
+- `plan_order` compares names. A check whose input is a link to a file does not wait for the fixers of that file.
+- Content is compared, not file times, so a branch switch and back does not matter.
+- `inputs.rs` splits every pattern into a fixed directory at the start and a glob below it, relative to the repository root. It rejects a pattern that cannot be split, such as `{a/b,c}/*.ts`, because a guess leads to a wrong skip. Git lists the tracked, untracked, and ignored files. It does not look into ignored directories, so the engine searches those that a pattern reaches.
+- When it is not certain which files a pattern selects, there is no digest. The task runs, and `Event::InputsUnusable` says why.
+
+### Tasks that do not
+
+With `CacheMode::All` (`--cache`), `cache.rs` also remembers the other tasks, by the state of the whole repository:
 
 - The digest covers the index, the metadata of every visible file on disk, `HEAD`, all refs, the Git configuration, and `info/attributes`. It also covers the command, the program file, the `node_modules` install state, `PATH`, `NODE_ENV`, `NODE_OPTIONS`, `CI`, `task_env`, and the argument limit.
 - `git status` is not enough to find changed files. It does not report `assume-unchanged` files, or differences that a filter or `core.fileMode=false` hides. The digest therefore includes the size, times, and mode of files that Git calls unmodified.

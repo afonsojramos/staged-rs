@@ -5,13 +5,16 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
-use serde::de::{MapAccess, Visitor};
+use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use staged_core::{
-    CancelToken, CommandResolver, CommandSpec, ResolveContext, ResolveError, ResolvedTask,
-    StaticRule, StaticRules, TaskAction,
+    Access, CancelToken, CommandResolver, CommandSpec, FilePatterns, ResolveContext, ResolveError,
+    ResolvedTask, StaticRule, StaticRules, TaskAction,
 };
 
-use crate::js_config::{ExplicitJsResolver, LoadedJsConfig, canonicalize_clean, is_js_config_path};
+use crate::js_config::{
+    ExplicitJsResolver, LoadedJsConfig, canonicalize_clean, is_js_config_path, js_path,
+};
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -73,7 +76,6 @@ pub struct LoadedConfig {
 pub struct ExplicitConfigResolver<'a> {
     pub config: &'a LoadedConfig,
     pub relative: bool,
-    pub quiet: bool,
 }
 
 impl CommandResolver for ExplicitConfigResolver<'_> {
@@ -90,11 +92,19 @@ impl CommandResolver for ExplicitConfigResolver<'_> {
             ConfigRules::Js(js) => ExplicitJsResolver {
                 config: js,
                 relative: self.relative,
-                quiet: self.quiet,
             }
             .resolve(ctx),
         }
     }
+}
+
+/// How to load configs.
+#[derive(Clone)]
+pub struct LoadOptions {
+    pub cancel: CancelToken,
+    pub quiet: bool,
+    /// `--check`: prefer the `check` command of a rule to its `fix` command.
+    pub check: bool,
 }
 
 #[derive(Deserialize)]
@@ -136,9 +146,87 @@ impl CommandList {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OneOrMany {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl OneOrMany {
+    fn into_vec(self) -> Vec<String> {
+        match self {
+            Self::One(one) => vec![one],
+            Self::Many(many) => many,
+        }
+    }
+}
+
+/// A named rule that says what it does to its files.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedRule {
+    files: OneOrMany,
+    /// May change the files.
+    fix: Option<CommandList>,
+    /// Only reads.
+    check: Option<CommandList>,
+    /// Whether the commands get the names of the matched files.
+    #[serde(rename = "passFiles", default = "yes")]
+    pass_files: bool,
+    /// Everything that decides the result.
+    inputs: Option<OneOrMany>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// The value of one entry in a config.
+enum RuleBody {
+    /// The key is a glob: `"*.ts": "eslint --fix"`.
+    LintStaged(CommandList),
+    /// The key is a name: `"lint": { "files": "*.ts", "fix": "eslint --fix" }`.
+    Named(NamedRule),
+}
+
+impl<'de> Deserialize<'de> for RuleBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Decides by type, so that an error names the wrong field of the format in use.
+        struct BodyVisitor;
+
+        impl<'de> Visitor<'de> for BodyVisitor {
+            type Value = RuleBody;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "a command, a list of commands, or a rule with `files` and `fix` or `check`",
+                )
+            }
+
+            fn visit_str<E: serde::de::Error>(self, command: &str) -> Result<RuleBody, E> {
+                Ok(RuleBody::LintStaged(CommandList::Single(
+                    command.to_owned(),
+                )))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<RuleBody, A::Error> {
+                Vec::deserialize(SeqAccessDeserializer::new(seq))
+                    .map(|commands| RuleBody::LintStaged(CommandList::Multiple(commands)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RuleBody, A::Error> {
+                NamedRule::deserialize(MapAccessDeserializer::new(map)).map(RuleBody::Named)
+            }
+        }
+
+        deserializer.deserialize_any(BodyVisitor)
+    }
+}
+
 /// Custom ordered map wrapper so JSON/YAML/TOML rule declaration order is preserved without
-/// needing extra crate features (declaration order matters with `--serialize-overlapping`).
-struct OrderedRules(Vec<StaticRule>);
+/// needing extra crate features (rules that write the same files run in that order).
+struct OrderedRules(Vec<(String, RuleBody)>);
 
 impl<'de> Deserialize<'de> for OrderedRules {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -151,7 +239,7 @@ impl<'de> Deserialize<'de> for OrderedRules {
             type Value = OrderedRules;
 
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a mapping from glob pattern to command string or array")
+                formatter.write_str("a mapping of rules")
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -159,10 +247,11 @@ impl<'de> Deserialize<'de> for OrderedRules {
                 A: MapAccess<'de>,
             {
                 let mut rules = Vec::new();
-                while let Some((pattern, cmds)) = map.next_entry::<String, CommandList>()? {
-                    let steps = cmds.into_steps();
-                    if !steps.is_empty() {
-                        rules.push(StaticRule::with_steps(pattern, steps));
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == SCHEMA_KEY {
+                        map.next_value::<IgnoredAny>()?;
+                    } else {
+                        rules.push((key, map.next_value()?));
                     }
                 }
                 Ok(OrderedRules(rules))
@@ -170,6 +259,88 @@ impl<'de> Deserialize<'de> for OrderedRules {
         }
 
         deserializer.deserialize_map(RulesVisitor)
+    }
+}
+
+/// Names the JSON schema for editors.
+const SCHEMA_KEY: &str = "$schema";
+
+/// What `finalize_loaded_config` and the JavaScript bridge warn about.
+pub const GIT_ADD_WARNING: &str = "⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index.";
+
+/// The JavaScript bridge says the same.
+fn inputs_without_check(name: &str) -> String {
+    format!("rule `{name}` has `inputs`, but no `check` command to skip. A fixer always runs")
+}
+
+/// The JavaScript bridge says the same.
+fn no_check_warning(name: &str) -> String {
+    format!("⚠ Rule `{name}` has no `check` command, so `--check` runs its `fix` command.")
+}
+
+/// Repair globs such as `*.{ts}`, like lint-staged, and say so.
+fn fix_braces(pattern: &str, warnings: &mut Vec<String>) -> String {
+    let fixed = staged_core::glob::fix_incorrect_braces(pattern);
+    if fixed != pattern {
+        warnings.push(format!(
+            "⚠ Detected incorrect braces with only single value: `{pattern}`. Reformatted as: `{fixed}`"
+        ));
+    }
+    fixed
+}
+
+impl NamedRule {
+    /// `Err` says what is wrong with the rule.
+    fn into_static(
+        self,
+        name: &str,
+        check: bool,
+        warnings: &mut Vec<String>,
+    ) -> Result<StaticRule, String> {
+        let files: Vec<String> = self
+            .files
+            .into_vec()
+            .into_iter()
+            .map(|pattern| fix_braces(&pattern, warnings))
+            .collect();
+        if files.is_empty() {
+            return Err(format!("rule `{name}` has an empty `files` list"));
+        }
+        let steps = |commands: Option<CommandList>| {
+            commands
+                .map(CommandList::into_steps)
+                .filter(|steps| !steps.is_empty())
+        };
+        let (fix, verify) = (steps(self.fix), steps(self.check));
+        if check && verify.is_none() && fix.is_some() {
+            warnings.push(no_check_warning(name));
+        }
+        let inputs = self.inputs.map(OneOrMany::into_vec).unwrap_or_default();
+        if !inputs.is_empty() && verify.is_none() {
+            return Err(inputs_without_check(name));
+        }
+        let fix = fix.map(|steps| (Access::Writes, steps));
+        let verify = verify.map(|steps| (Access::Reads, steps));
+        let Some((access, mut steps)) = (if check {
+            verify.or(fix)
+        } else {
+            fix.or(verify)
+        }) else {
+            return Err(format!("rule `{name}` needs a `fix` or a `check` command"));
+        };
+        for command in steps.iter_mut().flatten() {
+            command.append_files = self.pass_files;
+        }
+        Ok(StaticRule {
+            label: name.to_owned(),
+            files: FilePatterns::list(files),
+            steps,
+            access: Some(access),
+            inputs: inputs
+                .iter()
+                .map(|pattern| fix_braces(pattern, warnings))
+                .collect(),
+        })
     }
 }
 
@@ -219,10 +390,9 @@ const CANDIDATE_FILES: &[&str] = &[
 pub fn load_explicit_config(
     path: &Path,
     cwd: &Path,
-    cancel: CancelToken,
-    quiet: bool,
+    options: &LoadOptions,
 ) -> Result<LoadedConfig, ConfigError> {
-    parse_file(path, Some(cwd), cancel, quiet)
+    parse_file(path, Some(cwd), options)
 }
 
 /// Fast check for whether the closest config for `start_dir` (walking up to `repo_root`) could
@@ -274,10 +444,9 @@ fn closest_config_might_be_js(
 
 /// Discover a single config in `dir` (ignoring broken `package.{json,yaml,yml}` manifest syntax
 /// during auto-discovery, while still surfacing invalid `staged`/`lint-staged` values).
-pub fn find_config_in_dir(
+fn find_config_in_dir(
     dir: &Path,
-    cancel: &CancelToken,
-    quiet: bool,
+    options: &LoadOptions,
 ) -> Result<Option<LoadedConfig>, ConfigError> {
     for name in CANDIDATE_FILES {
         let candidate = dir.join(name);
@@ -285,7 +454,7 @@ pub fn find_config_in_dir(
             continue;
         }
         if matches!(*name, "package.json" | "package.yaml" | "package.yml") {
-            match parse_package_manifest(&candidate) {
+            match parse_package_manifest(&candidate, options) {
                 Ok(Some(cfg)) => return Ok(Some(cfg)),
                 // Skip manifests without a staged key or with invalid manifest syntax.
                 Ok(None) | Err(ConfigError::InvalidManifest { .. }) => continue,
@@ -293,7 +462,7 @@ pub fn find_config_in_dir(
                 Err(err) => return Err(err),
             }
         }
-        return parse_file(&candidate, None, cancel.clone(), quiet).map(Some);
+        return parse_file(&candidate, None, options).map(Some);
     }
     Ok(None)
 }
@@ -303,12 +472,36 @@ pub fn find_config_in_dir(
 /// with commands executed in that config's directory.
 pub struct MultiDirConfigResolver {
     pub relative: bool,
-    pub quiet: bool,
-    pub cancel: CancelToken,
+    pub load: LoadOptions,
 }
 
-/// A loaded config plus `(repo_path, path_relative_to_config_dir, abs_path)` tuples in its scope.
-type ConfigScope = (Arc<LoadedConfig>, Vec<(String, String, PathBuf)>);
+/// A loaded config and the staged files it applies to.
+struct ConfigScope {
+    config: Arc<LoadedConfig>,
+    files: Vec<ScopedFile>,
+}
+
+struct ScopedFile {
+    repo_path: String,
+    /// Path relative to the config's directory, which its globs match.
+    relative: String,
+    absolute: PathBuf,
+}
+
+impl ConfigScope {
+    fn matching(&self, patterns: &FilePatterns) -> Result<Vec<&ScopedFile>, ResolveError> {
+        let compiled = patterns.compile()?;
+        Ok(self
+            .files
+            .iter()
+            .filter(|file| compiled.matches(&file.relative))
+            .collect())
+    }
+}
+
+fn repo_paths(files: &[&ScopedFile]) -> Vec<String> {
+    files.iter().map(|file| file.repo_path.clone()).collect()
+}
 
 impl CommandResolver for MultiDirConfigResolver {
     fn is_pure(&self) -> bool {
@@ -341,22 +534,24 @@ impl CommandResolver for MultiDirConfigResolver {
             let abs = canonicalize_clean(&file.abs_path);
             let start_dir = abs.parent().unwrap_or(&canonical_root);
 
-            let config = find_closest_config(
-                start_dir,
-                &canonical_root,
-                &self.cancel,
-                self.quiet,
-                &mut dir_cache,
-            )
-            .map_err(|e| ResolveError::Custom(e.to_string()))?;
+            let config =
+                find_closest_config(start_dir, &canonical_root, &self.load, &mut dir_cache)
+                    .map_err(|e| ResolveError::Custom(e.to_string()))?;
 
             if let Some(cfg) = config {
                 let rel_to_cfg = relative_slash_path(&abs, &cfg.dir);
                 grouped
                     .entry(cfg.path.clone())
-                    .or_insert_with(|| (Arc::clone(&cfg), Vec::new()))
-                    .1
-                    .push((file.repo_path.clone(), rel_to_cfg, file.abs_path.clone()));
+                    .or_insert_with(|| ConfigScope {
+                        config: Arc::clone(&cfg),
+                        files: Vec::new(),
+                    })
+                    .files
+                    .push(ScopedFile {
+                        repo_path: file.repo_path.clone(),
+                        relative: rel_to_cfg,
+                        absolute: file.abs_path.clone(),
+                    });
             }
         }
 
@@ -364,14 +559,9 @@ impl CommandResolver for MultiDirConfigResolver {
             // If no config exists even at cwd/repo_root, surface ConfigError::NotFound cleanly
             // (matching lint-staged exiting non-zero when no config exists in the repo).
             let canonical_cwd = canonicalize_clean(ctx.cwd);
-            let fallback = find_closest_config(
-                &canonical_cwd,
-                &canonical_root,
-                &self.cancel,
-                self.quiet,
-                &mut dir_cache,
-            )
-            .map_err(|e| ResolveError::Custom(e.to_string()))?;
+            let fallback =
+                find_closest_config(&canonical_cwd, &canonical_root, &self.load, &mut dir_cache)
+                    .map_err(|e| ResolveError::Custom(e.to_string()))?;
             if fallback.is_none() {
                 return Err(ResolveError::Custom(ConfigError::NotFound.to_string()));
             }
@@ -381,8 +571,9 @@ impl CommandResolver for MultiDirConfigResolver {
         let mut tasks = Vec::new();
         let multiple_configs = grouped.len() > 1;
 
-        for (_cfg_path, (cfg, files)) in grouped {
-            if !self.quiet {
+        for scope in grouped.into_values() {
+            let cfg = &scope.config;
+            if !self.load.quiet {
                 for warning in &cfg.warnings {
                     say!("{warning}");
                 }
@@ -397,97 +588,49 @@ impl CommandResolver for MultiDirConfigResolver {
             } else {
                 String::new()
             };
+            let mut push = |mut task: ResolvedTask| {
+                task.label.insert_str(0, &cfg_rel_prefix);
+                tasks.push(task);
+            };
 
             match &cfg.rules {
                 ConfigRules::Static(static_rules) => {
                     for rule in &static_rules.rules {
-                        let compiled = ctx.matcher.compile(&rule.pattern).map_err(|source| {
-                            ResolveError::InvalidGlob {
-                                pattern: rule.pattern.clone(),
-                                source,
-                            }
-                        })?;
-
-                        let allow_outside = rule.pattern.starts_with("..");
-                        let matched_repo_paths: Vec<String> = files
-                            .iter()
-                            .filter(|(_, rel, _)| {
-                                if !allow_outside && (rel.starts_with("../") || rel == "..") {
-                                    return false;
-                                }
-                                compiled.is_match(rel)
-                            })
-                            .map(|(repo_path, _, _)| repo_path.clone())
-                            .collect();
-
-                        if !matched_repo_paths.is_empty() {
-                            let steps = rule
-                                .steps
-                                .iter()
-                                .map(|step| {
-                                    step.iter()
-                                        .map(|cmd| {
-                                            let mut c = cmd.clone();
-                                            c.cwd = Some(cfg.dir.clone());
-                                            TaskAction::Command(c)
-                                        })
-                                        .collect()
-                                })
-                                .collect();
-
-                            tasks.push(ResolvedTask {
-                                label: format!("{cfg_rel_prefix}{}", rule.pattern),
-                                steps,
-                                files: matched_repo_paths,
-                            });
+                        let matched = scope.matching(&rule.files)?;
+                        if matched.is_empty() {
+                            continue;
                         }
+                        let mut task =
+                            rule.task(&canonical_root, &cfg.dir, repo_paths(&matched))?;
+                        for action in task.steps.iter_mut().flatten() {
+                            if let TaskAction::Command(command) = action {
+                                command.cwd = Some(cfg.dir.clone());
+                            }
+                        }
+                        push(task);
                     }
                 }
                 ConfigRules::Js(js_cfg) => {
                     for (index, rule) in js_cfg.rules.iter().enumerate() {
-                        let compiled = ctx.matcher.compile(&rule.pattern).map_err(|source| {
-                            ResolveError::InvalidGlob {
-                                pattern: rule.pattern.clone(),
-                                source,
-                            }
-                        })?;
-
-                        let allow_outside = rule.pattern.starts_with("..");
-                        let mut matched_repo_paths = Vec::new();
-                        let mut fn_files = Vec::new();
-                        for (repo_path, rel, abs) in &files {
-                            if !allow_outside && (rel.starts_with("../") || rel == "..") {
-                                continue;
-                            }
-                            if compiled.is_match(rel) {
-                                matched_repo_paths.push(repo_path.clone());
-                                if self.relative {
-                                    fn_files.push(rel.clone());
-                                } else {
-                                    let p = abs.to_string_lossy();
-                                    fn_files.push(if cfg!(windows) {
-                                        p.replace('\\', "/")
-                                    } else {
-                                        p.into_owned()
-                                    });
-                                }
-                            }
+                        let matched = scope.matching(&rule.patterns())?;
+                        if matched.is_empty() {
+                            continue;
                         }
-
-                        if !matched_repo_paths.is_empty() {
-                            let steps = js_cfg.resolve_rule(
-                                index,
-                                &fn_files,
-                                ctx.max_arg_length,
-                                self.quiet,
-                            )?;
-                            if !steps.is_empty() {
-                                tasks.push(ResolvedTask {
-                                    label: format!("{cfg_rel_prefix}{}", rule.pattern),
-                                    steps,
-                                    files: matched_repo_paths,
-                                });
-                            }
+                        let arguments: Vec<String> = matched
+                            .iter()
+                            .map(|file| {
+                                if self.relative {
+                                    file.relative.clone()
+                                } else {
+                                    js_path(&file.absolute)
+                                }
+                            })
+                            .collect();
+                        let files = repo_paths(&matched);
+                        if let Some(task) =
+                            js_cfg.task(index, files, &arguments, &canonical_root, ctx)?
+                        {
+                            push(task);
                         }
                     }
                 }
@@ -501,8 +644,7 @@ impl CommandResolver for MultiDirConfigResolver {
 fn find_closest_config(
     start_dir: &Path,
     repo_root: &Path,
-    cancel: &CancelToken,
-    quiet: bool,
+    options: &LoadOptions,
     cache: &mut HashMap<PathBuf, Option<Arc<LoadedConfig>>>,
 ) -> Result<Option<Arc<LoadedConfig>>, ConfigError> {
     let mut visited = Vec::new();
@@ -514,7 +656,7 @@ fn find_closest_config(
             found.clone_from(cached);
             break;
         }
-        if let Some(cfg) = find_config_in_dir(dir, cancel, quiet)? {
+        if let Some(cfg) = find_config_in_dir(dir, options)? {
             let arc = Arc::new(cfg);
             cache.insert(dir.to_path_buf(), Some(Arc::clone(&arc)));
             found = Some(arc);
@@ -533,38 +675,43 @@ fn find_closest_config(
     Ok(found)
 }
 
-fn finalize_loaded_config(path: &Path, ordered: OrderedRules) -> Result<LoadedConfig, ConfigError> {
-    if ordered.0.is_empty() {
+fn finalize_loaded_config(
+    path: &Path,
+    ordered: OrderedRules,
+    options: &LoadOptions,
+) -> Result<LoadedConfig, ConfigError> {
+    let mut warnings = Vec::new();
+    let mut rules = Vec::with_capacity(ordered.0.len());
+    for (key, body) in ordered.0 {
+        match body {
+            RuleBody::LintStaged(commands) => {
+                let steps = commands.into_steps();
+                if !steps.is_empty() {
+                    rules.push(StaticRule::with_steps(
+                        fix_braces(&key, &mut warnings),
+                        steps,
+                    ));
+                }
+            }
+            RuleBody::Named(rule) => {
+                let rule = rule
+                    .into_static(&key, options.check, &mut warnings)
+                    .map_err(|message| ConfigError::Parse {
+                        path: path.to_path_buf(),
+                        message,
+                    })?;
+                rules.push(rule);
+            }
+        }
+    }
+    if rules.is_empty() {
         return Err(ConfigError::Empty {
             path: path.to_path_buf(),
         });
     }
-    let mut warnings = Vec::new();
-    let mut uses_git_add = false;
-    let mut rules = Vec::with_capacity(ordered.0.len());
-    for mut rule in ordered.0 {
-        let fixed = staged_core::glob::fix_incorrect_braces(&rule.pattern);
-        if fixed != rule.pattern {
-            warnings.push(format!(
-                "⚠ Detected incorrect braces with only single value: `{}`. Reformatted as: `{fixed}`",
-                rule.pattern
-            ));
-            rule.pattern = fixed;
-        }
-        if rule
-            .steps
-            .iter()
-            .any(|step| step.iter().any(|cmd| cmd.title.contains("git add")))
-        {
-            uses_git_add = true;
-        }
-        rules.push(rule);
-    }
-    if uses_git_add {
-        warnings.push(
-            "⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index."
-                .to_owned(),
-        );
+    let mut commands = rules.iter().flat_map(|rule| rule.steps.iter().flatten());
+    if commands.any(|command| command.title.contains("git add")) {
+        warnings.push(GIT_ADD_WARNING.to_owned());
     }
 
     let canonical = canonicalize_clean(path);
@@ -583,11 +730,10 @@ fn finalize_loaded_config(path: &Path, ordered: OrderedRules) -> Result<LoadedCo
 fn parse_file(
     path: &Path,
     explicit_cwd: Option<&Path>,
-    cancel: CancelToken,
-    quiet: bool,
+    options: &LoadOptions,
 ) -> Result<LoadedConfig, ConfigError> {
     if is_js_config_path(path) {
-        let loaded = LoadedJsConfig::load(path, explicit_cwd, cancel, quiet)?;
+        let loaded = LoadedJsConfig::load(path, explicit_cwd, options)?;
         return Ok(LoadedConfig {
             path: loaded.path.clone(),
             dir: loaded.dir.clone(),
@@ -601,7 +747,7 @@ fn parse_file(
             Some("package.json" | "package.yaml" | "package.yml")
         )
     }) {
-        return parse_package_manifest(path)?.ok_or_else(|| ConfigError::Parse {
+        return parse_package_manifest(path, options)?.ok_or_else(|| ConfigError::Parse {
             path: path.to_path_buf(),
             message: format!(
                 "{} contains neither a `staged` nor a `lint-staged` field",
@@ -651,7 +797,7 @@ fn parse_file(
         }
     };
 
-    finalize_loaded_config(path, ordered)
+    finalize_loaded_config(path, ordered, options)
 }
 
 #[derive(Deserialize)]
@@ -662,7 +808,10 @@ struct PackageManifest {
     lint_staged: Option<OrderedRules>,
 }
 
-fn parse_package_manifest(path: &Path) -> Result<Option<LoadedConfig>, ConfigError> {
+fn parse_package_manifest(
+    path: &Path,
+    options: &LoadOptions,
+) -> Result<Option<LoadedConfig>, ConfigError> {
     let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
@@ -718,7 +867,7 @@ fn parse_package_manifest(path: &Path) -> Result<Option<LoadedConfig>, ConfigErr
     let Some(ordered) = manifest.staged.or(manifest.lint_staged) else {
         return Ok(None);
     };
-    finalize_loaded_config(path, ordered).map(Some)
+    finalize_loaded_config(path, ordered, options).map(Some)
 }
 
 fn relative_slash_path(target: &Path, base: &Path) -> String {
@@ -756,39 +905,223 @@ fn relative_slash_path(target: &Path, base: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    fn options(check: bool) -> LoadOptions {
+        LoadOptions {
+            cancel: CancelToken::new(),
+            quiet: true,
+            check,
+        }
+    }
+
+    /// Load `text` as a config file with this name.
+    fn load(name: &str, text: &str, check: bool) -> Result<LoadedConfig, String> {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "staged-config-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        let loaded = parse_file(&path, None, &options(check)).map_err(|err| err.to_string());
+        let _ = fs::remove_dir_all(&dir);
+        loaded
+    }
+
+    fn rules(config: &LoadedConfig) -> &[StaticRule] {
+        match &config.rules {
+            ConfigRules::Static(rules) => &rules.rules,
+            ConfigRules::Js(_) => panic!("expected static rules"),
+        }
+    }
+
+    /// One line per rule, to compare formats.
+    fn describe(config: &LoadedConfig) -> Vec<String> {
+        rules(config)
+            .iter()
+            .map(|rule| {
+                let steps: Vec<Vec<String>> = rule
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        step.iter()
+                            .map(|c| {
+                                format!("{}{}", c.title, if c.append_files { " +" } else { "" })
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let access = rule.access;
+                format!(
+                    "{} {:?} {access:?} {steps:?} {:?}",
+                    rule.label, rule.files, rule.inputs
+                )
+            })
+            .collect()
+    }
 
     #[test]
     fn nested_arrays_become_parallel_steps() {
-        let OrderedRules(rules) =
-            serde_json::from_str(r#"{ "*.ts": ["a --x", ["b", "c 'd e'"], "f"], "*.md": "g" }"#)
-                .unwrap();
-        let titles: Vec<(String, Vec<Vec<String>>)> = rules
+        let config = load(
+            "a.json",
+            r#"{ "*.ts": ["a --x", ["b", "c 'd e'"], "f"], "*.md": "g" }"#,
+            false,
+        )
+        .unwrap();
+        let titles: Vec<(&str, Vec<Vec<&str>>)> = rules(&config)
             .iter()
             .map(|rule| {
-                let steps = rule
-                    .steps
-                    .iter()
-                    .map(|step| step.iter().map(|c| c.title.clone()).collect())
-                    .collect();
-                (rule.pattern.clone(), steps)
+                let steps = rule.steps.iter();
+                let titles = steps.map(|step| step.iter().map(|c| c.title.as_str()).collect());
+                (rule.label.as_str(), titles.collect())
             })
             .collect();
         assert_eq!(
             titles,
             [
-                (
-                    "*.ts".to_owned(),
-                    vec![
-                        vec!["a --x".to_owned()],
-                        vec!["b".to_owned(), "c 'd e'".to_owned()],
-                        vec!["f".to_owned()],
-                    ]
-                ),
-                ("*.md".to_owned(), vec![vec!["g".to_owned()]]),
+                ("*.ts", vec![vec!["a --x"], vec!["b", "c 'd e'"], vec!["f"]]),
+                ("*.md", vec![vec!["g"]]),
             ]
         );
-        assert_eq!(rules[0].steps[1][1].args, ["d e"]);
+        assert_eq!(rules(&config)[0].steps[1][1].args, ["d e"]);
+    }
+
+    #[test]
+    fn named_rules_mean_the_same_in_every_format() {
+        let json = r#"{
+            "$schema": "https://example.com/schema.json",
+            "format": { "files": "*.{ts,md}", "fix": "oxfmt" },
+            "types": {
+                "files": ["*.ts", "!*.d.ts"],
+                "check": ["tsc", ["a", "b"]],
+                "passFiles": false,
+                "inputs": ["src/**/*.ts", "tsconfig.json"]
+            },
+            "*.css": "stylelint"
+        }"#;
+        let yaml = r#"
+$schema: https://example.com/schema.json
+format: { files: "*.{ts,md}", fix: oxfmt }
+types:
+  files: ["*.ts", "!*.d.ts"]
+  check: [tsc, [a, b]]
+  passFiles: false
+  inputs: [src/**/*.ts, tsconfig.json]
+"*.css": stylelint
+"#;
+        // In TOML, plain values come before tables.
+        let toml = r#"
+"$schema" = "https://example.com/schema.json"
+"*.css" = "stylelint"
+
+[format]
+files = "*.{ts,md}"
+fix = "oxfmt"
+
+[types]
+files = ["*.ts", "!*.d.ts"]
+check = ["tsc", ["a", "b"]]
+passFiles = false
+inputs = ["src/**/*.ts", "tsconfig.json"]
+"#;
+        let expected = describe(&load("staged.json", json, false).unwrap());
+        assert_eq!(expected.len(), 3);
+        assert!(expected[0].starts_with("format "), "{expected:?}");
+        assert!(
+            expected[0].contains(r#"Some(Writes) [["oxfmt +"]] []"#),
+            "{expected:?}"
+        );
+        assert!(
+            expected[1]
+                .contains(r#"Some(Reads) [["tsc"], ["a", "b"]] ["src/**/*.ts", "tsconfig.json"]"#),
+            "{expected:?}"
+        );
+        assert!(
+            expected[2].contains(r#"None [["stylelint +"]] []"#),
+            "{expected:?}"
+        );
+
+        assert_eq!(
+            describe(&load("staged.yaml", yaml, false).unwrap()),
+            expected
+        );
+        let mut from_toml = describe(&load("staged.toml", toml, false).unwrap());
+        from_toml.rotate_left(1);
+        assert_eq!(from_toml, expected);
+        let manifest = format!(r#"{{ "name": "x", "staged": {json} }}"#);
+        assert_eq!(
+            describe(&load("package.json", &manifest, false).unwrap()),
+            expected
+        );
+    }
+
+    #[test]
+    fn check_mode_prefers_the_check_command() {
+        let text = r#"{
+            "both": { "files": "*", "fix": "eslint --fix", "check": "eslint" },
+            "fix": { "files": "*", "fix": "oxfmt" },
+            "check": { "files": "*", "check": "tsc" }
+        }"#;
+        let commands = |check| -> Vec<(String, Option<Access>)> {
+            let config = load("staged.json", text, check).unwrap();
+            let rules = rules(&config).iter();
+            rules
+                .map(|rule| (rule.steps[0][0].title.clone(), rule.access))
+                .collect()
+        };
+        let (reads, writes) = (Some(Access::Reads), Some(Access::Writes));
+        assert_eq!(
+            commands(false),
+            [
+                ("eslint --fix".into(), writes),
+                ("oxfmt".into(), writes),
+                ("tsc".into(), reads)
+            ]
+        );
+        assert_eq!(
+            commands(true),
+            [
+                ("eslint".into(), reads),
+                ("oxfmt".into(), writes),
+                ("tsc".into(), reads)
+            ]
+        );
+    }
+
+    #[test]
+    fn mistakes_in_a_named_rule_are_explained() {
+        for (rule, message) in [
+            (
+                r#"{ "files": "*.ts" }"#,
+                "rule `lint` needs a `fix` or a `check` command",
+            ),
+            (
+                r#"{ "files": "*.ts", "fix": [] }"#,
+                "rule `lint` needs a `fix` or a `check` command",
+            ),
+            (
+                r#"{ "files": [], "fix": "x" }"#,
+                "rule `lint` has an empty `files` list",
+            ),
+            (r#"{ "fix": "x" }"#, "missing field `files`"),
+            (
+                r#"{ "files": "*", "fix": "x", "input": "a" }"#,
+                "unknown field `input`, expected one of `files`, `fix`, `check`, `passFiles`, `inputs`",
+            ),
+            (
+                "3",
+                "a command, a list of commands, or a rule with `files` and `fix` or `check`",
+            ),
+        ] {
+            let text = format!(r#"{{ "lint": {rule} }}"#);
+            let error = load("staged.json", &text, false).err().expect(rule);
+            assert!(error.contains(message), "{rule}: {error}");
+        }
     }
 
     #[test]
@@ -809,11 +1142,13 @@ mod tests {
             r#"{ "name": "order-test", "lint-staged": { "*.ts": "eslint --fix", "*": "prettier --write" } }"#,
         )
         .unwrap();
-        let cfg = parse_package_manifest(&pkg_json).unwrap().unwrap();
+        let cfg = parse_package_manifest(&pkg_json, &options(false))
+            .unwrap()
+            .unwrap();
         let ConfigRules::Static(rules) = cfg.rules else {
             panic!("expected static rules");
         };
-        let patterns: Vec<&str> = rules.rules.iter().map(|r| r.pattern.as_str()).collect();
+        let patterns: Vec<&str> = rules.rules.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(patterns, vec!["*.ts", "*"]);
 
         let pkg_yaml = dir.join("package.yaml");
@@ -822,15 +1157,13 @@ mod tests {
             "name: order-test\nlint-staged:\n  '*.ts': eslint --fix\n  '*': prettier --write\n",
         )
         .unwrap();
-        let cfg_yaml = parse_package_manifest(&pkg_yaml).unwrap().unwrap();
+        let cfg_yaml = parse_package_manifest(&pkg_yaml, &options(false))
+            .unwrap()
+            .unwrap();
         let ConfigRules::Static(yaml_rules) = cfg_yaml.rules else {
             panic!("expected static rules");
         };
-        let yaml_patterns: Vec<&str> = yaml_rules
-            .rules
-            .iter()
-            .map(|r| r.pattern.as_str())
-            .collect();
+        let yaml_patterns: Vec<&str> = yaml_rules.rules.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(yaml_patterns, vec!["*.ts", "*"]);
 
         let _ = fs::remove_dir_all(&dir);
@@ -858,8 +1191,7 @@ mod tests {
 
         let resolver = MultiDirConfigResolver {
             relative: false,
-            quiet: true,
-            cancel: CancelToken::new(),
+            load: options(false),
         };
         let matcher = staged_core::GlobMatcher;
 

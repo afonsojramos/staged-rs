@@ -116,6 +116,11 @@ impl EventSink for TerminalReporter {
                     say!("{pfx}⚠ `--cache` is off for this run because {reason}.");
                 }
             }
+            Event::InputsUnusable { label, reason, .. } => {
+                if show_info {
+                    say!("{pfx}⚠ {label} is never skipped: in `inputs`, {reason}.");
+                }
+            }
             Event::TaskCached {
                 label, file_count, ..
             } => {

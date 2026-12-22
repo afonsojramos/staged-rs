@@ -207,19 +207,13 @@ struct CallbackResolver(Arc<EditCallback>);
 
 impl CommandResolver for CallbackResolver {
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
-        Ok(vec![ResolvedTask {
-            label: "*.txt".to_owned(),
-            steps: vec![vec![TaskAction::Callback {
-                title: "edit in JS".to_owned(),
-                callback: self.0.clone(),
-                cwd: None,
-            }]],
-            files: ctx
-                .staged_files
-                .iter()
-                .map(|file| file.repo_path.clone())
-                .collect(),
-        }])
+        let steps = vec![vec![TaskAction::Callback {
+            title: "edit in JS".to_owned(),
+            callback: self.0.clone(),
+            cwd: None,
+        }]];
+        let files = ctx.staged_files.iter().map(|f| f.repo_path.clone());
+        Ok(vec![ResolvedTask::new("*.txt", steps, files.collect())])
     }
 }
 
@@ -981,7 +975,7 @@ fn symlink_index_mode_and_deleted_files_in_all_and_diff() {
 /// so running them in sequence would time out and fail.
 #[cfg(unix)]
 #[test]
-fn overlapping_rules_run_in_parallel_by_default() {
+fn overlapping_rules_that_do_not_look_like_fixers_run_in_parallel() {
     let repo = Repo::new("overlap-parallel");
     fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
     repo.git(&["add", "a.txt"]);
@@ -1005,6 +999,87 @@ fn overlapping_rules_run_in_parallel_by_default() {
     };
 
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+}
+
+/// Two fixers read a file, take their time, and write it back. In parallel, the last one wins and
+/// the other fix is lost. That is what lint-staged does with this config, which its README warns
+/// about: `{ "*": "prettier --write", "*.ts": "eslint --fix" }`.
+#[cfg(unix)]
+#[test]
+fn fixers_of_one_file_keep_each_others_changes() {
+    let repo = Repo::new("two-fixers");
+    let fixer = |from: &str, to: &str| {
+        let script = format!(
+            r#"for f in "$@"; do [ -f "$f" ] || continue; text=$(cat "$f"); sleep 0.05; printf '%s\n' "$text" | sed 's/{from}/{to}/' > "$f"; done"#
+        );
+        let mut command = sh(&script);
+        // `sh -c <script> --fix <files>`: only the option shows that this command writes.
+        command.args.push("--fix".to_owned());
+        command
+    };
+    fs::write(repo.root.join("a.txt"), "one two\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+    let rules = StaticRules::new(vec![
+        StaticRule::new("*", vec![fixer("one", "1")]),
+        StaticRule::new("*.txt", vec![fixer("two", "2")]),
+    ]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(repo.git(&["show", ":a.txt"]), "1 2\n");
+}
+
+/// `--concurrent false` is how lint-staged users get a fixed order, also when a rule waits.
+#[cfg(unix)]
+#[test]
+fn one_worker_runs_the_rules_in_declaration_order() {
+    let repo = Repo::new("one-worker");
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+    let log = repo.root.join(".git/order");
+    let rule = |name: &str, option: &str| {
+        let mut command = sh(&format!("echo {name} >> {}", quote(&log)));
+        command.args.push(option.to_owned());
+        StaticRule::new("*.txt", vec![command])
+    };
+    let rules = StaticRules::new(vec![
+        rule("first", "--fix"),
+        rule("second", "--write"),
+        rule("third", "--quiet"),
+        rule("fourth", "--fix"),
+    ]);
+    let options = RunOptions {
+        concurrency: 1,
+        ..repo.options()
+    };
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "first\nsecond\nthird\nfourth\n"
+    );
+}
+
+/// A check that is declared as one sees what the fixers leave, although it is declared first.
+#[cfg(unix)]
+#[test]
+fn a_check_runs_after_the_fixers_of_its_files() {
+    use staged_core::Access;
+
+    let repo = Repo::new("check-after-fix");
+    fs::write(repo.root.join("a.txt"), "raw\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+    let rule = |access, script: &str| StaticRule {
+        access: Some(access),
+        ..StaticRule::new("*.txt", vec![sh(script)])
+    };
+    let rules = StaticRules::new(vec![
+        rule(Access::Reads, "grep -q fixed a.txt"),
+        rule(Access::Writes, "sleep 0.1; echo fixed > a.txt"),
+    ]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
 }
 

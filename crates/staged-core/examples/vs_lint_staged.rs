@@ -2,7 +2,10 @@
 //! covering the PDF's benchmark scenarios:
 //! 1. Zero-match fast exit (e.g., README.md only)
 //! 2. 1 fully staged file (no-op task)
-//! 3. 10 partially staged files in a 1,000-file repository (no-op task)
+//! 3. 10 partially staged files (no-op task)
+//!
+//! Each runs in a 1,000-file and in a 50,000-file repository, because Git reads and writes its
+//! whole index for most steps.
 //!
 //! Run with:
 //! ```text
@@ -10,9 +13,10 @@
 //! ```
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use staged_core::{
     CancelToken, CommandSpec, NoopEventSink, RunOptions, RunStatus, StaticRule, StaticRules,
@@ -42,17 +46,33 @@ fn setup_repo(name: &str, file_count: usize) -> PathBuf {
     git(&dir, &["config", "commit.gpgsign", "false"]);
 
     for i in 0..file_count {
-        fs::write(
-            dir.join(format!("src/file_{i:04}.ts")),
+        let path = dir.join(source(i));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(
+            path,
             format!(
                 "export const line1 = {i};\nexport const line2 = {i};\nexport const line3 = {i};\n"
             ),
-        )
-        .unwrap();
+        );
     }
     git(&dir, &["add", "-A"]);
     git(&dir, &["commit", "-q", "-m", "initial"]);
     dir
+}
+
+/// Write a file that looks older than the next `git add`. Git compares file times with its index in
+/// whole seconds, and reads every file again that is not older. People edit seconds before they
+/// stage, so without this the benchmark would measure mostly that.
+fn write(path: impl AsRef<Path>, content: impl AsRef<[u8]>) {
+    let mut file = fs::File::create(path).unwrap();
+    file.write_all(content.as_ref()).unwrap();
+    file.set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+}
+
+/// Path of a source file, with 50 files in each directory.
+fn source(i: usize) -> String {
+    format!("src/dir_{}/file_{i}.ts", i / 50)
 }
 
 fn measure<F: FnMut()>(label: &str, iters: usize, mut f: F) {
@@ -80,66 +100,74 @@ fn measure<F: FnMut()>(label: &str, iters: usize, mut f: F) {
 }
 
 fn main() {
+    for file_count in [1_000, 50_000] {
+        println!("{file_count} files");
+        bench(file_count);
+    }
+}
+
+fn bench(file_count: usize) {
     let noop_rules = StaticRules::new(vec![StaticRule::new(
         "*.ts",
         vec![CommandSpec::new("true", vec![])],
     )]);
 
-    // Case 1: Zero-match fast exit in 1,000-file repo.
-    let dir_zero = setup_repo("zero-match", 1000);
-    fs::write(dir_zero.join("README.md"), "# hello\n").unwrap();
+    // Case 1: Zero-match fast exit.
+    let dir_zero = setup_repo("zero-match", file_count);
+    write(dir_zero.join("README.md"), "# hello\n");
     git(&dir_zero, &["add", "README.md"]);
     let opts_zero = RunOptions {
         cwd: dir_zero.clone(),
         ..RunOptions::default()
     };
-    measure("0-match fast exit (1k-file repo)", 15, || {
+    measure("0-match fast exit", 15, || {
         let out =
             staged_core::run(&opts_zero, &noop_rules, &NoopEventSink, &CancelToken::new()).unwrap();
         assert_eq!(out.status, RunStatus::NoMatchingTasks);
     });
     let _ = fs::remove_dir_all(&dir_zero);
 
-    // Case 2: 1 fully staged file in 1,000-file repo.
-    let dir_one = setup_repo("one-full", 1000);
-    fs::write(
-        dir_one.join("src/file_0000.ts"),
+    // Case 2: 1 fully staged file.
+    let dir_one = setup_repo("one-full", file_count);
+    write(
+        dir_one.join(source(0)),
         "export const line1 = 999;\nexport const line2 = 0;\nexport const line3 = 0;\n",
-    )
-    .unwrap();
-    git(&dir_one, &["add", "src/file_0000.ts"]);
+    );
+    git(&dir_one, &["add", &source(0)]);
     let opts_one = RunOptions {
         cwd: dir_one.clone(),
         ..RunOptions::default()
     };
-    measure("1 fully staged file (1k-file repo)", 15, || {
+    measure("1 fully staged file", 15, || {
         let out =
             staged_core::run(&opts_one, &noop_rules, &NoopEventSink, &CancelToken::new()).unwrap();
         assert_eq!(out.status, RunStatus::Success);
     });
     let _ = fs::remove_dir_all(&dir_one);
 
-    // Case 3: 10 partially staged files in 1,000-file repo.
-    let dir_partial = setup_repo("ten-partial", 1000);
+    // Case 3: 10 partially staged files.
+    let dir_partial = setup_repo("ten-partial", file_count);
     for i in 0..10 {
-        let path = dir_partial.join(format!("src/file_{i:04}.ts"));
-        fs::write(
+        let path = dir_partial.join(source(i));
+        write(
             &path,
-            format!("export const line1 = {i}00;\nexport const line2 = {i};\nexport const line3 = {i};\n"),
-        )
-        .unwrap();
-        git(&dir_partial, &["add", &format!("src/file_{i:04}.ts")]);
-        fs::write(
+            format!(
+                "export const line1 = {i}00;\nexport const line2 = {i};\nexport const line3 = {i};\n"
+            ),
+        );
+        git(&dir_partial, &["add", &source(i)]);
+        write(
             &path,
-            format!("export const line1 = {i}00;\nexport const line2 = {i};\nexport const line3 = {i}99;\n"),
-        )
-        .unwrap();
+            format!(
+                "export const line1 = {i}00;\nexport const line2 = {i};\nexport const line3 = {i}99;\n"
+            ),
+        );
     }
     let opts_partial = RunOptions {
         cwd: dir_partial.clone(),
         ..RunOptions::default()
     };
-    measure("10 partially staged files (1k-file repo)", 15, || {
+    measure("10 partially staged files", 15, || {
         let out = staged_core::run(
             &opts_partial,
             &noop_rules,

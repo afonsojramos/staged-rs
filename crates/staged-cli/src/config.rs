@@ -7,6 +7,7 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+use staged_core::git::Git;
 use staged_core::{
     Access, CancelToken, CommandResolver, CommandSpec, FilePatterns, ResolveContext, ResolveError,
     ResolvedTask, StaticRule, StaticRules, TaskAction,
@@ -423,7 +424,7 @@ fn closest_config_might_be_js(
                     found_js = true;
                     break;
                 }
-                if !matches!(*name, "package.json" | "package.yaml" | "package.yml") {
+                if !is_manifest(name) {
                     shadowed_by_static = true;
                     break;
                 }
@@ -453,7 +454,7 @@ fn find_config_in_dir(
         if !candidate.is_file() {
             continue;
         }
-        if matches!(*name, "package.json" | "package.yaml" | "package.yml") {
+        if is_manifest(name) {
             match parse_package_manifest(&candidate, options) {
                 Ok(Some(cfg)) => return Ok(Some(cfg)),
                 // Skip manifests without a staged key or with invalid manifest syntax.
@@ -562,7 +563,9 @@ impl CommandResolver for MultiDirConfigResolver {
             let fallback =
                 find_closest_config(&canonical_cwd, &canonical_root, &self.load, &mut dir_cache)
                     .map_err(|e| ResolveError::Custom(e.to_string()))?;
-            if fallback.is_none() {
+            // Like lint-staged, only fail when the whole repository has no config: in a monorepo,
+            // the staged files can all be outside the packages that have one.
+            if fallback.is_none() && !has_config_anywhere(&canonical_root, &self.load) {
                 return Err(ResolveError::Custom(ConfigError::NotFound.to_string()));
             }
             return Ok(Vec::new());
@@ -641,6 +644,34 @@ impl CommandResolver for MultiDirConfigResolver {
     }
 }
 
+/// Whether Git lists a config file in any directory. Files that Git ignores do not count.
+fn has_config_anywhere(repo_root: &Path, options: &LoadOptions) -> bool {
+    let listed = Git::new(repo_root).run(&[
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]);
+    let listed = listed.unwrap_or_default();
+    listed
+        .split(|&byte| byte == 0)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .any(|path| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let file = repo_root.join(path);
+            CANDIDATE_FILES.contains(&name)
+                && file.is_file()
+                // Most packages have a manifest without rules.
+                && (!is_manifest(name)
+                    || matches!(parse_package_manifest(&file, options), Ok(Some(_))))
+        })
+}
+
+fn is_manifest(name: &str) -> bool {
+    matches!(name, "package.json" | "package.yaml" | "package.yml")
+}
+
 fn find_closest_config(
     start_dir: &Path,
     repo_root: &Path,
@@ -680,10 +711,16 @@ fn finalize_loaded_config(
     ordered: OrderedRules,
     options: &LoadOptions,
 ) -> Result<LoadedConfig, ConfigError> {
+    if ordered.0.is_empty() {
+        return Err(ConfigError::Empty {
+            path: path.to_path_buf(),
+        });
+    }
     let mut warnings = Vec::new();
     let mut rules = Vec::with_capacity(ordered.0.len());
     for (key, body) in ordered.0 {
         match body {
+            // lint-staged accepts a rule without commands, for example to turn it off.
             RuleBody::LintStaged(commands) => {
                 let steps = commands.into_steps();
                 if !steps.is_empty() {
@@ -703,11 +740,6 @@ fn finalize_loaded_config(
                 rules.push(rule);
             }
         }
-    }
-    if rules.is_empty() {
-        return Err(ConfigError::Empty {
-            path: path.to_path_buf(),
-        });
     }
     let mut commands = rules.iter().flat_map(|rule| rule.steps.iter().flatten());
     if commands.any(|command| command.title.contains("git add")) {
@@ -741,12 +773,10 @@ fn parse_file(
             rules: ConfigRules::Js(loaded),
         });
     }
-    if path.file_name().is_some_and(|name| {
-        matches!(
-            name.to_str(),
-            Some("package.json" | "package.yaml" | "package.yml")
-        )
-    }) {
+    if path
+        .file_name()
+        .is_some_and(|name| name.to_str().is_some_and(is_manifest))
+    {
         return parse_package_manifest(path, options)?.ok_or_else(|| ConfigError::Parse {
             path: path.to_path_buf(),
             message: format!(
@@ -782,18 +812,23 @@ fn parse_file(
             })?
         }
         _ => {
-            // Extensionless files (`.stagedrc`, `.lintstagedrc`): try JSON first, then YAML.
-            if contents.trim_start().starts_with('{') {
-                serde_json::from_str(&contents).map_err(|e| ConfigError::Parse {
+            // Extensionless files (`.stagedrc`, `.lintstagedrc`): try JSON first, then YAML, which
+            // can also start with a brace. Report the error of the format that it looks like.
+            let looks_like_json = contents.trim_start().starts_with('{');
+            serde_json::from_str(&contents)
+                .or_else(|json_error| {
+                    serde_yaml_ng::from_str(&contents).map_err(|yaml_error| {
+                        if looks_like_json {
+                            json_error.to_string()
+                        } else {
+                            yaml_error.to_string()
+                        }
+                    })
+                })
+                .map_err(|message| ConfigError::Parse {
                     path: path.to_path_buf(),
-                    message: e.to_string(),
+                    message,
                 })?
-            } else {
-                serde_yaml_ng::from_str(&contents).map_err(|e| ConfigError::Parse {
-                    path: path.to_path_buf(),
-                    message: e.to_string(),
-                })?
-            }
         }
     };
 

@@ -15,6 +15,9 @@ pub(crate) struct PartialMergeBatch<'a> {
     pub git: &'a Git,
     pub repo_root: &'a Path,
     pub merge_dir: &'a Path,
+    /// Copy of the index before the run. Rebuilding it from `orig_index_tree` would read and
+    /// write every entry of a large repository to check out a few files.
+    pub base_index: &'a Path,
     pub backup_index: &'a Path,
     pub orig_index_tree: &'a str,
     pub orig_worktree_tree: &'a str,
@@ -140,7 +143,7 @@ fn run_merge_file(
 
 /// Run batched, parallel 3-way blob merges between:
 /// - `ours`: post-task files on disk (`repo_root/<path>`)
-/// - `base`: pre-run staged index blobs (`orig_index_tree`)
+/// - `base`: pre-run staged index blobs (`orig_index_tree`, checked out via `base_index`)
 /// - `theirs`: pre-run tracked working tree blobs (`orig_worktree_tree`, checked out via `backup_index`)
 ///
 /// Returns one [`MergeFileResult`] per entry in `batch.paths`, preserving input order.
@@ -193,7 +196,7 @@ pub(crate) fn merge_partial_files(
             .collect());
     }
 
-    // 2. Single-file fast path: avoid `read-tree` overhead by running two parallel `cat-file`s.
+    // 2. Single-file fast path: two parallel `cat-file`s need no temporary checkout.
     if candidates.len() == 1 {
         let (idx, repo_path, worktree_executable) = candidates[0];
         let (base_bytes, theirs_bytes) = thread::scope(|scope| {
@@ -224,7 +227,7 @@ pub(crate) fn merge_partial_files(
     //    `git checkout-index --prefix=... -f -z --stdin` calls (no 2N `cat-file` spawns).
     //    When `<merge_dir>/b/<repo_path>` would exceed the platform path budget, fall back to
     //    short flat temp files (`b_<n>`, `t_<n>`) so working paths near `PATH_MAX`/`MAX_PATH`
-    //    still merge cleanly without masking real `read-tree` or filter errors.
+    //    still merge cleanly without masking real checkout or filter errors.
     let base_root = batch.merge_dir.join("b");
     let theirs_root = batch.merge_dir.join("t");
     let max_repo_len = candidates
@@ -248,9 +251,7 @@ pub(crate) fn merge_partial_files(
 
         thread::scope(|scope| {
             let base_handle = scope.spawn(|| -> Result<(), GitError> {
-                let base_index = batch.merge_dir.join("base.index");
-                let base_git = batch.git.with_index(&base_index);
-                base_git.run(&["read-tree", batch.orig_index_tree])?;
+                let base_git = batch.git.with_index(batch.base_index);
                 base_git.run_with_stdin(
                     &["checkout-index", &base_prefix, "-f", "-z", "--stdin"],
                     Some(&stdin),
@@ -456,6 +457,7 @@ mod tests {
             git: &git,
             repo_root: &dir,
             merge_dir: &merge_dir,
+            base_index: &dir.join(".git/index"),
             backup_index: &bad_index,
             orig_index_tree: &tree,
             orig_worktree_tree: &tree,

@@ -1854,7 +1854,7 @@ impl GitSession {
     }
 
     /// The file that exists while a Git command writes the index of this run.
-    fn index_lock(&self) -> PathBuf {
+    pub(crate) fn index_lock(&self) -> PathBuf {
         let index = &self.snapshot.index_file;
         // Git locks the file that a link leads to.
         let mut lock = if index.is_symlink() {
@@ -1867,8 +1867,9 @@ impl GitSession {
         lock.into()
     }
 
-    /// Delete the lock of a `git add` that was killed with its task. Windows gives a process no
-    /// chance to clean up, and the lock would block every later command that writes the index.
+    /// Delete the lock of a `git add` that was killed with its task right after it started to write
+    /// the index. Windows gives a process no chance to clean up, and the lock would block every
+    /// later command that writes the index.
     ///
     /// Git for Windows keeps the lock open until it has written the index to it, and Windows does
     /// not delete a file that is open that way. So an empty lock that can be deleted belongs to a

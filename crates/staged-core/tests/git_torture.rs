@@ -2901,6 +2901,50 @@ fn fail_on_changes_sees_what_a_task_stages() {
     }
 }
 
+/// `git add` refuses a file outside a sparse checkout that the task staged with `--sparse`.
+#[test]
+fn a_task_can_stage_files_outside_a_sparse_checkout() {
+    let repo = TempRepo::new("sparse-self-staged");
+    repo.write("in/a.txt", "a\n");
+    repo.write("out/b.txt", "b\n");
+    repo.commit_all("init");
+    repo.git(&["sparse-checkout", "set", "in"]);
+    repo.write("in/a.txt", "staged\n");
+    repo.git(&["add", "in/a.txt"]);
+    let mut command =
+        sh_cmd("mkdir -p out && echo generated > out/b.txt && git add --sparse out/b.txt");
+    command.append_files = false;
+    let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![command])]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content("out/b.txt"), "generated\n");
+}
+
+/// `index.skipHash` leaves the checksum out of the index, which otherwise shows whether it changed.
+#[test]
+fn staged_changes_are_noticed_without_a_checksum_in_the_index() {
+    let repo = TempRepo::new("skip-hash");
+    repo.git(&["config", "index.skipHash", "true"]);
+    repo.write("a.txt", "a\n");
+    repo.write("other.md", "old\n");
+    repo.commit_all("init");
+    repo.write("a.txt", "b\n");
+    repo.git(&["add", "a.txt"]);
+    // The index keeps its size.
+    let mut command = sh_cmd("echo new > other.md && git add other.md");
+    command.append_files = false;
+    let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![command])]);
+    let options = RunOptions {
+        fail_on_changes: true,
+        fail_on_staged_changes: true,
+        ..repo.options()
+    };
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::FailedOnChanges);
+    assert_eq!(repo.git_index_content("other.md"), "old\n");
+}
+
 /// A task can change only the executable bit of a file with hidden unstaged edits. That never
 /// conflicts, and the change stays on disk unless the user changed the bit too.
 #[cfg(unix)]

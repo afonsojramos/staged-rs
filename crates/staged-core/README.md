@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `CacheMode` | Which tasks to skip because they already passed: none, those with inputs (the default), or all. |
 | `TaskAction` | Either `TaskAction::Command(CommandSpec)` (spawned process) or `TaskAction::Callback { title, callback, cwd }` (in-process host callback). |
 | `GlobMatcher` | Zero-dependency `picomatch`-compatible matcher with `!pattern`, extglobs, brace expansion, dotfiles, and `glob::fix_incorrect_braces`. |
-| `Event` / `EventSink` | Non-exhaustive structured lifecycle events (`SnapshotReady`, `BackupCreated`, `TaskQueued`, `CommandStarted`, `CommandFinished`, `CommandSkipped`, `TaskFinished`, `MergeConflict`, `Completed`, and others). |
+| `Event` / `EventSink` | Non-exhaustive structured lifecycle events (`RepoInspected`, `BackupCreated`, `TaskQueued`, `CommandStarted`, `CommandFinished`, `CommandSkipped`, `TaskFinished`, `MergeConflict`, `Completed`, and others). |
 | `CancelToken` | Thread-safe cancellation flag wired to process-group / Windows Job Object teardown. |
 | `RunOutcome` / `RecoveryInfo` | Final `RunStatus`, modified file list, per-task outputs, and recovery patch/backup ref paths if a merge conflict or non-reverted error occurred. |
 

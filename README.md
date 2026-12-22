@@ -198,34 +198,41 @@ A normal run uses the `fix` command of a rule, or `check` if the rule has no `fi
 
 ### Skip rules that already passed
 
-A `check` with `inputs` is skipped when it already passed and nothing that decides its result has changed. A `fix` command always runs, because it can change files that nobody listed. The following parts decide the result:
+A `check` with `inputs` is skipped when it already passed and nothing that decides its result has changed. A `fix` command runs every time, because it can change files that nobody listed. Only `--cache` skips it. The following parts decide the result:
 
 - The content of the files that `inputs` match, and of the files that the rule matched
 - The names of the matched files, unless `passFiles` is `false`
 - The command and the program that it starts
 - The last installation in `node_modules`, from the config's directory up to the repository root
 - `PATH`, `NODE_ENV`, `NODE_OPTIONS`, and `CI`
+- Whether the run uses `--check`
 
 List everything else that the command reads, such as its config and the lockfile. A file that you leave out can change without the rule running again. Entries in `inputs` are globs like in `files`, with these additions:
 
-- An entry that matches a directory stands for everything in it. `src` and `packages/*/src` select whole directories, and `!src/*` excludes everything in `src`.
-- An entry with a slash also selects files that Git ignores, such as `dist/**/*.d.ts`. Installed packages only count when the entry names `node_modules`.
-- An entry without a slash, such as `tsconfig.json` or `*.json`, selects files with that name in every directory of the repository, except in directories that Git ignores and in submodules. Write `./tsconfig.json` for one file.
-- `../` works, also for a single file outside the repository.
+- An entry that matches a directory stands for everything in it. `packages/*/src` selects whole directories, and `!src/*` excludes everything in `src`.
+- An entry without a slash matches a name in every directory below the config. `tsconfig.json` selects every file with that name, and `src` every directory. Write `./tsconfig.json` for one file and `src/` for one directory.
+- An entry with a slash also selects files that Git ignores, such as `dist/**/*.d.ts`. An entry without a slash only looks into an ignored directory, a submodule, or another repository when it matches the name of that directory, such as `dist`. Installed packages only count when the entry names `node_modules`.
+- A name with brackets, such as `app/[slug]/page.tsx`, stands for itself and for what it means as a glob. An exception only has its meaning as a glob.
+- `../` works at the start, also for a single file outside the repository.
 
-The rule always runs when `staged` cannot tell what an entry selects: it matches no file, or it reaches into a submodule, another repository, a symbolic link to a directory, or more than 20,000 ignored files. `staged` prints the reason.
+The rule always runs when `staged` cannot tell what an entry selects, and `staged` prints the reason. This happens when an entry:
 
-The time to decide depends on how much there is to read. When `inputs` cover a whole `src` directory, a run that skips its rule takes 9 ms with 1,000 files and 119 ms with 50,000 files of 2 KB.
+- Matches no file, or only files that an exception excludes
+- Reaches into a submodule, another repository, or a symbolic link to a directory
+- Has no slash, and a symbolic link leads to a directory outside the config's directory
+- Reaches more than 20,000 ignored files
 
-`staged` remembers a pass for 14 days, and only when the inputs did not change during the run. It never remembers a failure or a JavaScript task function. When another rule changes the inputs of a skipped rule, for example with generated code, `staged` starts over and runs every rule.
+The time to decide depends on how much there is to read. When `inputs` cover a whole `src` directory, a run that skips its rule takes 8 ms with 1,000 files and 97 ms with 50,000 files of 2 KB.
 
-Pass `--cache` to skip rules without `inputs` too. `staged` does not know what those rules read, so it skips them only when nothing in the repository has changed, including the branch and the Git configuration. The typical case is a retry after a `commit-msg` hook rejected the message. With a static config, such a retry takes [7 ms in a 1,000-file repository and 51 ms in a 50,000-file repository](#benchmarks), however long the rules take. Changes to ignored files, to files outside the repository, to other environment variables, and on the network go unnoticed, so these passes count for one day.
+`staged` remembers a pass for 14 days, and only when the inputs did not change during the run. It never remembers a failure, a JavaScript task function, or a check in a `--check` run in which a tracked file changed. Another rule can change the inputs without saying so, for example when it generates code. `staged` therefore decides about a skip when all other rules are done.
+
+Pass `--cache` to skip rules without `inputs` too, also `fix` commands. `staged` does not know what those rules read, so it skips them only when nothing in the repository has changed, including the branch and the Git configuration. When one rule has to run that is not a `check`, all rules without `inputs` run. The typical case is a retry after a `commit-msg` hook rejected the message. With a static config, such a retry takes [7 ms in a 1,000-file repository and 51 ms in a 50,000-file repository](#benchmarks), however long the rules take. Changes to ignored files, to files outside the repository, to other environment variables, and on the network go unnoticed, so these passes count for one day.
 
 To run every rule, pass `--no-cache`. When a rule fails there, `staged` forgets all passes.
 
 ### Functions
 
-In a JavaScript or TypeScript config, `fix` and `check` can also be functions. They get the matched files and return a command or a list of commands:
+In a JavaScript or TypeScript config, `fix` and `check` can also be functions. They get the matched files, whatever `passFiles` says, and return a command or a list of commands:
 
 ```js
 // staged.config.mjs

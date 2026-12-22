@@ -32,9 +32,10 @@ pub(crate) struct Schedule<'a> {
     pub concurrency: usize,
     /// Which tasks wait for each other; see [`plan_order`].
     pub order: &'a [DagNode],
-    /// Per task: it already passed in this state, so report it without running it.
+    /// Per task: it already passed in this state. A task that declares its inputs is looked at
+    /// again at the end, see [`SchedulerState::late`]. Any other is reported without running it.
     pub cached: &'a [bool],
-    /// Decides about the other tasks that declare their inputs, right before they start.
+    /// Decides about the tasks that declare their inputs.
     pub inputs: Option<&'a InputsCache<'a>>,
 }
 
@@ -70,6 +71,12 @@ struct SchedulerState {
     /// Tasks that can start. The first one in declaration order goes next, so that with one worker
     /// the rules of a lint-staged config run in that order.
     ready: BTreeSet<usize>,
+    /// Checks that passed before with the same inputs. A task that still runs can change those
+    /// inputs without saying so, for example generate code. So when everything else is done, look
+    /// at them again, and skip or run them. Nothing waits for a check.
+    late: BTreeSet<usize>,
+    /// Everything else is done, and the late tasks are in `ready`.
+    is_last_round: bool,
     in_degree: Vec<usize>,
     started: Vec<bool>,
     in_flight: usize,
@@ -167,7 +174,9 @@ pub(crate) fn run_tasks(
         };
     }
 
-    let is_cached = |idx: usize| cached.get(idx).copied().unwrap_or(false);
+    let has_passed = |idx: usize| cached.get(idx).copied().unwrap_or(false);
+    let is_late = |idx: usize| has_passed(idx) && tasks[idx].skippable_by().is_some();
+    let is_cached = |idx: usize| has_passed(idx) && !is_late(idx);
     for (idx, task) in tasks.iter().enumerate() {
         sink.on_event(if is_cached(idx) {
             Event::TaskCached {
@@ -193,7 +202,7 @@ pub(crate) fn run_tasks(
         }
     }
     for (idx, &degree) in in_degree.iter().enumerate() {
-        if degree == 0 && !is_cached(idx) {
+        if degree == 0 && !has_passed(idx) {
             ready.insert(idx);
         }
     }
@@ -204,6 +213,8 @@ pub(crate) fn run_tasks(
     let internal_abort = exec.abort;
     let state = Mutex::new(SchedulerState {
         ready,
+        late: (0..total).filter(|&idx| is_late(idx)).collect(),
+        is_last_round: false,
         in_degree,
         started: (0..total).map(is_cached).collect(),
         in_flight: 0,
@@ -225,7 +236,7 @@ pub(crate) fn run_tasks(
 
             scope.spawn(move || {
                 loop {
-                    let task_index = {
+                    let (task_index, decides_now) = {
                         let mut guard = state_ref
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -239,7 +250,14 @@ pub(crate) fn run_tasks(
                             if let Some(idx) = guard.ready.pop_first() {
                                 guard.started[idx] = true;
                                 guard.in_flight += 1;
-                                break idx;
+                                let others_done = guard.completed + guard.late.len() + 1 == total;
+                                break (idx, guard.is_last_round || others_done);
+                            }
+                            if guard.in_flight == 0 && !guard.late.is_empty() {
+                                guard.ready = std::mem::take(&mut guard.late);
+                                guard.is_last_round = true;
+                                cv_ref.notify_all();
+                                continue;
                             }
                             if guard.completed == total || guard.in_flight == 0 {
                                 return;
@@ -266,14 +284,20 @@ pub(crate) fn run_tasks(
                         continue_on_error,
                         exec,
                     };
-                    let result = run.run_unless_passed(inputs);
-                    let success = result.success;
+                    let result = run.run_unless_passed(inputs, decides_now);
 
                     in_flight_guard.armed = false;
                     let mut guard = state_ref
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.in_flight -= 1;
+                    let Some(result) = result else {
+                        guard.started[task_index] = false;
+                        guard.late.insert(task_index);
+                        cv_ref.notify_all();
+                        continue;
+                    };
+                    let success = result.success;
                     guard.completed += 1;
                     guard.results[task_index] = Some(result);
                     if !success {
@@ -286,7 +310,7 @@ pub(crate) fn run_tasks(
 
                     for &dep in &dag[task_index].dependents {
                         guard.in_degree[dep] -= 1;
-                        if guard.in_degree[dep] == 0 {
+                        if guard.in_degree[dep] == 0 && !guard.late.contains(&dep) {
                             guard.ready.insert(dep);
                         }
                     }
@@ -334,15 +358,23 @@ struct TaskRun<'a> {
 
 impl TaskRun<'_> {
     /// Skip the task when it passed before with the same inputs, and remember it when it passes.
-    fn run_unless_passed(&self, inputs: Option<&InputsCache<'_>>) -> TaskResult {
+    /// `None` when it could be skipped, but `decides_now` is not set.
+    fn run_unless_passed(
+        &self,
+        inputs: Option<&InputsCache<'_>>,
+        decides_now: bool,
+    ) -> Option<TaskResult> {
         let Self {
             task, task_index, ..
         } = *self;
         let Some(cache) = inputs else {
-            return self.run();
+            return Some(self.run());
         };
-        match cache.key(task, &HashSet::new()) {
+        Some(match cache.key(task, &HashSet::new()) {
             Ok(key) if cache.passed_before(&key) => {
+                if !decides_now {
+                    return None;
+                }
                 self.exec.sink.on_event(Event::TaskCached {
                     task_index,
                     label: &task.label,
@@ -367,7 +399,7 @@ impl TaskRun<'_> {
                 }
                 self.run()
             }
-        }
+        })
     }
 
     /// Run the steps one after another, until one fails.

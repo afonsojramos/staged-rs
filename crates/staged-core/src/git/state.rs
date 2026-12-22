@@ -178,6 +178,8 @@ pub struct GitSession {
     /// Pre-task disk fingerprints used in `--no-stash` mode so pre-existing unstaged edits on
     /// partially-staged files are not mistaken for task mutations.
     pre_task_fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
+    /// Whether the tasks left every tracked file as it was, once known.
+    tasks_changed_nothing: Option<bool>,
     /// Exact tracked repo-relative paths hidden during `hide_unstaged()`, which restoring follows.
     hidden_paths: Vec<String>,
     /// Untracked files actually moved into `<run_dir>/untracked-vault/` during `--hide-all`.
@@ -204,6 +206,7 @@ impl GitSession {
             include_untracked: false,
             backup: None,
             pre_task_fingerprints: None,
+            tasks_changed_nothing: None,
             hidden_paths: Vec::new(),
             hidden_untracked: Vec::new(),
             worktree_touched: false,
@@ -650,11 +653,7 @@ impl GitSession {
             return Ok(0);
         }
 
-        let paths_to_hide: Vec<String> = if hide_all_unstaged || self.include_untracked {
-            self.snapshot.unstaged_tracked.clone()
-        } else {
-            self.snapshot.partially_staged.clone()
-        };
+        let paths_to_hide = self.tracked_paths_to_hide(hide_partially_staged, hide_all_unstaged);
         let untracked_to_hide: Vec<String> = if self.include_untracked {
             self.snapshot.untracked_files.clone()
         } else {
@@ -823,6 +822,36 @@ impl GitSession {
         Ok(())
     }
 
+    /// Tracked files whose unstaged edits [`Self::hide_unstaged`] hides for the same arguments.
+    pub(crate) fn tracked_paths_to_hide(
+        &self,
+        hide_partially_staged: bool,
+        hide_all_unstaged: bool,
+    ) -> Vec<String> {
+        if hide_all_unstaged || self.include_untracked {
+            self.snapshot.unstaged_tracked.clone()
+        } else if hide_partially_staged {
+            self.snapshot.partially_staged.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn has_hidden_untracked(&self) -> bool {
+        !self.hidden_untracked.is_empty()
+    }
+
+    pub(crate) fn git(&self) -> &Git {
+        &self.git
+    }
+
+    /// Whether the tasks left every tracked file as it was. Compares now unless
+    /// [`Self::apply_and_merge`] already did.
+    pub(crate) fn tasks_changed_nothing(&self) -> bool {
+        self.tasks_changed_nothing
+            .unwrap_or_else(|| self.task_changes().is_ok_and(|changed| changed.is_empty()))
+    }
+
     /// Phase 5: Stage the tasks' changes, 3-way merge the hidden files they changed, and restore
     /// untouched hidden edits. When `opts.stage_changes` is `false` (e.g. `--diff` mode), checks
     /// `--fail-on-changes` without mutating the Git index.
@@ -841,6 +870,7 @@ impl GitSession {
         // generated files and lockfiles join the commit. For `git commit <paths>` it stages
         // only matched files, because the other paths are not part of that commit.
         let changed = self.task_changes()?;
+        self.tasks_changed_nothing = Some(changed.is_empty());
         let modified: Vec<String> = if self.pending_default_index().is_some() {
             changed
                 .iter()

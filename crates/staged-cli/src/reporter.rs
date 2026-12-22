@@ -111,6 +111,18 @@ impl EventSink for TerminalReporter {
                     );
                 }
             }
+            Event::CacheUnavailable { reason } => {
+                if show_info {
+                    say!("{pfx}⚠ `--cache` is off for this run because {reason}.");
+                }
+            }
+            Event::TaskCached {
+                label, file_count, ..
+            } => {
+                if show_info {
+                    say!("{pfx}✓ {label} ({file_count} file(s), already passed)");
+                }
+            }
             Event::BackupCreated { backup_ref } => {
                 if show_info && (self.verbose || self.debug) {
                     say!("{pfx}staged: backup pinned at {backup_ref}");

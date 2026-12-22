@@ -682,6 +682,24 @@ fn resolve_program_and_path(program: &str, bin_dirs: &[PathBuf]) -> (OsString, O
     (OsString::from(program), augmented_path)
 }
 
+/// The file that running `program` from `cwd` starts, if it can be found.
+pub(crate) fn program_file(program: &str, cwd: &Path, repo_root: &Path) -> Option<PathBuf> {
+    if program.contains('/') || program.contains('\\') {
+        let path = cwd.join(program);
+        // On Windows this adds the extension.
+        let found = path
+            .parent()
+            .zip(path.file_name().and_then(|name| name.to_str()))
+            .and_then(|(dir, name)| find_executable_in_dir(dir, name));
+        return Some(found.unwrap_or(path));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    collect_node_modules_bins(cwd, repo_root)
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .find_map(|dir| find_executable_in_dir(&dir, program))
+}
+
 #[cfg(unix)]
 fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;

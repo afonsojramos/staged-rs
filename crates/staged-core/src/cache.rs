@@ -1,0 +1,607 @@
+//! Remembers which tasks passed, so a retried commit can skip them (`RunOptions::cache`).
+//!
+//! A wrong skip lets a bad commit through, so everything here errs towards running the task:
+//!
+//! - A task is skipped only when a digest of what it could observe matches a recorded pass: the
+//!   index, every visible file on disk, refs, Git configuration, the command, the program file,
+//!   the `node_modules` install state, and the environment variables in [`ENV_KEYS`].
+//! - Files on disk are identified by their metadata, also when Git calls them unmodified. Git does
+//!   not report edits to `assume-unchanged` files, or differences that a filter hides.
+//! - The state is captured again after the tasks. A pass is recorded only when nothing changed in
+//!   between, because otherwise the task saw something other than the digest describes.
+//! - A failure removes an earlier pass, and host callbacks (JavaScript tasks) are never skipped,
+//!   because their code and captured state are not visible here.
+//! - Entries expire after [`MAX_AGE`], which bounds the effect of inputs nothing here can see:
+//!   ignored files, files outside the repository, the network, and the clock.
+//!
+//! The store is one small text file per worktree, written while the run lock is held. A missing,
+//! unreadable, or unwritable store only costs a skip.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, Metadata};
+use std::hash::{DefaultHasher, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::exec::{command_cwd, program_file};
+use crate::git::inspect::RepoSnapshot;
+use crate::git::state::BACKUP_REF_PREFIX;
+use crate::git::{Git, join_scoped};
+use crate::resolver::{CommandSpec, ResolvedTask, TaskAction};
+
+/// File name of the store inside `git_dir`.
+const STORE_FILE_NAME: &str = "staged-cache";
+const STORE_HEADER: &str = "staged-cache 1";
+/// How long a recorded pass counts.
+const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Recorded passes kept, newest first.
+const MAX_ENTRIES: usize = 512;
+/// Two writes closer together than this can leave the same file times, because the kernel takes
+/// them from a clock that ticks every few milliseconds.
+const CLOCK_TICK: Duration = Duration::from_millis(20);
+/// Environment variables that commonly change what a tool does or which version runs.
+const ENV_KEYS: [&str; 4] = ["PATH", "NODE_ENV", "NODE_OPTIONS", "CI"];
+/// Color settings only change how output looks, and differ between a terminal and an IDE.
+const COLOR_KEYS: [&str; 3] = ["FORCE_COLOR", "NO_COLOR", "NODE_DISABLE_COLORS"];
+/// Entries in a `node_modules` directory that package managers rewrite on every install.
+const INSTALL_MARKERS: [&str; 6] = [
+    ".bin",
+    ".package-lock.json",
+    ".modules.yaml",
+    ".yarn-state.yml",
+    ".yarn-integrity",
+    // With isolated installs, bun writes changed transitive dependencies only here.
+    ".bun/node_modules",
+];
+/// Files in `git_dir` that hold the other side of an operation in progress.
+const OPERATION_HEADS: [&str; 3] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
+
+/// 128-bit digest from two differently seeded hash streams. Collisions matter only by
+/// accident: whoever can write this repository's files can skip its hooks anyway.
+#[derive(Clone)]
+struct Digest(DefaultHasher, DefaultHasher);
+
+impl Digest {
+    fn new() -> Self {
+        let mut second = DefaultHasher::new();
+        second.write_u8(1);
+        Self(DefaultHasher::new(), second)
+    }
+
+    /// Add one field. The length prefix keeps adjacent fields from running together.
+    fn field(&mut self, bytes: impl AsRef<[u8]>) {
+        let bytes = bytes.as_ref();
+        for hasher in [&mut self.0, &mut self.1] {
+            hasher.write_usize(bytes.len());
+            hasher.write(bytes);
+        }
+    }
+
+    fn os_field(&mut self, value: Option<&OsStr>) {
+        self.field([u8::from(value.is_some())]);
+        self.field(value.unwrap_or_default().as_encoded_bytes());
+    }
+
+    /// Identity of a file from its metadata: enough to notice any rewrite without reading it.
+    fn stat(&mut self, meta: Option<&Metadata>) {
+        let Some(meta) = meta else {
+            self.field("missing");
+            return;
+        };
+        let mut identity = Vec::with_capacity(48);
+        identity.extend(meta.len().to_le_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // `ctime` catches a rewrite that restores the modification time.
+            for value in [
+                meta.mtime(),
+                meta.mtime_nsec(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            ] {
+                identity.extend(value.to_le_bytes());
+            }
+            identity.extend(meta.mode().to_le_bytes());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            identity.extend(meta.last_write_time().to_le_bytes());
+            identity.extend(meta.creation_time().to_le_bytes());
+            identity.extend(meta.file_attributes().to_le_bytes());
+        }
+        self.field(identity);
+    }
+
+    /// Notice a new installation in the `node_modules` directory of `package`.
+    fn installation(&mut self, package: &Path) {
+        let modules = package.join("node_modules");
+        let Ok(meta) = fs::metadata(&modules) else {
+            return;
+        };
+        self.stat(Some(&meta));
+        for marker in INSTALL_MARKERS {
+            self.stat(fs::metadata(modules.join(marker)).ok().as_ref());
+        }
+    }
+
+    fn finish(&self) -> String {
+        format!("{:016x}{:016x}", self.0.finish(), self.1.finish())
+    }
+}
+
+/// Last time the content or metadata of a file changed.
+fn changed_at(meta: &Metadata) -> Option<SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
+        UNIX_EPOCH.checked_add(Duration::new(u64::try_from(meta.ctime()).ok()?, nanos))
+    }
+    #[cfg(not(unix))]
+    {
+        meta.modified().ok()
+    }
+}
+
+/// How the run hides files from tasks, which decides what a task can observe.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Visibility<'a> {
+    /// Tracked paths whose unstaged edits are hidden while tasks run.
+    pub hidden: &'a [String],
+    /// Untracked files that are on disk now, but hidden while tasks run. Tasks see every other
+    /// untracked file that Git lists, also one that appeared after the run started.
+    pub hidden_untracked: &'a [String],
+}
+
+/// Part of the files that `git ls-files` lists.
+struct Files {
+    visible: Digest,
+    newest: SystemTime,
+}
+
+impl Files {
+    fn new() -> Self {
+        Self {
+            visible: Digest::new(),
+            newest: UNIX_EPOCH,
+        }
+    }
+
+    /// Add `<tag> <mode> <object> <stage>\t<path>` or `? <path>`.
+    fn add(
+        &mut self,
+        entry: &[u8],
+        repo_root: &Path,
+        hidden: &HashSet<&[u8]>,
+        hidden_untracked: &HashSet<&[u8]>,
+    ) -> Result<(), &'static str> {
+        let Some((&tag, rest)) = entry.split_first() else {
+            return Ok(());
+        };
+        let rest = rest.strip_prefix(b" ").unwrap_or(rest);
+        let path = if tag == b'?' {
+            if rest.ends_with(b"/") {
+                // Git does not report what is inside, and no option hides it from tasks.
+                return Err("the working tree contains another Git repository");
+            }
+            if hidden_untracked.contains(rest) {
+                return Ok(());
+            }
+            rest
+        } else {
+            if rest.starts_with(b"160000 ") {
+                return Err("the repository has submodules");
+            }
+            let tab = rest.iter().position(|&byte| byte == b'\t');
+            &rest[tab.map_or(0, |tab| tab + 1)..]
+        };
+        self.visible.field(entry);
+        let is_hidden = hidden.contains(path);
+        let path = repo_root.join(path_from_git(path).ok_or("a file name is not valid UTF-8")?);
+        if path.file_name() == Some(OsStr::new("package.json"))
+            && let Some(package) = path.parent()
+            && package != repo_root
+        {
+            self.visible.installation(package);
+        }
+        if is_hidden {
+            self.visible.field("hidden");
+            return Ok(());
+        }
+        let meta = fs::symlink_metadata(&path).ok();
+        self.visible.stat(meta.as_ref());
+        if let Some(meta) = &meta {
+            self.newest = self.newest.max(changed_at(meta).unwrap_or(UNIX_EPOCH));
+            if meta.is_symlink() {
+                self.visible.stat(fs::metadata(&path).ok().as_ref());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Everything the tasks of one run have in common.
+pub(crate) struct RunState {
+    base: Digest,
+    /// Latest change to a visible file.
+    newest: SystemTime,
+}
+
+impl RunState {
+    /// Describe the state the tasks see. Works before and after hiding, because the index covers
+    /// what a hidden file looks like. Only reads, so it never re-creates an index that Git
+    /// dropped.
+    ///
+    /// Returns the reason when the state cannot be described completely.
+    pub(crate) fn capture(
+        git: &Git,
+        snapshot: &RepoSnapshot,
+        visibility: Visibility<'_>,
+        task_env: &[(OsString, OsString)],
+    ) -> Result<Self, &'static str> {
+        // The whole index and all untracked files.
+        let list_files = || {
+            git.run(&[
+                "ls-files",
+                "-z",
+                "-t",
+                "--stage",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+            ])
+        };
+        let list_refs = || git.run(&["for-each-ref", "--format=%(refname) %(objectname)"]);
+        let (files, refs, config, head) = thread::scope(|scope| {
+            let refs = scope.spawn(list_refs);
+            let config = scope.spawn(|| git.run(&["config", "--list", "-z"]));
+            // The refs show the commit of a branch, but not the commit of a detached `HEAD`.
+            let head = scope.spawn(|| {
+                git.run(&["symbolic-ref", "-q", "HEAD"])
+                    .or_else(|_| git.run(&["rev-parse", "HEAD"]))
+            });
+            (
+                list_files(),
+                join_scoped(refs),
+                join_scoped(config),
+                join_scoped(head),
+            )
+        });
+        let (Ok(files), Ok(refs), Ok(config), Ok(head)) = (files, refs, config, head) else {
+            return Err("Git could not list the files and refs");
+        };
+
+        let mut base = Digest::new();
+        base.field(env!("CARGO_PKG_VERSION"));
+        base.field(snapshot.repo_root.as_os_str().as_encoded_bytes());
+        base.field(head);
+        for line in refs.split(|&byte| byte == b'\n') {
+            // This run's own backup, and those of runs in other worktrees.
+            if !line.starts_with(BACKUP_REF_PREFIX.as_bytes()) {
+                base.field(line);
+            }
+        }
+        base.field(config);
+        // Decides how Git checks out the staged content of a hidden file.
+        let attributes = common_dir(&snapshot.git_dir).join("info/attributes");
+        base.field(fs::read(attributes).unwrap_or_default());
+        base.field([u8::from(snapshot.in_merge_or_rebase)]);
+        for name in OPERATION_HEADS {
+            base.field(fs::read(snapshot.git_dir.join(name)).unwrap_or_default());
+        }
+        for key in ENV_KEYS {
+            base.os_field(std::env::var_os(key).as_deref());
+        }
+        for (key, value) in task_env {
+            if !COLOR_KEYS.iter().any(|color| key == color) {
+                base.os_field(Some(key));
+                base.os_field(Some(value));
+            }
+        }
+
+        let mut state = Self {
+            base,
+            newest: UNIX_EPOCH,
+        };
+        // An intent-to-add entry looks like a staged empty file.
+        for path in &snapshot.intent_to_add {
+            state.base.field(path);
+        }
+        state.base.installation(&snapshot.repo_root);
+        state.add_files(&files, &snapshot.repo_root, visibility)?;
+        Ok(state)
+    }
+
+    /// Add every file that `git ls-files` listed. Reading the metadata dominates in a large
+    /// repository, so threads share the work in chunks of a fixed size, which keeps the digest
+    /// independent of their number.
+    fn add_files(
+        &mut self,
+        files: &[u8],
+        repo_root: &Path,
+        visibility: Visibility<'_>,
+    ) -> Result<(), &'static str> {
+        const CHUNK: usize = 1024;
+        let entries: Vec<&[u8]> = files.split(|&byte| byte == 0).collect();
+        let set =
+            |paths| -> HashSet<&[u8]> { <[String]>::iter(paths).map(String::as_bytes).collect() };
+        let hidden = set(visibility.hidden);
+        let hidden_untracked = set(visibility.hidden_untracked);
+        let chunks: Vec<&[&[u8]]> = entries.chunks(CHUNK).collect();
+        let next = AtomicUsize::new(0);
+        let work = || {
+            let mut done = Vec::new();
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(chunk) = chunks.get(index) else {
+                    return done;
+                };
+                let mut part = Files::new();
+                let result = chunk
+                    .iter()
+                    .try_for_each(|entry| part.add(entry, repo_root, &hidden, &hidden_untracked));
+                done.push((index, result.map(|()| part)));
+            }
+        };
+        let threads = thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(8)
+            .min(chunks.len());
+        let mut parts = thread::scope(|scope| {
+            let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
+            let mut parts = work();
+            parts.extend(others.into_iter().flat_map(join_scoped));
+            parts
+        });
+        parts.sort_by_key(|(index, _)| *index);
+        for (_, part) in parts {
+            let part = part?;
+            self.base.field(part.visible.finish());
+            self.newest = self.newest.max(part.newest);
+        }
+        Ok(())
+    }
+
+    /// Whether `capture` with the same arguments still describes the same state.
+    pub(crate) fn still_holds(
+        &self,
+        git: &Git,
+        snapshot: &RepoSnapshot,
+        visibility: Visibility<'_>,
+        task_env: &[(OsString, OsString)],
+    ) -> bool {
+        // Any write after this returns must leave other file times than the recorded ones.
+        if let Ok(since) = SystemTime::now().duration_since(self.newest)
+            && let Some(rest) = CLOCK_TICK.checked_sub(since)
+        {
+            thread::sleep(rest);
+        }
+        Self::capture(git, snapshot, visibility, task_env)
+            .is_ok_and(|now| now.base.finish() == self.base.finish())
+    }
+
+    /// Digest of one task in this state, or `None` when the task must always run.
+    pub(crate) fn task_key(
+        &self,
+        task: &ResolvedTask,
+        repo_root: &Path,
+        default_cwd: &Path,
+        relative: bool,
+        max_arg_length: usize,
+    ) -> Option<String> {
+        let mut digest = self.base.clone();
+        digest.field([u8::from(relative)]);
+        // Decides how many processes share the files.
+        digest.field(max_arg_length.to_le_bytes());
+        for file in &task.files {
+            digest.field(file);
+        }
+        for step in &task.steps {
+            digest.field("step");
+            for action in step {
+                let TaskAction::Command(spec) = action else {
+                    return None;
+                };
+                command(&mut digest, spec, repo_root, default_cwd)?;
+            }
+        }
+        Some(digest.finish())
+    }
+}
+
+/// The directory that all worktrees of a repository share.
+fn common_dir(git_dir: &Path) -> PathBuf {
+    fs::read_to_string(git_dir.join("commondir")).map_or_else(
+        |_| git_dir.to_path_buf(),
+        |common| git_dir.join(common.trim_end()),
+    )
+}
+
+/// `None` when the working directory cannot be resolved.
+fn command(
+    digest: &mut Digest,
+    spec: &CommandSpec,
+    repo_root: &Path,
+    default_cwd: &Path,
+) -> Option<()> {
+    digest.field("command");
+    digest.field(&spec.program);
+    for arg in &spec.args {
+        digest.field(arg);
+    }
+    digest.field([u8::from(spec.append_files)]);
+    let cwd = std::path::absolute(command_cwd(spec, repo_root, default_cwd)).ok()?;
+    digest.field(cwd.as_os_str().as_encoded_bytes());
+    if let Some(program) = program_file(&spec.program, &cwd, repo_root) {
+        digest.field(program.as_os_str().as_encoded_bytes());
+        digest.stat(fs::metadata(&program).ok().as_ref());
+    }
+    Some(())
+}
+
+/// A path as Git prints it, or `None` when this platform cannot represent it.
+#[cfg_attr(unix, allow(clippy::unnecessary_wraps))]
+fn path_from_git(bytes: &[u8]) -> Option<&Path> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(Path::new(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(Path::new)
+    }
+}
+
+/// Recorded passes of one worktree. Callers hold the run lock.
+pub(crate) struct Store {
+    path: PathBuf,
+    /// Digest to the time of the pass, in seconds since the Unix epoch.
+    passes: HashMap<String, u64>,
+}
+
+impl Store {
+    pub(crate) fn open(git_dir: &Path) -> Self {
+        let path = git_dir.join(STORE_FILE_NAME);
+        let now = now_secs();
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let mut lines = text.lines();
+        let passes = if lines.next() == Some(STORE_HEADER) {
+            lines
+                .filter_map(|line| {
+                    let (key, time) = line.split_once(' ')?;
+                    let time: u64 = time.parse().ok()?;
+                    // A time in the future means the clock moved back; do not trust it.
+                    let age = now.checked_sub(time)?;
+                    (key.len() == 32 && age < MAX_AGE.as_secs()).then(|| (key.to_owned(), time))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        Self { path, passes }
+    }
+
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.passes.contains_key(key)
+    }
+
+    /// Forget everything recorded for the worktree.
+    pub(crate) fn clear(git_dir: &Path) {
+        let _ = fs::remove_file(git_dir.join(STORE_FILE_NAME));
+    }
+
+    /// Record tasks that passed, and forget tasks that failed. Two rules can run the same command
+    /// on the same files. When only one of them passes, that is a failure.
+    pub(crate) fn update(&mut self, passed: Vec<String>, failed: &[String]) {
+        let before = self.passes.len();
+        self.passes.retain(|key, _| !failed.contains(key));
+        if passed.is_empty() && self.passes.len() == before {
+            return;
+        }
+        let now = now_secs();
+        let passed = passed.into_iter().filter(|key| !failed.contains(key));
+        self.passes.extend(passed.map(|key| (key, now)));
+        let mut entries: Vec<(&String, &u64)> = self.passes.iter().collect();
+        entries.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let mut text = format!("{STORE_HEADER}\n");
+        for (key, time) in entries.into_iter().take(MAX_ENTRIES) {
+            text.push_str(key);
+            text.push(' ');
+            text.push_str(&time.to_string());
+            text.push('\n');
+        }
+        // Replace the file in one step so a crash never leaves half an entry.
+        let temporary = self.path.with_extension("tmp");
+        if fs::write(&temporary, text).is_ok() {
+            let _ = fs::rename(&temporary, &self.path);
+        }
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("staged-cache-unit-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn adjacent_fields_do_not_run_together() {
+        let digest = |fields: &[&str]| {
+            let mut digest = Digest::new();
+            for field in fields {
+                digest.field(field);
+            }
+            digest.finish()
+        };
+        assert_ne!(digest(&["ab", "c"]), digest(&["a", "bc"]));
+        assert_ne!(digest(&["a"]), digest(&["a", ""]));
+        assert_eq!(digest(&["a", "b"]), digest(&["a", "b"]));
+    }
+
+    #[test]
+    fn store_round_trips_and_drops_expired_future_and_malformed_entries() {
+        let dir = scratch("store");
+        let key = |c: char| c.to_string().repeat(32);
+        let mut store = Store::open(&dir);
+        assert!(!store.contains(&key('a')));
+        store.update(vec![key('a')], &[]);
+        assert!(Store::open(&dir).contains(&key('a')));
+        store.update(Vec::new(), &[key('a')]);
+        assert!(!Store::open(&dir).contains(&key('a')));
+
+        let now = now_secs();
+        let old = now - MAX_AGE.as_secs() - 1;
+        let future = now + 60;
+        fs::write(
+            dir.join(STORE_FILE_NAME),
+            format!(
+                "{STORE_HEADER}\n{} {now}\n{} {old}\n{} {future}\nshort {now}\n{} soon\n",
+                key('b'),
+                key('c'),
+                key('d'),
+                key('e'),
+            ),
+        )
+        .unwrap();
+        let store = Store::open(&dir);
+        assert!(store.contains(&key('b')));
+        assert_eq!(store.passes.len(), 1);
+
+        // Another format version is ignored rather than guessed at.
+        fs::write(
+            dir.join(STORE_FILE_NAME),
+            format!("staged-cache 2\n{} {now}\n", key('b')),
+        )
+        .unwrap();
+        assert!(!Store::open(&dir).contains(&key('b')));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_keeps_the_newest_entries() {
+        let dir = scratch("cap");
+        let mut store = Store::open(&dir);
+        let keys = (0..MAX_ENTRIES + 10).map(|i| format!("{i:032x}")).collect();
+        store.update(keys, &[]);
+        assert_eq!(Store::open(&dir).passes.len(), MAX_ENTRIES);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

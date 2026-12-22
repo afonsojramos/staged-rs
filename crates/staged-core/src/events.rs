@@ -47,6 +47,16 @@ pub enum Event<'a> {
         /// their place.
         untracked_files: &'a [String],
     },
+    /// `RunOptions::cache` has no effect on this run.
+    CacheUnavailable {
+        reason: &'a str,
+    },
+    /// The task was skipped because it already passed in exactly this state.
+    TaskCached {
+        task_index: usize,
+        label: &'a str,
+        file_count: usize,
+    },
     BackupCreated {
         backup_ref: &'a str,
     },

@@ -136,6 +136,16 @@ struct Cli {
     #[arg(long = "serialize-overlapping")]
     serialize_overlapping: bool,
 
+    /// Skip rules that already passed in exactly this state, for example when you retry a commit.
+    /// Changes to ignored files, to files outside the repository, to most environment variables,
+    /// and on the network go unnoticed, so a pass counts for one day.
+    #[arg(long = "cache", overrides_with = "no_cache")]
+    cache: bool,
+
+    /// Run every matching rule, even with an earlier `--cache`. A failure forgets all passes.
+    #[arg(long = "no-cache")]
+    no_cache: bool,
+
     /// Run all tasks to completion even if one fails before rolling back.
     #[arg(long = "continue-on-error")]
     continue_on_error: bool,
@@ -288,6 +298,9 @@ fn main() -> ExitCode {
                 "⚠ Skipping backup because `--no-stash` was used. This might result in data loss."
             );
         }
+        if cli.cache && (cli.all || cli.diff.is_some()) {
+            say!("⚠ `--cache` has no effect with `--all` or `--diff`.");
+        }
         if cli.no_hide_partially_staged
             && !cli.hide_unstaged
             && !cli.hide_all
@@ -314,6 +327,7 @@ fn main() -> ExitCode {
         relative: cli.relative,
         continue_on_error: cli.continue_on_error,
         serialize_overlapping: cli.serialize_overlapping,
+        cache: cli.cache && !cli.no_cache,
         diff: cli.diff,
         diff_filter: cli.diff_filter,
         max_arg_length: cli.max_arg_length,

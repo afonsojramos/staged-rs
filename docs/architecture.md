@@ -38,7 +38,7 @@ Before inspecting Git state, `GitSession` acquires an exclusive non-blocking OS 
 Instead of touching `refs/stash`, `staged-core` builds two tree objects using an isolated temporary `GIT_INDEX_FILE` inside `<git-dir>/staged-run-<id>/`:
 
 1. **`O` (original index tree)**: `git write-tree` on the live index.
-2. **`B` (original working-tree snapshot)**: copies the live index to `<run-dir>/backup.index`, updates it with every tracked working-tree modification and deletion (`git add -u`), and runs `git write-tree`. With a sparse checkout it passes `--sparse`, because files outside the checkout can still be on disk with unstaged edits.
+2. **`B` (original working-tree snapshot)**: copies the live index to `<run-dir>/backup.index`, updates it with every tracked working-tree modification and deletion (`git add -u`), and runs `git write-tree`. This includes files after `git add -N`, whose content is only on disk. With a sparse checkout it passes `--sparse`, because files outside the checkout can still be on disk with unstaged edits.
 
 Both trees are built in parallel because they use separate index files. The ref is written, and anything is hidden, only after both succeed.
 
@@ -86,7 +86,7 @@ If any file conflicts:
 Rollback never invokes `git reset --hard`:
 
 1. Restores the live index to `O` via `git read-tree --reset <O>`.
-2. Restores tracked working-tree contents to `B` via `GIT_INDEX_FILE=backup.index git checkout-index -a -f`, removes paths created during the run that were absent from `B`, and replays pre-run worktree deletions (`AD`/`MD`).
+2. Finds the tracked files that differ from `B` with `GIT_INDEX_FILE=backup.index git diff --name-only`, restores only those with `git checkout-index -f -z --stdin`, and replays pre-run worktree deletions (`AD`/`MD`) and `git add -N` entries. Untracked files that tasks created stay.
 3. Leaves `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, and untracked files untouched.
 
 ### Recovery after a killed run

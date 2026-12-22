@@ -2776,3 +2776,34 @@ fn files_outside_a_sparse_checkout_are_not_staged() {
         assert_eq!(repo.git_index_content("in/a.ts"), "staged\n", "{count}");
     }
 }
+
+/// After `git add -N`, the content of a file is only on disk.
+#[test]
+fn edits_in_a_file_after_git_add_n_survive_a_failed_run() {
+    for (script, another_edit) in [
+        ("echo corrupted > wip.ts; exit 1", false),
+        ("echo corrupted > wip.ts; exit 1", true),
+        ("rm wip.ts; exit 1", false),
+    ] {
+        let repo = TempRepo::new("intent-to-add");
+        repo.write("a.txt", "a\n");
+        repo.write("other.md", "other\n");
+        repo.commit_all("init");
+        repo.write("wip.ts", "precious\n");
+        repo.write("second.ts", "second\n");
+        repo.git(&["add", "-N", "wip.ts", "second.ts"]);
+        repo.write("a.txt", "staged\n");
+        repo.git(&["add", "a.txt"]);
+        if another_edit {
+            repo.write("other.md", "unstaged\n");
+        }
+        let status = repo.git(&["status", "--porcelain=v1"]);
+        let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh_cmd(script)])]);
+        let outcome =
+            staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+        assert_eq!(outcome.status, RunStatus::TaskFailed);
+        assert_eq!(repo.read("wip.ts"), "precious\n", "{script}");
+        assert_eq!(repo.git(&["status", "--porcelain=v1"]), status, "{script}");
+        repo.assert_no_leftover_artifacts();
+    }
+}

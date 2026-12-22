@@ -2676,6 +2676,40 @@ fn staging_many_files_matches_git_add() {
     assert!(staged.contains("100755") && staged.contains("120000"));
 }
 
+/// An editor can save a file right after it was hidden, for example while a JavaScript config loads.
+/// That save is merged like one that happens while the tasks run, instead of being overwritten.
+#[test]
+fn a_hidden_file_saved_before_the_tasks_start_keeps_the_save() {
+    struct SaveAfterHiding<'a>(&'a TempRepo);
+    impl EventSink for SaveAfterHiding<'_> {
+        fn on_event(&self, event: Event<'_>) {
+            if let Event::UnstagedHidden { .. } = event {
+                self.0
+                    .write("a.ts", "staged\n1\n2\n3\nunstaged\n4\n5\n6\nsaved\n");
+            }
+        }
+    }
+    let repo = TempRepo::new("save-after-hiding");
+    repo.write("a.ts", "base\n1\n2\n3\n");
+    repo.commit_all("init");
+    repo.write("a.ts", "staged\n1\n2\n3\n4\n5\n6\n");
+    repo.git(&["add", "a.ts"]);
+    repo.write("a.ts", "staged\n1\n2\n3\nunstaged\n4\n5\n6\n");
+    let rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd("true")])]);
+    let outcome = staged_core::run(
+        &repo.options(),
+        &rules,
+        &SaveAfterHiding(&repo),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(
+        repo.read("a.ts"),
+        "staged\n1\n2\n3\nunstaged\n4\n5\n6\nsaved\n"
+    );
+}
+
 /// `git add -u` skips files outside a sparse checkout, but they can be on disk with unstaged edits.
 #[test]
 fn unstaged_edits_outside_a_sparse_checkout_survive() {

@@ -3,7 +3,8 @@ pub(crate) mod interrupted;
 pub mod merge;
 pub mod state;
 
-use std::io::Write;
+use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -34,6 +35,22 @@ pub enum GitError {
          changes were not staged"
     )]
     IndexDiscarded(PathBuf),
+    /// A task changed the index, and something kept it locked during the rollback.
+    #[error(
+        "your files are back as they were, but the index still has what a task staged for {}: \
+         {source}\nWhen no other Git command is running, delete {lock} if it still exists, and \
+         run for each of these files: git reset -q {index_tree} -- <file>",
+        shorten(.paths)
+    )]
+    IndexNotRestored {
+        lock: PathBuf,
+        /// Tree of the index before the run.
+        index_tree: String,
+        /// Files whose index entry differs from that tree. Resetting the whole index instead could
+        /// undo what another Git command commits in the meantime.
+        paths: Vec<String>,
+        source: Box<Self>,
+    },
     #[error("repository has unmerged index entries; resolve conflicts before running: {0:?}")]
     UnmergedEntries(Vec<String>),
     #[error(
@@ -53,6 +70,16 @@ pub enum GitError {
     },
     #[error("invalid UTF-8 in git output: {0}")]
     InvalidUtf8(#[from] std::string::FromUtf8Error),
+}
+
+/// The first files of a list that can be long.
+fn shorten(paths: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let mut text = paths[..paths.len().min(SHOWN)].join(", ");
+    if paths.len() > SHOWN {
+        let _ = write!(text, ", and {} more", paths.len() - SHOWN);
+    }
+    text
 }
 
 #[derive(Debug, Clone)]

@@ -395,6 +395,10 @@ pub fn run(
         inputs: inputs_cache.as_ref(),
     };
     let sched = scheduler::run_tasks(&tasks, &repo_to_file, &schedule, &exec);
+    #[cfg(windows)]
+    if sched.cancelled || sched.any_failed {
+        session.remove_lock_of_killed_task();
+    }
     if let Some(results) = inputs_cache.map(|cache| cache.results) {
         let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
         cache_plan.record_inputs(options, &session, results);
@@ -489,7 +493,12 @@ pub fn run(
             revert_on_error: options.revert,
             stage_changes: !is_diff_mode,
         },
-    )?;
+    );
+    let apply_outcome = match apply_outcome {
+        Ok(outcome) => outcome,
+        // When the rollback fails too, its error is the one that says what is left to do.
+        Err(error) => return Err(session.abandon().err().unwrap_or(error).into()),
+    };
 
     if let ApplyOutcome::Clean { .. } = &apply_outcome {
         cache_plan.record(options, &session, &sched.results);

@@ -6,7 +6,7 @@ use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::inspect::{RepoLock, RepoSnapshot};
 use super::interrupted::{AtRisk, Progress, Vaulted, delete_run_dir, now_nanos};
@@ -1713,8 +1713,11 @@ impl GitSession {
     /// Returns whether the backup ref and run directory were kept: always when
     /// `preserve_recovery` is set, and also when the restore set could not be computed, because
     /// then edits outside the hidden paths may not have been restored.
+    ///
+    /// Also when the index cannot be restored, the files are.
     pub fn rollback(&mut self, preserve_recovery: bool) -> Result<bool, GitError> {
         let mut restore_set_complete = true;
+        let mut index_error = None;
         if let Some(ref backup) = self.backup {
             // Compute the exact set of tracked paths currently diverging from Theirs (B)
             // before resetting the index.
@@ -1757,11 +1760,7 @@ impl GitSession {
             let index_discarded = self.discarded_index().is_some();
 
             if !index_discarded {
-                self.git.run_locked(
-                    &["read-tree", "--reset", &backup.orig_index_tree],
-                    &[],
-                    &self.lock,
-                )?;
+                index_error = self.restore_index(&backup.orig_index_tree).err();
             }
 
             if !to_restore.is_empty() {
@@ -1770,7 +1769,8 @@ impl GitSession {
             }
 
             // After the checkout, because Git refuses all of them when one is not on disk.
-            if !index_discarded && !self.snapshot.intent_to_add.is_empty() {
+            if !index_discarded && index_error.is_none() && !self.snapshot.intent_to_add.is_empty()
+            {
                 let stdin =
                     encode_nul_paths(self.snapshot.intent_to_add.iter().map(String::as_str));
                 let _ = self.git.run_locked(
@@ -1798,7 +1798,95 @@ impl GitSession {
         } else {
             self.cleanup_artifacts(keep);
         }
-        Ok(keep)
+        index_error.map_or(Ok(keep), Err)
+    }
+
+    /// Put `tree` back into the index. Another Git command can hold the lock of the index, so try
+    /// again for a second.
+    fn restore_index(&self, tree: &str) -> Result<(), GitError> {
+        const PATIENCE: Duration = Duration::from_secs(1);
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let args = ["read-tree", "--reset", tree];
+            let Err(error) = self.git.run_locked(&args, &[], &self.lock) else {
+                return Ok(());
+            };
+            // Under `git commit -a`, `-i`, or `<paths>`, Git throws its index away after the failure.
+            let index = self.snapshot.explicit_index_env.as_deref();
+            if index.is_some_and(|index| index.extension().is_some_and(|ext| ext == "lock")) {
+                return Ok(());
+            }
+            // Usually no task changed the index. Reading it needs no lock.
+            let paths = self.staged_since(tree)?;
+            if paths.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(GitError::IndexNotRestored {
+                    lock: self.index_lock(),
+                    index_tree: tree.to_owned(),
+                    paths,
+                    source: Box::new(error),
+                });
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Files whose entry in the index differs from `tree`. Files after `git add -N` do not count,
+    /// because the tree cannot have them.
+    fn staged_since(&self, tree: &str) -> Result<Vec<String>, GitError> {
+        let raw = self.git.run(&[
+            "diff-index",
+            "--cached",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--ita-invisible-in-index",
+            "--ignore-submodules=none",
+            tree,
+        ])?;
+        Ok(raw
+            .split(|&byte| byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .collect())
+    }
+
+    /// The file that exists while a Git command writes the index of this run.
+    fn index_lock(&self) -> PathBuf {
+        let index = &self.snapshot.index_file;
+        // Git locks the file that a link leads to.
+        let mut lock = if index.is_symlink() {
+            fs::canonicalize(index).unwrap_or_else(|_| index.clone())
+        } else {
+            index.clone()
+        }
+        .into_os_string();
+        lock.push(".lock");
+        lock.into()
+    }
+
+    /// Delete the lock of a `git add` that was killed with its task. Windows gives a process no
+    /// chance to clean up, and the lock would block every later command that writes the index.
+    ///
+    /// Git for Windows keeps the lock open until it has written the index to it, and Windows does
+    /// not delete a file that is open that way. So an empty lock that can be deleted belongs to a
+    /// process that is gone. The wait is for other programs, which can leave the lock empty for a
+    /// moment. Other systems delete open files, so there is no safe way to tell. There, a `git add`
+    /// that is asked to stop deletes its own lock.
+    #[cfg(windows)]
+    pub(crate) fn remove_lock_of_killed_task(&self) {
+        let lock = self.index_lock();
+        let is_empty = || fs::metadata(&lock).is_ok_and(|meta| meta.len() == 0);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while is_empty() {
+            if Instant::now() >= deadline {
+                let _ = fs::remove_file(&lock);
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub fn cleanup_artifacts(&mut self, preserve_recovery: bool) {
@@ -2315,16 +2403,23 @@ fn new_run_id() -> String {
     format!("{:016x}", hasher.finish())
 }
 
+impl GitSession {
+    /// Restore what is not restored yet, after an error or a panic.
+    pub(crate) fn abandon(&mut self) -> Result<(), GitError> {
+        if self.finalized {
+            return Ok(());
+        }
+        if self.hidden || (self.worktree_touched && self.stash_enabled && self.backup.is_some()) {
+            return self.rollback(false).map(drop);
+        }
+        self.cleanup_artifacts(false);
+        Ok(())
+    }
+}
+
 impl Drop for GitSession {
     fn drop(&mut self) {
-        if !self.finalized
-            && (self.hidden
-                || (self.worktree_touched && self.stash_enabled && self.backup.is_some()))
-        {
-            let _ = self.rollback(false);
-        } else if !self.finalized {
-            self.cleanup_artifacts(false);
-        }
+        let _ = self.abandon();
     }
 }
 

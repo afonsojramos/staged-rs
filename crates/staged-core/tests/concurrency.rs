@@ -16,9 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(unix)]
 use std::thread;
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use staged_core::git::inspect::RepoLock;
@@ -166,7 +164,6 @@ fn sh(script: &str) -> CommandSpec {
     }
 }
 
-#[cfg(unix)]
 fn wait_for(path: &Path, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !path.exists() {
@@ -405,4 +402,124 @@ fn lock_file_without_write_access_still_locks() {
     ));
     drop(held);
     other.try_lock().unwrap();
+}
+
+/// Runs `script` as a task for `README.md`, and a second task that fails when `.git/ready` exists.
+/// A `script` that is still running then is killed.
+fn run_until_ready(repo: &Repo, script: &str) -> Result<RunStatus, EngineError> {
+    let fails = "until test -e .git/ready; do sleep 0.05; done; exit 1";
+    let rules = StaticRules::new(vec![
+        StaticRule::new("*.md", vec![sh(script)]),
+        StaticRule::new("*", vec![sh(fails)]),
+    ]);
+    let options = RunOptions {
+        cwd: repo.root.clone(),
+        concurrency: 2,
+        ..RunOptions::default()
+    };
+    staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
+        .map(|outcome| outcome.status)
+}
+
+/// A `git add` that is killed can leave its lock behind, which blocks the rollback of the index. The
+/// index did not change yet, so nothing is lost.
+#[test]
+fn a_killed_git_add_does_not_block_the_rollback() {
+    let repo = Repo::new("killed-add");
+    prepare_partial(&repo.root, "main");
+    git(&repo.root, &["add", "-N", "draft.txt"]);
+    let status = run_until_ready(
+        &repo,
+        "echo task > README.md; : > .git/index.lock; : > .git/ready; sleep 60",
+    );
+    assert_eq!(status.unwrap(), RunStatus::TaskFailed);
+    assert_restored(&repo.root, "main");
+    assert_eq!(repo.backup_refs(), Vec::<String>::new());
+    // Only Windows can tell that no running command holds it.
+    assert_eq!(repo.root.join(".git/index.lock").exists(), !cfg!(windows));
+}
+
+/// Something else can hold the lock for long, for example `git commit -p` in another terminal.
+#[test]
+fn a_locked_index_does_not_keep_the_files_hidden() {
+    let repo = Repo::new("locked-index");
+    prepare_partial(&repo.root, "main");
+    let error = run_until_ready(
+        &repo,
+        "echo task > README.md; git add README.md; echo other > .git/index.lock; : > .git/ready; sleep 60",
+    )
+    .unwrap_err();
+    let message = error.to_string();
+    let EngineError::Git(GitError::IndexNotRestored {
+        lock,
+        index_tree,
+        paths,
+        ..
+    }) = error
+    else {
+        panic!("{message}");
+    };
+    assert_eq!(paths, ["README.md"]);
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "other\n");
+    assert_eq!(git(&repo.root, &["show", ":README.md"]), "task\n");
+    assert_eq!(
+        fs::read_to_string(repo.root.join("README.md")).unwrap(),
+        "staged main\nunstaged main\n"
+    );
+    // Nothing is missing, so a later run has nothing to put back.
+    assert_eq!(repo.backup_refs(), Vec::<String>::new());
+
+    let advice = format!("git reset -q {index_tree} -- <file>");
+    assert!(message.contains(&advice), "{message}");
+    fs::remove_file(lock).unwrap();
+    git(&repo.root, &["reset", "-q", &index_tree, "--", "README.md"]);
+    assert_restored(&repo.root, "main");
+}
+
+/// When all tasks pass, staging their changes is what fails, and the rollback after it.
+#[test]
+fn a_failed_rollback_is_reported_when_staging_failed_first() {
+    let repo = Repo::new("staging-locked");
+    prepare_partial(&repo.root, "main");
+    let script = "echo task > README.md; git add README.md; echo more >> README.md; \
+                  echo other > .git/index.lock";
+    let rules = StaticRules::new(vec![StaticRule::new("*.md", vec![sh(script)])]);
+    let options = RunOptions {
+        cwd: repo.root.clone(),
+        ..RunOptions::default()
+    };
+    let result = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new());
+    assert!(
+        matches!(
+            result,
+            Err(EngineError::Git(GitError::IndexNotRestored { .. }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.root.join("README.md")).unwrap(),
+        "staged main\nunstaged main\n"
+    );
+}
+
+#[test]
+fn the_rollback_waits_for_another_git_command() {
+    let repo = Repo::new("busy-index");
+    prepare_partial(&repo.root, "main");
+    let git_dir = repo.root.join(".git");
+    let other = thread::spawn(move || {
+        wait_for(&git_dir.join("staged"), "the task to stage its change");
+        let lock = git_dir.join("index.lock");
+        fs::write(&lock, "other").unwrap();
+        fs::write(git_dir.join("ready"), "").unwrap();
+        thread::sleep(Duration::from_millis(400));
+        fs::remove_file(lock).unwrap();
+    });
+    let status = run_until_ready(
+        &repo,
+        "echo task > README.md; git add README.md; : > .git/staged; sleep 60",
+    );
+    other.join().unwrap();
+    assert_eq!(status.unwrap(), RunStatus::TaskFailed);
+    assert_restored(&repo.root, "main");
 }

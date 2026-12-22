@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Duration;
 
 use crate::RunStatus;
@@ -24,6 +25,28 @@ pub enum Event<'a> {
     },
     NoStagedFiles,
     NoMatchingTasks,
+    /// An earlier run was killed before it could restore the working tree. The unstaged edits it
+    /// had hidden are now back.
+    InterruptedRunRestored {
+        files: &'a [String],
+    },
+    /// An earlier run was killed, and its backup has unstaged edits that are not on disk: the
+    /// files changed since, so only the user can tell which version counts.
+    InterruptedRunFound {
+        /// Holds `backup.index` with the working tree as it was, and hidden untracked files in
+        /// `untracked-vault`.
+        run_dir: &'a Path,
+        /// `git diff <index_tree> <backup_ref>` shows the unstaged edits. Delete the ref to stop
+        /// this event. `None` for `--no-stash` runs: delete `run_dir` instead.
+        backup_ref: Option<&'a str>,
+        /// Tree of the index before that run.
+        index_tree: Option<&'a str>,
+        /// Tracked files that differ from the backup. Empty when that is unknown.
+        files: &'a [String],
+        /// Hidden untracked files that are still in `run_dir`, because something else is in
+        /// their place.
+        untracked_files: &'a [String],
+    },
     BackupCreated {
         backup_ref: &'a str,
     },

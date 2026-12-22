@@ -30,6 +30,7 @@ use crate::exec::ExecContext;
 pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH};
 pub use crate::git::GitError;
 pub use crate::git::inspect::{RepoSnapshot, StagedFile, StagedState, inspect_repo};
+use crate::git::interrupted::Interrupted;
 pub use crate::git::state::{ApplyOptions, ApplyOutcome, GitSession, RecoveryInfo};
 pub use crate::glob::{GlobError, GlobMatcher, GlobPattern};
 pub use crate::resolver::{
@@ -185,6 +186,7 @@ pub fn run(
     // Phase 1: Resolve repo topology, acquire exclusive lock, and inspect status.
     let (repo_root, git_dir) = git::inspect::resolve_repo_paths(search_dir)?;
     let lock = git::inspect::RepoLock::acquire(&git_dir)?;
+    report_interrupted_runs(&lock, &repo_root, &git_dir, sink);
     let is_diff_mode = options.diff.is_some();
     let effective_stash = options.stash && !is_diff_mode && !options.all;
     let effective_allow_empty = options.allow_empty || options.all;
@@ -510,4 +512,30 @@ pub fn run(
     });
 
     Ok(outcome)
+}
+
+fn report_interrupted_runs(
+    lock: &git::inspect::RepoLock,
+    repo_root: &Path,
+    git_dir: &Path,
+    sink: &dyn EventSink,
+) {
+    let mut git = git::Git::new(repo_root);
+    if let (_, Some(index)) = git::inspect::resolve_index_file(git_dir, repo_root) {
+        git = git.with_index(index);
+    }
+    for interrupted in git::interrupted::recover(&git, lock, repo_root, git_dir) {
+        match &interrupted {
+            Interrupted::Restored { files } => {
+                sink.on_event(Event::InterruptedRunRestored { files });
+            }
+            Interrupted::Kept(kept) => sink.on_event(Event::InterruptedRunFound {
+                run_dir: &kept.run_dir,
+                backup_ref: kept.backup_ref.as_deref(),
+                index_tree: kept.index_tree.as_deref(),
+                files: &kept.files,
+                untracked_files: &kept.untracked,
+            }),
+        }
+    }
 }

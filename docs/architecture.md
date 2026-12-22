@@ -89,6 +89,19 @@ Rollback never invokes `git reset --hard`:
 2. Restores tracked working-tree contents to `B` via `GIT_INDEX_FILE=backup.index git checkout-index -a -f`, removes paths created during the run that were absent from `B`, and replays pre-run worktree deletions (`AD`/`MD`).
 3. Leaves `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, and untracked files untouched.
 
+### Recovery after a killed run
+
+`SIGKILL` leaves the run directory and the backup ref behind. The hidden edits then exist only in the backup, and a task may have been writing to a file with visible unstaged edits. Before a run touches a file, it records the original index tree, the hidden paths, and the visible unstaged paths in `<run-dir>/state`.
+
+The next run holds the same worktree lock, so `staged` no longer runs for a leftover run directory. Its Git commands may still run. On Unix, each Git command that changes files or the index inherits the lock and keeps it held until it exits. The next run follows two rules (`interrupted.rs`):
+
+- It restores a hidden edit only when the file still has exactly the staged content of the killed run. The index and `HEAD` may have moved on. It moves untracked files back from the vault without overwriting anything.
+- It deletes a backup only when two runs in a row find every recorded edit on disk. Tasks can outlive the killed run and overwrite an edit after the first look.
+
+Otherwise a task or the user changed the file, and only the user can decide which version counts. The run reports the backup (`Event::InterruptedRunFound`) and continues. It repeats the report on every run while a hidden edit is missing. When only edits that were on disk before have changed, it reports them once. The user dismisses a backup by deleting its ref.
+
+One gap remains: a task that still writes after two more runs can overwrite an edit whose backup is gone.
+
 ## Hook `GIT_INDEX_FILE` handling
 
 During `git commit -a` or `git commit --only <files>`, Git passes a temporary index in `GIT_INDEX_FILE` (such as `.git/index.lock` or `.git/next-index-*`).

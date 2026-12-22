@@ -65,7 +65,7 @@ fn batch_regular_blob_executables(
     Ok(modes)
 }
 
-fn checkout_prefix_arg(dir: &Path) -> String {
+pub(super) fn checkout_prefix_arg(dir: &Path) -> String {
     let mut raw = dir.to_string_lossy().into_owned();
     if cfg!(windows) {
         raw = raw.replace('\\', "/");

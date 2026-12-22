@@ -1,8 +1,10 @@
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use super::{Git, GitError, join_scoped};
 
@@ -74,7 +76,7 @@ pub struct RepoSnapshot {
 #[derive(Debug)]
 pub struct RepoLock {
     // Field order is drop order: release the OS lock before the in-process registration.
-    _held: Held,
+    held: Held,
     _registration: InProcessRegistration,
 }
 
@@ -109,7 +111,7 @@ impl RepoLock {
         let registration = InProcessRegistration::claim(git_dir, &path)?;
 
         let (mut file, writable) = open_lock_file(&path)?;
-        let held = match file.try_lock() {
+        let held = match try_lock_briefly(&file) {
             Ok(()) => {
                 if writable {
                     // Record the holder for humans inspecting the file; correctness never reads it.
@@ -125,9 +127,35 @@ impl RepoLock {
             Err(TryLockError::Error(_)) => acquire_marker(git_dir)?,
         };
         Ok(Self {
-            _held: held,
+            held,
             _registration: registration,
         })
+    }
+
+    /// The lock as an output for a child process, which then holds it too. Releasing the lock
+    /// normally releases it for the child as well, so a child only keeps it when this process is
+    /// killed. `None` where children cannot share it: with a marker file, and on Windows, where a
+    /// lock belongs to one process.
+    pub(crate) fn inheritable(&self) -> Option<Stdio> {
+        match &self.held {
+            Held::Os(file) if cfg!(unix) => file.try_clone().ok().map(Stdio::from),
+            Held::Os(_) | Held::Marker(_) => None,
+        }
+    }
+}
+
+/// Wait a moment for a lock that is about to be free: a run that is ending, or a Git command that
+/// still changes files for a killed run.
+fn try_lock_briefly(file: &File) -> Result<(), TryLockError> {
+    const PATIENCE: Duration = Duration::from_millis(500);
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
     }
 }
 
@@ -554,7 +582,7 @@ fn resolve_head(git: &Git) -> Result<Option<String>, GitError> {
     Ok((!oid.is_empty()).then_some(oid))
 }
 
-fn resolve_index_file(git_dir: &Path, repo_root: &Path) -> (PathBuf, Option<PathBuf>) {
+pub(crate) fn resolve_index_file(git_dir: &Path, repo_root: &Path) -> (PathBuf, Option<PathBuf>) {
     match std::env::var_os("GIT_INDEX_FILE") {
         Some(p) if !p.is_empty() => {
             let raw = PathBuf::from(p);

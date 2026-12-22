@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -62,6 +63,52 @@ impl EventSink for TerminalReporter {
             Event::NoMatchingTasks => {
                 if show_info {
                     say!("{pfx}staged: no staged files match any configured task.");
+                }
+            }
+            Event::InterruptedRunRestored { files } => {
+                say!(
+                    "{pfx}↩ An earlier run was killed. Restored the unstaged changes it had hidden: {}",
+                    shorten(files)
+                );
+            }
+            Event::InterruptedRunFound {
+                run_dir,
+                backup_ref,
+                index_tree,
+                files,
+                untracked_files,
+            } => {
+                if files.is_empty() && untracked_files.is_empty() {
+                    say!(
+                        "{pfx}⚠ An earlier run was killed. Its backup may have unstaged changes that your files lack."
+                    );
+                } else {
+                    say!(
+                        "{pfx}⚠ An earlier run was killed. Its backup has unstaged changes that differ from your files."
+                    );
+                }
+                if !files.is_empty() {
+                    say!("  Changed files:     {}", shorten(files));
+                }
+                if let (Some(backup_ref), Some(index_tree)) = (backup_ref, index_tree)
+                    && (!files.is_empty() || untracked_files.is_empty())
+                {
+                    say!("  See the changes:   git diff {index_tree} {backup_ref}");
+                }
+                if !untracked_files.is_empty() {
+                    say!(
+                        "  Untracked files:   {}\n  Their content:     {} (names in manifest.txt)",
+                        shorten(untracked_files),
+                        run_dir.join("untracked-vault").display()
+                    );
+                }
+                if let Some(backup_ref) = backup_ref {
+                    say!("  Delete the backup: git update-ref -d {backup_ref}");
+                } else {
+                    say!(
+                        "  To delete the backup, delete this directory: {}",
+                        run_dir.display()
+                    );
                 }
             }
             Event::BackupCreated { backup_ref } => {
@@ -241,4 +288,14 @@ pub fn print_recovery(recovery: &RecoveryInfo) {
         say!("  After recovering, delete this directory:");
         say!("    {}", dir.display());
     }
+}
+
+/// The first names of a list that can have thousands.
+fn shorten(files: &[String]) -> String {
+    const SHOWN: usize = 10;
+    let mut list = files[..files.len().min(SHOWN)].join(", ");
+    if files.len() > SHOWN {
+        let _ = write!(list, ", and {} more", files.len() - SHOWN);
+    }
+    list
 }

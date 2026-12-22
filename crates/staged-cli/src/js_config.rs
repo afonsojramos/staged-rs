@@ -158,6 +158,12 @@ if (entries.length === 0) {
   process.exit(0);
 }
 
+const listsFiles = typeof raw.files === 'string' || Array.isArray(raw.files);
+if (listsFiles && ['fix', 'check', 'task'].some((option) => option in raw)) {
+  send({ ok: false, error: 'a rule with `files` needs a name, for example `lint: { files, fix }`' });
+  process.exit(0);
+}
+
 const rules = [];
 const values = [];
 const tasks = [];
@@ -178,7 +184,8 @@ function checked(pattern) {
 }
 
 function strings(value) {
-  const list = Array.isArray(value) ? value : [value];
+  // `Array.from` turns holes into `undefined`, which `every` would skip.
+  const list = Array.isArray(value) ? Array.from(value) : [value];
   return list.every((entry) => typeof entry === 'string') ? list : null;
 }
 
@@ -201,6 +208,9 @@ function isEmpty(value) {
 
 // `{ files, fix, check, passFiles, inputs }`: the key is a name, and the rule says what it does.
 function namedRule(name, rule) {
+  if ('task' in rule) {
+    fail(`rule \`${name}\` has \`files\`, so its \`task\` belongs in \`fix\` or \`check\``);
+  }
   const unknown = Object.keys(rule).find((key) => !NAMED_RULE_OPTIONS.includes(key));
   if (unknown !== undefined) {
     fail(`unknown option \`${unknown}\` in rule \`${name}\`, expected one of ${NAMED_RULE_OPTIONS.map((key) => `\`${key}\``).join(', ')}`);
@@ -241,7 +251,7 @@ function namedRule(name, rule) {
 
 for (const [key, entry] of entries) {
   if (key === '$schema') continue;
-  const isNamed = isTaskObject(entry) && 'files' in entry && !('task' in entry);
+  const isNamed = isTaskObject(entry) && 'files' in entry;
   const { value, about } = isNamed
     ? namedRule(key, entry)
     : { value: entry, about: { label: checked(key), files: [], access: null, inputs: [], pass_files: true } };

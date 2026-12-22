@@ -322,7 +322,7 @@ There is one difference: in `{**/*.js,*.ts}`, `**/*.js` also matches `a.js`, as 
 | `--no-stash` | Disable the backup ref and rollback on error (partially staged hunks are still hidden unless `--no-hide-partially-staged` is set). |
 | `-q, --quiet` | Suppress progress output while keeping failures and `--verbose` output. |
 | `-r, --relative` | Pass file paths relative to `--cwd` (or each monorepo config's directory) instead of absolute paths. |
-| `--revert` / `--no-revert` | Roll back on error or conflict (default: enabled, or disabled under `--fail-on-changes`). |
+| `--revert` / `--no-revert` | Roll back on error or conflict (default: enabled, or disabled under `--fail-on-changes` without `--check`). |
 | `-v, --verbose` | Show task stdout and stderr even when tasks succeed. |
 | `--max-arg-length <BYTES>` | Override command-line argument chunking threshold (default: 128 KB Unix, 24 KB Windows). |
 

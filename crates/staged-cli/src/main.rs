@@ -202,7 +202,7 @@ struct Cli {
     relative: bool,
 
     /// Revert to original state in case of errors (default: true, or false with
-    /// `--fail-on-changes`).
+    /// `--fail-on-changes` but without `--check`).
     #[arg(long = "revert", overrides_with = "no_revert")]
     revert: bool,
 

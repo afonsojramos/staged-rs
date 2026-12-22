@@ -1125,6 +1125,14 @@ fn mistakes_in_a_javascript_rule_are_explained() {
             "{ fix: 'x' }",
             "must be a rule with `files`, or a function task",
         ),
+        (
+            "{ files: '*', title: 'x', task() {} }",
+            "rule `lint` has `files`, so its `task` belongs in `fix` or `check`",
+        ),
+        (
+            "{ files: ['*.ts', , '*.md'], fix: 'x' }",
+            "`files` in rule `lint` must be a glob or a list of globs",
+        ),
     ] {
         fs::write(
             repo.join("staged.config.mjs"),
@@ -1134,6 +1142,42 @@ fn mistakes_in_a_javascript_rule_are_explained() {
         let (code, stderr) = run_staged(&repo, &[]);
         assert_eq!(code, Some(1), "{rule}: {stderr}");
         assert!(stderr.contains(message), "{rule}: {stderr}");
+    }
+    fs::remove_file(repo.join("staged.config.mjs")).unwrap();
+
+    // Without a name, `files` and `check` would be the globs of two lint-staged rules.
+    for (name, text) in [
+        ("staged.toml", "files = '*.ts'\ncheck = 'false'\n"),
+        ("staged.json", r#"{ "files": "*.ts", "fix": "false" }"#),
+        (
+            "staged.config.mjs",
+            "export default { files: '*.ts', check: 'false' };",
+        ),
+        (
+            "staged.config.mjs",
+            "export default { files: ['*.ts'], title: 'x', task() { throw 'x'; } };",
+        ),
+    ] {
+        fs::write(repo.join(name), text).unwrap();
+        let (code, stderr) = run_staged(&repo, &[]);
+        assert_eq!(code, Some(1), "{name}: {stderr}");
+        assert!(
+            stderr.contains("a rule with `files` needs a name"),
+            "{name}: {stderr}"
+        );
+        fs::remove_file(repo.join(name)).unwrap();
+    }
+    // The options are also valid names.
+    let rules = "{ \"files\": { \"files\": \"*.ts\", \"check\": \"true\" }, \
+                 \"check\": { \"files\": \"*.ts\", \"check\": \"true\" } }";
+    for (name, text) in [
+        ("staged.json", rules.to_owned()),
+        ("staged.config.mjs", format!("export default {rules};")),
+    ] {
+        fs::write(repo.join(name), text).unwrap();
+        let (code, stderr) = run_staged(&repo, &[]);
+        assert_eq!(code, Some(0), "{name}: {stderr}");
+        fs::remove_file(repo.join(name)).unwrap();
     }
     let _ = fs::remove_dir_all(&repo);
 }

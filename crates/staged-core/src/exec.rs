@@ -344,6 +344,7 @@ fn spawn_and_wait_cancellable(
         });
 
         let mut was_cancelled = false;
+        let started = Instant::now();
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -356,7 +357,7 @@ fn spawn_and_wait_cancellable(
                 terminate_process_tree(&mut child);
                 break child.wait()?;
             }
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(poll_interval(started.elapsed()));
         };
 
         let stdout = out_handle.join().unwrap_or_default();
@@ -372,6 +373,13 @@ fn spawn_and_wait_cancellable(
             })
         }
     })
+}
+
+/// How long to sleep before checking a running command again: a tenth of its runtime so far, so
+/// noticing its exit adds at most about 10%, between 0.1 ms and 10 ms. A fixed 10 ms interval
+/// made every fast command cost 10 ms.
+fn poll_interval(elapsed: Duration) -> Duration {
+    (elapsed / 10).clamp(Duration::from_micros(100), Duration::from_millis(10))
 }
 
 #[cfg(unix)]
@@ -722,6 +730,14 @@ fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_interval_scales_with_runtime_and_stays_bounded() {
+        let ms = Duration::from_millis;
+        assert_eq!(poll_interval(Duration::ZERO), Duration::from_micros(100));
+        assert_eq!(poll_interval(ms(20)), ms(2));
+        assert_eq!(poll_interval(ms(60_000)), ms(10));
+    }
 
     #[test]
     fn chunks_respect_max_arg_length() {

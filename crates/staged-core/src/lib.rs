@@ -201,6 +201,7 @@ pub fn run(
             git_dir,
             &options.cwd,
             options.diff_filter.as_deref(),
+            options.hide_all,
         )?
     };
 

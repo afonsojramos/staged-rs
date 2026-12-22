@@ -5,11 +5,12 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::inspect::{RepoLock, RepoSnapshot};
 use super::merge::{MergeFileResult, PartialMergeBatch, merge_partial_files, write_conflict_patch};
-use super::{Git, GitError, encode_nul_paths};
+use super::{Git, GitError, encode_nul_paths, join_scoped};
 
 /// Well-known SHA-1 OID of Git's empty tree object (`git hash-object -t tree /dev/null`).
 const EMPTY_TREE_OID_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -285,21 +286,40 @@ impl GitSession {
         run_dir: &Path,
         pin_ref: bool,
     ) -> Result<BackupState, GitError> {
-        // Base O: exact pre-run staged index (operates on GIT_INDEX_FILE when set).
-        let orig_index_tree = self.git.run_string(&["write-tree"])?;
-
-        // Copy the real index into an isolated index file. When there are no unstaged edits to
-        // tracked files, the copy already equals the tracked working tree (B == O), which saves
-        // `add -u` and a second `write-tree`.
+        // Copy the real index into an isolated index file first: `write-tree` below may replace
+        // the real one to store its cache.
         let backup_index = run_dir.join("backup.index");
         fs::copy(&self.snapshot.index_file, &backup_index)?;
+        let backup_git = self.git.with_index(&backup_index);
 
-        let orig_worktree_tree = if self.snapshot.unstaged_tracked.is_empty() {
-            orig_index_tree.clone()
-        } else {
-            let backup_git = self.git.with_index(&backup_index);
-            backup_git.run(&["add", "-u"])?;
-            backup_git.run_string(&["write-tree"])?
+        // The two trees use separate index files, so they are built at once. Nothing in the working
+        // tree changes until both and the ref are done.
+        let (index_tree, worktree_tree) = thread::scope(|scope| {
+            // Theirs B: the tracked working tree. When there are no unstaged edits to tracked
+            // files, B == O, which saves `add -u` and a second `write-tree`.
+            let worktree_tree = (!self.snapshot.unstaged_tracked.is_empty()).then(|| {
+                scope.spawn(|| {
+                    backup_git.run(&["add", "-u"])?;
+                    backup_git.run_string(&["write-tree"])
+                })
+            });
+            // Base O: exact pre-run staged index (operates on GIT_INDEX_FILE when set). Its
+            // backup commit needs nothing else, so create it here too.
+            let index_tree = self.git.run_string(&["write-tree"]).and_then(|tree| {
+                let commit = match self.snapshot.head_oid.as_deref() {
+                    Some(head) if pin_ref => {
+                        Some(self.commit_tree(&tree, &[head], &index_commit_message(run_id))?)
+                    }
+                    _ => None,
+                };
+                Ok((tree, commit))
+            });
+            (index_tree, worktree_tree.map(join_scoped))
+        });
+        let (orig_index_tree, index_commit) = index_tree?;
+        let orig_worktree_tree = match worktree_tree {
+            Some(tree) => tree?,
+            None => orig_index_tree.clone(),
         };
 
         let UntrackedBackupSnapshot {
@@ -316,6 +336,7 @@ impl GitSession {
             let backup_commit = self.create_backup_commit(
                 run_id,
                 &orig_index_tree,
+                index_commit,
                 &orig_worktree_tree,
                 orig_untracked_tree.as_deref(),
             )?;
@@ -333,7 +354,7 @@ impl GitSession {
             (None, None, false)
         };
 
-        Ok(BackupState {
+        let backup = BackupState {
             run_id: run_id.to_owned(),
             run_dir: run_dir.to_path_buf(),
             backup_index,
@@ -345,7 +366,8 @@ impl GitSession {
             orig_index_tree,
             orig_worktree_tree,
             stash_compatible,
-        })
+        };
+        Ok(backup)
     }
 
     fn snapshot_untracked_backup(
@@ -382,10 +404,12 @@ impl GitSession {
         })
     }
 
+    /// `index_commit` is the commit of `orig_index_tree` on `HEAD`, when already created.
     fn create_backup_commit(
         &self,
         run_id: &str,
         orig_index_tree: &str,
+        index_commit: Option<String>,
         orig_worktree_tree: &str,
         orig_untracked_tree: Option<&str>,
     ) -> Result<String, GitError> {
@@ -395,8 +419,8 @@ impl GitSession {
         // commit (tree B) has parents [HEAD, I] (or [HEAD, I, U]), and the index commit I
         // (tree O) has parent HEAD. Without HEAD (initial commit) there is nothing for
         // `git stash` to apply onto, so the commits only pin the trees against `git gc`.
-        let message = format!("staged automatic backup ({run_id})");
-        let index_message = format!("index on {message}");
+        let message = backup_message(run_id);
+        let index_message = index_commit_message(run_id);
         let untracked_message = format!("untracked files on {message}");
         let head = self.snapshot.head_oid.as_deref();
         let untracked_commit = if let Some(utree) = orig_untracked_tree {
@@ -405,7 +429,10 @@ impl GitSession {
             None
         };
         if let Some(head) = head {
-            let index_commit = self.commit_tree(orig_index_tree, &[head], &index_message)?;
+            let index_commit = match index_commit {
+                Some(commit) => commit,
+                None => self.commit_tree(orig_index_tree, &[head], &index_message)?,
+            };
             if let Some(ref ucommit) = untracked_commit {
                 self.commit_tree(
                     orig_worktree_tree,
@@ -466,6 +493,7 @@ impl GitSession {
             let upgraded = self.create_backup_commit(
                 &run_id,
                 &orig_index_tree,
+                None,
                 &orig_worktree_tree,
                 Some(utree),
             )?;
@@ -856,17 +884,25 @@ impl GitSession {
             .filter(|p| !modified_set.contains(p) && !deleted_set.contains(p))
             .collect();
 
-        if !untouched_restore.is_empty() {
-            let backup_index = self
-                .backup
-                .as_ref()
-                .expect("backup must exist when hidden is true")
-                .backup_index
-                .clone();
-            let backup_git = self.git.with_index(&backup_index);
-            let stdin = encode_nul_paths(untouched_restore);
-            backup_git.run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
-        }
+        // The index is final after step 1, so check for an empty commit (step 5) while the
+        // working tree is restored from the separate backup index.
+        let (restored, staged_diff_empty) = thread::scope(|scope| {
+            let empty = (!allow_empty).then(|| scope.spawn(|| self.is_staged_diff_empty()));
+            let restored = if untouched_restore.is_empty() {
+                Ok(Vec::new())
+            } else {
+                let backup_index = &self
+                    .backup
+                    .as_ref()
+                    .expect("backup must exist when hidden is true")
+                    .backup_index;
+                let backup_git = self.git.with_index(backup_index);
+                let stdin = encode_nul_paths(untouched_restore);
+                backup_git.run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))
+            };
+            (restored, empty.map(join_scoped))
+        });
+        restored?;
 
         for del in &self.snapshot.worktree_deleted {
             if hidden_set.contains(del.as_str()) && !modified_set.contains(del.as_str()) {
@@ -955,7 +991,7 @@ impl GitSession {
 
         // 5. Reject empty commits unless `allow_empty` is enabled. Like lint-staged, do not roll
         // back: the staged diff is already empty and unstaged edits are back in the working tree.
-        if !allow_empty && self.is_staged_diff_empty()? {
+        if staged_diff_empty.transpose()?.unwrap_or(false) {
             self.cleanup_artifacts(false);
             return Ok(ApplyOutcome::EmptyCommit {
                 modified_files: modified,
@@ -1265,13 +1301,39 @@ impl GitSession {
         if paths.is_empty() {
             return Ok(());
         }
-        let stdin = encode_nul_paths(paths.iter().map(String::as_str));
-        let add = ["add", "--pathspec-from-file=-", "--pathspec-file-nul"];
-        self.git.run_with_stdin(&add, Some(&stdin))?;
+        // `git add` compares every pathspec with every index entry, so staging 5,000 changed files
+        // in a 50,000-file repository takes most of a second. `update-index` looks each path up
+        // directly. Use it only where that matters and it behaves the same: it would also stage
+        // files outside a sparse checkout, which `git add` refuses, and for a file that a task
+        // replaced with a directory it stages the deletion but not the directory's files.
+        let by_lookup = paths.len() > PATHSPEC_ADD_LIMIT
+            && self
+                .git
+                .run_string(&["config", "--type=bool", "--get", "core.sparseCheckout"])
+                .map_or(true, |sparse| sparse != "true");
+        let (added, looked_up): (Vec<&str>, Vec<&str>) =
+            paths.iter().map(String::as_str).partition(|path| {
+                !by_lookup
+                    || fs::symlink_metadata(self.snapshot.repo_root.join(path))
+                        .is_ok_and(|meta| meta.is_dir())
+            });
+        let mut indexes = vec![self.git.clone()];
         if let Some(default_index) = self.pending_default_index() {
-            self.git
-                .with_index(default_index)
-                .run_with_stdin(&add, Some(&stdin))?;
+            indexes.push(self.git.with_index(default_index));
+        }
+        for git in &indexes {
+            if !looked_up.is_empty() {
+                git.run_with_stdin(
+                    &["update-index", "-z", "--add", "--remove", "--stdin"],
+                    Some(&encode_nul_paths(looked_up.iter().copied())),
+                )?;
+            }
+            if !added.is_empty() {
+                git.run_with_stdin(
+                    &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                    Some(&encode_nul_paths(added.iter().copied())),
+                )?;
+            }
         }
         Ok(())
     }
@@ -1422,10 +1484,21 @@ impl GitSession {
     }
 }
 
+/// Most changed files that are staged with `git add`; see `GitSession::stage_paths`.
+const PATHSPEC_ADD_LIMIT: usize = 100;
+
 /// Namespace for backup refs. `refs/` is shared by every worktree of a repository, so each run
 /// writes its own ref instead of pushing onto a shared list such as `refs/stash`, whose
 /// positional indexes shift under concurrent writers (lint-staged#1877).
 pub const BACKUP_REF_PREFIX: &str = "refs/staged-backup/";
+
+fn backup_message(run_id: &str) -> String {
+    format!("staged automatic backup ({run_id})")
+}
+
+fn index_commit_message(run_id: &str) -> String {
+    format!("index on {}", backup_message(run_id))
+}
 
 fn empty_tree_for(oid: &str) -> &'static str {
     if oid.len() == 64 {

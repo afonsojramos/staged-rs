@@ -89,6 +89,14 @@ impl TaskChanges {
     }
 }
 
+/// How the hidden edits of the files that tasks changed come back.
+struct HiddenMerge<'a> {
+    files: Vec<MergedFile>,
+    conflicted: Vec<String>,
+    /// The changed files, except those whose hidden version is restored as it was.
+    settled: HashSet<&'a str>,
+}
+
 struct IndexChange {
     path: String,
     deleted: bool,
@@ -1029,7 +1037,11 @@ impl GitSession {
         }
 
         // Also the files that are not part of the commit: a task can change them too.
-        let (merged_outputs, conflicted_tracked) = self.merge_hidden_changes(&changed)?;
+        let HiddenMerge {
+            files: merged_outputs,
+            conflicted: conflicted_tracked,
+            settled,
+        } = self.merge_hidden_changes(&changed)?;
         let pre_collided_untracked = self.collided_hidden_untracked();
         let can_rollback = revert_on_error && self.stash_enabled;
         let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
@@ -1118,8 +1130,7 @@ impl GitSession {
 
             self.stage_paths(&modified)?;
             self.write_merged(merged_outputs)?;
-            let skip: HashSet<&str> = changed.iter().map(String::as_str).collect();
-            self.restore_untouched_unstaged(&skip)?;
+            self.restore_untouched_unstaged(&settled)?;
             let actual_collided_untracked = self.restore_hidden_untracked_no_overwrite()?;
 
             let all_collided_untracked =
@@ -1166,13 +1177,12 @@ impl GitSession {
         // preserving any unstaged executable-bit change from Theirs (B).
         self.write_merged(merged_outputs)?;
 
-        // 3. Restore all hidden unstaged tracked files NOT modified by tasks from backup.index (B).
-        let changed_set: HashSet<&str> = changed.iter().map(String::as_str).collect();
+        // 3. Restore all hidden unstaged tracked files that needed no merge from backup.index (B).
         let untouched_restore: Vec<&str> = self
             .hidden_paths
             .iter()
             .map(String::as_str)
-            .filter(|p| !changed_set.contains(p) && !deleted_set.contains(p))
+            .filter(|p| !settled.contains(p) && !deleted_set.contains(p))
             .collect();
 
         // The index is final after step 1, so check for an empty commit (step 5) while the
@@ -1196,7 +1206,7 @@ impl GitSession {
         restored?;
 
         for del in &self.snapshot.worktree_deleted {
-            if hidden_set.contains(del.as_str()) && !changed_set.contains(del.as_str()) {
+            if hidden_set.contains(del.as_str()) && !settled.contains(del.as_str()) {
                 remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
             }
         }
@@ -1338,7 +1348,11 @@ impl GitSession {
             self.cleanup_artifacts(false);
             return Ok(None);
         }
-        let (merged, conflicted_tracked) = self.merge_hidden_changes(changed)?;
+        let HiddenMerge {
+            files: merged,
+            conflicted: conflicted_tracked,
+            settled,
+        } = self.merge_hidden_changes(changed)?;
         let pre_collided_untracked = self.collided_hidden_untracked();
 
         let (
@@ -1387,8 +1401,7 @@ impl GitSession {
         };
 
         self.write_merged(merged)?;
-        let skip: HashSet<&str> = changed.iter().map(String::as_str).collect();
-        self.restore_untouched_unstaged(&skip)?;
+        self.restore_untouched_unstaged(&settled)?;
         let actual_collided_untracked = self.restore_hidden_untracked_no_overwrite()?;
 
         let all_collided_untracked =
@@ -1436,13 +1449,15 @@ impl GitSession {
     }
 
     /// 3-way merge the hidden unstaged edits of the `changed` files that were hidden into the
-    /// tasks' versions. Returns the merged contents and the files whose edits overlap.
-    fn merge_hidden_changes(
-        &self,
-        changed: &[String],
-    ) -> Result<(Vec<MergedFile>, Vec<String>), GitError> {
+    /// tasks' versions.
+    fn merge_hidden_changes<'a>(&self, changed: &'a [String]) -> Result<HiddenMerge<'a>, GitError> {
+        let mut merge = HiddenMerge {
+            files: Vec::new(),
+            conflicted: Vec::new(),
+            settled: changed.iter().map(String::as_str).collect(),
+        };
         let Some(backup) = self.backup.as_ref() else {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(merge);
         };
         let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         let deleted: HashSet<&str> = self
@@ -1457,7 +1472,7 @@ impl GitSession {
             .filter(|path| hidden.contains(path))
             .collect();
         if merge_paths.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(merge);
         }
 
         let merge_dir = backup.run_dir.join("merge");
@@ -1475,17 +1490,18 @@ impl GitSession {
             worktree_deleted: &deleted,
         })?;
 
-        let mut merged = Vec::new();
-        let mut conflicted = Vec::new();
         for (path, outcome) in merge_paths.into_iter().zip(merge_results) {
             match outcome {
                 MergeFileResult::Clean { bytes, executable } => {
-                    merged.push((path.to_owned(), bytes, executable));
+                    merge.files.push((path.to_owned(), bytes, executable));
                 }
-                MergeFileResult::Conflict => conflicted.push(path.to_owned()),
+                MergeFileResult::Unchanged => {
+                    merge.settled.remove(path);
+                }
+                MergeFileResult::Conflict => merge.conflicted.push(path.to_owned()),
             }
         }
-        Ok((merged, conflicted))
+        Ok(merge)
     }
 
     fn write_merged(&self, merged: Vec<MergedFile>) -> Result<(), GitError> {

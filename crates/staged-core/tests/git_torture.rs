@@ -2900,3 +2900,58 @@ fn fail_on_changes_sees_what_a_task_stages() {
         }
     }
 }
+
+/// A task can change only the executable bit of a file with hidden unstaged edits. That never
+/// conflicts, and the change stays on disk unless the user changed the bit too.
+#[cfg(unix)]
+#[test]
+fn an_executable_bit_from_a_task_is_merged_with_unstaged_edits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    type Unstage = fn(&Path);
+    let edit: Unstage = |file| fs::write(file, "staged\n2\n3\n4\nunstaged\n").unwrap();
+    let delete: Unstage = |file| fs::remove_file(file).unwrap();
+    let link: Unstage = |file| {
+        fs::remove_file(file).unwrap();
+        std::os::unix::fs::symlink("other.txt", file).unwrap();
+    };
+    for (name, unstage) in [("edit", edit), ("delete", delete), ("link", link)] {
+        for stages_itself in [false, true] {
+            let context = format!("{name}, stages itself: {stages_itself}");
+            let repo = TempRepo::new("exec-bit");
+            repo.write("a.sh", "base\n2\n3\n4\n5\n");
+            repo.write("other.txt", "other\n");
+            repo.commit_all("init");
+            repo.write("a.sh", "staged\n2\n3\n4\n5\n");
+            repo.git(&["add", "a.sh"]);
+            let file = repo.path().join("a.sh");
+            unstage(&file);
+            let mut commands = vec![sh_cmd(r#"chmod +x "$@""#)];
+            if stages_itself {
+                commands.push(sh_cmd(r#"git add -- "$@""#));
+            }
+            let rules = StaticRules::new(vec![StaticRule::new("*.sh", commands)]);
+            let outcome =
+                staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new())
+                    .unwrap();
+            assert_eq!(outcome.status, RunStatus::Success, "{context}");
+            let index = repo.git(&["ls-files", "--stage", "a.sh"]);
+            assert!(index.starts_with("100755 "), "{context}: {index}");
+            assert_eq!(
+                repo.git_index_content("a.sh"),
+                "staged\n2\n3\n4\n5\n",
+                "{context}"
+            );
+            match name {
+                "edit" => {
+                    assert_eq!(repo.read("a.sh"), "staged\n2\n3\n4\nunstaged\n");
+                    let mode = fs::metadata(&file).unwrap().permissions().mode();
+                    assert_ne!(mode & 0o111, 0, "{context}");
+                }
+                "delete" => assert!(fs::symlink_metadata(&file).is_err(), "{context}"),
+                _ => assert_eq!(fs::read_link(&file).unwrap(), Path::new("other.txt")),
+            }
+            repo.assert_no_leftover_artifacts();
+        }
+    }
+}

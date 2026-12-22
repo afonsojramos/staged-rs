@@ -67,6 +67,9 @@ pub enum ApplyOutcome {
 struct BackupState {
     run_id: String,
     run_dir: PathBuf,
+    /// Copy of the original index (Base O). Only exists when tracked files have unstaged edits.
+    base_index: PathBuf,
+    /// Index of the tracked working tree (Theirs B).
     backup_index: PathBuf,
     /// Isolated index containing hidden untracked files when `--hide-all` is enabled.
     untracked_index: Option<PathBuf>,
@@ -290,6 +293,10 @@ impl GitSession {
         // the real one to store its cache.
         let backup_index = run_dir.join("backup.index");
         fs::copy(&self.snapshot.index_file, &backup_index)?;
+        let base_index = run_dir.join("base.index");
+        if !self.snapshot.unstaged_tracked.is_empty() {
+            fs::copy(&backup_index, &base_index)?;
+        }
         let backup_git = self.git.with_index(&backup_index);
 
         // The two trees use separate index files, so they are built at once. Nothing in the working
@@ -358,6 +365,7 @@ impl GitSession {
             run_id: run_id.to_owned(),
             run_dir: run_dir.to_path_buf(),
             backup_index,
+            base_index,
             untracked_index,
             orig_untracked_tree,
             untracked_fingerprints,
@@ -1174,6 +1182,7 @@ impl GitSession {
             git: &self.git,
             repo_root: &self.snapshot.repo_root,
             merge_dir: &merge_dir,
+            base_index: &backup.base_index,
             backup_index: &backup.backup_index,
             orig_index_tree: &backup.orig_index_tree,
             orig_worktree_tree: &backup.orig_worktree_tree,

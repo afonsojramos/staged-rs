@@ -275,6 +275,10 @@ fn inputs_without_check(name: &str) -> String {
 }
 
 /// The JavaScript bridge says the same.
+const RULE_WITHOUT_NAME: &str =
+    "a rule with `files` needs a name, for example `lint: { files, fix }`";
+
+/// The JavaScript bridge says the same.
 fn no_check_warning(name: &str) -> String {
     format!("⚠ Rule `{name}` has no `check` command, so `--check` runs its `fix` command.")
 }
@@ -714,6 +718,19 @@ fn finalize_loaded_config(
     if ordered.0.is_empty() {
         return Err(ConfigError::Empty {
             path: path.to_path_buf(),
+        });
+    }
+    // A rule in the place of the whole config. Its options would be globs that match nothing, and
+    // the run would pass. A named rule can be called `files`.
+    let has = |name: &str| ordered.0.iter().any(|(key, _)| key == name);
+    let lists_files = ordered
+        .0
+        .iter()
+        .any(|(key, body)| key == "files" && matches!(body, RuleBody::LintStaged(_)));
+    if lists_files && (has("fix") || has("check")) {
+        return Err(ConfigError::Parse {
+            path: path.to_path_buf(),
+            message: RULE_WITHOUT_NAME.to_owned(),
         });
     }
     let mut warnings = Vec::new();

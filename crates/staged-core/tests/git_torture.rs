@@ -2676,6 +2676,42 @@ fn staging_many_files_matches_git_add() {
     assert!(staged.contains("100755") && staged.contains("120000"));
 }
 
+/// `git add -u` skips files outside a sparse checkout, but they can be on disk with unstaged edits.
+#[test]
+fn unstaged_edits_outside_a_sparse_checkout_survive() {
+    for (script, status) in [
+        ("true", RunStatus::Success),
+        // Damages a visible edit, which the rollback has to undo.
+        (
+            "echo damaged > out/visible.ts; exit 1",
+            RunStatus::TaskFailed,
+        ),
+    ] {
+        let repo = TempRepo::new("sparse-edits");
+        repo.write("in/a.ts", "base\n");
+        repo.write("out/partial.ts", "base\n");
+        repo.write("out/visible.ts", "base\n");
+        repo.commit_all("init");
+        repo.git(&["sparse-checkout", "set", "in"]);
+        repo.write("out/partial.ts", "staged\n");
+        repo.git(&["add", "--sparse", "out/partial.ts"]);
+        repo.write("out/partial.ts", "staged\nunstaged\n");
+        repo.write("out/visible.ts", "base\nvisible\n");
+
+        let rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd(script)])]);
+        let outcome =
+            staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+        assert_eq!(outcome.status, status);
+        assert_eq!(
+            repo.read("out/partial.ts"),
+            "staged\nunstaged\n",
+            "{script}"
+        );
+        assert_eq!(repo.read("out/visible.ts"), "base\nvisible\n", "{script}");
+        assert_eq!(repo.git_index_content("out/partial.ts"), "staged\n");
+    }
+}
+
 /// `git add` refuses files outside a sparse checkout, also when there are many of them.
 #[test]
 fn files_outside_a_sparse_checkout_are_not_staged() {

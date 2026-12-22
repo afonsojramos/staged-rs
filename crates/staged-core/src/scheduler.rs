@@ -16,9 +16,35 @@ pub struct TaskResult {
     pub label: String,
     pub success: bool,
     pub cancelled: bool,
+    /// The task did not run: it already passed in exactly this state (`RunOptions::cache`).
+    pub cached: bool,
     pub spawn_error: Option<String>,
     pub outputs: Vec<CommandOutput>,
     pub duration: Duration,
+}
+
+/// How to run the tasks of one run.
+pub(crate) struct Schedule<'a> {
+    pub relative_paths: bool,
+    pub continue_on_error: bool,
+    pub concurrency: usize,
+    pub serialize_overlapping: bool,
+    /// Per task: it already passed in this state, so report it without running it.
+    pub cached: &'a [bool],
+}
+
+/// Result of a task that is reported as passed without running.
+pub(crate) fn cached_result(task_index: usize, task: &ResolvedTask) -> TaskResult {
+    TaskResult {
+        task_index,
+        label: task.label.clone(),
+        success: true,
+        cancelled: false,
+        cached: true,
+        spawn_error: None,
+        outputs: Vec::new(),
+        duration: Duration::ZERO,
+    }
 }
 
 #[derive(Debug)]
@@ -106,12 +132,16 @@ impl Drop for InFlightGuard<'_> {
 pub(crate) fn run_tasks(
     tasks: &[ResolvedTask],
     repo_to_file: &HashMap<&str, &StagedFile>,
-    relative_paths: bool,
-    continue_on_error: bool,
-    concurrency: usize,
-    serialize_overlapping: bool,
+    schedule: &Schedule<'_>,
     exec: &ExecContext<'_>,
 ) -> ScheduleOutcome {
+    let Schedule {
+        relative_paths,
+        continue_on_error,
+        concurrency,
+        serialize_overlapping,
+        cached,
+    } = *schedule;
     let ExecContext { cancel, sink, .. } = *exec;
     if tasks.is_empty() {
         return ScheduleOutcome {
@@ -121,11 +151,20 @@ pub(crate) fn run_tasks(
         };
     }
 
+    let is_cached = |idx: usize| cached.get(idx).copied().unwrap_or(false);
     for (idx, task) in tasks.iter().enumerate() {
-        sink.on_event(Event::TaskQueued {
-            task_index: idx,
-            label: &task.label,
-            file_count: task.files.len(),
+        sink.on_event(if is_cached(idx) {
+            Event::TaskCached {
+                task_index: idx,
+                label: &task.label,
+                file_count: task.files.len(),
+            }
+        } else {
+            Event::TaskQueued {
+                task_index: idx,
+                label: &task.label,
+                file_count: task.files.len(),
+            }
         });
     }
 
@@ -135,10 +174,15 @@ pub(crate) fn run_tasks(
         independent_nodes(tasks.len())
     };
     let mut ready = VecDeque::new();
-    let mut in_degree = Vec::with_capacity(dag.len());
-    for (idx, node) in dag.iter().enumerate() {
-        in_degree.push(node.in_degree);
-        if node.in_degree == 0 {
+    let mut in_degree: Vec<usize> = dag.iter().map(|node| node.in_degree).collect();
+    // Cached tasks count as completed, which also releases the tasks that wait for them.
+    for (_, node) in dag.iter().enumerate().filter(|(idx, _)| is_cached(*idx)) {
+        for &dependent in &node.dependents {
+            in_degree[dependent] -= 1;
+        }
+    }
+    for (idx, &degree) in in_degree.iter().enumerate() {
+        if degree == 0 && !is_cached(idx) {
             ready.push_back(idx);
         }
     }
@@ -150,11 +194,15 @@ pub(crate) fn run_tasks(
     let state = Mutex::new(SchedulerState {
         ready,
         in_degree,
-        started: vec![false; total],
+        started: (0..total).map(is_cached).collect(),
         in_flight: 0,
-        completed: 0,
+        completed: (0..total).filter(|&idx| is_cached(idx)).count(),
         failed: false,
-        results: (0..total).map(|_| None).collect(),
+        results: tasks
+            .iter()
+            .enumerate()
+            .map(|(idx, task)| is_cached(idx).then(|| cached_result(idx, task)))
+            .collect(),
     });
     let cv = Condvar::new();
 
@@ -321,6 +369,7 @@ pub(crate) fn run_tasks(
                         label: task.label.clone(),
                         success,
                         cancelled: was_cancelled,
+                        cached: false,
                         spawn_error,
                         outputs: all_outputs,
                         duration,

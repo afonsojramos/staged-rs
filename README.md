@@ -183,6 +183,35 @@ export default {
 };
 ```
 
+### Skip rules that already passed
+
+Pass `--cache` in your `pre-commit` hook to skip the rules that passed in an earlier attempt at the same commit:
+
+```sh
+#!/usr/bin/env sh
+staged --cache
+```
+
+A retry is the typical case, for example after a `commit-msg` hook rejected the message. With a static config, a retry that skips every rule takes [7 ms in a 1,000-file repository and 51 ms in a 50,000-file repository](#benchmarks), however long the rules take.
+
+`staged` skips a rule only when all of these are the same as when it passed:
+
+- The staged files, and every other file that the rule can see and Git does not ignore
+- The branch, `HEAD`, all other refs, and the Git configuration
+- The command and the program it starts
+- The last installation in `node_modules`, at the root and next to each `package.json`
+- `PATH`, `NODE_ENV`, `NODE_OPTIONS`, and `CI`
+
+`staged` remembers a pass only when no file changed during the run. After a fix, the first retry therefore runs every rule again. It never skips JavaScript task functions, and it runs every rule in a repository that contains submodules or other repositories.
+
+`staged` does not notice changes to the following inputs, so a pass counts for one day:
+
+- Ignored files, including edits inside `node_modules`
+- Files outside the repository, such as a global config, or a tool version that `rustup` or `mise` selects
+- Other environment variables, and the network
+
+Leave `--cache` off if your rules depend on such inputs. To check everything once, run `staged --no-cache`. When a rule fails there, `staged` forgets all recorded passes.
+
 ### Glob matching
 
 `staged-core` includes a zero-dependency `picomatch`-compatible glob engine supporting:
@@ -207,6 +236,7 @@ export default {
 | `--color` / `--no-color` | Force or disable ANSI colors in child task output. |
 | `-p, --concurrent <N\|BOOL>` | Concurrency limit (positive integer, `true`, or `false` for serial). Alias: `--concurrency`. |
 | `--no-concurrent` | Run one task at a time (same as `--concurrent=false`). |
+| `--cache` / `--no-cache` | Skip rules that already passed in [exactly this state](#skip-rules-that-already-passed) (default: disabled). |
 | `--serialize-overlapping` | Run rules that match the same file one after another, in config order (default: in parallel). |
 | `--continue-on-error` | Run all tasks to completion before rolling back on failure. |
 | `-d, --debug` | Print per-phase and per-command timing trace. |

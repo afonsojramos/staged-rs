@@ -102,6 +102,20 @@ Otherwise a task or the user changed the file, and only the user can decide whic
 
 One gap remains: a task that still writes after two more runs can overwrite an edit whose backup is gone.
 
+## Skipping tasks that already passed
+
+With `RunOptions::cache` (`--cache`), a run records the tasks that passed in `<git-dir>/staged-cache`, and a later run skips a task whose digest is recorded. A wrong skip lets a bad commit through, so `cache.rs` prefers to run a task when it is not sure:
+
+- The digest covers the index, the metadata of every visible file on disk, `HEAD`, all refs, the Git configuration, and `info/attributes`. It also covers the command, the program file, the `node_modules` install state, `PATH`, `NODE_ENV`, `NODE_OPTIONS`, `CI`, `task_env`, and the argument limit.
+- `git status` is not enough to find changed files. It does not report `assume-unchanged` files, or differences that a filter or `core.fileMode=false` hides. The digest therefore includes the size, times, and mode of files that Git calls unmodified.
+- A pass is recorded only when a second digest after the tasks equals the first. A task that changes files, or runs next to one that does, saw content that the digest does not describe.
+- Any change invalidates every task, not only the tasks that match the file. A type checker reads files that its rule does not match, and the engine cannot tell which.
+- A failure removes an earlier pass for the same digest. A failure in a run without the cache removes all passes, because something that the digest misses must have changed.
+- Host callbacks always run, because their code and captured state are not visible. Submodules and nested repositories turn the cache off, because Git does not list the files inside them.
+- Entries expire after one day, which limits the effect of inputs that the digest misses, such as ignored files, files outside the repository, and the network.
+
+When a pure resolver finds every task recorded, the run exits before it creates a backup or touches the working tree. Errors that only the backup would hit, such as a leftover `index.lock`, therefore do not appear.
+
 ## Hook `GIT_INDEX_FILE` handling
 
 During `git commit -a` or `git commit --only <files>`, Git passes a temporary index in `GIT_INDEX_FILE` (such as `.git/index.lock` or `.git/next-index-*`).

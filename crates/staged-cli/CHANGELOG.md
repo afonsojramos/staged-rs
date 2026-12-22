@@ -1,0 +1,34 @@
+# Changelog
+
+## [0.2.0](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.1.0...staged-cli-v0.2.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* Rules that match the same file now run in parallel, as in lint-staged. Rules that look like fixers, such as `eslint --fix`, still take turns. Put commands that have to run in order into the list of one rule.
+* In a glob with a slash, no part matches by file name only, as in lint-staged. `{*.ts,docs/*.md}` matches `*.ts` only at the top level. Write `{**/*.ts,docs/*.md}` for every directory.
+
+### Features
+
+* add named rules that say what they fix, check, and read ([9f008fd](https://github.com/afonsojramos/staged-rs/commit/9f008fd359214020f6759ae922e1e00f3b0d9eec))
+* skip rules that already passed with --cache ([ef68f04](https://github.com/afonsojramos/staged-rs/commit/ef68f04b80c6c9226ef163db187ec1ec7f00c80b))
+
+
+### Bug Fixes
+
+* **cli:** accept more lint-staged configs ([181ac56](https://github.com/afonsojramos/staged-rs/commit/181ac56cb56c0b70ae2098d59b161590535bc8dd))
+* **core:** keep task changes to hidden files in git commit &lt;paths&gt; ([1ea1ef4](https://github.com/afonsojramos/staged-rs/commit/1ea1ef44f4919f78da09f32fdb5915587bb734e9))
+* **core:** keep the content of files after git add -N ([d9c43a2](https://github.com/afonsojramos/staged-rs/commit/d9c43a2daca01278c397c639edcdfdc846037d07))
+* **core:** never skip a check on a guess ([80ab4b3](https://github.com/afonsojramos/staged-rs/commit/80ab4b32f4fbae39a8bf46d4af97a215d6799bb6))
+* **core:** notice changes that a task stages itself ([e18ffd3](https://github.com/afonsojramos/staged-rs/commit/e18ffd3be34769c06e8a0a9cde4a6ea71720abf6))
+* **core:** put hidden edits back after a killed run ([63746a8](https://github.com/afonsojramos/staged-rs/commit/63746a8e78d55f1f50ff093badb56c3f36352ef2))
+* **core:** restore files with long paths after a killed run ([604b66e](https://github.com/afonsojramos/staged-rs/commit/604b66e871b0f3b31f77a097b1bd685d589e6d90))
+* **core:** stage and compare what tasks staged more exactly ([ada269f](https://github.com/afonsojramos/staged-rs/commit/ada269fa41a7a8552eb37df6a660f2dc261e7758))
+* run overlapping rules in parallel by default ([d2b63a1](https://github.com/afonsojramos/staged-rs/commit/d2b63a163887eb14c452fc926ee4639cc7a2e18c))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.1.0 to 0.2.0

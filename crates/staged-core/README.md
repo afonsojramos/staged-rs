@@ -2,7 +2,7 @@
 
 Embeddable, zero-C Rust library for running tasks on Git staged files.
 
-`staged-core` implements the Git plumbing state machine, picomatch-compatible glob matching, overlap-aware task scheduling, argument chunking, and process-tree cancellation behind a small library API with a single dependency (`thiserror`).
+`staged-core` implements the Git plumbing state machine, picomatch-compatible glob matching, parallel task scheduling, argument chunking, and process-tree cancellation behind a small library API with a single dependency (`thiserror`).
 
 ## Design goals
 
@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Type | Purpose |
 | --- | --- |
 | `run` | Entry point that locks the worktree, backs up and hides unstaged edits, runs tasks, stages fixes, and merges unstaged edits back. |
-| `RunOptions` | Configures `cwd`, `repo_root`, `all`, `stash`, `hide_partially_staged`, `hide_unstaged`, `revert`, `fail_on_changes`, `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `diff`, `diff_filter`, `max_arg_length`, and `task_env`. |
+| `RunOptions` | Configures `cwd`, `repo_root`, `all`, `stash`, `hide_partially_staged`, `hide_unstaged`, `revert`, `fail_on_changes`, `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `serialize_overlapping`, `diff`, `diff_filter`, `max_arg_length`, and `task_env`. |
 | `CommandResolver` | Extension point that maps staged files to `ResolvedTask` values. Override `is_pure()` or `is_pure_for()` to return `false` for side-effecting resolvers so they run only after unstaged edits are hidden. |
 | `StaticRules` / `StaticRule` | Built-in pure resolver supporting sequential steps and nested parallel steps. |
 | `TaskAction` | Either `TaskAction::Command(CommandSpec)` (spawned process) or `TaskAction::Callback { title, callback, cwd }` (in-process host callback). |

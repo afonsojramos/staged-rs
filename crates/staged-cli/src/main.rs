@@ -131,6 +131,11 @@ struct Cli {
     #[arg(long = "no-concurrent")]
     no_concurrent: bool,
 
+    /// Run rules that match the same file one after another, in config order, instead of in
+    /// parallel. Use it when overlapping rules write the same files.
+    #[arg(long = "serialize-overlapping")]
+    serialize_overlapping: bool,
+
     /// Run all tasks to completion even if one fails before rolling back.
     #[arg(long = "continue-on-error")]
     continue_on_error: bool,
@@ -308,6 +313,7 @@ fn main() -> ExitCode {
         allow_empty: cli.allow_empty || cli.all,
         relative: cli.relative,
         continue_on_error: cli.continue_on_error,
+        serialize_overlapping: cli.serialize_overlapping,
         diff: cli.diff,
         diff_filter: cli.diff_filter,
         max_arg_length: cli.max_arg_length,

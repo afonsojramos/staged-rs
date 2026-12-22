@@ -101,9 +101,11 @@ fn monorepo_subpackage_config_discovery_and_toml_order() {
     fs::write(repo.join("packages/app/index.ts"), "v0\n").unwrap();
     run_git(&repo, &["add", "packages/app/index.ts"]);
 
-    // Run `staged` from inside `packages/app` with no explicit `--config`.
+    // Run `staged` from inside `packages/app` with no explicit `--config`. Both rules rewrite
+    // the same file, so they need `--serialize-overlapping` to run in config order.
     let out = Command::new(bin)
         .current_dir(repo.join("packages/app"))
+        .arg("--serialize-overlapping")
         .output()
         .unwrap();
     assert!(

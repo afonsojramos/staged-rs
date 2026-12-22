@@ -479,10 +479,10 @@ fn staged_plus_worktree_deleted_preserves_deletion() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Overlapping vs. disjoint globs
+// 6. Overlapping vs. disjoint globs with `serialize_overlapping`
 // ---------------------------------------------------------------------------
 #[test]
-fn overlapping_globs_serialize_and_disjoint_run_concurrently() {
+fn serialize_overlapping_orders_shared_files_and_runs_disjoint_concurrently() {
     let repo = TempRepo::new("overlap-dag");
     repo.write("app.ts", "raw\n");
     repo.write("style.css", "body {}\n");
@@ -529,6 +529,7 @@ fn overlapping_globs_serialize_and_disjoint_run_concurrently() {
 
     let mut opts = repo.options();
     opts.concurrency = 4;
+    opts.serialize_overlapping = true;
     let outcome = staged_core::run(&opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
     assert_eq!(repo.git_index_content("app.ts"), "step2\n");

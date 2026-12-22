@@ -90,8 +90,13 @@ pub struct RunOptions {
     pub diff: Option<String>,
     /// Optional `--diff-filter` for `--diff` mode (defaults to `"ACMR"`).
     pub diff_filter: Option<String>,
-    /// Max parallel tasks for disjoint file sets (defaults to available parallelism).
+    /// Max tasks that run in parallel (defaults to available parallelism).
     pub concurrency: usize,
+    /// Run tasks that share a matched file one after another, in declaration order
+    /// (`--serialize-overlapping`, `false` by default). By default they run in parallel like every
+    /// other task, matching `lint-staged`, so tasks that write the same files belong in one rule's
+    /// command list. Turn this on when overlapping rules write the same files.
+    pub serialize_overlapping: bool,
     /// Max command-line length before chunking file arguments (24KB Win / 128KB Unix).
     pub max_arg_length: Option<usize>,
     /// Emit full task stdout/stderr even on success (`--verbose`).
@@ -121,6 +126,7 @@ impl Default for RunOptions {
             diff: None,
             diff_filter: None,
             concurrency,
+            serialize_overlapping: false,
             max_arg_length: None,
             verbose: false,
             task_env: Vec::new(),
@@ -324,7 +330,7 @@ pub fn run(
         }
     };
 
-    // Phase 4b: Execute tasks across the overlap dependency DAG.
+    // Phase 4b: Execute tasks in parallel, ordering overlapping ones when requested.
     let targeted_files: BTreeSet<String> =
         tasks.iter().flat_map(|t| t.files.iter().cloned()).collect();
     session.snapshot_pre_task_worktree()?;
@@ -353,6 +359,7 @@ pub fn run(
         options.relative,
         options.continue_on_error,
         options.concurrency,
+        options.serialize_overlapping,
         &exec,
     );
 

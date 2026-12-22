@@ -6,7 +6,7 @@ This document explains how `staged-core` and `staged-cli` work under the hood, w
 
 `staged-rs` separates the execution engine from CLI concerns:
 
-- **`staged-core`** owns Git inspection, backup and rollback, partial-staging hiding and 3-way merging, glob matching, overlap DAG scheduling, argument chunking, and process-tree cancellation. It depends only on `thiserror` and standard library threads, with no C libraries and no async runtime.
+- **`staged-core`** owns Git inspection, backup and rollback, partial-staging hiding and 3-way merging, glob matching, task scheduling, argument chunking, and process-tree cancellation. It depends only on `thiserror` and standard library threads, with no C libraries and no async runtime.
 - **`staged-cli`** owns argument parsing (`clap`), config discovery (JSON, YAML, TOML, `package.{json,yaml,yml}`, and an on-demand Node.js worker for JS/TS configs), signal bridging (`ctrlc`), and terminal output.
 
 Embedders such as `vite-plus` depend only on `staged-core`, implement `CommandResolver` and `EventSink`, and link the engine directly into their existing binary.
@@ -51,12 +51,12 @@ git checkout-index -f -z --stdin
 
 If `checkout-index` fails partway through, `Drop` still observes `self.hidden == true` and restores the pre-run state instead of deleting the backup.
 
-### 5. Overlap DAG scheduling and execution
+### 5. Scheduling and execution
 
-`scheduler.rs` builds a directed acyclic graph over the resolved tasks in declaration order:
+`scheduler.rs` runs the resolved tasks on a bounded `std::thread::scope` pool:
 
-- If task B shares any matched file with an earlier task A, B gets a dependency edge from A.
-- Tasks with disjoint file sets have no dependency edges and run concurrently on a bounded `std::thread::scope` pool.
+- By default every task runs in parallel, also when tasks match the same files. `lint-staged` does the same, and users split read-only checks into separate rules to get that parallelism. Tasks that write the same files belong in one rule's command list.
+- With `RunOptions::serialize_overlapping` (`--serialize-overlapping`), the scheduler builds a directed acyclic graph in declaration order: if task B shares any matched file with an earlier task A, B waits for A. Tasks with disjoint file sets still run in parallel.
 - Inside a single task, steps run sequentially; actions inside a nested array step (`["a", ["b", "c"], "d"]`) run concurrently.
 - Commands whose arguments exceed `max_arg_length` (128 KB on Unix, 24 KB on Windows) are chunked automatically.
 - `git` commands always execute with `repo_root` as their working directory so repository-relative pathspecs match `lint-staged`.

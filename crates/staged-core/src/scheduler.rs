@@ -43,15 +43,20 @@ struct SchedulerState {
     results: Vec<Option<TaskResult>>,
 }
 
-/// Build the overlap dependency DAG: task `j` depends on the latest earlier task `i < j`
-/// for each file in `task[j].files` that also belonged to an earlier task.
-fn build_overlap_dag(tasks: &[ResolvedTask]) -> Vec<DagNode> {
-    let mut nodes: Vec<DagNode> = (0..tasks.len())
+/// Nodes without dependencies: every task may start as soon as a worker is free.
+fn independent_nodes(count: usize) -> Vec<DagNode> {
+    (0..count)
         .map(|_| DagNode {
             in_degree: 0,
             dependents: Vec::new(),
         })
-        .collect();
+        .collect()
+}
+
+/// Build the overlap dependency DAG: task `j` depends on the latest earlier task `i < j`
+/// for each file in `task[j].files` that also belonged to an earlier task.
+fn build_overlap_dag(tasks: &[ResolvedTask]) -> Vec<DagNode> {
+    let mut nodes = independent_nodes(tasks.len());
 
     let mut last_owner: HashMap<&str, usize> = HashMap::new();
 
@@ -96,13 +101,15 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-/// Map each task's repo-relative file paths into command arguments and run the overlap DAG.
+/// Map each task's repo-relative file paths into command arguments and run the tasks, in
+/// parallel unless `serialize_overlapping` orders the ones that share files.
 pub(crate) fn run_tasks(
     tasks: &[ResolvedTask],
     repo_to_file: &HashMap<&str, &StagedFile>,
     relative_paths: bool,
     continue_on_error: bool,
     concurrency: usize,
+    serialize_overlapping: bool,
     exec: &ExecContext<'_>,
 ) -> ScheduleOutcome {
     let ExecContext { cancel, sink, .. } = *exec;
@@ -122,7 +129,11 @@ pub(crate) fn run_tasks(
         });
     }
 
-    let dag = build_overlap_dag(tasks);
+    let dag = if serialize_overlapping {
+        build_overlap_dag(tasks)
+    } else {
+        independent_nodes(tasks.len())
+    };
     let mut ready = VecDeque::new();
     let mut in_degree = Vec::with_capacity(dag.len());
     for (idx, node) in dag.iter().enumerate() {

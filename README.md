@@ -90,6 +90,8 @@ staged
 
 ## Benchmarks
 
+These benchmarks measure the runner's own overhead, with tasks that do almost nothing. If your linters take seconds, they dominate the hook, and switching runners saves only this overhead.
+
 Measured with `hyperfine 2.0.0` in a 1,000-file TypeScript Git repository (20 directories, 50 files each) on Linux x86_64, Node.js `v26.15.1`, and Git `2.56.1`.
 
 ### Standalone CLI: `staged` vs `lint-staged 17.7.0`
@@ -153,7 +155,7 @@ Static JSON, YAML, TOML, and manifest configs never spawn Node.js. A lightweight
 
 ### Rule formats
 
-Commands in an array run sequentially. Nested arrays run their commands in parallel, matching `lint-staged` 17. Rules whose matched files overlap run sequentially in declaration order, while rules with disjoint file sets run concurrently.
+Commands in an array run sequentially. Nested arrays run their commands in parallel, matching `lint-staged` 17. Rules run in parallel, also when they match the same files, matching `lint-staged`. Put commands that write the same files in one rule's array, or pass `--serialize-overlapping` to run overlapping rules one after another in declaration order.
 
 ```json
 {
@@ -201,6 +203,7 @@ export default {
 | `--color` / `--no-color` | Force or disable ANSI colors in child task output. |
 | `-p, --concurrent <N\|BOOL>` | Concurrency limit (positive integer, `true`, or `false` for serial). Alias: `--concurrency`. |
 | `--no-concurrent` | Run one task at a time (same as `--concurrent=false`). |
+| `--serialize-overlapping` | Run rules that match the same file one after another, in config order (default: in parallel). |
 | `--continue-on-error` | Run all tasks to completion before rolling back on failure. |
 | `-d, --debug` | Print per-phase and per-command timing trace. |
 | `--diff <RANGE>` | Run on files from `git diff <RANGE>` (for example `origin/main...HEAD`) without touching the index. |
@@ -250,7 +253,7 @@ flowchart LR
     B -- Yes --> Z["Fast exit (~11 ms)"]
     B -- No --> C["2. Backup O & B<br/>(refs/staged-backup/&lt;id&gt;)"]
     C --> D["3. Hide unstaged hunks<br/>(checkout-index)"]
-    D --> E["4. Run overlap DAG<br/>(parallel disjoint, serial overlap)"]
+    D --> E["4. Run rules in parallel<br/>(or ordered by overlap)"]
     E --> F{"Tasks succeeded?"}
     F -- No --> R["Rollback via read-tree --reset<br/>(or keep changes with --no-revert)"]
     F -- Yes --> G["5. Stage fixes + batched<br/>parallel 3-way merge"]
@@ -271,7 +274,7 @@ flowchart LR
 
 </details>
 
-See [`docs/architecture.md`](docs/architecture.md) for a full walkthrough of the Git state machine, batched 3-way merge, overlap scheduler, and concurrency model.
+See [`docs/architecture.md`](docs/architecture.md) for a full walkthrough of the Git state machine, batched 3-way merge, scheduler, and concurrency model.
 
 ## Workspace layout
 

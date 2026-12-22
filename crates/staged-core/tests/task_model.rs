@@ -975,3 +975,35 @@ fn symlink_index_mode_and_deleted_files_in_all_and_diff() {
     assert_eq!(outcome.status, RunStatus::Success);
     assert_eq!(fs::read_to_string(&log_file).unwrap(), "gone.txt\n");
 }
+
+/// Rules that match the same file run at the same time, like lint-staged: users split read-only
+/// checks into separate globs to get exactly that (#1). Each task waits for the other to start,
+/// so running them in sequence would time out and fail.
+#[cfg(unix)]
+#[test]
+fn overlapping_rules_run_in_parallel_by_default() {
+    let repo = Repo::new("overlap-parallel");
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let marks = repo.root.join(".git/marks");
+    fs::create_dir_all(&marks).unwrap();
+    let wait_for = |me: &str, other: &str| {
+        sh(&format!(
+            "touch {me}; i=0; while [ ! -f {other} ]; do i=$((i+1)); [ $i -gt 300 ] && exit 9; sleep 0.01; done",
+            me = quote(&marks.join(me)),
+            other = quote(&marks.join(other)),
+        ))
+    };
+    let rules = StaticRules::new(vec![
+        StaticRule::new("*.txt", vec![wait_for("left", "right")]),
+        StaticRule::new("*", vec![wait_for("right", "left")]),
+    ]);
+    let options = RunOptions {
+        concurrency: 2,
+        ..repo.options()
+    };
+
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+}

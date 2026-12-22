@@ -137,7 +137,7 @@ impl CommandList {
 }
 
 /// Custom ordered map wrapper so JSON/YAML/TOML rule declaration order is preserved without
-/// needing extra crate features (declaration order controls overlap serialization).
+/// needing extra crate features (declaration order matters with `--serialize-overlapping`).
 struct OrderedRules(Vec<StaticRule>);
 
 impl<'de> Deserialize<'de> for OrderedRules {

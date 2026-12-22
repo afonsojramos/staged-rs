@@ -25,8 +25,9 @@ Before inspecting Git state, `GitSession` acquires an exclusive non-blocking OS 
 
 ### 2. Inspection and pure-resolver fast path
 
-`inspect_repo_locked` reads the Git index and working tree via `git status --porcelain=v2 -z` (or `git diff --raw -z` in `--diff` / `--diff-filter` mode, or `git ls-files -z` in `--all` mode).
+`inspect_repo_locked` reads the Git index and working tree via `git status --porcelain=v1 -z` (or `git diff --raw -z` in `--diff` / `--diff-filter` mode, or `git ls-files -z` in `--all` mode).
 
+- `git status`, the staged modes (`git diff --cached --raw`), and `HEAD` are read in parallel. `git status` lists untracked files only for `--hide-all`, because finding them walks every directory.
 - Authoritative Git index modes filter out submodules (`160000`) and symlinks (`120000`), even when `core.symlinks=false` on Windows or when a symlink is deleted in the working tree (`AD`/`MD`).
 - Every internal Git command sets `GIT_LITERAL_PATHSPECS=1` and `-c core.quotepath=false` so route paths such as `src/routes/[id]/page.tsx`, spaces, and non-ASCII filenames never trigger pathspec globbing or octal quoting.
 - If `resolver.is_pure_for(&ctx)` returns `true` and zero tasks match the staged files, the session exits immediately before creating any backup or touching disk.
@@ -37,7 +38,9 @@ Before inspecting Git state, `GitSession` acquires an exclusive non-blocking OS 
 Instead of touching `refs/stash`, `staged-core` builds two tree objects using an isolated temporary `GIT_INDEX_FILE` inside `<git-dir>/staged-run-<id>/`:
 
 1. **`O` (original index tree)**: `git write-tree` on the live index.
-2. **`B` (original working-tree snapshot)**: copies the live index to `<run-dir>/backup.index`, updates it with every tracked working-tree modification and deletion (`git update-index`), and runs `git write-tree`.
+2. **`B` (original working-tree snapshot)**: copies the live index to `<run-dir>/backup.index`, updates it with every tracked working-tree modification and deletion (`git add -u`), and runs `git write-tree`.
+
+Both trees are built in parallel because they use separate index files. The ref is written, and anything is hidden, only after both succeed.
 
 When `stash` is enabled, `staged-core` writes a stash-compatible merge commit (parent 1 = `HEAD`, parent 2 = `O`, tree = `B` when `HEAD` exists) and pins it at a private ref `refs/staged-backup/<id>`. When `--no-stash` is passed and partially staged files still need hiding, `staged-core` builds `backup.index`, `O`, and `B` without writing any ref.
 
@@ -64,7 +67,7 @@ If `checkout-index` fails partway through, `Drop` still observes `self.hidden ==
 
 ### 6. Staging and batched parallel 3-way merge
 
-After tasks finish, `staged-core` detects tracked files modified during the run and handles two cases:
+After tasks finish, `staged-core` detects tracked files modified during the run and stages them with `git add`. For more than 100 files it uses `git update-index`, because `git add` compares every path with every index entry. Sparse checkouts, and paths that a task replaced with a directory, always use `git add`. Hidden files fall into two cases:
 
 - **Untouched hidden files**: Restored in one `GIT_INDEX_FILE=backup.index git checkout-index -f -z --stdin` call (and `AD`/`MD` worktree deletions re-applied).
 - **Hidden files modified by tasks**: Merged via `merge_partial_files` in `crates/staged-core/src/git/merge.rs`:
@@ -75,7 +78,7 @@ After tasks finish, `staged-core` detects tracked files modified during the run 
 If any file conflicts:
 
 1. `staged-core` writes a neutral binary-safe diff (`git diff --no-ext-diff --no-color --binary`) from `O` to `B` for the conflicted paths before modifying the index or clearing `self.hidden`.
-2. When rollback is enabled (`stash && revert`), `staged-core` rolls back atomically and leaves the conflict patch at `<git-dir>/staged-unstaged-conflict.patch`.
+2. When rollback is enabled (`stash && revert`), `staged-core` rolls back atomically and leaves the conflict patch at `<git-dir>/staged-unstaged.patch`.
 3. When rollback is disabled (`--no-revert` or `--no-stash`), `staged-core` stages task fixes, writes all clean merges back, restores untouched unstaged files, and reports the saved conflict patch path.
 
 ### Atomic rollback without `git reset --hard`

@@ -56,7 +56,9 @@ TASKS = [
     f"sh -c 'echo generated > {GENERATED}'",
     "sh -c 'echo new > created.ts'",
     "sh -c 'exit 3'",
-    "sh -c 'git diff-files --quiet || exit 3'",
+    # Compares contents. `git diff-files` also counts a file that was rewritten without a change, but
+    # only when that happened in a later second.
+    "sh -c 'git --no-optional-locks diff --quiet || exit 3'",
 ]
 STAGING_TASKS = ["git add", "sh -c 'git add -u'"]
 FLAGS = [
@@ -158,10 +160,13 @@ class Case:
         if self.mode == "direct":
             return subprocess.run(command, cwd=self.repo, capture_output=True, text=True)
         # Through a hook, where Git passes its own temporary index.
-        hook = self.repo / ".git/hooks/pre-commit"
-        hook.parent.mkdir(exist_ok=True)
+        hook = self.config.with_name("pre-commit")
         hook.write_text("#!/bin/sh\nexec " + " ".join(f"'{word}'" for word in command) + "\n")
         hook.chmod(0o755)
+        # Not written in place: a process that another thread starts meanwhile inherits the open
+        # file for a moment, and Linux does not run a file that is open for writing.
+        (self.repo / ".git/hooks").mkdir(exist_ok=True)
+        subprocess.run(["cp", hook, self.repo / ".git/hooks/pre-commit"], check=True)
         paths = ["--", *self.paths] if self.mode in ("commit -i", "commit --only") else []
         commit = ["git", *self.mode.split(), "-q", "-m", "fuzz", *paths]
         return subprocess.run(commit, cwd=self.repo, capture_output=True, text=True)

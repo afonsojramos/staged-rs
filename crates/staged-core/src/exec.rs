@@ -86,6 +86,8 @@ pub(crate) struct ExecContext<'a> {
     pub cancel: &'a CancelToken,
     /// Set when another action failed and the run is stopping.
     pub abort: &'a AtomicBool,
+    /// Exists while a Git command writes the index.
+    pub index_lock: &'a Path,
     pub sink: &'a dyn EventSink,
 }
 
@@ -116,10 +118,10 @@ pub(crate) fn execute_command_spec(
         default_cwd,
         max_arg_length,
         continue_on_error,
-        task_env,
         cancel,
         abort,
         sink,
+        ..
     } = *ctx;
     let cwd = command_cwd(spec, repo_root, default_cwd);
     let display = spec.title.clone();
@@ -161,8 +163,7 @@ pub(crate) fn execute_command_spec(
         });
 
         let started = Instant::now();
-        let run_res =
-            spawn_and_wait_cancellable(spec, chunk, repo_root, cwd, task_env, cancel, abort);
+        let run_res = spawn_and_wait_cancellable(spec, chunk, cwd, ctx);
         let duration = started.elapsed();
 
         match run_res {
@@ -276,12 +277,17 @@ enum SpawnWaitResult {
 fn spawn_and_wait_cancellable(
     spec: &CommandSpec,
     extra_files: &[String],
-    repo_root: &Path,
     cwd: &Path,
-    task_env: &[(OsString, OsString)],
-    cancel: &CancelToken,
-    abort: &AtomicBool,
+    ctx: &ExecContext<'_>,
 ) -> std::io::Result<SpawnWaitResult> {
+    let ExecContext {
+        repo_root,
+        task_env,
+        cancel,
+        abort,
+        index_lock,
+        ..
+    } = *ctx;
     let bin_dirs = collect_node_modules_bins(cwd, repo_root);
     let (resolved_program, augmented_path) = resolve_program_and_path(&spec.program, &bin_dirs);
 
@@ -351,6 +357,9 @@ fn spawn_and_wait_cancellable(
             }
             if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
                 was_cancelled = true;
+                if cfg!(windows) {
+                    let_git_write_the_index(index_lock);
+                }
                 // Close Windows job handle first (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) so
                 // grandchildren release inherited stdout/stderr pipes before joining readers.
                 let _ = job_guard.take();
@@ -373,6 +382,16 @@ fn spawn_and_wait_cancellable(
             })
         }
     })
+}
+
+/// Windows gives a killed process no chance to clean up, so a `git add` would leave its lock behind
+/// and block every later one. Writing the index takes milliseconds. When the lock stays for longer,
+/// it probably belongs to a program that is not part of the task.
+fn let_git_write_the_index(index_lock: &Path) {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while index_lock.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// How long to sleep before checking a running command again: a tenth of its runtime so far, so

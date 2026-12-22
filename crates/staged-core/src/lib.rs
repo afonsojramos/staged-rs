@@ -375,6 +375,7 @@ pub fn run(
         .collect();
 
     let abort = AtomicBool::new(false);
+    let index_lock = session.index_lock();
     let exec = ExecContext {
         repo_root: &session.snapshot().repo_root,
         default_cwd: &options.cwd,
@@ -383,6 +384,7 @@ pub fn run(
         task_env: &options.task_env,
         cancel,
         abort: &abort,
+        index_lock: &index_lock,
         sink,
     };
     let inputs_cache = cache_plan.inputs_cache(options, &session, max_arg_length);

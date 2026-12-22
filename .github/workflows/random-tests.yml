@@ -1,0 +1,64 @@
+name: Random tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: The first seed
+        default: "1"
+      scale:
+        description: How many times more cases than for a pull request
+        default: "1"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compare:
+    name: Compare with lint-staged, picomatch & --no-cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # A pull request always gets the same cases, so it can only fail because of its own changes.
+      # Every night gets new ones.
+      SEED: ${{ github.event_name == 'schedule' && github.run_id || inputs.seed || '1' }}
+      SCALE: ${{ github.event_name == 'schedule' && '10' || inputs.scale || '1' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build
+        run: |
+          cargo build --release -p staged-cli
+          cargo build --release -p staged-core --example match_globs
+      - name: Install lint-staged and picomatch
+        run: npm ci --ignore-scripts
+        working-directory: fuzz
+      - name: Match globs like picomatch
+        run: python3 fuzz/globs.py --seed "$SEED" --count "$((20000 * SCALE))"
+      - name: End like lint-staged
+        if: ${{ !cancelled() }}
+        run: python3 fuzz/lint_staged.py --seed "$SEED" --count "$((1000 * SCALE))"
+      - name: Never skip a check that fails
+        if: ${{ !cancelled() }}
+        run: python3 fuzz/skips.py --seed "$SEED" --count "$((100 * SCALE))"
+      - name: Lose nothing when a run is killed
+        if: ${{ !cancelled() }}
+        env:
+          RUNS: ${{ github.event_name == 'schedule' && '1000' || '100' }}
+        run: STAGED_CRASH_RUNS="$RUNS" cargo test --release -p staged-cli --test concurrency runs_killed_at_any_moment_lose_nothing

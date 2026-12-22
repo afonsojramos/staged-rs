@@ -43,6 +43,8 @@ pub struct RecoveryInfo {
 #[derive(Debug, Clone, Copy)]
 pub struct ApplyOptions {
     pub fail_on_changes: bool,
+    /// See [`RunOptions::fail_on_staged_changes`](crate::RunOptions::fail_on_staged_changes).
+    pub fail_on_staged_changes: bool,
     pub allow_empty: bool,
     pub revert_on_error: bool,
     pub stage_changes: bool,
@@ -63,6 +65,33 @@ pub enum ApplyOutcome {
         modified_files: Vec<String>,
     },
     Conflict(RecoveryInfo),
+}
+
+/// What the tasks of a run changed.
+#[derive(Debug, Default)]
+struct TaskChanges {
+    /// Tracked files whose content or executable bit changed on disk, and that are not staged.
+    unstaged: Vec<String>,
+    /// Files that a task changed and staged completely, so they equal the index.
+    self_staged: Vec<String>,
+    /// Paths whose index entry changed. A task can also stage a deletion, or a part of a file.
+    index: Vec<String>,
+}
+
+impl TaskChanges {
+    fn is_empty(&self) -> bool {
+        self.unstaged.is_empty() && self.index.is_empty()
+    }
+
+    /// Every tracked file that is not as it was.
+    fn files(&self) -> Vec<String> {
+        [self.unstaged.as_slice(), &self.self_staged].concat()
+    }
+}
+
+struct IndexChange {
+    path: String,
+    deleted: bool,
 }
 
 struct BackupState {
@@ -178,7 +207,11 @@ pub struct GitSession {
     /// Pre-task disk fingerprints used in `--no-stash` mode so pre-existing unstaged edits on
     /// partially-staged files are not mistaken for task mutations.
     pre_task_fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
-    /// Whether the tasks left every tracked file as it was, once known.
+    /// Tree of the index right before the tasks. `None` when nothing needs the comparison.
+    pre_task_index_tree: Option<String>,
+    /// The index file at the same moment, which usually shows that no comparison is needed.
+    pre_task_index_file: Option<Stamp>,
+    /// Whether the tasks left every tracked file and the index as they were, once known.
     tasks_changed_nothing: Option<bool>,
     /// Exact tracked repo-relative paths hidden during `hide_unstaged()`, which restoring follows.
     hidden_paths: Vec<String>,
@@ -206,6 +239,8 @@ impl GitSession {
             include_untracked: false,
             backup: None,
             pre_task_fingerprints: None,
+            pre_task_index_tree: None,
+            pre_task_index_file: None,
             tasks_changed_nothing: None,
             hidden_paths: Vec::new(),
             hidden_untracked: Vec::new(),
@@ -226,7 +261,16 @@ impl GitSession {
     /// content. Comparing the same `git diff` after the tasks then shows exactly what the tasks
     /// changed, like lint-staged's before and after diffs, whatever the mode: hidden or visible
     /// unstaged edits, `--diff`, intent-to-add files, or submodules.
-    pub fn snapshot_pre_task_worktree(&mut self) -> Result<(), GitError> {
+    ///
+    /// `git diff` does not show what a task stages itself. The backup has the index to compare
+    /// with. Without a backup, `record_index` stores it.
+    pub fn snapshot_pre_task_worktree(&mut self, record_index: bool) -> Result<(), GitError> {
+        self.pre_task_index_tree = match &self.backup {
+            Some(backup) => Some(backup.orig_index_tree.clone()),
+            // Fails for an index with conflicts, which only `--diff` accepts.
+            None if record_index => self.git.run_string(&["write-tree"]).ok(),
+            None => None,
+        };
         let before = self.worktree_changes()?;
         let mut map = HashMap::with_capacity(before.len());
         let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
@@ -241,6 +285,8 @@ impl GitSession {
             map.insert(path, fingerprint);
         }
         self.pre_task_fingerprints = Some(map);
+        // Last, because `git diff` can write the index to remember what it found on disk.
+        self.pre_task_index_file = stamp(&self.snapshot.index_file);
         self.worktree_touched = true;
         Ok(())
     }
@@ -282,14 +328,26 @@ impl GitSession {
         }
     }
 
-    /// Tracked files whose content or executable bit the tasks changed, anywhere in the
-    /// repository. Empty when no tasks ran.
-    fn task_changes(&self) -> Result<Vec<String>, GitError> {
+    /// What the tasks changed, anywhere in the repository. Empty when no tasks ran.
+    fn task_changes(&self) -> Result<TaskChanges, GitError> {
         let Some(before) = self.pre_task_fingerprints.as_ref() else {
-            return Ok(Vec::new());
+            return Ok(TaskChanges::default());
         };
-        Ok(self
-            .worktree_changes()?
+        let (differ_from_index, index_changes) = thread::scope(|scope| {
+            let index_changes = scope.spawn(|| self.index_changes());
+            (self.worktree_changes(), join_scoped(index_changes))
+        });
+        let (differ_from_index, index_changes) = (differ_from_index?, index_changes?);
+
+        let self_staged: Vec<String> = {
+            let differ: HashSet<&String> = differ_from_index.iter().collect();
+            index_changes
+                .iter()
+                .filter(|change| !change.deleted && !differ.contains(&change.path))
+                .map(|change| change.path.clone())
+                .collect()
+        };
+        let unstaged = differ_from_index
             .into_iter()
             .filter(|path| match before.get(path) {
                 None => true,
@@ -297,7 +355,48 @@ impl GitSession {
                     *fingerprint != file_fingerprint(&self.snapshot.repo_root.join(path))
                 }
             })
-            .collect())
+            .collect();
+        Ok(TaskChanges {
+            unstaged,
+            self_staged,
+            index: index_changes
+                .into_iter()
+                .map(|change| change.path)
+                .collect(),
+        })
+    }
+
+    /// Entries of the index that changed since [`Self::snapshot_pre_task_worktree`].
+    fn index_changes(&self) -> Result<Vec<IndexChange>, GitError> {
+        let Some(tree) = &self.pre_task_index_tree else {
+            return Ok(Vec::new());
+        };
+        // Git replaces the file to change it. When Git dropped it with its commit, nothing counts.
+        let now = stamp(&self.snapshot.index_file);
+        if now.is_none() || now == self.pre_task_index_file {
+            return Ok(Vec::new());
+        }
+        let raw = self.git.run(&[
+            "diff",
+            "--cached",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=all",
+            tree,
+            "--",
+        ])?;
+        let mut fields = raw.split(|&b| b == 0).filter(|field| !field.is_empty());
+        let mut changes = Vec::new();
+        while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+            if let Ok(path) = String::from_utf8(path.to_vec()) {
+                changes.push(IndexChange {
+                    path,
+                    deleted: status == b"D",
+                });
+            }
+        }
+        Ok(changes)
     }
 
     pub fn snapshot(&self) -> &RepoSnapshot {
@@ -848,11 +947,11 @@ impl GitSession {
         &self.git
     }
 
-    /// Whether the tasks left every tracked file as it was. Compares now unless
+    /// Whether the tasks left every tracked file and the index as they were. Compares now unless
     /// [`Self::apply_and_merge`] already did.
     pub(crate) fn tasks_changed_nothing(&self) -> bool {
         self.tasks_changed_nothing
-            .unwrap_or_else(|| self.task_changes().is_ok_and(|changed| changed.is_empty()))
+            .unwrap_or_else(|| self.task_changes().is_ok_and(|changes| changes.is_empty()))
     }
 
     /// Phase 5: Stage the tasks' changes, 3-way merge the hidden files they changed, and restore
@@ -865,6 +964,7 @@ impl GitSession {
     ) -> Result<ApplyOutcome, GitError> {
         let ApplyOptions {
             fail_on_changes,
+            fail_on_staged_changes,
             allow_empty,
             revert_on_error,
             stage_changes,
@@ -872,29 +972,28 @@ impl GitSession {
         // lint-staged stages every tracked file a task changes, not only the matched ones, so
         // generated files and lockfiles join the commit. For `git commit <paths>` it stages
         // only matched files, because the other paths are not part of that commit.
-        let changed = self.task_changes()?;
-        self.tasks_changed_nothing = Some(changed.is_empty());
-        let modified: Vec<String> = if self.pending_default_index().is_some() {
-            changed
-                .iter()
-                .filter(|path| targeted_files.contains(*path))
-                .cloned()
-                .collect()
-        } else {
-            changed.clone()
-        };
+        let by_tasks = self.task_changes()?;
+        self.tasks_changed_nothing = Some(by_tasks.is_empty());
+        let changed = by_tasks.files();
+        let modified = self.part_of_commit(&changed, targeted_files);
 
-        if fail_on_changes && !modified.is_empty() {
-            let recovery = if revert_on_error && self.stash_enabled {
-                self.rollback(false)?;
-                None
-            } else {
-                self.keep_changes(&changed)?
-            };
-            return Ok(ApplyOutcome::FailedOnChanges {
-                modified_files: modified,
-                recovery,
-            });
+        if fail_on_changes {
+            let mut failed_on = self.part_of_commit(&by_tasks.unstaged, targeted_files);
+            if fail_on_staged_changes {
+                failed_on = merge_unique_paths(&failed_on, &by_tasks.index);
+            }
+            if !failed_on.is_empty() {
+                let recovery = if revert_on_error && self.stash_enabled {
+                    self.rollback(false)?;
+                    None
+                } else {
+                    self.keep_changes(&changed)?
+                };
+                return Ok(ApplyOutcome::FailedOnChanges {
+                    modified_files: failed_on,
+                    recovery,
+                });
+            }
         }
 
         // `--diff` mode: never mutate the index. If a direct caller hid changes before passing
@@ -1203,19 +1302,21 @@ impl GitSession {
         &mut self,
         targeted_files: &BTreeSet<String>,
     ) -> Result<(Vec<String>, Option<RecoveryInfo>), GitError> {
-        let changed = self.task_changes()?;
-        let modified: Vec<String> = if self.pending_default_index().is_some() {
-            changed
-                .iter()
-                .filter(|path| targeted_files.contains(*path))
-                .cloned()
-                .collect()
-        } else {
-            changed.clone()
-        };
+        let changed = self.task_changes()?.files();
+        let modified = self.part_of_commit(&changed, targeted_files);
         self.stage_paths(&modified)?;
         let recovery = self.keep_changes(&changed)?;
         Ok((modified, recovery))
+    }
+
+    /// The changed files to stage. `git commit <paths>` only takes the files that rules matched.
+    fn part_of_commit(&self, changed: &[String], targeted_files: &BTreeSet<String>) -> Vec<String> {
+        let all = self.pending_default_index().is_none();
+        changed
+            .iter()
+            .filter(|path| all || targeted_files.contains(*path))
+            .cloned()
+            .collect()
     }
 
     /// End a run without reverting (`--no-revert`, or `--fail-on-changes` without `--revert`):
@@ -1224,7 +1325,7 @@ impl GitSession {
     /// the task's version stays and the returned recovery info names the kept backup.
     pub fn keep_task_changes(&mut self) -> Result<Option<RecoveryInfo>, GitError> {
         let changed = if self.hidden {
-            self.task_changes()?
+            self.task_changes()?.files()
         } else {
             Vec::new()
         };
@@ -2310,6 +2411,33 @@ fn file_fingerprint(path: &std::path::Path) -> Option<Fingerprint> {
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     Some((bytes.len() as u64, hash, is_executable(&meta)))
+}
+
+/// Identity of a file that is replaced as a whole when it changes.
+type Stamp = Vec<i128>;
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let own = {
+        use std::os::unix::fs::MetadataExt;
+        [
+            i128::from(meta.ino()),
+            i128::from(meta.mtime()),
+            i128::from(meta.mtime_nsec()),
+            i128::from(meta.ctime()),
+            i128::from(meta.ctime_nsec()),
+        ]
+    };
+    #[cfg(windows)]
+    let own = {
+        use std::os::windows::fs::MetadataExt;
+        [
+            i128::from(meta.creation_time()),
+            i128::from(meta.last_write_time()),
+        ]
+    };
+    Some([&[i128::from(meta.len())][..], &own].concat())
 }
 
 #[cfg(unix)]

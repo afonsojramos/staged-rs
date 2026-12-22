@@ -84,8 +84,11 @@ pub struct RunOptions {
     pub hide_all: bool,
     /// Roll back to pre-run snapshot on task failure, conflict, or SIGINT.
     pub revert: bool,
-    /// Fail the run if any task changes a tracked file (`--fail-on-changes`).
+    /// Fail the run if any task changes a tracked file (`--fail-on-changes`). As in lint-staged, a
+    /// change that the task stages itself does not count.
     pub fail_on_changes: bool,
+    /// With `fail_on_changes`, changes that a task stages itself count too (`--check`).
+    pub fail_on_staged_changes: bool,
     /// Allow tasks to produce an empty staged diff without failing.
     pub allow_empty: bool,
     /// Pass file paths relative to each command's cwd instead of absolute paths (`--relative`).
@@ -124,6 +127,7 @@ impl Default for RunOptions {
             hide_all: false,
             revert: true,
             fail_on_changes: false,
+            fail_on_staged_changes: false,
             allow_empty: false,
             relative: false,
             continue_on_error: false,
@@ -361,7 +365,7 @@ pub fn run(
         Some(plan) => plan,
         None => CachePlan::new(options, &session, &tasks, max_arg_length, sink),
     };
-    session.snapshot_pre_task_worktree()?;
+    session.snapshot_pre_task_worktree(options.fail_on_staged_changes)?;
 
     let repo_to_file: HashMap<&str, &StagedFile> = session
         .snapshot()
@@ -498,6 +502,7 @@ pub fn run(
         &targeted_files,
         ApplyOptions {
             fail_on_changes: options.fail_on_changes,
+            fail_on_staged_changes: options.fail_on_staged_changes,
             allow_empty: effective_allow_empty,
             revert_on_error: options.revert,
             stage_changes: !is_diff_mode,

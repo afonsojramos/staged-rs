@@ -2105,6 +2105,7 @@ fn public_session_api_handles_late_hide_untracked_and_no_stage_when_hidden() {
             &std::collections::BTreeSet::new(),
             ApplyOptions {
                 fail_on_changes: false,
+                fail_on_staged_changes: false,
                 allow_empty: true,
                 revert_on_error: true,
                 stage_changes: false,
@@ -2805,5 +2806,97 @@ fn edits_in_a_file_after_git_add_n_survive_a_failed_run() {
         assert_eq!(repo.read("wip.ts"), "precious\n", "{script}");
         assert_eq!(repo.git(&["status", "--porcelain=v1"]), status, "{script}");
         repo.assert_no_leftover_artifacts();
+    }
+}
+
+/// Many lint-staged configs end with `git add`. Then the file equals the index after the task, but
+/// it did change.
+#[test]
+fn a_fix_that_the_task_stages_itself_is_merged_with_the_unstaged_edits() {
+    let repo = TempRepo::new("self-staged");
+    let base = make_numbered_lines(12);
+    repo.write("a.txt", &base);
+    repo.write("b.txt", &base);
+    repo.commit_all("init");
+    let staged = base.replace("line 02: original", "line 02: raw");
+    for file in ["a.txt", "b.txt"] {
+        repo.write(file, &staged);
+        repo.git(&["add", file]);
+        repo.write(
+            file,
+            &staged.replace("line 11: original", "line 11: unstaged"),
+        );
+    }
+    let fix = r#"for f in "$@"; do sed 's/raw/fixed/' "$f" > "$f.new" && mv "$f.new" "$f"; done"#;
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "a.txt",
+        vec![sh_cmd(fix), sh_cmd(r#"git add -- "$@""#)],
+    )]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(outcome.modified_files, ["a.txt"]);
+    let fixed = staged.replace("line 02: raw", "line 02: fixed");
+    assert_eq!(repo.git_index_content("a.txt"), fixed);
+    assert_eq!(
+        repo.read("a.txt"),
+        fixed.replace("line 11: original", "line 11: unstaged")
+    );
+    assert_eq!(repo.git_index_content("b.txt"), staged);
+    assert_eq!(
+        repo.read("b.txt"),
+        staged.replace("line 11: original", "line 11: unstaged")
+    );
+    repo.assert_no_leftover_artifacts();
+}
+
+/// `--check` promises to fail when a tracked file changes. A task that stages its change, or a
+/// deletion, leaves nothing for `git diff` to show.
+#[test]
+fn fail_on_changes_sees_what_a_task_stages() {
+    for script in [
+        "echo changed > other.md && git add other.md",
+        "git rm -q other.md",
+        "echo new > new.md && git add new.md",
+    ] {
+        for (stash, all) in [(true, false), (false, false), (false, true)] {
+            let repo = TempRepo::new("staged-change");
+            repo.write("a.txt", "a\n");
+            repo.write("other.md", "other\n");
+            repo.commit_all("init");
+            repo.write("a.txt", "staged\n");
+            repo.git(&["add", "a.txt"]);
+            let index = repo.git(&["ls-files", "--stage"]);
+            let mut command = sh_cmd(script);
+            command.append_files = false;
+            let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![command])]);
+            let options = RunOptions {
+                fail_on_changes: true,
+                fail_on_staged_changes: true,
+                stash,
+                all,
+                ..repo.options()
+            };
+            let outcome =
+                staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+            let context = format!("{script}, stash: {stash}, all: {all}");
+            assert_eq!(outcome.status, RunStatus::FailedOnChanges, "{context}");
+            assert_eq!(outcome.modified_files.len(), 1, "{context}");
+            if stash {
+                assert_eq!(repo.git(&["ls-files", "--stage"]), index, "{context}");
+                assert_eq!(repo.read("other.md"), "other\n", "{context}");
+                // lint-staged accepts what a task stages with `--fail-on-changes`.
+                let lenient = RunOptions {
+                    fail_on_staged_changes: false,
+                    ..options
+                };
+                let outcome =
+                    staged_core::run(&lenient, &rules, &NoopEventSink, &CancelToken::new())
+                        .unwrap();
+                assert_eq!(outcome.status, RunStatus::Success, "{context}");
+                assert_ne!(repo.git(&["ls-files", "--stage"]), index, "{context}");
+            }
+            repo.assert_no_leftover_artifacts();
+        }
     }
 }

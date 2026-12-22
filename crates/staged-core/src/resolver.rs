@@ -259,7 +259,7 @@ impl ResolvedTask {
     pub fn new(label: impl Into<String>, steps: Vec<Vec<TaskAction>>, files: Vec<String>) -> Self {
         Self {
             label: label.into(),
-            access: Access::guess(&steps),
+            access: Access::guess(&steps, &files),
             steps,
             files,
             inputs: None,

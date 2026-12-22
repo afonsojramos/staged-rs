@@ -5,6 +5,8 @@
 //! waits for no reason, and a fixer that is not recognized runs in parallel with the other rules,
 //! which is what lint-staged does with every rule.
 
+use std::collections::HashSet;
+
 use crate::resolver::{CommandSpec, TaskAction};
 
 /// What a task does to the files it matches, which decides what it waits for.
@@ -82,25 +84,33 @@ const WRITE_WORDS: [&str; 8] = [
 ];
 
 impl Access {
-    /// Guess what a lint-staged rule does from its commands. Functions show nothing.
-    pub fn guess(steps: &[Vec<TaskAction>]) -> Self {
-        let writes = steps.iter().flatten().any(|action| match action {
-            TaskAction::Command(spec) => looks_like_fixer(spec),
-            TaskAction::Callback { .. } => false,
+    /// Guess what a lint-staged rule does to `files` from its commands. JavaScript tasks show
+    /// nothing.
+    pub fn guess(steps: &[Vec<TaskAction>], files: &[String]) -> Self {
+        let mut commands = steps.iter().flatten().filter_map(|action| match action {
+            TaskAction::Command(spec) => Some(spec),
+            TaskAction::Callback { .. } => None,
         });
-        if writes { Self::Writes } else { Self::Unknown }
+        // A function puts the names of the files into the command. They say nothing about it, and
+        // can be absolute or relative to any directory.
+        let names: HashSet<&str> = files.iter().map(|file| file_name(file)).collect();
+        if commands.any(|spec| looks_like_fixer(spec, &names)) {
+            Self::Writes
+        } else {
+            Self::Unknown
+        }
     }
 }
 
-fn looks_like_fixer(spec: &CommandSpec) -> bool {
-    // A function interpolates the file names, which say nothing about the command, so stop at
-    // the first one. `sh -c "eslint --fix"` has the command in one argument.
+fn looks_like_fixer(spec: &CommandSpec, file_names: &HashSet<&str>) -> bool {
+    let is_file = |word: &str| !spec.append_files && file_names.contains(file_name(word));
+    // `sh -c "eslint --fix"` has the command in one argument.
     let arguments: Vec<&str> = spec
         .args
         .iter()
+        .filter(|arg| !is_file(arg))
         .flat_map(|arg| arg.split([' ', '\t', '\n', ';', '&', '|', '(', ')']))
-        .filter(|word| !word.is_empty())
-        .take_while(|word| spec.append_files || !word.starts_with('/'))
+        .filter(|word| !word.is_empty() && !is_file(word))
         .collect();
     let has = |options: &[&str]| arguments.iter().any(|word| options.contains(word));
     if has(&DRY_RUN_OPTIONS) {
@@ -138,7 +148,7 @@ fn looks_like_fixer(spec: &CommandSpec) -> bool {
 
 /// `./node_modules/.bin/eslint.cmd` is `eslint`, and `scripts/format.js` is `format`.
 fn base_name(word: &str) -> &str {
-    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let name = file_name(word);
     let extensions = [
         ".cmd", ".exe", ".bat", ".ps1", ".sh", ".js", ".mjs", ".cjs", ".ts", ".mts", ".py", ".phar",
     ];
@@ -146,6 +156,10 @@ fn base_name(word: &str) -> &str {
         .iter()
         .find_map(|extension| name.strip_suffix(extension))
         .unwrap_or(name)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
 /// The last word counts: `format:check` only reports, and `check:fix` writes.
@@ -162,7 +176,7 @@ mod tests {
 
     fn guess(command: &str) -> Access {
         let spec = CommandSpec::parse_command_string(command).unwrap();
-        Access::guess(&[vec![spec.into()]])
+        Access::guess(&[vec![spec.into()]], &[])
     }
 
     #[test]
@@ -227,12 +241,27 @@ mod tests {
 
     #[test]
     fn file_names_from_a_function_say_nothing() {
-        let mut spec =
-            CommandSpec::parse_command_string("tsc --noEmit /repo/src/format.ts").unwrap();
-        spec.append_files = false;
-        assert_eq!(Access::guess(&[vec![spec.into()]]), Access::Unknown);
-        let mut spec = CommandSpec::parse_command_string("/repo/bin/eslint --fix /a.ts").unwrap();
-        spec.append_files = false;
-        assert_eq!(Access::guess(&[vec![spec.into()]]), Access::Writes);
+        let files = ["src/format.ts".to_owned(), "app/(shop)/fix.ts".to_owned()];
+        for (command, access) in [
+            ("tsc --noEmit /repo/src/format.ts", Access::Unknown),
+            ("tsc --noEmit C:/repo/src/format.ts", Access::Unknown),
+            ("tsc --noEmit src/format.ts ../format.ts", Access::Unknown),
+            ("tsc --noEmit /repo/app/(shop)/fix.ts", Access::Unknown),
+            ("/repo/bin/eslint --fix /repo/src/format.ts", Access::Writes),
+            (
+                "eslint -c /repo/.eslintrc --fix /repo/src/format.ts",
+                Access::Writes,
+            ),
+            ("eslint /repo/src/format.ts --fix", Access::Writes),
+            ("node scripts/format.js /repo/src/format.ts", Access::Writes),
+        ] {
+            let mut spec = CommandSpec::parse_command_string(command).unwrap();
+            spec.append_files = false;
+            assert_eq!(
+                Access::guess(&[vec![spec.into()]], &files),
+                access,
+                "{command}"
+            );
+        }
     }
 }

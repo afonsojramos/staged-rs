@@ -7,7 +7,13 @@ use std::thread;
 use super::{Git, GitError, encode_nul_paths};
 
 pub(crate) enum MergeFileResult {
-    Clean { bytes: Vec<u8>, executable: bool },
+    Clean {
+        bytes: Vec<u8>,
+        executable: bool,
+    },
+    /// The task changed at most the executable bit, and the unstaged version is not a file. There is
+    /// nothing to merge, so that version comes back as it was.
+    Unchanged,
     Conflict,
 }
 
@@ -141,6 +147,21 @@ fn run_merge_file(
     }
 }
 
+/// Whether a file on disk is executable. Windows does not know, so nothing changed there.
+fn is_executable(meta: &fs::Metadata, before: bool) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = before;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        before
+    }
+}
+
 /// Run batched, parallel 3-way blob merges between:
 /// - `ours`: post-task files on disk (`repo_root/<path>`)
 /// - `base`: pre-run staged index blobs (`orig_index_tree`, checked out via `base_index`)
@@ -173,15 +194,26 @@ pub(crate) fn merge_partial_files(
         // Modify/delete conflict (AD/MD unstaged deletion or task deleted file) or non-regular file
         // (symlink/typechange, checked via symlink_metadata so post-task symlinks are never followed)
         // cannot be text-merged safely.
-        let is_regular_on_disk =
-            fs::symlink_metadata(&ours_abs).is_ok_and(|meta| meta.file_type().is_file());
+        let ours = fs::symlink_metadata(&ours_abs)
+            .ok()
+            .filter(fs::Metadata::is_file);
         let base_exec = base_modes.get(repo_path).copied().flatten();
         let theirs_exec = theirs_modes.get(repo_path).copied().flatten();
         match (base_exec, theirs_exec) {
-            (Some(_), Some(worktree_executable))
-                if !batch.worktree_deleted.contains(repo_path) && is_regular_on_disk =>
+            (Some(base), Some(theirs))
+                if !batch.worktree_deleted.contains(repo_path) && ours.is_some() =>
             {
-                candidates.push((idx, repo_path, worktree_executable));
+                // Merge the executable bit like the content: a change by the task stays.
+                let by_task = ours.as_ref().map_or(base, |meta| is_executable(meta, base));
+                let executable = if theirs == base { by_task } else { theirs };
+                candidates.push((idx, repo_path, executable));
+            }
+            (Some(_), _)
+                if ours.is_some()
+                    && fs::read(&ours_abs)?
+                        == cat_filtered(batch.git, batch.orig_index_tree, repo_path)? =>
+            {
+                results[idx] = Some(MergeFileResult::Unchanged);
             }
             _ => {
                 results[idx] = Some(MergeFileResult::Conflict);

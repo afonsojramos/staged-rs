@@ -167,6 +167,11 @@ impl Kind {
         if has_slash_in_group(pattern) {
             return Err("write one entry for each alternative that has a slash".into());
         }
+        if reading.literal_brackets && bracket_readings(pattern).is_none() {
+            return Err(format!(
+                "it has more than {MAX_BRACKET_GROUPS} pairs of brackets"
+            ));
+        }
         let parts: Vec<&str> = pattern
             .split('/')
             .filter(|part| !part.is_empty() && *part != ".")
@@ -363,10 +368,15 @@ impl Matcher {
                 ignore_case: reading.ignore_case,
             });
         }
-        let mut texts = vec![format!("{anchor}{text}")];
-        if reading.literal_brackets && text.contains(BRACKETS) {
-            texts.push(format!("{anchor}{}", escape_brackets(text)));
-        }
+        let readings = reading
+            .literal_brackets
+            .then(|| bracket_readings(text))
+            .flatten();
+        let texts: Vec<String> = readings
+            .unwrap_or_else(|| vec![text.to_owned()])
+            .into_iter()
+            .map(|text| format!("{anchor}{text}"))
+            .collect();
         let compile = |texts: &[String]| -> Result<Vec<GlobPattern>, GlobError> {
             texts
                 .iter()
@@ -419,6 +429,65 @@ fn has_slash_in_group(pattern: &str) -> bool {
 const SPECIAL_CHARACTERS: [char; 9] = ['*', '?', '[', ']', '{', '}', '(', ')', '\\'];
 /// Common in the names of routes, such as `[slug]` and `(shop)`.
 const BRACKETS: [char; 4] = ['[', ']', '(', ')'];
+
+/// Most groups of brackets in one pattern. Each one doubles the readings.
+const MAX_BRACKET_GROUPS: usize = 6;
+
+/// Every way to read the brackets in `text`: each group is a part of a name or of a glob, on its
+/// own. In `[a-z]*/[slug].[jt]s`, only the second one is a name. `None` when there are too many.
+fn bracket_readings(text: &str) -> Option<Vec<String>> {
+    let mut readings = vec![String::new()];
+    let mut groups = 0;
+    let mut rest = text;
+    while let Some((start, end)) = next_group(rest) {
+        groups += 1;
+        if groups > MAX_BRACKET_GROUPS {
+            return None;
+        }
+        let (before, group) = (&rest[..start], &rest[start..end]);
+        let name = escape_brackets(group);
+        readings = readings
+            .iter()
+            .flat_map(|reading| [group, &name].map(|group| format!("{reading}{before}{group}")))
+            .collect();
+        rest = &rest[end..];
+    }
+    for reading in &mut readings {
+        reading.push_str(rest);
+        // The parenthesis of `!(a)` is a part of the name now, and a `!` alone negates the pattern.
+        if reading.starts_with(r"!\(") {
+            reading.insert(0, '\\');
+        }
+    }
+    Some(readings)
+}
+
+/// Start and end of the first group of brackets, with the groups inside it.
+fn next_group(text: &str) -> Option<(usize, usize)> {
+    let mut start = 0;
+    let mut depth = 0_usize;
+    let mut escaped = false;
+    for (index, c) in text.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '[' | '(' => {
+                if depth == 0 {
+                    start = index;
+                }
+                depth += 1;
+            }
+            ']' | ')' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((start, index + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
 
 fn escape_brackets(text: &str) -> String {
     let mut escaped = String::new();
@@ -604,6 +673,37 @@ mod tests {
             (APP, "[id].ts", &["packages/app/app/[id].ts"], &[]),
             (
                 APP,
+                "!(*.test).ts",
+                &["packages/app/app/a.ts", "packages/app/!(x.test).ts"],
+                &["packages/app/app/a.test.ts", "packages/app/a.css"],
+            ),
+            (
+                APP,
+                r"\[a\]/[id].ts",
+                &["packages/app/[a]/[id].ts", "packages/app/[a]/i.ts"],
+                &["packages/app/a/i.ts"],
+            ),
+            // Each pair of brackets on its own.
+            (
+                APP,
+                "[a-c]*/[id]/page.[jt]s",
+                &[
+                    "packages/app/app/[id]/page.ts",
+                    "packages/app/app/i/page.js",
+                ],
+                &[
+                    "packages/app/lib/[id]/page.ts",
+                    "packages/app/app/[id]/page.cs",
+                ],
+            ),
+            (
+                APP,
+                "app/[[...all]].[jt]s{,x}",
+                &["packages/app/app/[[...all]].tsx"],
+                &["packages/app/app/[[...all]].css"],
+            ),
+            (
+                APP,
                 r"app/\[id\].ts",
                 &["packages/app/app/[id].ts"],
                 &["packages/app/app/i.ts"],
@@ -706,6 +806,7 @@ mod tests {
             ),
             (&["!docs/**"], "no other entry selects files"),
             (&["src/{a.ts"], "unclosed"),
+            (&["[a][b][c]/[d][e][f][g]"], "more than 6 pairs of brackets"),
             (&[""], "it is empty"),
             (&["src", "!"], "it is empty"),
             (&["src", "!!gen"], "write one `!`"),

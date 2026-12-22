@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.1](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.2.0...staged-cli-v0.2.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cli:** report a rule without a name or with a misplaced task ([a9accf2](https://github.com/afonsojramos/staged-rs/commit/a9accf2fa670502fe3ff063d1ff5c406b96ca79a))
+* **cli:** undo changes with --check and --fail-on-changes together ([970afba](https://github.com/afonsojramos/staged-rs/commit/970afba509af45285dddba1b3ced2c62efb58eaf))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.2.0 to 0.2.1
+
 ## [0.2.0](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.1.0...staged-cli-v0.2.0) (2026-12-22)
 
 

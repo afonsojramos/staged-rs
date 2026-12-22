@@ -92,26 +92,29 @@ staged
 
 These benchmarks measure the runner's own overhead, with tasks that do almost nothing. If your linters take seconds, they dominate the hook, and switching runners saves only this overhead.
 
-Measured in a 1,000-file TypeScript Git repository (20 directories, 50 files each) on Linux x86_64 with Git `2.56.1`.
-
 ### Standalone CLI: `staged` vs `lint-staged 17.7.0`
 
-Medians of 30 interleaved runs with an explicit `--config`, Node.js `v24.24.0`:
+Each cell shows `staged`, then `lint-staged`, then the speedup:
 
-| Scenario | `staged` | `lint-staged` | Speedup |
-| --- | ---: | ---: | ---: |
-| Zero-match fast exit (1 staged `.ts`, rule `*.md`) | **4.5 ms** | 62.0 ms | **13.7x** |
-| 1 fully staged `.ts` file (no-op task) | **14.8 ms** | 93.2 ms | **6.3x** |
-| 10 partially staged `.ts` files (no-op task) | **19.5 ms** | 106.1 ms | **5.4x** |
-| 100 partially staged `.ts` files (no-op task) | **28.3 ms** | 120.5 ms | **4.3x** |
-| 10 partially staged `.ts` files + `sed` edit and 3-way merge | **28.6 ms** | 108.4 ms | **3.8x** |
-| JS config (`.mjs`, 10 partially staged `.ts` files) | **40.1 ms** | 103.9 ms | **2.6x** |
+| Scenario | 1,000-file repository | 50,000-file repository |
+| --- | ---: | ---: |
+| No rule matches | **4 ms** / 63 ms (**15x**) | **11 ms** / 64 ms (**6.0x**) |
+| 1 staged file | **15 ms** / 93 ms (**6.2x**) | **49 ms** / 163 ms (**3.3x**) |
+| 10 partially staged files | **19 ms** / 104 ms (**5.5x**) | **87 ms** / 209 ms (**2.4x**) |
+| 100 partially staged files | **28 ms** / 118 ms (**4.3x**) | **94 ms** / 259 ms (**2.7x**) |
+| 10 partially staged files, edited by `sed` and merged | **26 ms** / 107 ms (**4.1x**) | **110 ms** / 226 ms (**2.1x**) |
+| 10 partially staged files, `.mjs` config | **40 ms** / 105 ms (**2.7x**) | **107 ms** / 208 ms (**1.9x**) |
+| 10% of the files staged, rewritten by `sed` | **23 ms** / 106 ms (**4.6x**) | **277 ms** / 2,527 ms (**9.1x**) |
 
-In a 50,000-file repository, committing a change that a task rewrites in 5,000 staged files takes **0.25 s** with `staged` and 2.54 s with `lint-staged` (medians of 5 runs, including the `sed` task).
+In a large repository, Git takes most of the time, because it reads or writes its whole index for each step. `lint-staged` pays the same price and adds the start of Node.js.
+
+With [`--cache`](#skip-rules-that-already-passed), a retried commit takes **7 ms** in the 1,000-file repository and **51 ms** in the 50,000-file repository, however long the rules take. `lint-staged` runs every rule again.
+
+The numbers are medians of 30 runs (1,000 files) or 20 runs (50,000 files, 7 in the last row). Runs alternate between the two tools, start from freshly staged files, and use an explicit `--config`. The machine runs Linux x86_64 with Git `2.56.1` and Node.js `v24.24.0`.
 
 ### Embedded in Vite+: `vp staged` (`staged-core` vs bundled `lint-staged`)
 
-Measured with `hyperfine 2.0.0`, Node.js `v26.15.1`, and `staged-core` 0.1.0. Both columns run `vp staged` (`vite-plus@1.11.1`), which starts Node.js once to load `vite.config.ts` ([voidzero-dev/vite-plus#4003](https://github.com/voidzero-dev/vite-plus/pull/4003)):
+Measured in the 1,000-file repository with `hyperfine 2.0.0`, Node.js `v26.15.1`, and `staged-core` 0.1.0. Both columns run `vp staged` (`vite-plus@1.11.1`), which starts Node.js once to load `vite.config.ts` ([voidzero-dev/vite-plus#4003](https://github.com/voidzero-dev/vite-plus/pull/4003)):
 
 | Scenario | `vp staged` (`staged-core`) | `vp staged` (`lint-staged`) | Speedup |
 | --- | ---: | ---: | ---: |
@@ -133,7 +136,7 @@ Measured with `hyperfine 2.0.0`, Node.js `v26.15.1`, and `staged-core` 0.1.0. Bo
 
 ### Reproducing benchmarks
 
-Run the built-in Rust overhead benchmark (zero-match, 1 staged file, and 10 partially staged files in a temporary 1,000-file repository):
+Run the built-in Rust overhead benchmark. It covers no matching rule, 1 staged file, and 10 partially staged files, in temporary repositories with 1,000 and 50,000 files:
 
 ```sh
 cargo run --release --example vs_lint_staged -p staged-core
@@ -284,7 +287,7 @@ See [`crates/staged-core/README.md`](crates/staged-core/README.md) for the full 
 ```mermaid
 flowchart LR
     A["1. Lock & inspect index"] --> B{"Pure resolver<br/>matches 0 files?"}
-    B -- Yes --> Z["Fast exit (~5 ms)"]
+    B -- Yes --> Z["Fast exit (~4 ms)"]
     B -- No --> C["2. Backup O & B<br/>(refs/staged-backup/&lt;id&gt;)"]
     C --> D["3. Hide unstaged hunks<br/>(checkout-index)"]
     D --> E["4. Run rules in parallel<br/>(or ordered by overlap)"]

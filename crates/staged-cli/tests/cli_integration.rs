@@ -274,6 +274,34 @@ fn commit_only_keeps_changes_to_hidden_files_that_are_not_part_of_the_commit() {
     let _ = fs::remove_dir_all(&repo);
 }
 
+/// With `git commit <paths>`, a check can change a file that is not part of the commit.
+#[cfg(unix)]
+#[test]
+fn check_mode_sees_every_changed_file_in_commit_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = temp_repo("commit-only-check");
+    let bin = env!("CARGO_BIN_EXE_staged");
+    let config = r#"{ "c": { "files": "*.ts", "check": "sh -c 'echo changed > b.md'" } }"#;
+    fs::write(repo.join("staged.json"), config).unwrap();
+    fs::write(repo.join("a.ts"), "init\n").unwrap();
+    fs::write(repo.join("b.md"), "init\n").unwrap();
+    run_git(&repo, &["add", "staged.json", "a.ts", "b.md"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    let hook_path = repo.join(".git/hooks/pre-commit");
+    fs::write(&hook_path, format!("#!/bin/sh\nexec \"{bin}\" --check\n")).unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(repo.join("a.ts"), "changed\n").unwrap();
+    let out = Command::new("git")
+        .current_dir(&repo)
+        .args(["commit", "-m", "only a", "a.ts"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(repo.join("b.md")).unwrap(), "init\n");
+    let _ = fs::remove_dir_all(&repo);
+}
+
 /// lint-staged accepts all of these.
 #[test]
 fn unusual_lint_staged_configs_work() {

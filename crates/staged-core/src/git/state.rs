@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -217,8 +217,9 @@ pub struct GitSession {
     pre_task_fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
     /// Tree of the index right before the tasks. `None` when nothing needs the comparison.
     pre_task_index_tree: Option<String>,
-    /// The index file at the same moment, which usually shows that no comparison is needed.
-    pre_task_index_file: Option<Stamp>,
+    /// Checksum of the index file at the same moment, which usually shows that no comparison is
+    /// needed.
+    pre_task_index_checksum: Option<Vec<u8>>,
     /// Whether the tasks left every tracked file and the index as they were, once known.
     tasks_changed_nothing: Option<bool>,
     /// Exact tracked repo-relative paths hidden during `hide_unstaged()`, which restoring follows.
@@ -248,7 +249,7 @@ impl GitSession {
             backup: None,
             pre_task_fingerprints: None,
             pre_task_index_tree: None,
-            pre_task_index_file: None,
+            pre_task_index_checksum: None,
             tasks_changed_nothing: None,
             hidden_paths: Vec::new(),
             hidden_untracked: Vec::new(),
@@ -271,12 +272,14 @@ impl GitSession {
     /// unstaged edits, `--diff`, intent-to-add files, or submodules.
     ///
     /// `git diff` does not show what a task stages itself. The backup has the index to compare
-    /// with. Without a backup, `record_index` stores it.
+    /// with. Without a backup, `record_index` stores it. `git commit <paths>` always needs it.
     pub fn snapshot_pre_task_worktree(&mut self, record_index: bool) -> Result<(), GitError> {
         self.pre_task_index_tree = match &self.backup {
             Some(backup) => Some(backup.orig_index_tree.clone()),
             // Fails for an index with conflicts, which only `--diff` accepts.
-            None if record_index => self.git.run_string(&["write-tree"]).ok(),
+            None if record_index || self.pending_default_index().is_some() => {
+                self.git.run_string(&["write-tree"]).ok()
+            }
             None => None,
         };
         let before = self.worktree_changes()?;
@@ -294,7 +297,7 @@ impl GitSession {
         }
         self.pre_task_fingerprints = Some(map);
         // Last, because `git diff` can write the index to remember what it found on disk.
-        self.pre_task_index_file = stamp(&self.snapshot.index_file);
+        self.pre_task_index_checksum = index_checksum(&self.snapshot.index_file);
         self.worktree_touched = true;
         Ok(())
     }
@@ -379,9 +382,10 @@ impl GitSession {
         let Some(tree) = &self.pre_task_index_tree else {
             return Ok(Vec::new());
         };
-        // Git replaces the file to change it. When Git dropped it with its commit, nothing counts.
-        let now = stamp(&self.snapshot.index_file);
-        if now.is_none() || now == self.pre_task_index_file {
+        // When Git dropped the file with its commit, nothing counts.
+        let checksum = index_checksum(&self.snapshot.index_file);
+        let is_unchanged = checksum.is_some() && checksum == self.pre_task_index_checksum;
+        if is_unchanged || self.discarded_index().is_some() {
             return Ok(Vec::new());
         }
         let raw = self.git.run(&[
@@ -986,10 +990,11 @@ impl GitSession {
         let modified = self.part_of_commit(&changed, targeted_files);
 
         if fail_on_changes {
-            let mut failed_on = self.part_of_commit(&by_tasks.unstaged, targeted_files);
-            if fail_on_staged_changes {
-                failed_on = merge_unique_paths(&failed_on, &by_tasks.index);
-            }
+            let failed_on = if fail_on_staged_changes {
+                merge_unique_paths(&by_tasks.unstaged, &by_tasks.index)
+            } else {
+                self.part_of_commit(&by_tasks.unstaged, targeted_files)
+            };
             if !failed_on.is_empty() {
                 let recovery = if revert_on_error && self.stash_enabled {
                     self.rollback(false)?;
@@ -1021,7 +1026,7 @@ impl GitSession {
 
         // No hidden files to merge: stage the changed files directly.
         if !self.hidden {
-            self.stage_paths(&modified)?;
+            self.stage(&by_tasks, targeted_files)?;
             if !allow_empty && self.is_staged_diff_empty()? {
                 // Like lint-staged, keep the formatter's revert staged so the user is not stuck
                 // re-committing the same formatting-only diff, and clean up the backup.
@@ -1128,7 +1133,7 @@ impl GitSession {
                 initial_untracked_diff,
             )?;
 
-            self.stage_paths(&modified)?;
+            self.stage(&by_tasks, targeted_files)?;
             self.write_merged(merged_outputs)?;
             self.restore_untouched_unstaged(&settled)?;
             let actual_collided_untracked = self.restore_hidden_untracked_no_overwrite()?;
@@ -1171,7 +1176,7 @@ impl GitSession {
         }
 
         // 1. Stage `ours` (staged content + task changes) for every changed file.
-        self.stage_paths(&modified)?;
+        self.stage(&by_tasks, targeted_files)?;
 
         // 2. Write 3-way merged bytes back to working tree so unstaged edits return cleanly,
         // preserving any unstaged executable-bit change from Theirs (B).
@@ -1312,9 +1317,10 @@ impl GitSession {
         &mut self,
         targeted_files: &BTreeSet<String>,
     ) -> Result<(Vec<String>, Option<RecoveryInfo>), GitError> {
-        let changed = self.task_changes()?.files();
+        let by_tasks = self.task_changes()?;
+        let changed = by_tasks.files();
         let modified = self.part_of_commit(&changed, targeted_files);
-        self.stage_paths(&modified)?;
+        self.stage(&by_tasks, targeted_files)?;
         let recovery = self.keep_changes(&changed)?;
         Ok((modified, recovery))
     }
@@ -1606,8 +1612,28 @@ impl GitSession {
         Ok(())
     }
 
-    /// Stage `paths` from the working tree into the index Git gave this run.
-    fn stage_paths(&self, paths: &[String]) -> Result<(), GitError> {
+    /// Stage what the tasks changed into the index Git gave this run, and into the one that Git
+    /// installs after `git commit <paths>`.
+    fn stage(
+        &self,
+        by_tasks: &TaskChanges,
+        targeted_files: &BTreeSet<String>,
+    ) -> Result<(), GitError> {
+        let unstaged = self.part_of_commit(&by_tasks.unstaged, targeted_files);
+        self.stage_paths(&self.git, &unstaged)?;
+        if let Some(default_index) = self.pending_default_index() {
+            let git = self.git.with_index(default_index);
+            self.stage_paths(&git, &unstaged)?;
+            // Tasks staged these only in the other index. Git refuses some of them, such as files
+            // outside a sparse checkout, and the commit is right without it.
+            let self_staged = self.part_of_commit(&by_tasks.self_staged, targeted_files);
+            let _ = self.stage_paths(&git, &self_staged);
+        }
+        Ok(())
+    }
+
+    /// Stage `paths` from the working tree into the index of `git`.
+    fn stage_paths(&self, git: &Git, paths: &[String]) -> Result<(), GitError> {
         if paths.is_empty() {
             return Ok(());
         }
@@ -1627,25 +1653,19 @@ impl GitSession {
                     || fs::symlink_metadata(self.snapshot.repo_root.join(path))
                         .is_ok_and(|meta| meta.is_dir())
             });
-        let mut indexes = vec![self.git.clone()];
-        if let Some(default_index) = self.pending_default_index() {
-            indexes.push(self.git.with_index(default_index));
+        if !looked_up.is_empty() {
+            git.run_locked(
+                &["update-index", "-z", "--add", "--remove", "--stdin"],
+                &encode_nul_paths(looked_up),
+                &self.lock,
+            )?;
         }
-        for git in &indexes {
-            if !looked_up.is_empty() {
-                git.run_locked(
-                    &["update-index", "-z", "--add", "--remove", "--stdin"],
-                    &encode_nul_paths(looked_up.iter().copied()),
-                    &self.lock,
-                )?;
-            }
-            if !added.is_empty() {
-                git.run_locked(
-                    &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                    &encode_nul_paths(added.iter().copied()),
-                    &self.lock,
-                )?;
-            }
+        if !added.is_empty() {
+            git.run_locked(
+                &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                &encode_nul_paths(added),
+                &self.lock,
+            )?;
         }
         Ok(())
     }
@@ -2429,31 +2449,15 @@ fn file_fingerprint(path: &std::path::Path) -> Option<Fingerprint> {
     Some((bytes.len() as u64, hash, is_executable(&meta)))
 }
 
-/// Identity of a file that is replaced as a whole when it changes.
-type Stamp = Vec<i128>;
-
-fn stamp(path: &Path) -> Option<Stamp> {
-    let meta = fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let own = {
-        use std::os::unix::fs::MetadataExt;
-        [
-            i128::from(meta.ino()),
-            i128::from(meta.mtime()),
-            i128::from(meta.mtime_nsec()),
-            i128::from(meta.ctime()),
-            i128::from(meta.ctime_nsec()),
-        ]
-    };
-    #[cfg(windows)]
-    let own = {
-        use std::os::windows::fs::MetadataExt;
-        [
-            i128::from(meta.creation_time()),
-            i128::from(meta.last_write_time()),
-        ]
-    };
-    Some([&[i128::from(meta.len())][..], &own].concat())
+/// The checksum at the end of an index file, with SHA-1 or SHA-256. File times are not enough: on
+/// Windows, two versions of the same size can have the same ones. `None` when Git left the checksum
+/// out (`index.skipHash`), or there is no file.
+fn index_checksum(path: &Path) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::End(-32)).ok()?;
+    let mut end = vec![0; 32];
+    file.read_exact(&mut end).ok()?;
+    end[12..].iter().any(|&byte| byte != 0).then_some(end)
 }
 
 #[cfg(unix)]

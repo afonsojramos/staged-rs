@@ -274,6 +274,64 @@ fn commit_only_keeps_changes_to_hidden_files_that_are_not_part_of_the_commit() {
     let _ = fs::remove_dir_all(&repo);
 }
 
+/// lint-staged accepts all of these.
+#[test]
+fn unusual_lint_staged_configs_work() {
+    let bin = env!("CARGO_BIN_EXE_staged");
+    let run = |repo: &PathBuf| {
+        let out = Command::new(bin).current_dir(repo).output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    for (name, text) in [
+        // Rules that are turned off.
+        (".lintstagedrc.json", r#"{ "*.md": [] }"#),
+        (".lintstagedrc.json", r#"{ "*.md": "" }"#),
+        // YAML can start with a brace too.
+        (".lintstagedrc", "{ '*.md': 'git --version' }"),
+        // Only a directory without staged files has a config.
+        ("packages/app/.lintstagedrc.json", r#"{ "*.md": "exit 1" }"#),
+        (
+            "packages/app/package.json",
+            r#"{ "lint-staged": { "*.md": "exit 1" } }"#,
+        ),
+    ] {
+        let repo = temp_repo("unusual-configs");
+        let config = repo.join(name);
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, text).unwrap();
+        fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        let (success, stderr) = run(&repo);
+        assert!(success, "{name}: {text}: {stderr}");
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    // These are mistakes.
+    for (name, text, message) in [
+        (".lintstagedrc.json", "{}", "is empty"),
+        (".lintstagedrc", "{ '*.md': 'x' ", "failed to parse"),
+        (
+            "packages/app/package.json",
+            r#"{ "name": "app" }"#,
+            "no staged configuration found",
+        ),
+    ] {
+        let repo = temp_repo("wrong-configs");
+        let config = repo.join(name);
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, text).unwrap();
+        fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run_git(&repo, &["add", "README.md"]);
+        let (success, stderr) = run(&repo);
+        assert!(!success && stderr.contains(message), "{name}: {stderr}");
+        let _ = fs::remove_dir_all(&repo);
+    }
+}
+
 /// Covers standalone lint-staged 17 CLI parity: `--all`, `package.yaml`, single-value brace
 /// rewriting with warning, empty config rejection, `--quiet` still reporting task error output,
 /// and `↓` lines for skipped commands.

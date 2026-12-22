@@ -54,12 +54,32 @@ pub(crate) struct InputGlob {
 #[derive(Debug, Clone)]
 struct Rest {
     matcher: Matcher,
-    /// The same pattern, split at its slashes. `None` stands for any number of directories.
-    segments: Vec<Option<Matcher>>,
+    /// The same pattern, split at its slashes.
+    segments: Vec<Segment>,
     /// The pattern has no slash, so it matches a name in every directory, like in `files`.
     any_directory: bool,
-    /// Only `*` and `**`.
-    everything: bool,
+}
+
+#[derive(Debug, Clone)]
+enum Segment {
+    /// `**`: any number of names.
+    Names,
+    /// `*`: any one name.
+    Name,
+    One(Matcher),
+    /// Something else that can match a slash, such as `a**`.
+    Unclear,
+}
+
+impl Segment {
+    fn new(part: &str, reading: Reading) -> Result<Self, GlobError> {
+        Ok(match part {
+            "**" => Self::Names,
+            "*" => Self::Name,
+            _ if part.contains("**") => Self::Unclear,
+            _ => Self::One(Matcher::new("./", part, reading)?),
+        })
+    }
 }
 
 /// How to read a pattern.
@@ -212,11 +232,7 @@ impl Kind {
         let anchor = if any_directory { "" } else { "./" };
         let segments: Result<Vec<_>, GlobError> = rest
             .iter()
-            .map(|part| {
-                (!part.contains("**"))
-                    .then(|| Matcher::new("./", part, reading))
-                    .transpose()
-            })
+            .map(|part| Segment::new(part, reading))
             .collect();
         Ok(Self::Inside(InputGlob {
             base,
@@ -225,7 +241,6 @@ impl Kind {
                     .map_err(|error| error.to_string())?,
                 segments: segments.map_err(|error| error.to_string())?,
                 any_directory,
-                everything: rest.iter().all(|part| matches!(*part, "*" | "**")),
             }),
             ignore_case,
         }))
@@ -245,11 +260,8 @@ impl Kind {
 
     /// Whether the pattern selects every file in this directory, whatever its name is.
     fn covers_all_in(&self, dir: &str) -> bool {
-        self.inside().is_some_and(|pattern| {
-            let everything = pattern.rest.as_ref().is_none_or(|rest| rest.everything);
-            let is_in_base = pattern.is_base(dir) || pattern.below_base(dir).is_some();
-            pattern.covers(dir) || (everything && is_in_base)
-        })
+        self.inside()
+            .is_some_and(|pattern| pattern.covers_all_in(dir))
     }
 
     /// Whether the pattern can select a file in this directory, which Git lists without looking into
@@ -321,20 +333,41 @@ impl InputGlob {
         let mut segments = rest.segments.iter();
         for name in below_base.split('/') {
             match segments.next() {
-                Some(Some(segment)) if segment.matches(name) => {}
-                Some(Some(_)) => return false,
-                // `**`, or the pattern matched a directory above this one.
-                Some(None) | None => return true,
+                Some(Segment::Name) => {}
+                Some(Segment::One(segment)) if segment.matches(name) => {}
+                Some(Segment::One(_)) => return false,
+                // Or the pattern matched a directory above this one.
+                Some(Segment::Names | Segment::Unclear) | None => return true,
             }
         }
         true
     }
 
+    fn covers_all_in(&self, dir: &str) -> bool {
+        if self.covers(dir) {
+            return true;
+        }
+        let names: Vec<&str> = match self.below_base(dir) {
+            Some(below) => below.split('/').collect(),
+            None if self.is_base(dir) => Vec::new(),
+            None => return false,
+        };
+        match &self.rest {
+            None => true,
+            Some(rest) if rest.any_directory => {
+                matches!(rest.segments[..], [Segment::Name | Segment::Names])
+            }
+            Some(rest) => matches_every_name_in(&rest.segments, &names),
+        }
+    }
+
     fn names_packages(&self) -> bool {
         // `*` matches the name too, but does not mean it.
         let means_packages = |segment: &Matcher| segment.matches(PACKAGES) && !segment.matches("a");
-        let mut segments = self.rest.iter().flat_map(|rest| &rest.segments).flatten();
-        self.base.split('/').any(|name| name == PACKAGES) || segments.any(means_packages)
+        let mut segments = self.rest.iter().flat_map(|rest| &rest.segments);
+        self.base.split('/').any(|name| name == PACKAGES)
+            || segments
+                .any(|segment| matches!(segment, Segment::One(matcher) if means_packages(matcher)))
     }
 
     fn is_base(&self, dir: &str) -> bool {
@@ -343,6 +376,28 @@ impl InputGlob {
 
     fn below_base<'a>(&self, path: &'a str) -> Option<&'a str> {
         below(path, &self.base, self.ignore_case)
+    }
+}
+
+/// Whether the pattern matches whatever is directly in the directory with these names. What it
+/// matches there can be a directory, which stands for everything in it.
+fn matches_every_name_in(segments: &[Segment], names: &[&str]) -> bool {
+    let Some((first, rest)) = segments.split_first() else {
+        // The pattern ends above this directory.
+        return !names.is_empty();
+    };
+    match (first, names.split_first()) {
+        // One more name, whatever it is. `*/**` needs two.
+        (Segment::Names, None) => rest.is_empty() || matches_every_name_in(rest, names),
+        (Segment::Name, None) => rest.is_empty(),
+        (Segment::One(_), None) | (Segment::Unclear, _) => false,
+        (Segment::Names, Some((_, below))) => {
+            matches_every_name_in(rest, names) || matches_every_name_in(segments, below)
+        }
+        (Segment::Name, Some((_, below))) => matches_every_name_in(rest, below),
+        (Segment::One(segment), Some((name, below))) => {
+            segment.matches(name) && matches_every_name_in(rest, below)
+        }
     }
 }
 
@@ -501,7 +556,7 @@ fn escape_brackets(text: &str) -> String {
 }
 
 /// `path` relative to the repository root, or `None` when it is outside.
-fn repo_path(path: &Path, repo_root: &Path) -> Option<String> {
+pub(crate) fn repo_path(path: &Path, repo_root: &Path) -> Option<String> {
     let rest = path.strip_prefix(repo_root).ok()?;
     let names: Vec<Cow<'_, str>> = rest
         .components()
@@ -515,13 +570,21 @@ fn same_name(a: &str, b: &str, ignore_case: bool) -> bool {
 }
 
 /// `path` relative to `dir`, or `None` when it is not inside. The empty name is the root.
-fn below<'a>(path: &'a str, dir: &str, ignore_case: bool) -> Option<&'a str> {
+pub(crate) fn below<'a>(path: &'a str, dir: &str, ignore_case: bool) -> Option<&'a str> {
     if dir.is_empty() {
         return (!path.is_empty()).then_some(path);
     }
-    let (start, rest) = path.split_at_checked(dir.len())?;
-    let rest = rest.strip_prefix('/').filter(|rest| !rest.is_empty())?;
-    same_name(start, dir, ignore_case).then_some(rest)
+    if let Some(rest) = path.strip_prefix(dir) {
+        return rest.strip_prefix('/').filter(|rest| !rest.is_empty());
+    }
+    if !ignore_case {
+        return None;
+    }
+    // Name by name, because a letter can have another length in lower case.
+    dir.split('/').try_fold(path, |path, expected| {
+        let (name, rest) = path.split_once('/')?;
+        (same_name(name, expected, true) && !rest.is_empty()).then_some(rest)
+    })
 }
 
 #[cfg(test)]
@@ -750,6 +813,17 @@ mod tests {
             ("!src/**", true),
             ("!**", true),
             ("!.", true),
+            ("!*/gen/*", true),
+            ("!*/*/*", true),
+            ("!s*/**/*", true),
+            ("!src/*/**", true),
+            // Not the files directly in the directory.
+            ("!src/gen/*/*", false),
+            ("!src/gen/*/**", false),
+            ("!src/gen/**/*/*", false),
+            ("!*/*/*/*", false),
+            ("!src/gen/[!a]*/**", false),
+            ("!src/gen/a**", false),
             ("!src/gen/*.ts", false),
             ("!src/gen/**/*.ts", false),
             ("!src/gen/deep", false),
@@ -767,7 +841,7 @@ mod tests {
     /// `src` on disk can be `Src` in the index.
     #[test]
     fn entries_ignore_case_where_the_disk_does_and_exceptions_do_not() {
-        let patterns = ["src", "Lib/[A-C]*.ts", "!src/gen"];
+        let patterns = ["src", "Lib/[A-C]*.ts", "\u{23a}/x.ts", "!src/gen"];
         let inputs = inputs_with("", &patterns, true).unwrap();
         for covered in [
             "Src/a.ts",
@@ -775,6 +849,8 @@ mod tests {
             "lib/Ab.ts",
             "LIB/bc.ts",
             "Src/gen/a.ts",
+            // This letter has another length in lower case.
+            "\u{2c65}/x.ts",
         ] {
             assert!(inputs.covers(covered), "{covered}");
         }

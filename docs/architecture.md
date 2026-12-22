@@ -117,7 +117,7 @@ A run records the tasks that passed in `<git-dir>/staged-cache`, and a later run
 - `plan_order` compares names. A check whose input is a link to a file does not wait for the fixers of that file.
 - Content is compared, not file times, so a branch switch and back does not matter.
 - `inputs.rs` splits every pattern into a fixed directory at the start and a glob below it, relative to the repository root. The result depends only on the text of the pattern, because a file can be missing on disk while it is staged. A name such as `[id].ts` counts as a name and as a glob. On Windows and macOS, entries ignore case and exceptions do not. A pattern that cannot be split, such as `{a/b,c}/*.ts`, is an error, because a guess leads to a wrong skip.
-- Git lists the tracked, untracked, and ignored files. It does not look into ignored directories, so the engine searches those that a pattern reaches.
+- Git lists the tracked, untracked, and ignored files. It does not look into ignored directories, so the engine searches those that a pattern reaches. Every listed file that is not an input itself is checked on disk for a link to a directory, because the index does not show a file that was replaced with a link.
 - With `fail_on_changes`, passes count only when no tracked file and no index entry changed. A check that changes a file passes, and nothing tells which task it was.
 - When it is not certain which files a pattern selects, there is no digest. The task runs, and `Event::InputsUnusable` says why.
 

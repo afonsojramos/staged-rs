@@ -1047,6 +1047,8 @@ fn every_file_that_a_pattern_selects_is_an_input() {
         // A directory by its name, wherever it is.
         ("", &["src"], "packages/ui/src/y.json", nothing),
         // Exceptions do not take away more than they say.
+        ("", &["**/*.ts", "!dist/*/*"], "dist/b.d.ts", nothing),
+        ("", &["**/*.ts", "!dist/*/**"], "dist/b.d.ts", nothing),
         (
             "",
             &["packages", "!packages/ui"],
@@ -1322,6 +1324,91 @@ fn files_behind_a_link_to_a_directory_run_the_rule_again() {
     assert_eq!(fx.runs("check"), 2);
 }
 
+/// An entry without a slash does not look behind a link, so the files there have to count under their
+/// own names.
+#[cfg(unix)]
+#[test]
+fn a_link_to_files_that_do_not_count_themselves_runs_the_rule_again() {
+    for (target, inputs) in [
+        ("ignored", &["*.ts"][..]),
+        ("nested", &["*.ts"]),
+        ("lib", &["*.ts", "!lib"]),
+        ("lib", &["*.ts", "!lib/**/*.ts"]),
+    ] {
+        let fx = Fixture::new("linked-uncounted");
+        let file = format!("{target}/shared.ts");
+        fx.write(&file, "good\n");
+        fx.write("a.ts", "a\n");
+        if target == "nested" {
+            git(&fx.root.join(target), &["init", "-q"]);
+        }
+        fx.link(format!("../{target}"), "src/ext");
+        let check = fx.tool("check", "! grep -q BAD src/ext/shared.ts");
+        let run = || run_with_inputs(&fx, &check, inputs, false).status;
+        assert_eq!(run(), RunStatus::Success);
+        fx.write(&file, "BAD\n");
+        assert_eq!(run(), RunStatus::TaskFailed, "{inputs:?}, {target}");
+    }
+}
+
+/// Neither Git nor the index says that these files are links now.
+#[cfg(unix)]
+#[test]
+fn a_file_that_becomes_a_link_during_the_run_or_unnoticed_counts() {
+    let new = |label: &str| {
+        let fx = Fixture::new(label);
+        fx.write("src/a.ts", "a\n");
+        fx.write("src/ext", "file\n");
+        fx.commit(&["src"]);
+        fs::write(fx.outside.join("x.ts"), "BAD\n").unwrap();
+        fx
+    };
+    let check = "! grep -q BAD src/ext/x.ts 2> /dev/null";
+
+    let fx = new("link-by-fixer");
+    let check_command = fx.tool("check", check);
+    let link = fx.tool("link", "rm src/ext && ln -s ../../outside src/ext");
+    let options = RunOptions {
+        cache: CacheMode::default(),
+        ..fx.options()
+    };
+    let checks = || check_rule("*.txt", &check_command, &["src/**/*.ts"]);
+    assert_eq!(
+        run_rules(&options, vec![checks()]).status,
+        RunStatus::Success
+    );
+    fx.write("x.log", "x\n");
+    fx.git(&["add", "x.log"]);
+    let outcome = run_rules(&options, vec![fix_rule("*.log", &link), checks()]);
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+
+    let fx = new("link-unnoticed");
+    let check = fx.tool("check", check);
+    let run = || run_with_inputs(&fx, &check, &["src/**/*.ts"], false).status;
+    fx.git(&["update-index", "--assume-unchanged", "src/ext"]);
+    assert_eq!(run(), RunStatus::Success);
+    fs::remove_file(fx.root.join("src/ext")).unwrap();
+    fx.link(&fx.outside, "src/ext");
+    assert_eq!(run(), RunStatus::TaskFailed);
+}
+
+/// A path outside the repository can lead back to a file whose unstaged edits are hidden.
+#[cfg(unix)]
+#[test]
+fn an_input_outside_can_lead_back_to_a_hidden_file() {
+    let fx = Fixture::new("inputs-way-back");
+    fx.write("src/target.ts", "good\n");
+    fx.commit(&["src"]);
+    std::os::unix::fs::symlink(fx.root.join("src"), fx.outside.join("back")).unwrap();
+    let check = fx.tool("check", "! grep -q BAD src/target.ts");
+    let run = || run_with_inputs(&fx, &check, &["../outside/back/target.ts"], false).status;
+    assert_eq!(run(), RunStatus::Success);
+    fx.write("src/target.ts", "BAD\n");
+    fx.git(&["add", "src/target.ts"]);
+    fx.write("src/target.ts", "good\n");
+    assert_eq!(run(), RunStatus::TaskFailed);
+}
+
 /// `[slug]` can be a name or a set of letters. Which one it is must not depend on what is on disk,
 /// because a staged file can be deleted there.
 #[test]
@@ -1347,20 +1434,29 @@ fn a_name_with_brackets_counts_while_it_is_missing_on_disk() {
 fn a_check_that_changes_a_file_is_not_remembered() {
     let fx = Fixture::new("impure-check");
     // Every run writes something else.
-    let check = fx.tool("check", "cat ../outside/check.runs > other.md");
+    let check = fx.tool(
+        "check",
+        "cat ../outside/check.runs > other.md; git add other.md",
+    );
     let fails = fx.tool("fails", "sleep 0.2; exit 1");
     let options = RunOptions {
         cache: CacheMode::default(),
         fail_on_changes: true,
+        fail_on_staged_changes: true,
         ..fx.options()
     };
     let rule = || check_rule("*.txt", &check, &["a.txt"]);
-    // Without `fail_on_changes`, it passes.
-    let lenient = RunOptions {
-        fail_on_changes: false,
-        ..options.clone()
-    };
-    assert_eq!(run_rules(&lenient, vec![rule()]).status, RunStatus::Success);
+    // Without `fail_on_changes`, it passes, and also with it alone, because it stages the change.
+    for (fail_on_changes, stash) in [(false, true), (true, true), (true, false)] {
+        let lenient = RunOptions {
+            fail_on_changes,
+            fail_on_staged_changes: false,
+            stash,
+            ..options.clone()
+        };
+        let outcome = run_rules(&lenient, vec![rule()]);
+        assert_eq!(outcome.status, RunStatus::Success);
+    }
     // This run fails because of another rule, which is gone in the next one.
     let first = run_rules(&options, vec![rule(), lint_staged_rule("*.txt", &fails)]);
     assert_eq!(first.status, RunStatus::TaskFailed);

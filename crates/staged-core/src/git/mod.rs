@@ -157,6 +157,13 @@ impl Git {
     }
 }
 
+/// Join a scoped thread, forwarding its panic to the caller.
+pub(crate) fn join_scoped<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+}
+
 /// Encode repo-relative paths as a NUL-separated byte buffer for `-z --stdin`.
 pub(crate) fn encode_nul_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
     let mut buf = Vec::new();

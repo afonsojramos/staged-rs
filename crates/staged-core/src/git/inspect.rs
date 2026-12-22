@@ -2,8 +2,9 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::thread;
 
-use super::{Git, GitError};
+use super::{Git, GitError, join_scoped};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagedState {
@@ -48,7 +49,8 @@ pub struct RepoSnapshot {
     pub worktree_deleted: Vec<String>,
     /// Intent-to-add files (`git add -N`, porcelain ` A`) that `read-tree --reset` would strip.
     pub intent_to_add: Vec<String>,
-    /// Untracked non-ignored files (`??`) present before the run (used when `--hide-all` is set).
+    /// Untracked non-ignored files (`??`) present before the run. Only collected for `--hide-all`:
+    /// finding them walks every directory, the slowest part of inspecting a large repository.
     pub untracked_files: Vec<String>,
 }
 
@@ -232,12 +234,14 @@ pub fn resolve_repo_paths(search_dir: &Path) -> Result<(PathBuf, PathBuf), GitEr
 
 /// Inspect repository layout and staged/unstaged status without mutating anything.
 /// Callers should hold a [`RepoLock`] for `git_dir` before invoking this so concurrent
-/// runs cannot observe a transiently hidden worktree.
+/// runs cannot observe a transiently hidden worktree. `include_untracked` also collects
+/// [`RepoSnapshot::untracked_files`].
 pub fn inspect_repo_locked(
     repo_root: PathBuf,
     git_dir: PathBuf,
     cwd: &Path,
     diff_filter: Option<&str>,
+    include_untracked: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
 
@@ -245,8 +249,6 @@ pub fn inspect_repo_locked(
     if let Some(ref idx) = explicit_index_env {
         git = git.with_index(idx);
     }
-
-    let head_oid = resolve_head(&git)?;
 
     let in_merge_or_rebase = [
         "MERGE_HEAD",
@@ -258,13 +260,30 @@ pub fn inspect_repo_locked(
     .iter()
     .any(|marker| git_dir.join(marker).exists());
 
-    let raw_status = git.run(&[
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "-uall",
-        "--ignore-submodules=all",
-    ])?;
+    // Three independent reads, so run them at once. The staged modes are needed only when files
+    // are staged and `HEAD` exists; reading them early costs nothing otherwise.
+    let (head_oid, raw_status, raw_modes) = thread::scope(|scope| {
+        let head = scope.spawn(|| resolve_head(&git));
+        let modes = scope.spawn(|| {
+            if let Some(filter) = diff_filter {
+                let filter_flag = format!("--diff-filter={}", filter.trim());
+                git.run(&["diff", "--staged", &filter_flag, "--raw", "-z"])
+            } else {
+                git.run(&["diff", "--cached", "--raw", "-z", "--no-renames"])
+            }
+        });
+        let status = git.run(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            if include_untracked { "-uall" } else { "-uno" },
+            "--no-renames",
+            "--ignore-submodules=all",
+        ]);
+        (join_scoped(head), status, join_scoped(modes))
+    });
+    let head_oid = head_oid?;
+    let raw_status = raw_status?;
 
     let canonical_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let canonical_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
@@ -276,17 +295,13 @@ pub fn inspect_repo_locked(
     // and `160000` submodules, even for `AD`/`MD`/`AT`/`MT`/`TT` or Windows `core.symlinks=false`),
     // and apply `--diff-filter` when supplied.
     if !parsed.staged_files.is_empty() {
-        let allowed: std::collections::HashSet<String> = if let Some(filter) = diff_filter {
-            let filter_flag = format!("--diff-filter={}", filter.trim());
-            let raw = git.run(&["diff", "--staged", &filter_flag, "--raw", "-z"])?;
-            parse_git_diff_raw_z(&raw)?.into_iter().collect()
-        } else if head_oid.is_some() {
-            let raw = git.run(&["diff", "--cached", "--raw", "-z", "--no-renames"])?;
-            parse_git_diff_raw_z(&raw)?.into_iter().collect()
-        } else {
-            let raw = git.run(&["ls-files", "--full-name", "--stage", "-z"])?;
-            parse_ls_files_regular_stage_z(&raw)?
-        };
+        let allowed: std::collections::HashSet<String> =
+            if diff_filter.is_some() || head_oid.is_some() {
+                parse_git_diff_raw_z(&raw_modes?)?.into_iter().collect()
+            } else {
+                let raw = git.run(&["ls-files", "--full-name", "--stage", "-z"])?;
+                parse_ls_files_regular_stage_z(&raw)?
+            };
         parsed
             .staged_files
             .retain(|file| allowed.contains(&file.repo_path));
@@ -527,7 +542,7 @@ fn parse_ls_files_regular_stage_z(
 /// (useful for read-only inspection or unit tests).
 pub fn inspect_repo(search_dir: &Path, cwd: &Path) -> Result<RepoSnapshot, GitError> {
     let (repo_root, git_dir) = resolve_repo_paths(search_dir)?;
-    inspect_repo_locked(repo_root, git_dir, cwd, None)
+    inspect_repo_locked(repo_root, git_dir, cwd, None, true)
 }
 
 fn resolve_head(git: &Git) -> Result<Option<String>, GitError> {

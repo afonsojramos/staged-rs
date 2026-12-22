@@ -1007,3 +1007,62 @@ fn overlapping_rules_run_in_parallel_by_default() {
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
 }
+
+/// Staging looks each changed path up directly. When a task replaces a tracked file with a
+/// directory, the deletion and the files inside the directory are both staged.
+#[cfg(unix)]
+#[test]
+fn task_replacing_a_file_with_a_directory_is_staged() {
+    let repo = Repo::new("file-to-dir");
+    fs::write(repo.root.join("mod.txt"), "module\n").unwrap();
+    fs::write(repo.root.join("gone.txt"), "gone\n").unwrap();
+    repo.git(&["add", "mod.txt", "gone.txt"]);
+    repo.git(&["commit", "-q", "-m", "module"]);
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "a.txt",
+        vec![sh(
+            "rm mod.txt gone.txt && mkdir mod.txt && echo inner > mod.txt/index.txt",
+        )],
+    )]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(
+        repo.git(&["diff", "--cached", "--name-status", "--no-renames"]),
+        "M\ta.txt\nD\tgone.txt\nD\tmod.txt\nA\tmod.txt/index.txt\n"
+    );
+}
+
+/// A filter that does not round-trip leaves a hidden file different from the index even though no
+/// task touched it. That is not a task change.
+#[cfg(unix)]
+#[test]
+fn hidden_file_with_a_lossy_filter_is_not_a_task_change() {
+    let repo = Repo::new("lossy-filter");
+    repo.git(&["config", "filter.lossy.smudge", "sed 's/^x$/xx/'"]);
+    repo.git(&["config", "filter.lossy.clean", "cat"]);
+    fs::write(repo.root.join(".gitattributes"), "*.lossy filter=lossy\n").unwrap();
+    fs::write(repo.root.join("f.lossy"), "base\n").unwrap();
+    repo.git(&["add", ".gitattributes", "f.lossy"]);
+    repo.git(&["commit", "-q", "-m", "filter"]);
+    fs::write(repo.root.join("f.lossy"), "x\n").unwrap();
+    repo.git(&["add", "f.lossy"]);
+    fs::write(repo.root.join("f.lossy"), "x\nunstaged\n").unwrap();
+
+    let rules = StaticRules::new(vec![StaticRule::new("*.lossy", vec![sh("true")])]);
+    let options = RunOptions {
+        fail_on_changes: true,
+        ..repo.options()
+    };
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(
+        outcome.status,
+        RunStatus::Success,
+        "{:?}",
+        outcome.modified_files
+    );
+    assert_eq!(repo.git(&["cat-file", "-p", ":f.lossy"]), "x\n");
+}

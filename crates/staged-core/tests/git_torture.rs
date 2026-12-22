@@ -2557,3 +2557,147 @@ fn hide_all_rejects_unreadable_untracked_file_and_cross_device_remove_failure() 
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Index and attribute setups where a faster backup once lost or staged the wrong content
+// ---------------------------------------------------------------------------
+
+/// With a split index, Git stores most entries in a shared file named after its checksum, and a
+/// backup index can trigger writing a new one.
+#[test]
+fn split_index_backup_keeps_unstaged_edits() {
+    let repo = TempRepo::new("split-index");
+    for i in 0..10 {
+        repo.write(&format!("f{i}.ts"), &make_numbered_lines(12));
+    }
+    repo.commit_all("init");
+    repo.git(&["update-index", "--split-index"]);
+    repo.write("new1.ts", "new\n");
+    repo.write("new2.ts", "new\n");
+    let staged = make_numbered_lines(12).replace("line 01: original", "line 01: staged");
+    repo.write("f1.ts", &staged);
+    repo.git(&["add", "new1.ts", "new2.ts", "f1.ts"]);
+    let unstaged = format!("{staged}unstaged\n");
+    repo.write("f1.ts", &unstaged);
+    // Enough unstaged deletions that Git rewrites the shared index for the backup.
+    for i in 5..8 {
+        fs::remove_file(repo.path().join(format!("f{i}.ts"))).unwrap();
+    }
+
+    for (script, status) in [
+        ("exit 0", RunStatus::Success),
+        ("echo broken > f1.ts; exit 1", RunStatus::TaskFailed),
+    ] {
+        let rules = StaticRules::new(vec![StaticRule::new("f1.ts", vec![sh_cmd(script)])]);
+        let outcome =
+            staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+        assert_eq!(outcome.status, status);
+        assert_eq!(repo.read("f1.ts"), unstaged, "{script}");
+        assert_eq!(repo.git_index_content("f1.ts"), staged, "{script}");
+        assert!(!repo.path().join("f5.ts").exists());
+        repo.assert_no_leftover_artifacts();
+    }
+}
+
+/// Hiding a partially staged `.gitattributes` changes which files Git reports as modified. A file
+/// that differs only under the staged attributes was not changed by a task.
+#[test]
+fn hiding_gitattributes_does_not_stage_other_files() {
+    let repo = TempRepo::new("hidden-attributes");
+    repo.write(".gitattributes", "# attributes\n");
+    repo.write("f.txt", "one\ntwo\n");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    repo.write(".gitattributes", "# staged attributes\n");
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", ".gitattributes", "a.ts"]);
+    repo.write(".gitattributes", "# staged attributes\n*.txt text\n");
+    repo.write("f.txt", "one\r\ntwo\r\n");
+
+    let rules = StaticRules::new(vec![StaticRule::new("a.ts", vec![sh_cmd("true")])]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content("f.txt"), "one\ntwo\n");
+    assert_eq!(repo.read("f.txt"), "one\r\ntwo\r\n");
+}
+
+/// A task that asks Git what changed must not see the files whose edits were just hidden.
+#[test]
+fn hidden_files_look_unmodified_to_tasks() {
+    let repo = TempRepo::new("hidden-stat");
+    repo.write("a.ts", &make_numbered_lines(12));
+    repo.commit_all("init");
+    let staged = make_numbered_lines(12).replace("line 01: original", "line 01: staged");
+    repo.write("a.ts", &staged);
+    repo.git(&["add", "a.ts"]);
+    repo.write("a.ts", &format!("{staged}unstaged\n"));
+
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "a.ts",
+        vec![sh_cmd("git diff-files --quiet")],
+    )]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+}
+
+/// Many changed files are staged with a direct lookup instead of `git add`. Deletions, mode
+/// changes, symlinks, and a file that became a directory must end up the same.
+#[cfg(unix)]
+#[test]
+fn staging_many_files_matches_git_add() {
+    let repo = TempRepo::new("bulk-staging");
+    for i in 0..150 {
+        repo.write(&format!("src/f{i}.ts"), "base\n");
+    }
+    repo.commit_all("init");
+    for i in 0..150 {
+        repo.write(&format!("src/f{i}.ts"), "staged\n");
+    }
+    repo.git(&["add", "-A"]);
+
+    let script = "cd src && for f in *.ts; do echo fixed > $f; done; rm f0.ts f1.ts; \
+                  chmod +x f2.ts; ln -sf f3.ts f4.ts; rm f5.ts; mkdir f5.ts; echo in > f5.ts/a.ts; \
+                  echo new > untracked.ts";
+    let mut command = sh_cmd(script);
+    command.append_files = false;
+    let rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![command])]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+
+    // `git add -u` plus the directory's file describes the same working tree.
+    let staged = repo.git(&["ls-files", "-s"]);
+    repo.git(&["add", "-u"]);
+    repo.git(&["add", "src/f5.ts/a.ts"]);
+    assert_eq!(staged, repo.git(&["ls-files", "-s"]));
+    assert!(!staged.contains("f0.ts") && !staged.contains("untracked"));
+    assert!(staged.contains("100755") && staged.contains("120000"));
+}
+
+/// `git add` refuses files outside a sparse checkout, also when there are many of them.
+#[test]
+fn files_outside_a_sparse_checkout_are_not_staged() {
+    for count in [1, 150] {
+        let repo = TempRepo::new("sparse");
+        for i in 0..count {
+            repo.write(&format!("out/o{i}.ts"), "base\n");
+        }
+        repo.write("in/a.ts", "base\n");
+        repo.commit_all("init");
+        repo.git(&["sparse-checkout", "set", "in"]);
+        repo.write("in/a.ts", "staged\n");
+        repo.git(&["add", "in/a.ts"]);
+
+        let script = format!(
+            "mkdir -p out; i=0; while [ $i -lt {count} ]; do echo generated > out/o$i.ts; i=$((i+1)); done"
+        );
+        let mut command = sh_cmd(&script);
+        command.append_files = false;
+        let rules = StaticRules::new(vec![StaticRule::new("a.ts", vec![command])]);
+        let _ = staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new());
+        assert_eq!(repo.git_index_content("out/o0.ts"), "base\n", "{count}");
+        assert_eq!(repo.git_index_content("in/a.ts"), "staged\n", "{count}");
+    }
+}

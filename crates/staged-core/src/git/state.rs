@@ -226,7 +226,14 @@ impl GitSession {
     pub fn snapshot_pre_task_worktree(&mut self) -> Result<(), GitError> {
         let before = self.worktree_changes()?;
         let mut map = HashMap::with_capacity(before.len());
+        let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         for path in before {
+            // A hidden file normally equals the index now. When the user saved it since, leave it
+            // out: then it counts as changed by the tasks, and is merged with the hidden edits
+            // instead of being overwritten by them.
+            if hidden.contains(path.as_str()) && !self.is_checked_out(&path) {
+                continue;
+            }
             let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(&path));
             map.insert(path, fingerprint);
         }
@@ -250,6 +257,26 @@ impl GitSession {
             .filter(|s| !s.is_empty())
             .filter_map(|s| String::from_utf8(s.to_vec()).ok())
             .collect())
+    }
+
+    /// Whether a hidden file has the content that hiding gave it. Git can report such a file as
+    /// modified, because a filter does not have to turn it back into what is in the index.
+    fn is_checked_out(&self, path: &str) -> bool {
+        let Some(backup) = &self.backup else {
+            return true;
+        };
+        let blob = format!("{}:{path}", backup.orig_index_tree);
+        let on_disk = self.snapshot.repo_root.join(path);
+        match (
+            self.git.run(&["cat-file", "--filters", &blob]),
+            fs::symlink_metadata(&on_disk),
+        ) {
+            // Filters do not apply to symlinks, so Git reports one only when it changed.
+            (Ok(staged), Ok(meta)) if meta.is_file() => {
+                fs::read(&on_disk).is_ok_and(|bytes| bytes == staged)
+            }
+            _ => false,
+        }
     }
 
     /// Tracked files whose content or executable bit the tasks changed, anywhere in the

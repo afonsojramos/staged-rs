@@ -194,7 +194,7 @@ Rules run in parallel, except where one changes what another one reads:
 
 ### Fix or check
 
-A normal run uses the `fix` command of a rule, or `check` if the rule has no `fix`. With `--check`, it is the other way around, and the run fails if a tracked file changes. A rule that has only `fix` still runs it. `staged` then undoes the change, except with `--all`, `--diff`, `--no-stash`, or `--no-revert`. Give every rule a `check` command to be sure that nothing is written.
+A normal run uses the `fix` command of a rule, or `check` if the rule has no `fix`. With `--check`, it is the other way around, and the run fails if a tracked file or the index changes. A rule that has only `fix` still runs it. `staged` then undoes the change, except with `--all`, `--diff`, `--no-stash`, or `--no-revert`. Give every rule a `check` command to be sure that nothing is written.
 
 ### Skip rules that already passed
 
@@ -306,7 +306,7 @@ These rules do not say what they do, so `staged` looks at the command. When it h
 | `-d, --debug` | Print per-phase and per-command timing trace. |
 | `--diff <RANGE>` | Run on files from `git diff <RANGE>` (for example `origin/main...HEAD`) without touching the index. |
 | `--diff-filter <FILTER>` | Override `git diff --diff-filter=ACMR` in staged or `--diff` mode. |
-| `--fail-on-changes` | Exit with code `1` if tasks modify tracked files. |
+| `--fail-on-changes` | Exit with code `1` if tasks modify tracked files. As in `lint-staged`, a change that a task stages itself does not count. |
 | `--hide-partially-staged` / `--no-hide-partially-staged` | Hide unstaged hunks of partially staged files before running tasks (default: enabled). |
 | `--hide-unstaged` | Hide all unstaged tracked changes before running tasks. |
 | `--hide-all` | Hide all unstaged tracked changes and untracked files before running tasks. |

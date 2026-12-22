@@ -67,7 +67,7 @@ If `checkout-index` fails partway through, `Drop` still observes `self.hidden ==
 
 ### 6. Staging and batched parallel 3-way merge
 
-After tasks finish, `staged-core` detects tracked files modified during the run and stages them with `git add`. For more than 100 files it uses `git update-index`, because `git add` compares every path with every index entry. Sparse checkouts, and paths that a task replaced with a directory, always use `git add`. Hidden files fall into two cases:
+After tasks finish, `staged-core` detects tracked files modified during the run and stages them with `git add`. It compares the working tree with the index, and the index with its tree from before the tasks, because many `lint-staged` configs run `git add` themselves. For more than 100 files it uses `git update-index`, because `git add` compares every path with every index entry. Sparse checkouts, and paths that a task replaced with a directory, always use `git add`. Hidden files fall into two cases:
 
 - **Untouched hidden files**: Restored in one `GIT_INDEX_FILE=backup.index git checkout-index -f -z --stdin` call (and `AD`/`MD` worktree deletions re-applied).
 - **Hidden files modified by tasks**: Merged via `merge_partial_files` in `crates/staged-core/src/git/merge.rs`:

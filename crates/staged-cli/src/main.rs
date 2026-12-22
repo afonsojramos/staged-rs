@@ -299,7 +299,7 @@ fn main() -> ExitCode {
     if !cli.quiet {
         if cli.diff.is_some() {
             say!("⚠ Skipping backup because `--diff` was used.");
-        } else if cli.all && !cli.check {
+        } else if cli.all {
             say!("⚠ Skipping backup because `--all` was used. This might result in data loss.");
         } else if cli.no_stash {
             say!(
@@ -333,6 +333,7 @@ fn main() -> ExitCode {
         hide_all: cli.hide_all,
         revert,
         fail_on_changes: cli.fail_on_changes || cli.check,
+        fail_on_staged_changes: cli.check,
         allow_empty: cli.allow_empty || cli.all,
         relative: cli.relative,
         continue_on_error: cli.continue_on_error,

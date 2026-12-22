@@ -123,25 +123,32 @@ The numbers are medians of 30 runs (1,000 files) or 20 runs (50,000 files, 7 in 
 
 ### Embedded in Vite+: `vp staged` (`staged-core` vs bundled `lint-staged`)
 
-Measured in the 1,000-file repository with `hyperfine 2.0.0`, Node.js `v26.15.1`, and `staged-core` 0.1.0. Both columns run `vp staged` (`vite-plus@1.11.1`), which starts Node.js once to load `vite.config.ts` ([voidzero-dev/vite-plus#4003](https://github.com/voidzero-dev/vite-plus/pull/4003)):
+[voidzero-dev/vite-plus#4003](https://github.com/voidzero-dev/vite-plus/pull/4003) replaces the `lint-staged` in Vite+ with `staged-core`. Both versions of `vp staged` start Node.js once to load `vite.config.ts`, so the difference is smaller than between the standalone tools. Each cell shows `vp staged` with `staged-core`, then `vp staged` with `lint-staged` (`vite-plus@1.11.1`), then the speedup:
 
-| Scenario | `vp staged` (`staged-core`) | `vp staged` (`lint-staged`) | Speedup |
-| --- | ---: | ---: | ---: |
-| Zero-match fast exit (1 staged `.md`, rule `*.ts`) | **40.5 ms** | 60.3 ms | **1.5x** |
-| 1 fully staged `.ts` file (no-op task) | **62.4 ms** | 95.4 ms | **1.5x** |
-| 10 partially staged `.ts` files (no-op task) | **73.7 ms** | 110.9 ms | **1.5x** |
-| 100 partially staged `.ts` files (no-op task) | **90.7 ms** | 128.1 ms | **1.4x** |
-| 10 partially staged `.ts` files + formatter edit and 3-way merge | **84.0 ms** | 117.0 ms | **1.4x** |
-
-### Peak memory (median RSS, 10 partially staged files, `staged-core` 0.1.0)
-
-| Runner | Median peak RSS | vs baseline |
+| Scenario | 1,000-file repository | 50,000-file repository |
 | --- | ---: | ---: |
-| `staged` (static config) | **5.9 MiB** | **12.5x lower** than `lint-staged` |
-| `staged` (dynamic JS config) | **57.7 MiB** | **1.3x lower** than `lint-staged` |
-| `lint-staged 17.7.0` | 73.8 MiB | baseline |
-| `vp staged` (native `staged-core`) | **83.9 MiB** | **6.0 MiB lower** than bundled |
-| `vp staged` (bundled `lint-staged`) | 89.9 MiB | baseline |
+| No rule matches | **42 ms** / 64 ms (**1.5x**) | **50 ms** / 68 ms (**1.4x**) |
+| 1 staged file | **54 ms** / 96 ms (**1.8x**) | **90 ms** / 166 ms (**1.9x**) |
+| 10 partially staged files | **59 ms** / 108 ms (**1.8x**) | **127 ms** / 213 ms (**1.7x**) |
+| 100 partially staged files | **67 ms** / 123 ms (**1.8x**) | **135 ms** / 264 ms (**2.0x**) |
+| 10 partially staged files, edited by `sed` and merged | **67 ms** / 111 ms (**1.7x**) | **150 ms** / 231 ms (**1.5x**) |
+| 10% of the files staged, rewritten by `sed` | **62 ms** / 109 ms (**1.8x**) | **325 ms** / 2,520 ms (**7.7x**) |
+
+These numbers were measured like the ones above, on the same machine.
+
+### Peak memory
+
+The size of the repository makes no difference. Each number is the median peak of the runner's own process with 10 partially staged files. Git and the tasks run in processes of their own.
+
+| Runner | Peak memory |
+| --- | ---: |
+| `staged` | **4.8 MiB** |
+| `staged`, `.mjs` config | **4.8 MiB**, and 51 MiB for the Node.js process that reads the config |
+| `lint-staged 17.7.0` | 70 MiB |
+| `vp staged` with `staged-core` | 84 MiB |
+| `vp staged` with `lint-staged` | 82 MiB |
+
+In Vite+, the engine makes no difference, because Node.js and the rest of Vite+ take most of the memory.
 
 ### Reproducing benchmarks
 

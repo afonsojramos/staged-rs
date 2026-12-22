@@ -92,22 +92,26 @@ staged
 
 These benchmarks measure the runner's own overhead, with tasks that do almost nothing. If your linters take seconds, they dominate the hook, and switching runners saves only this overhead.
 
-Measured with `hyperfine 2.0.0` in a 1,000-file TypeScript Git repository (20 directories, 50 files each) on Linux x86_64, Node.js `v26.15.1`, and Git `2.56.1`.
+Measured in a 1,000-file TypeScript Git repository (20 directories, 50 files each) on Linux x86_64 with Git `2.56.1`.
 
 ### Standalone CLI: `staged` vs `lint-staged 17.7.0`
 
+Medians of 30 interleaved runs with an explicit `--config`, Node.js `v24.24.0`:
+
 | Scenario | `staged` | `lint-staged` | Speedup |
 | --- | ---: | ---: | ---: |
-| Zero-match fast exit (1 staged `.md`, rule `*.ts`) | **11.2 ms** | 66.4 ms | **5.9x** |
-| 1 fully staged `.ts` file (no-op task) | **28.5 ms** | 99.4 ms | **3.5x** |
-| 10 partially staged `.ts` files (no-op task) | **38.9 ms** | 111.7 ms | **2.9x** |
-| 100 partially staged `.ts` files (no-op task) | **57.0 ms** | 133.3 ms | **2.3x** |
-| 10 partially staged `.ts` files + formatter edit and 3-way merge | **51.8 ms** | 118.3 ms | **2.3x** |
-| Dynamic JS config (`lint-staged.config.mjs`, 10 partial `.ts`) | **60.4 ms** | 114.0 ms | **1.9x** |
+| Zero-match fast exit (1 staged `.ts`, rule `*.md`) | **4.5 ms** | 62.0 ms | **13.7x** |
+| 1 fully staged `.ts` file (no-op task) | **14.8 ms** | 93.2 ms | **6.3x** |
+| 10 partially staged `.ts` files (no-op task) | **19.5 ms** | 106.1 ms | **5.4x** |
+| 100 partially staged `.ts` files (no-op task) | **28.3 ms** | 120.5 ms | **4.3x** |
+| 10 partially staged `.ts` files + `sed` edit and 3-way merge | **28.6 ms** | 108.4 ms | **3.8x** |
+| JS config (`.mjs`, 10 partially staged `.ts` files) | **40.1 ms** | 103.9 ms | **2.6x** |
+
+In a 50,000-file repository, committing a change that a task rewrites in 5,000 staged files takes **0.25 s** with `staged` and 2.54 s with `lint-staged` (medians of 5 runs, including the `sed` task).
 
 ### Embedded in Vite+: `vp staged` (`staged-core` vs bundled `lint-staged`)
 
-Both columns run `vp staged` (`vite-plus@1.11.1`), which starts Node.js once to load `vite.config.ts` ([voidzero-dev/vite-plus#4003](https://github.com/voidzero-dev/vite-plus/pull/4003)):
+Measured with `hyperfine 2.0.0`, Node.js `v26.15.1`, and `staged-core` 0.1.0. Both columns run `vp staged` (`vite-plus@1.11.1`), which starts Node.js once to load `vite.config.ts` ([voidzero-dev/vite-plus#4003](https://github.com/voidzero-dev/vite-plus/pull/4003)):
 
 | Scenario | `vp staged` (`staged-core`) | `vp staged` (`lint-staged`) | Speedup |
 | --- | ---: | ---: | ---: |
@@ -117,7 +121,7 @@ Both columns run `vp staged` (`vite-plus@1.11.1`), which starts Node.js once to 
 | 100 partially staged `.ts` files (no-op task) | **90.7 ms** | 128.1 ms | **1.4x** |
 | 10 partially staged `.ts` files + formatter edit and 3-way merge | **84.0 ms** | 117.0 ms | **1.4x** |
 
-### Peak memory (median RSS, 10 partially staged files)
+### Peak memory (median RSS, 10 partially staged files, `staged-core` 0.1.0)
 
 | Runner | Median peak RSS | vs baseline |
 | --- | ---: | ---: |
@@ -250,7 +254,7 @@ See [`crates/staged-core/README.md`](crates/staged-core/README.md) for the full 
 ```mermaid
 flowchart LR
     A["1. Lock & inspect index"] --> B{"Pure resolver<br/>matches 0 files?"}
-    B -- Yes --> Z["Fast exit (~11 ms)"]
+    B -- Yes --> Z["Fast exit (~5 ms)"]
     B -- No --> C["2. Backup O & B<br/>(refs/staged-backup/&lt;id&gt;)"]
     C --> D["3. Hide unstaged hunks<br/>(checkout-index)"]
     D --> E["4. Run rules in parallel<br/>(or ordered by overlap)"]

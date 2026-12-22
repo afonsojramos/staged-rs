@@ -295,6 +295,8 @@ These rules do not say what they do, so `staged` looks at the command. When it h
 - Basename matching when a pattern contains no `/`
 - Dotfile matching
 
+There is one difference: in `{**/*.js,*.ts}`, `**/*.js` also matches `a.js`, as it does without the braces. `picomatch` skips the files that are not in a directory.
+
 ## CLI reference
 
 | Flag | Description |
@@ -410,6 +412,8 @@ mise run fmt     # format workspace
 mise run clippy  # pedantic clippy with -D warnings
 mise run test    # run unit, Git torture, concurrency, CLI, and Windows tests
 ```
+
+[`fuzz/`](fuzz/README.md) compares `staged` with `lint-staged` and `picomatch` on random repositories and globs.
 
 ## License
 

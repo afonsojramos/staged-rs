@@ -389,6 +389,9 @@ impl GitSession {
         if !self.snapshot.unstaged_tracked.is_empty() {
             fs::copy(&backup_index, &base_index)?;
         }
+        // The content of a file after `git add -N` is only on disk.
+        let has_unstaged_edits =
+            !self.snapshot.unstaged_tracked.is_empty() || !self.snapshot.intent_to_add.is_empty();
         let backup_git = self.git.with_index(&backup_index);
 
         // The two trees use separate index files, so they are built at once. Nothing in the working
@@ -396,7 +399,7 @@ impl GitSession {
         let (index_tree, worktree_tree) = thread::scope(|scope| {
             // Theirs B: the tracked working tree. When there are no unstaged edits to tracked
             // files, B == O, which saves `add -u` and a second `write-tree`.
-            let worktree_tree = (!self.snapshot.unstaged_tracked.is_empty()).then(|| {
+            let worktree_tree = has_unstaged_edits.then(|| {
                 scope.spawn(|| {
                     self.add_unstaged_edits(&backup_git)?;
                     backup_git.run_string(&["write-tree"])
@@ -1583,17 +1586,11 @@ impl GitSession {
                 .iter()
                 .map(String::as_str)
                 .collect();
-            let intent_set: HashSet<&str> = self
-                .snapshot
-                .intent_to_add
-                .iter()
-                .map(String::as_str)
-                .collect();
 
             let mut to_restore: BTreeSet<String> = self
                 .hidden_paths
                 .iter()
-                .filter(|p| !deleted_set.contains(p.as_str()) && !intent_set.contains(p.as_str()))
+                .filter(|p| !deleted_set.contains(p.as_str()))
                 .cloned()
                 .collect();
 
@@ -1608,7 +1605,7 @@ impl GitSession {
                     .filter(|s| !s.is_empty())
                     .filter_map(|s| String::from_utf8(s.to_vec()).ok())
                 {
-                    if !deleted_set.contains(path.as_str()) && !intent_set.contains(path.as_str()) {
+                    if !deleted_set.contains(path.as_str()) {
                         to_restore.insert(path);
                     }
                 }
@@ -1629,6 +1626,12 @@ impl GitSession {
                 )?;
             }
 
+            if !to_restore.is_empty() {
+                let stdin = encode_nul_paths(to_restore.iter().map(String::as_str));
+                backup_git.run_locked(CHECK_OUT, &stdin, &self.lock)?;
+            }
+
+            // After the checkout, because Git refuses all of them when one is not on disk.
             if !index_discarded && !self.snapshot.intent_to_add.is_empty() {
                 let stdin =
                     encode_nul_paths(self.snapshot.intent_to_add.iter().map(String::as_str));
@@ -1637,11 +1640,6 @@ impl GitSession {
                     &stdin,
                     &self.lock,
                 );
-            }
-
-            if !to_restore.is_empty() {
-                let stdin = encode_nul_paths(to_restore.iter().map(String::as_str));
-                backup_git.run_locked(CHECK_OUT, &stdin, &self.lock)?;
             }
 
             for del in &self.snapshot.worktree_deleted {

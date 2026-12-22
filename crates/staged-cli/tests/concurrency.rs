@@ -397,6 +397,26 @@ fn killed_run_that_left_every_edit_in_place_is_cleaned_up_silently() {
     assert_eq!(read(&fx, "other.txt"), "visible edit\n");
 }
 
+/// The content of a file after `git add -N` is only on disk, so it needs the backup too.
+#[test]
+fn a_file_after_git_add_n_is_in_the_backup_of_a_killed_run() {
+    let fx = Fixture::new("killed-intent-to-add");
+    fs::write(fx.root.join("wip.ts"), "precious\n").unwrap();
+    git(&fx.root, &["add", "-N", "wip.ts"]);
+    fs::write(fx.root.join("README.md"), "staged\n").unwrap();
+    git(&fx.root, &["add", "README.md"]);
+    run_killed(&fx, "echo damaged > wip.ts", &[]);
+    let refs = fx.backup_refs();
+    let backup = git(&fx.root, &["show", &format!("{}:wip.ts", refs[0])]);
+    assert_eq!(backup, "precious\n");
+    let out = run_staged(&fx.root, &fx.config_running("noop", "true"));
+    assert!(
+        stderr(&out).contains("Changed files:     wip.ts"),
+        "{}",
+        stderr(&out)
+    );
+}
+
 /// Tasks see unstaged edits in files that are not staged. The backup is the only protection when a
 /// task is killed halfway through writing one, so the next run must not drop it silently.
 #[test]

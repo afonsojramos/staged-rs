@@ -306,7 +306,7 @@ impl GitSession {
             // files, B == O, which saves `add -u` and a second `write-tree`.
             let worktree_tree = (!self.snapshot.unstaged_tracked.is_empty()).then(|| {
                 scope.spawn(|| {
-                    backup_git.run(&["add", "-u"])?;
+                    self.add_unstaged_edits(&backup_git)?;
                     backup_git.run_string(&["write-tree"])
                 })
             });
@@ -376,6 +376,18 @@ impl GitSession {
             stash_compatible,
         };
         Ok(backup)
+    }
+
+    /// Bring the backup index up to date with every tracked file on disk.
+    fn add_unstaged_edits(&self, backup: &Git) -> Result<(), GitError> {
+        // Files outside a sparse checkout can still be on disk, and `git add -u` skips them unless
+        // it is told not to. Git before 2.34 neither has the option nor skips them. The file stays
+        // when the user turns sparse checkouts off, and then the option changes nothing.
+        let sparse = self.snapshot.git_dir.join("info/sparse-checkout").exists();
+        if sparse && backup.run(&["add", "-u", "--sparse"]).is_ok() {
+            return Ok(());
+        }
+        backup.run(&["add", "-u"]).map(drop)
     }
 
     fn snapshot_untracked_backup(

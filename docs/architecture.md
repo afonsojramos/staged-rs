@@ -38,7 +38,7 @@ Before inspecting Git state, `GitSession` acquires an exclusive non-blocking OS 
 Instead of touching `refs/stash`, `staged-core` builds two tree objects using an isolated temporary `GIT_INDEX_FILE` inside `<git-dir>/staged-run-<id>/`:
 
 1. **`O` (original index tree)**: `git write-tree` on the live index.
-2. **`B` (original working-tree snapshot)**: copies the live index to `<run-dir>/backup.index`, updates it with every tracked working-tree modification and deletion (`git add -u`), and runs `git write-tree`.
+2. **`B` (original working-tree snapshot)**: copies the live index to `<run-dir>/backup.index`, updates it with every tracked working-tree modification and deletion (`git add -u`), and runs `git write-tree`. With a sparse checkout it passes `--sparse`, because files outside the checkout can still be on disk with unstaged edits.
 
 Both trees are built in parallel because they use separate index files. The ref is written, and anything is hidden, only after both succeed.
 

@@ -901,6 +901,9 @@ export default {
         assert_eq!(take_log(&repo), ["fix 2", "types 0"], "{name}");
         assert_eq!(run_git(&repo, &["show", ":a.ts"]), "fixed\n", "{name}");
 
+        // Only `--check` notices a check that changes files, so the pass above does not count for it.
+        run_staged(&repo, &["--check"]);
+        assert_eq!(take_log(&repo), ["check 2", "types 0"], "{name}");
         // `types` is remembered. `format` declares no inputs.
         let (code, stderr) = run_staged(&repo, &["--check"]);
         assert_eq!(code, Some(0), "{name}: {stderr}");

@@ -386,36 +386,18 @@ pub fn run(
         sink,
     };
     let inputs_cache = cache_plan.inputs_cache(options, &session, max_arg_length);
-    let run_tasks = |cached: &[bool], inputs| {
-        let schedule = scheduler::Schedule {
-            relative_paths: options.relative,
-            continue_on_error: options.continue_on_error,
-            concurrency: options.concurrency,
-            order: &cache_plan.order,
-            cached,
-            inputs,
-        };
-        scheduler::run_tasks(&tasks, &repo_to_file, &schedule, &exec)
+    let schedule = scheduler::Schedule {
+        relative_paths: options.relative,
+        continue_on_error: options.continue_on_error,
+        concurrency: options.concurrency,
+        order: &cache_plan.order,
+        cached: &cache_plan.cached,
+        inputs: inputs_cache.as_ref(),
     };
-    let mut sched = run_tasks(&cache_plan.cached, inputs_cache.as_ref());
-    // A task can change more than the files that it matched, for example generate code. A skipped
-    // task did not wait for that. When it can matter, run everything, in the usual order.
-    if !sched.cancelled
-        && !sched.any_failed
-        && cache_plan.skipped_too_much(
-            options,
-            &session,
-            &tasks,
-            &sched.results,
-            inputs_cache.as_ref(),
-        )
-    {
-        sched = run_tasks(&vec![false; tasks.len()], None);
-    }
-    let inputs_results = inputs_cache.map(|cache| cache.results);
-    if let Some(results) = inputs_results {
+    let sched = scheduler::run_tasks(&tasks, &repo_to_file, &schedule, &exec);
+    if let Some(results) = inputs_cache.map(|cache| cache.results) {
         let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-        cache_plan.store.update(results.passed, &results.failed);
+        cache_plan.record_inputs(options, &session, results);
     }
 
     if sched.cancelled {
@@ -583,6 +565,8 @@ struct CachePlan {
     keys: Vec<Option<String>>,
     cached: Vec<bool>,
     order: Vec<scheduler::DagNode>,
+    /// See [`cache::inputs::InputsCache::retyped`].
+    retyped: HashSet<String>,
 }
 
 impl CachePlan {
@@ -600,7 +584,12 @@ impl CachePlan {
             keys: vec![None; tasks.len()],
             cached: vec![false; tasks.len()],
             order: scheduler::plan_order(tasks),
+            retyped: HashSet::new(),
         };
+        if options.cache != CacheMode::Off && tasks.iter().any(|task| task.skippable_by().is_some())
+        {
+            plan.retyped = retyped_files(options, session);
+        }
         let needs_state = tasks.iter().any(|task| task.skippable_by().is_none());
         if options.cache == CacheMode::All && needs_state && !options.all && options.diff.is_none()
         {
@@ -648,64 +637,18 @@ impl CachePlan {
                 }
             }
         }
-        // A task that waits for another one may see its changes, so when that one has to run, it
-        // has to run too, or at least look again.
-        let mut running: Vec<usize> = (0..tasks.len())
-            .filter(|&task| !plan.cached[task])
-            .collect();
-        while let Some(task) = running.pop() {
-            for &dependent in &plan.order[task].dependents {
-                if std::mem::take(&mut plan.cached[dependent]) {
-                    running.push(dependent);
-                }
+        // Nothing tells what a task without inputs depends on, so it is only skipped when nothing
+        // that runs can change a file. The scheduler looks again at the tasks with inputs.
+        let mut running = tasks
+            .iter()
+            .zip(&plan.cached)
+            .filter(|(_, cached)| !**cached);
+        if running.any(|(task, _)| task.access != Access::Reads) {
+            for (task, cached) in tasks.iter().zip(&mut plan.cached) {
+                *cached &= task.skippable_by().is_some();
             }
         }
         plan
-    }
-
-    /// Whether the tasks that ran changed something that a skipped task depends on.
-    fn skipped_too_much(
-        &self,
-        options: &RunOptions,
-        session: &GitSession,
-        tasks: &[ResolvedTask],
-        results: &[TaskResult],
-        inputs: Option<&cache::inputs::InputsCache<'_>>,
-    ) -> bool {
-        if results.iter().all(|result| result.cached) {
-            return false;
-        }
-        let mut skipped = results.iter().filter(|result| result.cached).peekable();
-        if skipped.peek().is_none() {
-            return false;
-        }
-        let state_changed = || {
-            let hidden = hidden_paths(options, session);
-            !self.state.as_ref().is_some_and(|state| {
-                state.still_holds(
-                    session.git(),
-                    session.snapshot(),
-                    visibility(options, session, &hidden),
-                    &options.task_env,
-                )
-            })
-        };
-        let mut depends_on_state = false;
-        for result in skipped {
-            let task = &tasks[result.task_index];
-            if task.skippable_by().is_none() {
-                depends_on_state = true;
-                continue;
-            }
-            let still_passes = inputs.is_some_and(|cache| {
-                let key = cache.key(task, &HashSet::new());
-                key.is_ok_and(|key| cache.passed_before(&key))
-            });
-            if !still_passes {
-                return true;
-            }
-        }
-        depends_on_state && state_changed()
     }
 
     /// Decides about tasks that declare their inputs, unless the cache is off.
@@ -722,9 +665,29 @@ impl CachePlan {
             relative: options.relative,
             max_arg_length,
             task_env: &options.task_env,
+            fail_on_changes: options.fail_on_changes,
             store: &self.store,
+            retyped: &self.retyped,
             results: Mutex::default(),
         })
+    }
+
+    /// Remember the tasks with inputs that passed, and forget those that failed. Call it before a
+    /// rollback, which hides what the tasks changed.
+    fn record_inputs(
+        &mut self,
+        options: &RunOptions,
+        session: &GitSession,
+        results: cache::inputs::Results,
+    ) {
+        // A check that changes a file passes, and the run fails because of the change. Nothing
+        // tells which task it was. Without its index, the run was for nothing.
+        let counts = session.discarded_index().is_none()
+            && (!options.fail_on_changes
+                || results.passed.is_empty()
+                || session.tasks_changed_nothing());
+        let passed = if counts { results.passed } else { Vec::new() };
+        self.store.update(passed, &results.failed);
     }
 
     fn all_cached(&self) -> bool {
@@ -791,6 +754,31 @@ fn hidden_paths(options: &RunOptions, session: &GitSession) -> Vec<String> {
         options.hide_partially_staged,
         options.hide_unstaged || options.hide_all,
     )
+}
+
+/// Tracked files whose type on disk can differ from the index.
+fn retyped_files(options: &RunOptions, session: &GitSession) -> HashSet<String> {
+    if !options.all && options.diff.is_none() {
+        return session
+            .snapshot()
+            .unstaged_tracked
+            .iter()
+            .cloned()
+            .collect();
+    }
+    // Inspection does not look for unstaged edits in these modes.
+    let retyped = [
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--diff-filter=T",
+    ];
+    let raw = session.git().run(&retyped).unwrap_or_default();
+    raw.split(|&byte| byte == 0)
+        .filter_map(|path| std::str::from_utf8(path).ok())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn visibility<'a>(

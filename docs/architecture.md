@@ -112,11 +112,13 @@ A run records the tasks that passed in `<git-dir>/staged-cache`, and a later run
 
 - Tasks that write are never skipped. They can change files that nobody declared, such as generated code or the index, and a skip would leave those changes out.
 - The scheduler computes the digest right before the task starts, because the writers that it waits for can change its files. It computes it again after the task, and records the pass only when both are equal.
-- A writer can also change files that it did not match, which a skipped task did not wait for. When all tasks are done, the engine looks at the digests of the skipped tasks again. If one changed, it runs every task again in the usual order, without skipping.
-- Before anything is hidden, the content on disk is not what the task will see. When a hidden file is among the inputs, also behind a link, the decision waits until the file is hidden. Otherwise a run in which every task is skipped exits before the backup.
+- A writer can also change files that it did not match, which a check does not wait for. The scheduler therefore sets a check aside when its digest is recorded. When all other tasks are done, it computes the digest again, and skips or runs the check. Nothing waits for a check, so the order of the others stays the same, and no task runs twice.
+- Before anything is hidden, the content on disk is not what the task will see. The decision waits until the files are hidden when a pattern can select one of them, also when it is missing on disk, or when an input is a link. Otherwise a run in which every task is skipped exits before the backup.
 - `plan_order` compares names. A check whose input is a link to a file does not wait for the fixers of that file.
 - Content is compared, not file times, so a branch switch and back does not matter.
-- `inputs.rs` splits every pattern into a fixed directory at the start and a glob below it, relative to the repository root. It rejects a pattern that cannot be split, such as `{a/b,c}/*.ts`, because a guess leads to a wrong skip. Git lists the tracked, untracked, and ignored files. It does not look into ignored directories, so the engine searches those that a pattern reaches.
+- `inputs.rs` splits every pattern into a fixed directory at the start and a glob below it, relative to the repository root. The result depends only on the text of the pattern, because a file can be missing on disk while it is staged. A name such as `[id].ts` counts as a name and as a glob. On Windows and macOS, entries ignore case and exceptions do not. A pattern that cannot be split, such as `{a/b,c}/*.ts`, is an error, because a guess leads to a wrong skip.
+- Git lists the tracked, untracked, and ignored files. It does not look into ignored directories, so the engine searches those that a pattern reaches.
+- With `fail_on_changes`, passes count only when no tracked file and no index entry changed. A check that changes a file passes, and nothing tells which task it was.
 - When it is not certain which files a pattern selects, there is no digest. The task runs, and `Event::InputsUnusable` says why.
 
 ### Tasks that do not
@@ -125,6 +127,7 @@ With `CacheMode::All` (`--cache`), `cache.rs` also remembers the other tasks, by
 
 - The digest covers the index, the metadata of every visible file on disk, `HEAD`, all refs, the Git configuration, and `info/attributes`. It also covers the command, the program file, the `node_modules` install state, `PATH`, `NODE_ENV`, `NODE_OPTIONS`, `CI`, `task_env`, and the argument limit.
 - `git status` is not enough to find changed files. It does not report `assume-unchanged` files, or differences that a filter or `core.fileMode=false` hides. The digest therefore includes the size, times, and mode of files that Git calls unmodified.
+- Tasks are skipped only when every task that has to run is a `Reads` task. Any other can change what a skipped task depends on.
 - A pass is recorded only when a second digest after the tasks equals the first. A task that changes files, or runs next to one that does, saw content that the digest does not describe.
 - Any change invalidates every task, not only the tasks that match the file. A type checker reads files that its rule does not match, and the engine cannot tell which.
 - A failure removes an earlier pass for the same digest. A failure in a run without the cache removes all passes, because something that the digest misses must have changed.

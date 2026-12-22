@@ -19,10 +19,11 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 use super::{Digest, Store, add_commands, in_chunks, parse_listed_file};
-use crate::git::Git;
-use crate::inputs::{InputPattern, Inputs, Kind, repo_path};
+use crate::git::{Git, join_scoped};
+use crate::inputs::{InputPattern, Inputs, Kind};
 use crate::resolver::{ResolvedTask, TaskAction};
 
 pub(crate) struct InputsCache<'a> {
@@ -32,7 +33,13 @@ pub(crate) struct InputsCache<'a> {
     pub relative: bool,
     pub max_arg_length: usize,
     pub task_env: &'a [(OsString, OsString)],
+    /// Whether a change to a tracked file fails the run. A pass from another run does not count
+    /// then: the check may have changed one.
+    pub fail_on_changes: bool,
     pub store: &'a Store,
+    /// Tracked files that can have another type on disk than in the index, such as a file that was
+    /// replaced with a link.
+    pub retyped: &'a HashSet<String>,
     pub results: Mutex<Results>,
 }
 
@@ -75,8 +82,9 @@ impl InputsCache<'_> {
         }
     }
 
-    /// Digest of what decides the result of `task` now. The files in `hidden` have other content
-    /// on disk than the task will see, so nothing can be said about a task that depends on them.
+    /// Digest of what decides the result of `task` now. The files in `hidden` look different on
+    /// disk than the task will see them, so nothing can be said about a task that may depend on
+    /// one.
     pub(crate) fn key(&self, task: &ResolvedTask, hidden: &HashSet<&str>) -> Digested<String> {
         let Some(inputs) = task.skippable_by() else {
             return Err(NoDigest::NotRemembered);
@@ -84,6 +92,7 @@ impl InputsCache<'_> {
         let mut digest = Digest::new();
         digest.field(env!("CARGO_PKG_VERSION"));
         digest.environment(self.task_env);
+        digest.field([u8::from(self.fail_on_changes)]);
         for dir in inputs.dir.ancestors() {
             digest.installation(dir);
             if dir == self.repo_root {
@@ -107,10 +116,15 @@ impl InputsCache<'_> {
         )
         .ok_or(NoDigest::NotRemembered)?;
 
-        let mut files = self.input_files(inputs)?;
+        let mut files = self.input_files(inputs, hidden)?;
         files.extend(task.files.iter().cloned());
-        if !hidden.is_empty() && files.iter().any(|file| self.is_hidden(file, hidden)) {
-            return Err(NoDigest::NotRemembered);
+        if !hidden.is_empty() {
+            let is_hidden = |file: &String| hidden.contains(file.as_str());
+            // A link can lead to a hidden file, also when its target is missing now.
+            let is_link = |file: &String| self.repo_root.join(file).is_symlink();
+            if task.files.iter().any(is_hidden) || files.iter().any(is_link) {
+                return Err(NoDigest::NotRemembered);
+            }
         }
         let files: Vec<String> = files.into_iter().collect();
         let parts = in_chunks(&files, 64, |chunk| {
@@ -130,18 +144,22 @@ impl InputsCache<'_> {
     }
 
     /// Files that the patterns select.
-    fn input_files(&self, inputs: &Inputs) -> Digested<BTreeSet<String>> {
+    fn input_files(&self, inputs: &Inputs, hidden: &HashSet<&str>) -> Digested<BTreeSet<String>> {
         let mut selection = Selection {
             repo_root: self.repo_root,
             inputs,
+            hidden,
+            retyped: self.retyped,
             files: BTreeSet::new(),
             matched: vec![false; inputs.include.len()],
             searched: 0,
         };
-        // Directories to look for ignored files in. An empty name is the whole repository.
-        let mut bases: Vec<&str> = Vec::new();
         for (index, pattern) in inputs.include.iter().enumerate() {
+            let text = &pattern.text;
             match &pattern.kind {
+                Kind::Outside(file) if file.is_dir() => {
+                    return because(format!("`{text}` is a directory outside the repository"));
+                }
                 Kind::Outside(file) => {
                     if let (true, Some(name)) = (file.is_file(), file.to_str()) {
                         selection.files.insert(name.to_owned());
@@ -149,15 +167,28 @@ impl InputsCache<'_> {
                     }
                 }
                 Kind::Inside(glob) if self.is_behind_symlink(&glob.base) => {
-                    let text = &pattern.text;
                     return because(format!("`{text}` goes through a symbolic link"));
                 }
-                Kind::Inside(glob) => bases.push(&glob.base),
+                Kind::Inside(_) => {}
             }
         }
 
-        let unlisted = || NoDigest::Because("Git could not list the files".to_owned());
-        let listed = self.git.run(super::LIST_FILES).map_err(|_| unlisted())?;
+        // Git lists an ignored directory without looking into it.
+        let list_ignored = [
+            "ls-files",
+            "-z",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+        ];
+        let (listed, ignored) = thread::scope(|scope| {
+            let ignored = scope.spawn(|| self.git.run(&list_ignored));
+            (self.git.run(super::LIST_FILES), join_scoped(ignored))
+        });
+        let (Ok(listed), Ok(ignored)) = (listed, ignored) else {
+            return because("Git could not list the files");
+        };
         let entries: Vec<&[u8]> = listed.split(|&byte| byte == 0).collect();
         for part in in_chunks(&entries, 1024, |chunk| {
             let mut part = selection.empty();
@@ -168,42 +199,10 @@ impl InputsCache<'_> {
         }) {
             selection.merge(part?);
         }
-
-        // Git lists an ignored directory without looking into it.
-        let mut list_ignored = vec![
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-            "--",
-        ];
-        if bases.is_empty() {
-            return selection.finish();
-        }
-        if !bases.contains(&"") {
-            list_ignored.extend(&bases);
-        }
-        let ignored = self.git.run(&list_ignored).map_err(|_| unlisted())?;
         for entry in ignored.split(|&byte| byte == 0) {
             selection.add_ignored(entry)?;
         }
-
         selection.finish()
-    }
-
-    /// Whether the content on disk is not what the task will see, also through a link.
-    fn is_hidden(&self, file: &str, hidden: &HashSet<&str>) -> bool {
-        if hidden.contains(file) {
-            return true;
-        }
-        let path = self.repo_root.join(file);
-        path.is_symlink()
-            && fs::canonicalize(&path)
-                .ok()
-                .and_then(|target| repo_path(&target, self.repo_root))
-                .is_some_and(|target| hidden.contains(target.as_str()))
     }
 
     fn is_behind_symlink(&self, base: &str) -> bool {
@@ -219,6 +218,8 @@ impl InputsCache<'_> {
 struct Selection<'a> {
     repo_root: &'a Path,
     inputs: &'a Inputs,
+    hidden: &'a HashSet<&'a str>,
+    retyped: &'a HashSet<String>,
     files: BTreeSet<String>,
     matched: Vec<bool>,
     /// Files found in directories that Git ignores.
@@ -235,7 +236,12 @@ impl Selection<'_> {
         match self.matched.iter().position(|matched| !matched) {
             Some(index) => {
                 let text = &self.inputs.include[index].text;
-                because(format!("`{text}` matches no file"))
+                let or_excluded = if self.inputs.exclude.is_empty() {
+                    ""
+                } else {
+                    " that the exceptions leave"
+                };
+                because(format!("`{text}` matches no file{or_excluded}"))
             }
             None => Ok(self.files),
         }
@@ -263,6 +269,20 @@ impl Selection<'_> {
         };
         let name = self.name(file.path)?;
         let name = name.trim_end_matches('/');
+        if self.hidden.contains(name) {
+            // It can be missing on disk, or be a link that the task does not see.
+            let matters =
+                file.is_symlink
+                    || self.repo_root.join(name).is_symlink()
+                    || self.inputs.include.iter().any(|pattern| {
+                        pattern.kind.covers(name) || pattern.kind.reaches_into(name)
+                    });
+            return if matters && !self.inputs.excludes(name) {
+                Err(NoDigest::NotRemembered)
+            } else {
+                Ok(())
+            };
+        }
         if file.is_repository {
             // Git does not list the files inside.
             return if self.any_reaches_into(name) {
@@ -271,8 +291,11 @@ impl Selection<'_> {
                 Ok(())
             };
         }
-        if file.may_be_symlink {
-            self.check_symlink(name)?;
+        if file.is_symlink || !file.is_tracked || self.retyped.contains(name) {
+            if self.passes_over_link(name)? {
+                return Ok(());
+            }
+            self.check_link_out(name)?;
         }
         self.add(name);
         Ok(())
@@ -285,13 +308,14 @@ impl Selection<'_> {
         }
         let name = self.name(entry)?.into_owned();
         let Some(dir) = name.strip_suffix('/') else {
-            self.check_symlink(&name)?;
-            self.add(&name);
+            if !self.passes_over_link(&name)? {
+                self.add(&name);
+            }
             return Ok(());
         };
         let inputs = self.inputs;
         for (index, pattern) in inputs.include.iter().enumerate() {
-            if pattern.kind.searches_ignored(dir) && !inputs.is_exception(dir) {
+            if pattern.kind.searches_ignored(dir) && !inputs.excludes_directory(dir) {
                 self.walk(dir, index, pattern)?;
             }
         }
@@ -318,14 +342,16 @@ impl Selection<'_> {
             if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 if name != ".git"
                     && pattern.kind.searches_ignored(&path)
-                    && !self.inputs.is_exception(&path)
+                    && !self.inputs.excludes_directory(&path)
                 {
                     self.walk(&path, index, pattern)?;
                 }
                 continue;
             }
-            self.check_symlink(&path)?;
-            if pattern.kind.covers(&path) && !self.inputs.is_exception(&path) {
+            if !self.passes_over_link(&path)?
+                && pattern.kind.covers(&path)
+                && !self.inputs.excludes(&path)
+            {
                 self.files.insert(path);
                 self.matched[index] = true;
             }
@@ -334,30 +360,56 @@ impl Selection<'_> {
     }
 
     fn add(&mut self, name: &str) {
-        let mut selected = false;
+        if !self.inputs.covers(name) {
+            return;
+        }
         for (matched, pattern) in self.matched.iter_mut().zip(&self.inputs.include) {
-            if pattern.kind.covers(name) {
-                selected = true;
-                *matched = true;
-            }
+            *matched |= pattern.kind.covers(name);
         }
-        if selected && !self.inputs.is_exception(name) {
-            self.files.insert(name.to_owned());
-        }
+        self.files.insert(name.to_owned());
     }
 
-    /// Git and `walk` stop at a link to a directory, but a tool may follow it.
-    fn check_symlink(&self, name: &str) -> Digested<()> {
+    /// Git and `walk` stop at a link to a directory, but a tool may follow it. That only matters
+    /// when a pattern selects something behind the link. Returns whether the exceptions leave
+    /// nothing there.
+    fn passes_over_link(&self, name: &str) -> Digested<bool> {
         let path = self.repo_root.join(name);
-        if path.is_symlink() && path.is_dir() && self.any_reaches_into(name) {
+        if !path.is_symlink() || !path.is_dir() {
+            return Ok(false);
+        }
+        if self.inputs.excludes_directory(name) {
+            return Ok(true);
+        }
+        if self.any_reaches_into(name) {
             return because(format!("`{name}` is a symbolic link to a directory"));
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// An entry without a slash selects names in every directory. Behind this link, Git lists them
+    /// only when the link leads to another place below the config.
+    fn check_link_out(&self, name: &str) -> Digested<()> {
+        let mut patterns = self.inputs.include.iter();
+        if !patterns.any(|pattern| pattern.kind.is_name_searched_in(name)) {
+            return Ok(());
+        }
+        let path = self.repo_root.join(name);
+        if !path.is_symlink() || !path.is_dir() {
+            return Ok(());
+        }
+        let config_dir = fs::canonicalize(&self.inputs.dir);
+        match (fs::canonicalize(&path), config_dir) {
+            (Ok(target), Ok(dir)) if target.starts_with(&dir) => Ok(()),
+            _ => because(format!(
+                "`{name}` is a symbolic link to a directory somewhere else"
+            )),
+        }
     }
 
     fn any_reaches_into(&self, dir: &str) -> bool {
         let mut patterns = self.inputs.include.iter();
-        patterns.any(|pattern| pattern.kind.reaches_into(dir)) && !self.inputs.is_exception(dir)
+        patterns.any(|pattern| pattern.kind.reaches_into(dir))
+            && !self.inputs.excludes_directory(dir)
     }
 
     fn name<'n>(&self, raw: &'n [u8]) -> Digested<std::borrow::Cow<'n, str>> {

@@ -1,8 +1,10 @@
 //! `RunOptions::cache`: a task may be skipped only when running it could not have failed or
 //! changed anything.
-#![cfg(unix)]
+//!
+//! The tools are shell scripts. On Windows, `sh` and the commands in them come with Git.
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -26,10 +28,11 @@ struct Fixture {
 impl Fixture {
     fn new(label: &str) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("staged-cache-{label}-{}-{id}", std::process::id()));
+        // `canonicalize` adds `\\?\` on Windows, which Git and `sh` do not accept.
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let temp = temp.to_string_lossy().replace(r"\\?\", "");
+        let base =
+            PathBuf::from(temp).join(format!("staged-cache-{label}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let fixture = Self {
             root: base.join("repo"),
@@ -41,6 +44,7 @@ impl Fixture {
         fixture.git(&["config", "user.name", "Test"]);
         fixture.git(&["config", "user.email", "test@example.com"]);
         fixture.git(&["config", "commit.gpgsign", "false"]);
+        fixture.git(&["config", "core.autocrlf", "false"]);
         fixture.write("a.txt", "base\n");
         fixture.write("other.md", "other\n");
         fixture.write(".gitignore", "node_modules\nignored\n");
@@ -61,19 +65,30 @@ impl Fixture {
         fs::write(path, content).unwrap();
     }
 
-    /// A tool outside the repository that counts its runs and then runs `body`.
+    /// The command for a tool outside the repository that counts its runs and then runs `body`.
     fn tool(&self, name: &str, body: &str) -> String {
         let path = self.outside.join(name);
-        fs::write(
-            &path,
-            format!(
-                "#!/bin/sh\necho run >> '{}'\n{body}\n",
-                self.outside.join(format!("{name}.runs")).display()
-            ),
-        )
-        .unwrap();
+        let runs = shell_path(&self.outside.join(format!("{name}.runs")));
+        fs::write(&path, format!("#!/bin/sh\necho run >> '{runs}'\n{body}\n")).unwrap();
+        #[cfg(unix)]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_string_lossy().into_owned()
+        // Windows cannot start a script. The program is `sh` then, so a change to the script goes
+        // unnoticed there.
+        let start = if cfg!(windows) { "sh " } else { "" };
+        format!("{start}{}", shell_path(&path))
+    }
+
+    /// Stage the files as they are, and commit nothing else.
+    fn commit(&self, paths: &[&str]) {
+        self.git(&[&["add", "-f", "--"][..], paths].concat());
+        self.git(&[&["commit", "-q", "-m", "files", "--"][..], paths].concat());
+    }
+
+    #[cfg(unix)]
+    fn link(&self, target: impl AsRef<Path>, rel: &str) {
+        let link = self.root.join(rel);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, link).unwrap();
     }
 
     fn runs(&self, name: &str) -> usize {
@@ -98,6 +113,11 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(self.root.parent().unwrap());
     }
+}
+
+/// A path that `sh` accepts on every system.
+fn shell_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -132,7 +152,29 @@ fn rules(rules: &[(&str, &str)]) -> StaticRules {
 }
 
 fn run_with(options: &RunOptions, list: &[(&str, &str)]) -> RunOutcome {
-    staged_core::run(options, &rules(list), &NoopEventSink, &CancelToken::new()).unwrap()
+    run_rules(options, rules(list).rules)
+}
+
+fn run_rules(options: &RunOptions, rules: Vec<StaticRule>) -> RunOutcome {
+    let rules = StaticRules::new(rules);
+    staged_core::run(options, &rules, &NoopEventSink, &CancelToken::new()).unwrap()
+}
+
+/// A named rule with only `check`.
+fn check_rule(pattern: &str, command: &str, inputs: &[&str]) -> StaticRule {
+    StaticRule {
+        access: Some(Access::Reads),
+        inputs: inputs.iter().map(|input| (*input).to_owned()).collect(),
+        ..lint_staged_rule(pattern, command)
+    }
+}
+
+/// A named rule with only `fix`.
+fn fix_rule(pattern: &str, command: &str) -> StaticRule {
+    StaticRule {
+        access: Some(Access::Writes),
+        ..lint_staged_rule(pattern, command)
+    }
 }
 
 fn cached(outcome: &RunOutcome) -> Vec<bool> {
@@ -191,6 +233,7 @@ fn any_observable_change_runs_the_task_again() {
         ("staged deletion", |fx| {
             fx.git(&["rm", "-q", "--cached", "other.md"]);
         }),
+        #[cfg(unix)]
         ("staged mode", |fx| {
             fx.git(&["update-index", "--chmod=+x", "a.txt"]);
         }),
@@ -198,6 +241,7 @@ fn any_observable_change_runs_the_task_again() {
         ("visible unstaged deletion", |fx| {
             fs::remove_file(fx.root.join("other.md")).unwrap();
         }),
+        #[cfg(unix)]
         ("visible unstaged mode", |fx| {
             fs::set_permissions(fx.root.join("other.md"), fs::Permissions::from_mode(0o755))
                 .unwrap();
@@ -210,6 +254,7 @@ fn any_observable_change_runs_the_task_again() {
         ("new HEAD", |fx| {
             fx.git(&["commit", "-q", "--allow-empty", "--only", "-m", "empty"]);
         }),
+        #[cfg(unix)]
         ("the tool itself", |fx| {
             fx.tool("check", "# a new version");
         }),
@@ -271,6 +316,7 @@ fn changes_that_git_status_does_not_show_run_the_task_again() {
                 fx.git(&["add", "other.md"]);
             },
         ),
+        #[cfg(unix)]
         (
             "mode that Git ignores",
             |fx| {
@@ -281,12 +327,13 @@ fn changes_that_git_status_does_not_show_run_the_task_again() {
                 fs::set_permissions(fx.root.join("other.md"), mode).unwrap();
             },
         ),
+        #[cfg(unix)]
         (
             "target of a symlink",
             |fx| {
                 let target = fx.outside.join("shared.json");
                 fs::write(&target, "1\n").unwrap();
-                std::os::unix::fs::symlink(&target, fx.root.join("shared.json")).unwrap();
+                fx.link(&target, "shared.json");
             },
             |fx| fs::write(fx.outside.join("shared.json"), "2\n").unwrap(),
         ),
@@ -446,28 +493,33 @@ fn hide_all_remembers_checks_but_not_generators() {
     let check = fx.tool("check", "");
     let generate = fx.tool("generate", "echo x > generated.ts");
     let flag = fx.outside.join("service-is-up");
-    let flaky = fx.tool("flaky", &format!("sleep 0.2; test -e '{}'", flag.display()));
+    let flaky = fx.tool(
+        "flaky",
+        &format!("sleep 0.2; test -e '{}'", shell_path(&flag)),
+    );
     let options = RunOptions {
         hide_all: true,
         ..fx.options()
     };
-    let checks = [("*.txt", check.as_str()), ("a.*", flaky.as_str())];
+    let next_to_flaky = |command: &str| {
+        let list = vec![
+            lint_staged_rule("*.txt", command),
+            check_rule("a.*", &flaky, &[]),
+        ];
+        run_rules(&options, list).status
+    };
     for _ in 0..2 {
-        assert_eq!(run_with(&options, &checks).status, RunStatus::TaskFailed);
+        assert_eq!(next_to_flaky(&check), RunStatus::TaskFailed);
     }
     assert_eq!(fx.runs("check"), 1, "a pass next to a failure counts");
 
-    let generators = [("*.txt", generate.as_str()), ("a.*", flaky.as_str())];
     for _ in 0..2 {
-        assert_eq!(
-            run_with(&options, &generators).status,
-            RunStatus::TaskFailed
-        );
+        assert_eq!(next_to_flaky(&generate), RunStatus::TaskFailed);
     }
     assert_eq!(fx.runs("generate"), 2);
     fs::remove_file(fx.root.join("generated.ts")).unwrap();
     fs::write(&flag, "").unwrap();
-    run_with(&options, &generators);
+    next_to_flaky(&generate);
     assert!(fx.root.join("generated.ts").exists());
 }
 
@@ -478,7 +530,7 @@ fn a_failure_counts_for_every_rule_with_the_same_command() {
     let seen = fx.outside.join("seen");
     let once = fx.tool(
         "once",
-        &format!("test ! -e '{0}' && touch '{0}'", seen.display()),
+        &format!("test ! -e '{0}' && touch '{0}'", shell_path(&seen)),
     );
     let list = [("*.txt", once.as_str()), ("a.*", once.as_str())];
     let options = RunOptions {
@@ -497,7 +549,7 @@ fn a_failure_removes_an_earlier_pass() {
         let fx = Fixture::new("forget");
         let first = fx.tool("first", "");
         let broken = fx.outside.join("broken");
-        let second = fx.tool("second", &format!("! test -e '{}'", broken.display()));
+        let second = fx.tool("second", &format!("! test -e '{}'", shell_path(&broken)));
         // The second rule waits for the first, so it runs again when the first has to.
         let list = |first: &str| {
             let writer = |pattern, command: &str| StaticRule {
@@ -564,12 +616,15 @@ fn edits_to_visible_files_and_options_run_the_task_again() {
     let modified = fs::metadata(fx.root.join("notes")).unwrap().modified();
     fx.run(&[("*.txt", &check)]);
     fx.write("notes", "two\n");
-    fs::File::options()
-        .write(true)
-        .open(fx.root.join("notes"))
-        .unwrap()
-        .set_modified(modified.unwrap())
-        .unwrap();
+    // Windows keeps no time of the last change that a program cannot set.
+    if cfg!(unix) {
+        fs::File::options()
+            .write(true)
+            .open(fx.root.join("notes"))
+            .unwrap()
+            .set_modified(modified.unwrap())
+            .unwrap();
+    }
     fx.run(&[("*.txt", &check)]);
     assert_eq!(fx.runs("check"), 2, "untracked rewrite");
 
@@ -654,34 +709,43 @@ fn a_failing_run_remembers_the_rules_that_passed() {
     let slow = fx.tool("slow", "");
     let flag = fx.outside.join("service-is-up");
     // Fails for a reason outside the repository.
-    let flaky = fx.tool("flaky", &format!("sleep 0.2; test -e '{}'", flag.display()));
-    let list = [("*.txt", slow.as_str()), ("*.md", flaky.as_str())];
+    let flaky = fx.tool(
+        "flaky",
+        &format!("sleep 0.2; test -e '{}'", shell_path(&flag)),
+    );
+    let run = || {
+        let list = vec![
+            lint_staged_rule("*.txt", &slow),
+            check_rule("*.md", &flaky, &[]),
+        ];
+        run_rules(&fx.options(), list)
+    };
 
-    assert_eq!(fx.run(&list).status, RunStatus::TaskFailed);
+    assert_eq!(run().status, RunStatus::TaskFailed);
     fs::write(&flag, "").unwrap();
-    let retry = fx.run(&list);
+    let retry = run();
     assert_eq!(retry.status, RunStatus::Success);
     assert_eq!(cached(&retry), [true, false]);
     assert_eq!((fx.runs("slow"), fx.runs("flaky")), (1, 2));
 
-    assert_eq!(cached(&fx.run(&list)), [true, true]);
+    assert_eq!(cached(&run()), [true, true]);
 }
 
-/// A rule that waits for one that has to run may see its changes.
+/// A rule without inputs can depend on everything, so it runs with every rule that may write.
 #[test]
-fn a_rule_that_waits_for_a_miss_runs_too() {
-    let fx = Fixture::new("ordered");
-    let first = fx.tool("first", "");
-    let second = fx.tool("second", "");
-    let fix = |command: &str| format!("{command} --fix");
-    fx.run(&[("*.txt", &fix(&first)), ("a.*", &fix(&second))]);
-    let changed = format!("{first} --fix --new-flag");
-    let outcome = fx.run(&[("*.txt", &changed), ("a.*", &fix(&second))]);
-    assert_eq!(cached(&outcome), [false, false]);
-    // A rule that waits for nothing could have finished before the first one changed anything.
-    fx.run(&[("*.txt", &first), ("a.*", &second)]);
-    let outcome = fx.run(&[("*.txt", &format!("{first} --other")), ("a.*", &second)]);
-    assert_eq!(cached(&outcome), [false, true]);
+fn a_rule_without_inputs_is_only_skipped_when_nothing_that_runs_can_write() {
+    let fx = Fixture::new("may-write");
+    let (first, second) = (fx.tool("first", ""), fx.tool("second", ""));
+    let second_is_skipped = |first: StaticRule| {
+        let list = vec![first, lint_staged_rule("*.txt", &second)];
+        cached(&run_rules(&fx.options(), list))[1]
+    };
+    assert!(!second_is_skipped(lint_staged_rule("*.txt", &first)));
+    assert!(second_is_skipped(lint_staged_rule("*.txt", &first)));
+    let other = |flag: &str| format!("{first} --{flag}");
+    assert!(!second_is_skipped(lint_staged_rule("*.txt", &other("a"))));
+    assert!(!second_is_skipped(fix_rule("*.txt", &other("b"))));
+    assert!(second_is_skipped(check_rule("*.txt", &other("c"), &[])));
 }
 
 #[test]
@@ -824,6 +888,7 @@ fn a_rule_with_inputs_runs_again_only_when_they_change() {
             fx.write("a.txt", "staged again\n");
             fx.git(&["add", "a.txt"]);
         }),
+        #[cfg(unix)]
         ("the tool", |fx| {
             fx.tool("check", "# a new version");
         }),
@@ -969,9 +1034,22 @@ fn every_file_that_a_pattern_selects_is_an_input() {
             "packages/app/src/x.json",
             nothing,
         ),
+        // An ignored directory that braces name.
+        ("", &["{dist,app}"], "dist/types/a.d.ts", nothing),
+        // Deep in an ignored directory.
         (
             "",
-            &["packages/../packages/app/src/**"],
+            &["node_modules/@acme/ui/a.d.ts"],
+            "node_modules/@acme/ui/a.d.ts",
+            nothing,
+        ),
+        ("", &["dist/types/a.d.ts"], "dist/types/a.d.ts", nothing),
+        // A directory by its name, wherever it is.
+        ("", &["src"], "packages/ui/src/y.json", nothing),
+        // Exceptions do not take away more than they say.
+        (
+            "",
+            &["packages", "!packages/ui"],
             "packages/app/src/x.json",
             nothing,
         ),
@@ -1040,6 +1118,7 @@ fn every_file_that_a_pattern_selects_is_an_input() {
 }
 
 /// The user expects a rule with inputs to be skipped, so a rule that never is says why.
+#[cfg(unix)]
 #[test]
 fn a_rule_that_is_never_skipped_says_why() {
     #[derive(Default)]
@@ -1061,6 +1140,10 @@ fn a_rule_that_is_never_skipped_says_why() {
             ["../missing.json", "other.md"],
             "`../missing.json` matches no file",
         ),
+        (
+            ["../outside", "other.md"],
+            "`../outside` is a directory outside the repository",
+        ),
         (["vendor", "other.md"], "`vendor` is another Git repository"),
         (
             ["packages/**/*.json", "other.md"],
@@ -1076,7 +1159,7 @@ fn a_rule_that_is_never_skipped_says_why() {
         git(&fx.root.join("vendor"), &["init", "-q"]);
         fx.write("shared/a.json", "x\n");
         fx.write("packages/b.json", "x\n");
-        std::os::unix::fs::symlink("../shared", fx.root.join("packages/linked")).unwrap();
+        fx.link("../shared", "packages/linked");
         let check = fx.tool("check", "");
         let rule = StaticRule {
             access: Some(Access::Reads),
@@ -1095,6 +1178,48 @@ fn a_rule_that_is_never_skipped_says_why() {
         assert_eq!(fx.runs("check"), 2, "{inputs:?}");
         assert_eq!(*sink.0.lock().unwrap(), [expected, expected]);
     }
+}
+
+/// An exception for a directory also covers what Git cannot look into.
+#[cfg(unix)]
+#[test]
+fn a_directory_behind_an_exception_does_not_stop_the_skip() {
+    for exceptions in [
+        ["!src/vendor", "!src/linked"],
+        ["!src/vendor/**", "!src/linked/**"],
+        ["!vendor", "!linked"],
+    ] {
+        let fx = Fixture::new("excluded-dirs");
+        fx.write("src/a.ts", "a\n");
+        fx.write("src/vendor/file", "x\n");
+        git(&fx.root.join("src/vendor"), &["init", "-q"]);
+        fx.link(&fx.outside, "src/linked");
+        let check = fx.tool("check", "");
+        let inputs = ["src", exceptions[0], exceptions[1]];
+        run_with_inputs(&fx, &check, &inputs, false);
+        assert_eq!(
+            cached(&run_with_inputs(&fx, &check, &inputs, false)),
+            [true],
+            "{exceptions:?}"
+        );
+        fx.write("src/a.ts", "b\n");
+        run_with_inputs(&fx, &check, &inputs, false);
+        assert_eq!(fx.runs("check"), 2, "{exceptions:?}");
+    }
+}
+
+/// An entry that an exception takes away completely is as useless as one with a typo.
+#[test]
+fn an_exception_for_a_whole_entry_runs_the_rule_every_time() {
+    let fx = Fixture::new("excluded-entry");
+    fx.write("src/gen/keep.ts", "good\n");
+    fx.write("src/a.ts", "a\n");
+    let check = fx.tool("check", "! grep -q BAD src/gen/keep.ts");
+    let inputs = ["src", "!src/gen", "src/gen/keep.ts"];
+    let run = || run_with_inputs(&fx, &check, &inputs, false).status;
+    assert_eq!(run(), RunStatus::Success);
+    fx.write("src/gen/keep.ts", "BAD\n");
+    assert_eq!(run(), RunStatus::TaskFailed);
 }
 
 /// A fixer can write files that nobody declared, such as generated code, and a skip would leave
@@ -1119,12 +1244,12 @@ fn a_rule_that_writes_always_runs() {
 }
 
 /// An input can be a link to a file whose unstaged edits are hidden from the rule.
+#[cfg(unix)]
 #[test]
 fn an_input_behind_a_link_is_compared_as_the_rule_sees_it() {
     let fx = Fixture::new("inputs-link");
     fx.write("shared/x.json", "good\n");
-    fs::create_dir_all(fx.root.join("app")).unwrap();
-    std::os::unix::fs::symlink("../shared/x.json", fx.root.join("app/x.json")).unwrap();
+    fx.link("../shared/x.json", "app/x.json");
     fx.git(&["add", "shared", "app"]);
     fx.git(&["commit", "-q", "-m", "link", "--", "shared", "app"]);
     let check = fx.tool("check", "! grep -q BAD app/x.json");
@@ -1137,28 +1262,144 @@ fn an_input_behind_a_link_is_compared_as_the_rule_sees_it() {
     assert_eq!(run().status, RunStatus::TaskFailed);
 }
 
-/// With `--cache`, a rule without inputs depends on everything, also on what other rules write.
+/// The target of the link is staged and deleted on disk, so the link looks as broken as before.
+#[cfg(unix)]
 #[test]
-fn a_change_by_one_rule_runs_the_skipped_rules_without_inputs_too() {
-    let fx = Fixture::new("state-restart");
-    let down = fx.outside.join("down");
+fn a_broken_link_can_lead_to_a_hidden_file() {
+    let fx = Fixture::new("inputs-broken-link");
+    fx.link("target.ts", "link.ts");
+    fx.commit(&["link.ts"]);
+    let check = fx.tool("check", "! grep -q BAD link.ts 2> /dev/null");
+    let run = || run_with_inputs(&fx, &check, &["link.ts"], false);
+    run();
+    assert_eq!(cached(&run()), [true], "precondition");
+    fx.write("target.ts", "BAD\n");
+    fx.git(&["add", "target.ts"]);
+    fs::remove_file(fx.root.join("target.ts")).unwrap();
+    assert_eq!(run().status, RunStatus::TaskFailed);
+}
+
+/// Git lists nothing behind a link to a directory, but a tool follows it.
+#[cfg(unix)]
+#[test]
+fn files_behind_a_link_to_a_directory_run_the_rule_again() {
+    let shared = |fx: &Fixture, text: &str| {
+        fs::create_dir_all(fx.outside.join("ext")).unwrap();
+        fs::write(fx.outside.join("ext/shared.ts"), text).unwrap();
+    };
+    for (inputs, replaces_a_file) in [
+        ("*.ts", false),
+        ("src/**/*.ts", false),
+        ("src/**/*.ts", true),
+    ] {
+        let fx = Fixture::new("linked-dir");
+        shared(&fx, "good\n");
+        fx.write("src/a.ts", "a\n");
+        if replaces_a_file {
+            // The index still says that it is a file.
+            fx.write("src/ext", "file\n");
+            fx.commit(&["src"]);
+            fs::remove_file(fx.root.join("src/ext")).unwrap();
+        }
+        fx.link(fx.outside.join("ext"), "src/ext");
+        let check = fx.tool("check", "! grep -q BAD src/ext/shared.ts");
+        let run = || run_with_inputs(&fx, &check, &[inputs], false).status;
+        assert_eq!(run(), RunStatus::Success);
+        shared(&fx, "BAD\n");
+        assert_eq!(run(), RunStatus::TaskFailed, "{inputs}, {replaces_a_file}");
+    }
+
+    // Behind this link are files that Git lists under their own names.
+    let fx = Fixture::new("linked-inside");
+    fx.write("lib/b.ts", "b\n");
+    fx.link("../lib", "src/lib");
+    let check = fx.tool("check", "");
+    run_with_inputs(&fx, &check, &["*.ts"], false);
+    run_with_inputs(&fx, &check, &["*.ts"], false);
+    assert_eq!(fx.runs("check"), 1);
+    fx.write("lib/b.ts", "c\n");
+    run_with_inputs(&fx, &check, &["*.ts"], false);
+    assert_eq!(fx.runs("check"), 2);
+}
+
+/// `[slug]` can be a name or a set of letters. Which one it is must not depend on what is on disk,
+/// because a staged file can be deleted there.
+#[test]
+fn a_name_with_brackets_counts_while_it_is_missing_on_disk() {
+    let fx = Fixture::new("brackets");
+    let page = "app/[slug]/page.ts";
+    fx.write("app/s/page.ts", "x\n");
+    fx.write(page, "x\n");
+    fx.commit(&["app"]);
+    let check = fx.tool("check", "! grep -q BAD 'app/[slug]/page.ts'");
+    let run = |text: &str| {
+        fx.write(page, text);
+        fx.git(&["add", "app"]);
+        fs::remove_file(fx.root.join(page)).unwrap();
+        run_with_inputs(&fx, &check, &[page], false).status
+    };
+    assert_eq!(run("good\n"), RunStatus::Success);
+    assert_eq!(run("BAD\n"), RunStatus::TaskFailed);
+}
+
+/// With `--check`, the run fails because of the change, and nothing tells which rule made it.
+#[test]
+fn a_check_that_changes_a_file_is_not_remembered() {
+    let fx = Fixture::new("impure-check");
+    // Every run writes something else.
+    let check = fx.tool("check", "cat ../outside/check.runs > other.md");
+    let fails = fx.tool("fails", "sleep 0.2; exit 1");
+    let options = RunOptions {
+        cache: CacheMode::default(),
+        fail_on_changes: true,
+        ..fx.options()
+    };
+    let rule = || check_rule("*.txt", &check, &["a.txt"]);
+    // Without `fail_on_changes`, it passes.
+    let lenient = RunOptions {
+        fail_on_changes: false,
+        ..options.clone()
+    };
+    assert_eq!(run_rules(&lenient, vec![rule()]).status, RunStatus::Success);
+    // This run fails because of another rule, which is gone in the next one.
+    let first = run_rules(&options, vec![rule(), lint_staged_rule("*.txt", &fails)]);
+    assert_eq!(first.status, RunStatus::TaskFailed);
+    for _ in 0..2 {
+        let outcome = run_rules(&options, vec![rule()]);
+        assert_eq!(outcome.status, RunStatus::FailedOnChanges);
+    }
+}
+
+/// A rule can write to a file whose unstaged edits are hidden, and the next rule reads it.
+#[test]
+fn a_change_to_a_hidden_file_reaches_the_rules_without_inputs() {
+    let fx = Fixture::new("hidden-change");
+    let bad = fx.outside.join("bad");
+    fx.write("a.txt", "good\n2\n3\n4\n");
+    fx.git(&["add", "a.txt"]);
+    fx.write("a.txt", "good\n2\n3\n4\nunstaged\n");
+    // Fails at first, so it is not remembered.
     let generate = fx.tool(
         "generate",
         &format!(
-            "sleep 0.1; ! test -e '{}' && echo BAD > other.md",
-            down.display()
+            "test -e '{}' || exit 1; sed s/good/BAD/ a.txt > ../outside/t && cat ../outside/t > a.txt",
+            shell_path(&bad)
         ),
     );
-    let check = fx.tool("check", "! grep -q BAD other.md");
-    let list = [("*.txt", check.as_str()), ("a.*", generate.as_str())];
-    fs::write(&down, "").unwrap();
-    assert_eq!(fx.run(&list).status, RunStatus::TaskFailed);
-    fs::remove_file(&down).unwrap();
-    assert_eq!(fx.run(&list).status, RunStatus::TaskFailed);
-    assert_eq!(fx.git(&["show", ":other.md"]), "other\n", "rolled back");
+    let check = fx.tool("check", "! grep -q BAD a.txt");
+    let list = [("a.*", generate.as_str()), ("*.txt", check.as_str())];
+    let options = RunOptions {
+        concurrency: 1,
+        continue_on_error: true,
+        ..fx.options()
+    };
+    assert_eq!(run_with(&options, &list).status, RunStatus::TaskFailed);
+    fs::write(&bad, "").unwrap();
+    assert_eq!(run_with(&options, &list).status, RunStatus::TaskFailed);
+    assert_eq!(fx.runs("check"), 2);
 }
 
-/// A skipped check did not wait for a generator that writes one of its inputs, so it looks again.
+/// Nothing says that the generator writes an input of the check, so the check is decided last.
 #[test]
 fn a_skipped_check_runs_after_all_when_a_generator_changes_its_inputs() {
     let fx = Fixture::new("generator-check");
@@ -1184,10 +1425,13 @@ fn a_skipped_check_runs_after_all_when_a_generator_changes_its_inputs() {
     fx.git(&["add", "x.log"]);
     run();
     run();
+    let before = fx.runs("generate");
     fx.write("a.txt", "BAD\n");
     fx.git(&["add", "a.txt"]);
     assert_eq!(run().status, RunStatus::TaskFailed);
     assert_eq!(fx.git(&["show", ":other.md"]), "staged\n", "rolled back");
+    // A generator that appends would do so twice.
+    assert_eq!(fx.runs("generate"), before + 1);
 }
 
 #[test]
@@ -1215,7 +1459,7 @@ fn inputs_that_cannot_be_trusted_run_the_rule_every_time() {
     // A failure is never remembered, and removes an earlier pass.
     let fx = Fixture::new("inputs-failure");
     let broken = fx.outside.join("broken");
-    let check = fx.tool("check", &format!("! test -e '{}'", broken.display()));
+    let check = fx.tool("check", &format!("! test -e '{}'", shell_path(&broken)));
     let run = |options: RunOptions| {
         let rule = StaticRule {
             access: Some(Access::Reads),
@@ -1299,6 +1543,57 @@ fn a_check_with_inputs_is_decided_after_its_fixers() {
     assert_eq!(fx.git(&["show", ":a.txt"]), "fixed\n");
 }
 
+/// The rule sees the staged version of an input that it does not match itself. What is on disk before
+/// the run can look like the last time.
+#[test]
+fn an_input_with_another_staged_version_counts() {
+    type Unstage = fn(&Fixture);
+    let cases: [(&str, Unstage); 2] = [
+        ("src/keep.ts", |fx| fx.write("src/keep.ts", "good\n")),
+        ("src/new.ts", |fx| {
+            fs::remove_file(fx.root.join("src/new.ts")).unwrap();
+        }),
+    ];
+    for (file, unstage) in cases {
+        let fx = Fixture::new("inputs-staged");
+        fx.write("src/keep.ts", "good\n");
+        fx.commit(&["src"]);
+        let check = fx.tool("check", "! grep -rq BAD src");
+        let run = || run_with_inputs(&fx, &check, &["src"], false).status;
+        assert_eq!(run(), RunStatus::Success);
+        fx.write(file, "BAD\n");
+        fx.git(&["add", file]);
+        unstage(&fx);
+        assert_eq!(run(), RunStatus::TaskFailed, "{file}");
+    }
+}
+
+/// The check passed before with what is on disk when its turn comes, and then its input changes.
+#[test]
+fn a_check_whose_turn_comes_early_is_decided_last_too() {
+    let fx = Fixture::new("early-turn");
+    fx.write("other.md", "good\n");
+    let generate = fx.tool("generate", "sleep 0.2; echo BAD > other.md");
+    let check = fx.tool("check", "! grep -q BAD other.md");
+    let options = RunOptions {
+        cache: CacheMode::default(),
+        ..fx.options()
+    };
+    let checks = || check_rule("*.txt", &check, &["other.md"]);
+    assert_eq!(
+        run_rules(&options, vec![checks()]).status,
+        RunStatus::Success
+    );
+    // Hidden edits keep the check from being decided before the run.
+    fx.git(&["add", "other.md"]);
+    fx.write("other.md", "good\nunstaged\n");
+    // The generator matches another file, so the check does not wait for it.
+    fx.write("x.log", "x\n");
+    fx.git(&["add", "x.log"]);
+    let outcome = run_rules(&options, vec![checks(), fix_rule("*.log", &generate)]);
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+}
+
 /// With the names of the files, the same content is not enough.
 #[test]
 fn a_rule_that_gets_file_names_depends_on_them() {
@@ -1342,7 +1637,10 @@ fn worktree(root: &Path) -> Vec<(String, u32, Vec<u8>)> {
                     dirs.push(path);
                 }
             } else {
+                #[cfg(unix)]
                 let mode = fs::metadata(&path).unwrap().permissions().mode();
+                #[cfg(not(unix))]
+                let mode = 0;
                 let rel = path.strip_prefix(root).unwrap().to_string_lossy().into();
                 files.push((rel, mode, fs::read(&path).unwrap()));
             }
@@ -1362,7 +1660,8 @@ fn random_histories_end_like_runs_without_the_cache() {
     let steps = std::env::var("STAGED_FUZZ_STEPS")
         .ok()
         .and_then(|steps| steps.parse().ok())
-        .unwrap_or(60);
+        // Starting a process takes much longer on Windows.
+        .unwrap_or(if cfg!(windows) { 20 } else { 60 });
     let (mut skipped, mut failed) = (0, 0);
     for seed in 1..=3_u64 {
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
@@ -1378,7 +1677,7 @@ fn random_histories_end_like_runs_without_the_cache() {
             "fixer",
             &format!(
                 r#"for f in "$@"; do if grep -q FIXME "$f"; then sed 's/FIXME/fixed/' "$f" > '{0}' && cat '{0}' > "$f"; fi; done"#,
-                scratch.display()
+                shell_path(&scratch)
             ),
         );
         let list = [("*.txt", check.as_str()), ("*.md", fixer.as_str())];
@@ -1448,6 +1747,7 @@ fn random_histories_end_like_runs_without_the_cache() {
         }
     }
     // Otherwise the walk proves nothing.
-    assert!(skipped >= 15, "only {skipped} skips");
-    assert!(failed >= 15, "only {failed} failures");
+    let enough = if cfg!(windows) { 5 } else { 15 };
+    assert!(skipped >= enough, "only {skipped} skips");
+    assert!(failed >= enough, "only {failed} failures");
 }

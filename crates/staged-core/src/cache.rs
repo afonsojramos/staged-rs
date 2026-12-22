@@ -10,6 +10,8 @@
 //! - A task is skipped only when a digest of what it could observe matches a recorded pass: the
 //!   index, every visible file on disk, refs, Git configuration, the command, the program file,
 //!   the `node_modules` install state, and the environment variables in [`ENV_KEYS`].
+//! - Tasks are skipped only when every task that has to run is one that reads. Any other could
+//!   change what a skipped task depends on.
 //! - Files on disk are identified by their metadata, also when Git calls them unmodified. Git does
 //!   not report edits to `assume-unchanged` files, or differences that a filter hides.
 //! - The state is captured again after the tasks. A pass is recorded only when nothing changed in
@@ -89,10 +91,10 @@ pub enum CacheMode {
     /// Tasks that declare their inputs, until one of them changes.
     #[default]
     Inputs,
-    /// Also the other tasks, when nothing in the repository changed since they passed. A change to
-    /// an ignored file, a file outside the repository, most environment variables, or the network
-    /// goes unnoticed, so those passes count for one day. Has no effect on them with
-    /// [`crate::RunOptions::all`] and [`crate::RunOptions::diff`].
+    /// Also the other tasks, when nothing in the repository changed since they passed, and only
+    /// tasks that read have to run. A change to an ignored file, a file outside the repository,
+    /// most environment variables, or the network goes unnoticed, so those passes count for one
+    /// day. Has no effect on them with [`crate::RunOptions::all`] and [`crate::RunOptions::diff`].
     All,
 }
 
@@ -190,6 +192,7 @@ impl Digest {
             }
             Err(_) => return None,
         };
+        self.field(if meta.is_symlink() { "link" } else { "file" });
         if meta.is_symlink() {
             self.os_field(Some(fs::read_link(path).ok()?.as_os_str()));
             // The target can be missing, or a directory, whose content is unknown.
@@ -268,7 +271,7 @@ impl Files {
             path,
             is_tracked,
             is_repository,
-            may_be_symlink: _,
+            is_symlink: _,
         }) = parse_listed_file(entry)
         else {
             return Ok(());
@@ -455,8 +458,8 @@ struct ListedFile<'a> {
     is_tracked: bool,
     /// A submodule, or an untracked repository inside this one.
     is_repository: bool,
-    /// Git shows the type only for tracked files.
-    may_be_symlink: bool,
+    /// The index says so. For an untracked file, Git does not tell.
+    is_symlink: bool,
 }
 
 /// Parse `<tag> <mode> <object> <stage>\t<path>` or `? <path>`.
@@ -468,7 +471,7 @@ fn parse_listed_file(entry: &[u8]) -> Option<ListedFile<'_>> {
             path: rest,
             is_tracked: false,
             is_repository: rest.ends_with(b"/"),
-            may_be_symlink: true,
+            is_symlink: false,
         });
     }
     let tab = rest.iter().position(|&byte| byte == b'\t')?;
@@ -476,7 +479,7 @@ fn parse_listed_file(entry: &[u8]) -> Option<ListedFile<'_>> {
         path: &rest[tab + 1..],
         is_tracked: true,
         is_repository: rest.starts_with(b"160000 "),
-        may_be_symlink: rest.starts_with(b"120000 "),
+        is_symlink: rest.starts_with(b"120000 "),
     })
 }
 

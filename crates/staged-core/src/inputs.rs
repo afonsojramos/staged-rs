@@ -1,8 +1,14 @@
 //! The files that decide the result of a check, as the user declares them.
 //!
-//! A pattern that is misunderstood leads to a wrong skip. So there are only two kinds of patterns
-//! ([`Kind`]), and one that is neither is an error in the config instead of a guess.
+//! A pattern that is misunderstood leads to a wrong skip. Three rules prevent that:
+//!
+//! - The meaning of a pattern depends only on its text, never on what is on disk. A run looks at
+//!   the disk before and after it hides unstaged edits, and a file can be missing in between.
+//! - When an entry has two meanings, such as `app/[id].ts`, both count. An exception only has the
+//!   stricter one.
+//! - A pattern that cannot be split into directories is an error in the config.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use crate::git::inspect::relative_slash_path;
@@ -16,7 +22,7 @@ pub struct Inputs {
     /// Directory that the patterns are relative to.
     pub(crate) dir: PathBuf,
     pub(crate) include: Vec<InputPattern>,
-    exclude: Vec<InputPattern>,
+    pub(crate) exclude: Vec<InputPattern>,
 }
 
 #[derive(Debug, Clone)]
@@ -36,27 +42,53 @@ pub(crate) enum Kind {
 /// Files in the repository.
 #[derive(Debug, Clone)]
 pub(crate) struct InputGlob {
-    /// The directory at the start of the pattern, relative to the repository root. The empty name
-    /// is the root.
+    /// The directories at the start of the pattern, relative to the repository root. The empty
+    /// name is the root.
     pub base: String,
     /// What matches below `base`. `None` stands for everything.
     rest: Option<Rest>,
+    /// Whether names that differ only in case are the same.
+    ignore_case: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Rest {
-    glob: GlobPattern,
+    matcher: Matcher,
     /// The same pattern, split at its slashes. `None` stands for any number of directories.
-    segments: Vec<Option<GlobPattern>>,
+    segments: Vec<Option<Matcher>>,
     /// The pattern has no slash, so it matches a name in every directory, like in `files`.
     any_directory: bool,
+    /// Only `*` and `**`.
+    everything: bool,
 }
+
+/// How to read a pattern.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    /// Names with brackets, such as `[id].ts`, also stand for themselves.
+    literal_brackets: bool,
+    /// Git compares names exactly, but on most Windows and macOS disks `Src` and `src` are one
+    /// directory.
+    ignore_case: bool,
+}
+
+/// Where the disk usually ignores case.
+const IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
 impl Inputs {
     /// `patterns` are relative to `dir`, and mean the same as in
     /// [`FilePatterns::list`](crate::FilePatterns::list), with one addition: a pattern that
     /// matches a directory stands for everything in it.
     pub fn new(repo_root: &Path, dir: &Path, patterns: Vec<String>) -> Result<Self, ResolveError> {
+        Self::parse(repo_root, dir, patterns, IGNORES_CASE)
+    }
+
+    fn parse(
+        repo_root: &Path,
+        dir: &Path,
+        patterns: Vec<String>,
+        ignore_case: bool,
+    ) -> Result<Self, ResolveError> {
         let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
         let dir_in_repo = relative_slash_path(&canonical(dir), &canonical(repo_root));
         let mut inputs = Self {
@@ -70,10 +102,16 @@ impl Inputs {
                 .strip_prefix('!')
                 .filter(|pattern| !pattern.starts_with('('))
                 .map(str::to_owned);
+            let is_exception = exception.is_some();
+            // More than the user meant is safe for an entry, and not for an exception.
+            let reading = Reading {
+                literal_brackets: !is_exception,
+                ignore_case: ignore_case && !is_exception,
+            };
             let pattern = exception.as_deref().unwrap_or(&text);
-            let kind = Kind::parse(repo_root, &inputs.dir, pattern)
+            let kind = Kind::parse(repo_root, &inputs.dir, pattern, reading)
                 .map_err(|reason| invalid(&text, &reason))?;
-            let list = if exception.is_some() {
+            let list = if is_exception {
                 &mut inputs.exclude
             } else {
                 &mut inputs.include
@@ -89,11 +127,17 @@ impl Inputs {
 
     /// Whether a change to this file, relative to the repository root, can change the result.
     pub(crate) fn covers(&self, path: &str) -> bool {
-        self.include.iter().any(|pattern| pattern.kind.covers(path)) && !self.is_exception(path)
+        self.include.iter().any(|pattern| pattern.kind.covers(path)) && !self.excludes(path)
     }
 
-    pub(crate) fn is_exception(&self, path: &str) -> bool {
+    pub(crate) fn excludes(&self, path: &str) -> bool {
         self.exclude.iter().any(|pattern| pattern.kind.covers(path))
+    }
+
+    /// Whether the exceptions leave no file in this directory.
+    pub(crate) fn excludes_directory(&self, dir: &str) -> bool {
+        let mut exceptions = self.exclude.iter();
+        exceptions.any(|pattern| pattern.kind.covers_all_in(dir))
     }
 }
 
@@ -105,123 +149,174 @@ fn invalid(pattern: &str, reason: &str) -> ResolveError {
 }
 
 impl Kind {
-    fn parse(repo_root: &Path, dir: &Path, pattern: &str) -> Result<Self, String> {
+    fn parse(
+        repo_root: &Path,
+        dir: &Path,
+        pattern: &str,
+        reading: Reading,
+    ) -> Result<Self, String> {
+        if pattern.trim().is_empty() {
+            return Err("it is empty".into());
+        }
         if pattern.starts_with('/') || Path::new(pattern).is_absolute() {
             return Err("write a path relative to the config, without a slash at the start".into());
+        }
+        if pattern.starts_with('!') && !pattern.starts_with("!(") {
+            return Err("write one `!` for an exception".into());
         }
         if has_slash_in_group(pattern) {
             return Err("write one entry for each alternative that has a slash".into());
         }
-        let mut parts: Vec<&str> = pattern
+        let parts: Vec<&str> = pattern
             .split('/')
             .filter(|part| !part.is_empty() && *part != ".")
             .collect();
-        // The start that names directories. A name with special characters counts as a name when
-        // it exists, such as `app/[slug]`.
+        let up = parts.iter().take_while(|part| **part == "..").count();
         let mut path = dir.to_path_buf();
-        let mut fixed = 0;
-        for part in &parts {
-            if *part == ".." {
-                path.pop();
-            } else {
-                let next = path.join(part);
-                if !next.is_dir() {
-                    break;
-                }
-                path = next;
-            }
-            fixed += 1;
+        for _ in 0..up {
+            path.pop();
         }
-        let rest = parts.split_off(fixed);
+        let mut rest = &parts[up..];
         if rest.contains(&"..") {
             return Err("`..` only works at the start".into());
         }
-        let base = match (repo_path(&path, repo_root), &rest[..]) {
-            (Some(base), _) => base,
-            (None, [name]) if !name.contains(SPECIAL_CHARACTERS) || path.join(name).is_file() => {
-                return Ok(Self::Outside(path.join(name)));
-            }
-            (None, _) => return Err("it selects more than one file outside the repository".into()),
-        };
-        if rest.is_empty() {
-            return Ok(Self::Inside(InputGlob { base, rest: None }));
+        // The start that names directories. The last part can also be a file.
+        while let [name, tail @ ..] = rest
+            && !tail.is_empty()
+            && !name.contains(SPECIAL_CHARACTERS)
+        {
+            path.push(name);
+            rest = tail;
         }
-
-        // A file whose name looks like a glob, such as `[id].ts`.
-        let is_name = rest.len() == 1 && path.join(rest[0]).is_file();
-        let text = if is_name {
-            escape(rest[0])
-        } else {
-            rest.join("/")
+        let Some(base) = repo_path(&path, repo_root) else {
+            return match rest {
+                [name] if !name.contains(SPECIAL_CHARACTERS) => Ok(Self::Outside(path.join(name))),
+                _ => Err("it selects more than one file outside the repository".into()),
+            };
         };
+        let ignore_case = reading.ignore_case;
+        if rest.is_empty() {
+            return Ok(Self::Inside(InputGlob {
+                base,
+                rest: None,
+                ignore_case,
+            }));
+        }
         let any_directory = !pattern.contains('/');
         // A glob without a slash would match in every directory.
         let anchor = if any_directory { "" } else { "./" };
-        let glob = GlobPattern::compile(&format!("{anchor}{text}"));
-        let segments: Result<Vec<_>, GlobError> = text
-            .split('/')
+        let segments: Result<Vec<_>, GlobError> = rest
+            .iter()
             .map(|part| {
                 (!part.contains("**"))
-                    .then(|| GlobPattern::compile(&format!("./{part}")))
+                    .then(|| Matcher::new("./", part, reading))
                     .transpose()
             })
             .collect();
         Ok(Self::Inside(InputGlob {
             base,
             rest: Some(Rest {
-                glob: glob.map_err(|error| error.to_string())?,
+                matcher: Matcher::new(anchor, &rest.join("/"), reading)
+                    .map_err(|error| error.to_string())?,
                 segments: segments.map_err(|error| error.to_string())?,
                 any_directory,
+                everything: rest.iter().all(|part| matches!(*part, "*" | "**")),
             }),
+            ignore_case,
         }))
+    }
+
+    fn inside(&self) -> Option<&InputGlob> {
+        match self {
+            Self::Outside(_) => None,
+            Self::Inside(pattern) => Some(pattern),
+        }
     }
 
     /// Whether the pattern selects this file, relative to the repository root.
     pub(crate) fn covers(&self, path: &str) -> bool {
-        let Self::Inside(pattern) = self else {
+        self.inside().is_some_and(|pattern| pattern.covers(path))
+    }
+
+    /// Whether the pattern selects every file in this directory, whatever its name is.
+    fn covers_all_in(&self, dir: &str) -> bool {
+        self.inside().is_some_and(|pattern| {
+            let everything = pattern.rest.as_ref().is_none_or(|rest| rest.everything);
+            let is_in_base = pattern.is_base(dir) || pattern.below_base(dir).is_some();
+            pattern.covers(dir) || (everything && is_in_base)
+        })
+    }
+
+    /// Whether the pattern can select a file in this directory, which Git lists without looking into
+    /// it: one that is ignored, that is another repository, or that is a link. An entry without a
+    /// slash only does when it matches the name of the directory. It would search every build
+    /// directory, and one submodule anywhere would stop `tsconfig.json` from working.
+    pub(crate) fn reaches_into(&self, dir: &str) -> bool {
+        self.inside()
+            .is_some_and(|pattern| pattern.reaches_into(dir))
+    }
+
+    /// The same for a directory that Git ignores. Installed packages only count when the pattern
+    /// names them: there are too many, and an installation is noticed anyway.
+    pub(crate) fn searches_ignored(&self, dir: &str) -> bool {
+        self.inside().is_some_and(|pattern| {
+            let is_package = dir.split('/').any(|name| name == PACKAGES);
+            pattern.reaches_into(dir) && (!is_package || pattern.names_packages())
+        })
+    }
+
+    /// Whether the pattern matches a name in every directory, and this directory is among them.
+    pub(crate) fn is_name_searched_in(&self, dir: &str) -> bool {
+        self.inside().is_some_and(|pattern| {
+            let any_directory = pattern.rest.as_ref().is_some_and(|rest| rest.any_directory);
+            any_directory && pattern.below_base(dir).is_some()
+        })
+    }
+}
+
+const PACKAGES: &str = "node_modules";
+
+impl InputGlob {
+    fn covers(&self, path: &str) -> bool {
+        let Some(path) = self.below_base(path) else {
             return false;
         };
-        let Some(path) = inside(path, &pattern.base) else {
-            return false;
-        };
-        let Some(rest) = &pattern.rest else {
+        let Some(rest) = &self.rest else {
             return true;
         };
         // The file, or a directory that contains it.
         let mut name = Some(path);
         while let Some(path) = name {
-            if rest.glob.is_match(path) {
+            let parent = path.rsplit_once('/');
+            let candidate = match parent {
+                Some((_, last)) if rest.any_directory => last,
+                _ => path,
+            };
+            if rest.matcher.matches(candidate) {
                 return true;
             }
-            name = path.rsplit_once('/').map(|(dir, _)| dir);
+            name = parent.map(|(dir, _)| dir);
         }
         false
     }
 
-    /// Whether the pattern can select a file in this directory, which Git lists without looking into
-    /// it: one that is ignored, that is another repository, or that is a link. A name without a
-    /// slash never does. It would search every build directory, and one submodule anywhere would
-    /// stop `tsconfig.json` from working.
-    pub(crate) fn reaches_into(&self, dir: &str) -> bool {
-        let Self::Inside(pattern) = self else {
-            return false;
-        };
-        if dir == pattern.base || inside(&pattern.base, dir).is_some() {
+    fn reaches_into(&self, dir: &str) -> bool {
+        if self.is_base(dir) || below(&self.base, dir, self.ignore_case).is_some() {
             return true;
         }
-        let Some(dir) = inside(dir, &pattern.base) else {
+        let Some(below_base) = self.below_base(dir) else {
             return false;
         };
-        let Some(rest) = &pattern.rest else {
+        let Some(rest) = &self.rest else {
             return true;
         };
         if rest.any_directory {
-            return false;
+            return self.covers(dir);
         }
         let mut segments = rest.segments.iter();
-        for name in dir.split('/') {
+        for name in below_base.split('/') {
             match segments.next() {
-                Some(Some(glob)) if glob.is_match(name) => {}
+                Some(Some(segment)) if segment.matches(name) => {}
                 Some(Some(_)) => return false,
                 // `**`, or the pattern matched a directory above this one.
                 Some(None) | None => return true,
@@ -230,26 +325,79 @@ impl Kind {
         true
     }
 
-    /// The same for a directory that Git ignores. Installed packages only count when the pattern
-    /// names them: there are too many, and an installation is noticed anyway.
-    pub(crate) fn searches_ignored(&self, dir: &str) -> bool {
-        let Self::Inside(pattern) = self else {
-            return false;
-        };
-        let is_package = dir.split('/').any(|name| name == PACKAGES);
-        self.reaches_into(dir) && (!is_package || pattern.names_packages())
+    fn names_packages(&self) -> bool {
+        // `*` matches the name too, but does not mean it.
+        let means_packages = |segment: &Matcher| segment.matches(PACKAGES) && !segment.matches("a");
+        let mut segments = self.rest.iter().flat_map(|rest| &rest.segments).flatten();
+        self.base.split('/').any(|name| name == PACKAGES) || segments.any(means_packages)
+    }
+
+    fn is_base(&self, dir: &str) -> bool {
+        same_name(dir, &self.base, self.ignore_case)
+    }
+
+    fn below_base<'a>(&self, path: &'a str) -> Option<&'a str> {
+        below(path, &self.base, self.ignore_case)
     }
 }
 
-const PACKAGES: &str = "node_modules";
+/// Matches a name, or a path below the base of a pattern.
+#[derive(Debug, Clone)]
+enum Matcher {
+    Name {
+        name: String,
+        ignore_case: bool,
+    },
+    Glob {
+        exact: Vec<GlobPattern>,
+        /// In lower case, for names in lower case.
+        lower: Vec<GlobPattern>,
+    },
+}
 
-impl InputGlob {
-    fn names_packages(&self) -> bool {
-        // `*` matches the name too, but does not mean it.
-        let means_packages = |glob: &GlobPattern| glob.is_match(PACKAGES) && !glob.is_match("a");
-        let segments = self.rest.iter().flat_map(|rest| &rest.segments).flatten();
-        self.base.split('/').any(|name| name == PACKAGES)
-            || segments.into_iter().any(means_packages)
+impl Matcher {
+    fn new(anchor: &str, text: &str, reading: Reading) -> Result<Self, GlobError> {
+        if !text.contains(SPECIAL_CHARACTERS) {
+            return Ok(Self::Name {
+                name: text.to_owned(),
+                ignore_case: reading.ignore_case,
+            });
+        }
+        let mut texts = vec![format!("{anchor}{text}")];
+        if reading.literal_brackets && text.contains(BRACKETS) {
+            texts.push(format!("{anchor}{}", escape_brackets(text)));
+        }
+        let compile = |texts: &[String]| -> Result<Vec<GlobPattern>, GlobError> {
+            texts
+                .iter()
+                .map(|text| GlobPattern::compile(text))
+                .collect()
+        };
+        let exact = compile(&texts)?;
+        let lower = if reading.ignore_case {
+            compile(
+                &texts
+                    .iter()
+                    .map(|text| text.to_lowercase())
+                    .collect::<Vec<_>>(),
+            )?
+        } else {
+            Vec::new()
+        };
+        Ok(Self::Glob { exact, lower })
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::Name { name, ignore_case } => same_name(path, name, *ignore_case),
+            Self::Glob { exact, lower } => {
+                exact.iter().any(|glob| glob.is_match(path))
+                    || (!lower.is_empty() && {
+                        let path = path.to_lowercase();
+                        lower.iter().any(|glob| glob.is_match(&path))
+                    })
+            }
+        }
     }
 }
 
@@ -267,13 +415,15 @@ fn has_slash_in_group(pattern: &str) -> bool {
     })
 }
 
-const SPECIAL_CHARACTERS: [char; 12] =
-    ['*', '?', '[', ']', '{', '}', '(', ')', '!', '+', '@', '\\'];
+/// `!`, `+`, and `@` only mean something in front of a parenthesis.
+const SPECIAL_CHARACTERS: [char; 9] = ['*', '?', '[', ']', '{', '}', '(', ')', '\\'];
+/// Common in the names of routes, such as `[slug]` and `(shop)`.
+const BRACKETS: [char; 4] = ['[', ']', '(', ')'];
 
-fn escape(name: &str) -> String {
+fn escape_brackets(text: &str) -> String {
     let mut escaped = String::new();
-    for c in name.chars() {
-        if SPECIAL_CHARACTERS.contains(&c) {
+    for c in text.chars() {
+        if BRACKETS.contains(&c) {
             escaped.push('\\');
         }
         escaped.push(c);
@@ -282,220 +432,261 @@ fn escape(name: &str) -> String {
 }
 
 /// `path` relative to the repository root, or `None` when it is outside.
-pub(crate) fn repo_path(path: &Path, repo_root: &Path) -> Option<String> {
+fn repo_path(path: &Path, repo_root: &Path) -> Option<String> {
     let rest = path.strip_prefix(repo_root).ok()?;
-    let names: Vec<_> = rest
+    let names: Vec<Cow<'_, str>> = rest
         .components()
         .map(|part| part.as_os_str().to_string_lossy())
         .collect();
     Some(names.join("/"))
 }
 
+fn same_name(a: &str, b: &str, ignore_case: bool) -> bool {
+    a == b || (ignore_case && a.to_lowercase() == b.to_lowercase())
+}
+
 /// `path` relative to `dir`, or `None` when it is not inside. The empty name is the root.
-fn inside<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+fn below<'a>(path: &'a str, dir: &str, ignore_case: bool) -> Option<&'a str> {
     if dir.is_empty() {
         return (!path.is_empty()).then_some(path);
     }
-    path.strip_prefix(dir)?
-        .strip_prefix('/')
-        .filter(|rest| !rest.is_empty())
+    let (start, rest) = path.split_at_checked(dir.len())?;
+    let rest = rest.strip_prefix('/').filter(|rest| !rest.is_empty())?;
+    same_name(start, dir, ignore_case).then_some(rest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    struct Repo(PathBuf);
-
-    impl Repo {
-        /// A directory with these files, and a config directory in `packages/app`.
-        fn new(label: &str) -> Self {
-            let root = std::env::temp_dir()
-                .canonicalize()
-                .unwrap()
-                .join(format!("staged-inputs-{label}-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            for file in [
-                "root.json",
-                "packages/app/tsconfig.json",
-                "packages/app/src/a.ts",
-                "packages/app/src/gen/g.ts",
-                "packages/app/app/[slug]/page.ts",
-                "packages/app/app/[id].ts",
-                "packages/ui/src/b.ts",
-            ] {
-                let path = root.join(file);
-                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-                std::fs::write(path, "").unwrap();
-            }
-            Self(root)
-        }
-
-        fn inputs(&self, dir: &str, patterns: &[&str]) -> Result<Inputs, String> {
-            let patterns = patterns.iter().map(|pattern| (*pattern).to_owned());
-            Inputs::new(&self.0, &self.0.join(dir), patterns.collect())
-                .map_err(|error| error.to_string())
-        }
+    fn inputs_with(dir: &str, patterns: &[&str], ignore_case: bool) -> Result<Inputs, String> {
+        let root = Path::new("/no/such/repo");
+        let patterns = patterns.iter().map(|pattern| (*pattern).to_owned());
+        Inputs::parse(root, &root.join(dir), patterns.collect(), ignore_case)
+            .map_err(|error| error.to_string())
     }
 
-    impl Drop for Repo {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+    fn inputs(dir: &str, patterns: &[&str]) -> Result<Inputs, String> {
+        inputs_with(dir, patterns, false)
     }
+
+    const APP: &str = "packages/app";
 
     #[test]
     fn patterns_cover_the_files_that_they_name() {
-        let repo = Repo::new("covers");
-        let app = "packages/app";
         for (dir, pattern, covered, not_covered) in [
             // Without a slash, in every directory below the config, and nowhere else.
             (
-                app,
+                APP,
                 "tsconfig.json",
-                "packages/app/tsconfig.json",
-                "packages/ui/tsconfig.json",
+                &[
+                    "packages/app/tsconfig.json",
+                    "packages/app/src/tsconfig.json",
+                ][..],
+                &["packages/ui/tsconfig.json", "packages/app/x.json"][..],
             ),
             (
-                app,
-                "tsconfig.json",
-                "packages/app/src/tsconfig.json",
-                "packages/app/x.json",
-            ),
-            (
-                app,
+                APP,
                 "*.ts",
-                "packages/app/src/deep/a.ts",
-                "packages/ui/src/b.ts",
+                &["packages/app/src/deep/a.ts"],
+                &["packages/ui/src/b.ts"],
             ),
             (
-                app,
+                APP,
                 "*.{ts,css}",
-                "packages/app/src/deep/a.css",
-                "packages/app/src/a.js",
+                &["packages/app/src/deep/a.css"],
+                &["packages/app/src/a.js"],
             ),
             // With a slash, from the config.
-            (app, "./*.ts", "packages/app/a.ts", "packages/app/src/a.ts"),
             (
-                app,
+                APP,
+                "./*.ts",
+                &["packages/app/a.ts"],
+                &["packages/app/src/a.ts"],
+            ),
+            (
+                APP,
                 "./tsconfig.json",
-                "packages/app/tsconfig.json",
-                "packages/app/src/tsconfig.json",
+                &["packages/app/tsconfig.json"],
+                &["packages/app/src/tsconfig.json"],
             ),
             (
-                app,
+                APP,
                 "src/*.ts",
-                "packages/app/src/a.ts",
-                "packages/app/src/deep/a.ts",
+                &["packages/app/src/a.ts"],
+                &["packages/app/src/deep/a.ts"],
             ),
             (
-                app,
+                APP,
                 "src/**/*.ts",
-                "packages/app/src/deep/a.ts",
-                "packages/ui/src/a.ts",
+                &["packages/app/src/deep/a.ts", "packages/app/src/a.ts"],
+                &["packages/ui/src/a.ts", "packages/app/lib/src/a.ts"],
             ),
             (
-                app,
+                APP,
                 "src/a.ts",
-                "packages/app/src/a.ts",
-                "packages/app/src/b.ts",
+                &["packages/app/src/a.ts"],
+                &["packages/app/src/b.ts"],
             ),
             // Through `..`, also back into the config's own directory.
             (
-                app,
+                APP,
                 "../../packages/**/*.ts",
-                "packages/app/src/a.ts",
-                "root.ts",
+                &["packages/app/src/a.ts"],
+                &["root.ts"],
             ),
             (
-                app,
+                APP,
                 "../*/src/**/*.ts",
-                "packages/app/src/a.ts",
-                "packages/app/a.ts",
+                &["packages/app/src/a.ts"],
+                &["packages/app/a.ts"],
             ),
             (
-                app,
+                APP,
                 "../ui/**",
-                "packages/ui/src/b.ts",
-                "packages/app/src/a.ts",
+                &["packages/ui/src/b.ts"],
+                &["packages/app/src/a.ts"],
             ),
-            (app, "..", "packages/ui/src/b.ts", "root.json"),
-            (app, "../..", "root.json", ""),
+            (APP, "..", &["packages/ui/src/b.ts"], &["root.json"]),
+            (APP, "../..", &["root.json", "packages/ui/b.ts"], &[]),
             (
-                app,
+                APP,
                 "../../root.json",
-                "root.json",
-                "packages/app/root.json",
+                &["root.json"],
+                &["packages/app/root.json"],
             ),
+            ("", "../repo/src/*.ts", &["src/a.ts"], &["a.ts"]),
+            (APP, ".", &["packages/app/a.ts"], &["packages/ui/a.ts"]),
             // A directory stands for everything in it, also when a glob matches it.
             (
-                app,
+                APP,
                 "src",
-                "packages/app/src/deep/x.css",
-                "packages/app/srcs/x.css",
+                &["packages/app/src/deep/x.css", "packages/app/lib/src/x.css"],
+                &["packages/app/srcs/x.css", "packages/ui/src/x.css"],
             ),
-            (app, "src/", "packages/app/src/x.css", "packages/app/x.css"),
+            (
+                APP,
+                "src/",
+                &["packages/app/src/x.css"],
+                &["packages/app/x.css", "packages/app/lib/src/x.css"],
+            ),
             (
                 "",
                 "packages/*/src",
-                "packages/ui/src/deep/b.css",
-                "packages/ui/b.css",
+                &["packages/ui/src/deep/b.css"],
+                &["packages/ui/b.css"],
             ),
             (
                 "",
                 "packages/{app,ui}/src",
-                "packages/ui/src/deep/b.css",
-                "packages/ui/b.css",
+                &["packages/ui/src/deep/b.css"],
+                &["packages/ui/b.css"],
             ),
-            // Names with special characters that exist.
+            // Brackets have two meanings, and both count.
             (
-                app,
+                APP,
                 "app/[slug]",
-                "packages/app/app/[slug]/x.ts",
-                "packages/app/app/s/x.ts",
+                &["packages/app/app/[slug]/x.ts", "packages/app/app/s/x.ts"],
+                &["packages/app/app/x/x.ts"],
             ),
             (
-                app,
-                "app/[slug]/page.ts",
-                "packages/app/app/[slug]/page.ts",
-                "packages/app/app/s/page.ts",
+                APP,
+                "app/[slug]/*.{ts,tsx}",
+                &["packages/app/app/[slug]/x.tsx"],
+                &["packages/app/app/[slug]/x.css"],
             ),
             (
-                app,
-                "app/[slug]/*.ts",
-                "packages/app/app/[slug]/x.ts",
-                "packages/app/app/s/x.ts",
+                APP,
+                "app/(shop)/[[...all]]/page.ts",
+                &["packages/app/app/(shop)/[[...all]]/page.ts"],
+                &["packages/app/app/(shop)/page.ts"],
+            ),
+            (APP, "[id].ts", &["packages/app/app/[id].ts"], &[]),
+            (
+                APP,
+                r"app/\[id\].ts",
+                &["packages/app/app/[id].ts"],
+                &["packages/app/app/i.ts"],
             ),
             (
-                app,
-                "app/[id].ts",
-                "packages/app/app/[id].ts",
-                "packages/app/app/i.ts",
+                "",
+                "node_modules/@acme/x/*.json",
+                &["node_modules/@acme/x/package.json"],
+                &["node_modules/acme/x/package.json"],
             ),
         ] {
-            let inputs = repo.inputs(dir, &[pattern]).unwrap();
-            assert!(inputs.covers(covered), "{pattern}: {covered}, {inputs:?}");
-            assert!(
-                !inputs.covers(not_covered),
-                "{pattern}: {not_covered}, {inputs:?}"
-            );
+            let inputs = inputs(dir, &[pattern]).unwrap();
+            for path in covered {
+                assert!(inputs.covers(path), "{pattern}: {path}, {inputs:?}");
+            }
+            for path in not_covered {
+                assert!(!inputs.covers(path), "{pattern}: {path}, {inputs:?}");
+            }
         }
     }
 
     #[test]
     fn exceptions_apply_to_every_pattern() {
-        let repo = Repo::new("exceptions");
-        let patterns = ["src", "*.json", "!*.test.ts", "!src/gen"];
-        let inputs = repo.inputs("packages/app", &patterns).unwrap();
+        let patterns = ["src", "*.json", "!*.test.ts", "!src/gen", "!app/[id].ts"];
+        let inputs = inputs(APP, &patterns).unwrap();
         assert!(inputs.covers("packages/app/src/a.ts"));
         assert!(inputs.covers("packages/app/src/deep/x.json"));
         assert!(!inputs.covers("packages/app/src/deep/a.test.ts"));
         assert!(!inputs.covers("packages/app/src/gen/deep/a.ts"));
+        // Only as a glob: otherwise an exception takes away more than it says.
+        assert!(inputs.excludes("packages/app/app/i.ts"));
+        assert!(!inputs.excludes("packages/app/app/[id].ts"));
+    }
+
+    #[test]
+    fn exceptions_for_whole_directories_are_recognized() {
+        for (exception, excluded) in [
+            ("!src/gen", true),
+            ("!src/gen/", true),
+            ("!src/gen/**", true),
+            ("!src/gen/*", true),
+            ("!src/gen/**/*", true),
+            ("!gen", true),
+            ("!src/**", true),
+            ("!**", true),
+            ("!.", true),
+            ("!src/gen/*.ts", false),
+            ("!src/gen/**/*.ts", false),
+            ("!src/gen/deep", false),
+            ("!*.ts", false),
+        ] {
+            let inputs = inputs("", &["src", exception]).unwrap();
+            assert_eq!(
+                inputs.excludes_directory("src/gen"),
+                excluded,
+                "{exception}"
+            );
+        }
+    }
+
+    /// `src` on disk can be `Src` in the index.
+    #[test]
+    fn entries_ignore_case_where_the_disk_does_and_exceptions_do_not() {
+        let patterns = ["src", "Lib/[A-C]*.ts", "!src/gen"];
+        let inputs = inputs_with("", &patterns, true).unwrap();
+        for covered in [
+            "Src/a.ts",
+            "x/SRC/a.ts",
+            "lib/Ab.ts",
+            "LIB/bc.ts",
+            "Src/gen/a.ts",
+        ] {
+            assert!(inputs.covers(covered), "{covered}");
+        }
+        for not_covered in ["src/gen/a.ts", "lib/d.ts"] {
+            assert!(!inputs.covers(not_covered), "{not_covered}");
+        }
+        assert!(inputs.include[1].kind.reaches_into("lib"));
+        assert!(!self::inputs("", &["src"]).unwrap().covers("Src/a.ts"));
     }
 
     #[test]
     fn patterns_without_a_certain_meaning_are_errors() {
-        let repo = Repo::new("errors");
         for (patterns, message) in [
             (&["/src"][..], "without a slash at the start"),
             (&["src", "!/src/gen/**"], "without a slash at the start"),
@@ -503,28 +694,32 @@ mod tests {
             (&["{../ui,src}/**"], "one entry for each alternative"),
             (&["@(src|lib/x)/*.ts"], "one entry for each alternative"),
             (&["src/*/../x.ts"], "`..` only works at the start"),
+            (&["src/../x.ts"], "`..` only works at the start"),
             (
                 &["../../../*.json"],
                 "more than one file outside the repository",
             ),
+            (&["../../.."], "more than one file outside the repository"),
             (
                 &["src", "!../../../x/**"],
                 "more than one file outside the repository",
             ),
             (&["!docs/**"], "no other entry selects files"),
             (&["src/{a.ts"], "unclosed"),
+            (&[""], "it is empty"),
+            (&["src", "!"], "it is empty"),
+            (&["src", "!!gen"], "write one `!`"),
         ] {
-            let error = repo.inputs("packages/app", patterns).unwrap_err();
+            let error = inputs(APP, patterns).unwrap_err();
             assert!(error.contains(message), "{patterns:?}: {error}");
         }
-        let outside = repo.inputs("", &["../shared.json"]).unwrap();
-        let expected = repo.0.parent().unwrap().join("shared.json");
-        assert!(matches!(&outside.include[0].kind, Kind::Outside(file) if *file == expected));
+        let outside = inputs("", &["../shared/x.json"]).unwrap();
+        let expected = Path::new("/no/such/shared/x.json");
+        assert!(matches!(&outside.include[0].kind, Kind::Outside(file) if file == expected));
     }
 
     #[test]
     fn ignored_directories_are_searched_when_a_pattern_reaches_them() {
-        let repo = Repo::new("reaches");
         for (pattern, dir, reached, searched) in [
             ("dist/**/*.d.ts", "dist", true, true),
             ("dist/**/*.d.ts", "dist/types", true, true),
@@ -536,13 +731,23 @@ mod tests {
             ("**/*.ts", "build", true, true),
             ("packages", "packages/ui/dist", true, true),
             ("src/*.ts", "vendor", false, false),
-            // Not in every build directory.
+            // Without a slash, only by name.
             ("*.ts", "build", false, false),
             ("tsconfig.json", "build", false, false),
+            ("dist", "packages/ui/dist", true, true),
+            ("{dist,src}", "dist", true, true),
+            ("{dist,src}", "build", false, false),
             // Installed packages only by name.
             ("packages", "packages/ui/node_modules", true, false),
             ("**/*.ts", "node_modules", true, false),
+            ("*", "node_modules", true, false),
             ("node_modules/@acme/**/*.d.ts", "node_modules", true, true),
+            (
+                "node_modules/@acme/x/*.json",
+                "node_modules/@acme",
+                true,
+                true,
+            ),
             (
                 "packages/*/node_modules/x/*.json",
                 "packages/ui/node_modules",
@@ -550,7 +755,7 @@ mod tests {
                 true,
             ),
         ] {
-            let kind = repo.inputs("", &[pattern]).unwrap().include.remove(0).kind;
+            let kind = inputs("", &[pattern]).unwrap().include.remove(0).kind;
             assert_eq!(kind.reaches_into(dir), reached, "{pattern}: {dir}");
             assert_eq!(
                 kind.searches_ignored(dir),

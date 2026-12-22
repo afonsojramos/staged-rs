@@ -23,7 +23,7 @@ use std::thread;
 
 use super::{Digest, Store, add_commands, in_chunks, parse_listed_file};
 use crate::git::{Git, join_scoped};
-use crate::inputs::{InputPattern, Inputs, Kind};
+use crate::inputs::{InputPattern, Inputs, Kind, below, repo_path};
 use crate::resolver::{ResolvedTask, TaskAction};
 
 pub(crate) struct InputsCache<'a> {
@@ -33,13 +33,10 @@ pub(crate) struct InputsCache<'a> {
     pub relative: bool,
     pub max_arg_length: usize,
     pub task_env: &'a [(OsString, OsString)],
-    /// Whether a change to a tracked file fails the run. A pass from another run does not count
-    /// then: the check may have changed one.
-    pub fail_on_changes: bool,
+    /// Whether a change to a tracked file fails the run, and whether a staged one does. A pass counts
+    /// only in runs with the same settings: a less strict run accepts a check that changes files.
+    pub fails_on: [bool; 2],
     pub store: &'a Store,
-    /// Tracked files that can have another type on disk than in the index, such as a file that was
-    /// replaced with a link.
-    pub retyped: &'a HashSet<String>,
     pub results: Mutex<Results>,
 }
 
@@ -92,7 +89,7 @@ impl InputsCache<'_> {
         let mut digest = Digest::new();
         digest.field(env!("CARGO_PKG_VERSION"));
         digest.environment(self.task_env);
-        digest.field([u8::from(self.fail_on_changes)]);
+        digest.field(self.fails_on.map(u8::from));
         for dir in inputs.dir.ancestors() {
             digest.installation(dir);
             if dir == self.repo_root {
@@ -149,14 +146,16 @@ impl InputsCache<'_> {
             repo_root: self.repo_root,
             inputs,
             hidden,
-            retyped: self.retyped,
             files: BTreeSet::new(),
             matched: vec![false; inputs.include.len()],
+            links: Vec::new(),
             searched: 0,
         };
         for (index, pattern) in inputs.include.iter().enumerate() {
             let text = &pattern.text;
             match &pattern.kind {
+                // Any directory on the way can be a link that leads back to a hidden file.
+                Kind::Outside(_) if !hidden.is_empty() => return Err(NoDigest::NotRemembered),
                 Kind::Outside(file) if file.is_dir() => {
                     return because(format!("`{text}` is a directory outside the repository"));
                 }
@@ -202,6 +201,7 @@ impl InputsCache<'_> {
         for entry in ignored.split(|&byte| byte == 0) {
             selection.add_ignored(entry)?;
         }
+        selection.check_links(&entries)?;
         selection.finish()
     }
 
@@ -219,9 +219,10 @@ struct Selection<'a> {
     repo_root: &'a Path,
     inputs: &'a Inputs,
     hidden: &'a HashSet<&'a str>,
-    retyped: &'a HashSet<String>,
     files: BTreeSet<String>,
     matched: Vec<bool>,
+    /// Links to directories that an entry without a slash does not look into.
+    links: Vec<String>,
     /// Files found in directories that Git ignores.
     searched: usize,
 }
@@ -251,12 +252,14 @@ impl Selection<'_> {
         Self {
             files: BTreeSet::new(),
             matched: vec![false; self.matched.len()],
+            links: Vec::new(),
             ..*self
         }
     }
 
     fn merge(&mut self, other: Self) {
         self.files.extend(other.files);
+        self.links.extend(other.links);
         for (matched, other) in self.matched.iter_mut().zip(other.matched) {
             *matched |= other;
         }
@@ -291,13 +294,16 @@ impl Selection<'_> {
                 Ok(())
             };
         }
-        if file.is_symlink || !file.is_tracked || self.retyped.contains(name) {
-            if self.passes_over_link(name)? {
-                return Ok(());
+        // A file can have been replaced with a link, whatever the index says. One that counts is read
+        // later, and then a directory is noticed.
+        if !file.is_symlink && file.is_tracked && self.inputs.covers(name) {
+            self.add(name);
+        } else if !self.passes_over_link(name)? {
+            self.add(name);
+            if self.is_searched_by_name(name) && self.is_link_to_directory(name) {
+                self.links.push(name.to_owned());
             }
-            self.check_link_out(name)?;
         }
-        self.add(name);
         Ok(())
     }
 
@@ -373,8 +379,7 @@ impl Selection<'_> {
     /// when a pattern selects something behind the link. Returns whether the exceptions leave
     /// nothing there.
     fn passes_over_link(&self, name: &str) -> Digested<bool> {
-        let path = self.repo_root.join(name);
-        if !path.is_symlink() || !path.is_dir() {
+        if !self.is_link_to_directory(name) {
             return Ok(false);
         }
         if self.inputs.excludes_directory(name) {
@@ -386,24 +391,48 @@ impl Selection<'_> {
         Ok(false)
     }
 
-    /// An entry without a slash selects names in every directory. Behind this link, Git lists them
-    /// only when the link leads to another place below the config.
-    fn check_link_out(&self, name: &str) -> Digested<()> {
-        let mut patterns = self.inputs.include.iter();
-        if !patterns.any(|pattern| pattern.kind.is_name_searched_in(name)) {
-            return Ok(());
-        }
+    fn is_link_to_directory(&self, name: &str) -> bool {
         let path = self.repo_root.join(name);
-        if !path.is_symlink() || !path.is_dir() {
+        path.is_symlink() && path.is_dir()
+    }
+
+    fn is_searched_by_name(&self, name: &str) -> bool {
+        let mut patterns = self.inputs.include.iter();
+        patterns.any(|pattern| pattern.kind.is_name_searched_in(name))
+    }
+
+    /// An entry without a slash selects names in every directory, also behind a link. Such a file
+    /// counts when the link leads to another directory below the config whose files Git lists, and
+    /// no exception takes one of them away there.
+    fn check_links(&self, listed: &[&[u8]]) -> Digested<()> {
+        if self.links.is_empty() {
             return Ok(());
         }
-        let config_dir = fs::canonicalize(&self.inputs.dir);
-        match (fs::canonicalize(&path), config_dir) {
-            (Ok(target), Ok(dir)) if target.starts_with(&dir) => Ok(()),
-            _ => because(format!(
-                "`{name}` is a symbolic link to a directory somewhere else"
-            )),
+        let target_of = |link: &String| -> Option<String> {
+            let root = fs::canonicalize(self.repo_root).ok()?;
+            let config = fs::canonicalize(&self.inputs.dir).ok()?;
+            let target = fs::canonicalize(self.repo_root.join(link)).ok()?;
+            target.strip_prefix(config).ok()?;
+            repo_path(&target, &root)
+        };
+        for link in &self.links {
+            let counts = target_of(link).is_some_and(|target| {
+                let mut files = listed
+                    .iter()
+                    .filter_map(|entry| parse_listed_file(entry))
+                    .filter(|file| !file.is_repository)
+                    .map(|file| String::from_utf8_lossy(file.path))
+                    .filter(|file| below(file, &target, false).is_some())
+                    .peekable();
+                files.peek().is_some() && files.all(|file| !self.inputs.excludes(&file))
+            });
+            if !counts {
+                return because(format!(
+                    "`{link}` is a symbolic link to a directory whose files do not count themselves"
+                ));
+            }
         }
+        Ok(())
     }
 
     fn any_reaches_into(&self, dir: &str) -> bool {

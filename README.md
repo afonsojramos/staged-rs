@@ -211,7 +211,7 @@ List everything else that the command reads, such as its config and the lockfile
 
 - An entry that matches a directory stands for everything in it. `packages/*/src` selects whole directories, and `!src/*` excludes everything in `src`.
 - An entry without a slash matches a name in every directory below the config. `tsconfig.json` selects every file with that name, and `src` every directory. Write `./tsconfig.json` for one file and `src/` for one directory.
-- An entry with a slash also selects files that Git ignores, such as `dist/**/*.d.ts`. An entry without a slash only looks into an ignored directory, a submodule, or another repository when it matches the name of that directory, such as `dist`. Installed packages only count when the entry names `node_modules`.
+- An entry with a slash also selects files that Git ignores, such as `dist/**/*.d.ts`. An entry without a slash only looks into an ignored directory, a submodule, another repository, or behind a symbolic link when it matches the name of that directory, such as `dist`. Installed packages only count when the entry names `node_modules`.
 - A name with brackets, such as `app/[slug]/page.tsx`, stands for itself and for what it means as a glob. An exception only has its meaning as a glob.
 - `../` works at the start, also for a single file outside the repository.
 
@@ -219,10 +219,10 @@ The rule always runs when `staged` cannot tell what an entry selects, and `stage
 
 - Matches no file, or only files that an exception excludes
 - Reaches into a submodule, another repository, or a symbolic link to a directory
-- Has no slash, and a symbolic link leads to a directory outside the config's directory
+- Has no slash, and a symbolic link leads to a directory whose files do not count themselves, for example because it is outside the config's directory or ignored. A link that Git ignores is treated like an ignored directory.
 - Reaches more than 20,000 ignored files
 
-The time to decide depends on how much there is to read. When `inputs` cover a whole `src` directory, a run that skips its rule takes 8 ms with 1,000 files and 97 ms with 50,000 files of 2 KB.
+The time to decide depends on how much there is to read. When `inputs` cover a whole `src` directory, a run that skips its rule takes 8 ms with 1,000 files and 100 ms with 50,000 files of 2 KB.
 
 `staged` remembers a pass for 14 days, and only when the inputs did not change during the run. It never remembers a failure, a JavaScript task function, or a check in a `--check` run in which a tracked file changed. Another rule can change the inputs without saying so, for example when it generates code. `staged` therefore decides about a skip when all other rules are done.
 
@@ -232,7 +232,7 @@ To run every rule, pass `--no-cache`. When a rule fails there, `staged` forgets 
 
 ### Functions
 
-In a JavaScript or TypeScript config, `fix` and `check` can also be functions. They get the matched files, whatever `passFiles` says, and return a command or a list of commands:
+In a JavaScript or TypeScript config, `fix` and `check` can also be functions. They get the matched files, whatever `passFiles` says, and return a command or a list of commands. A `{ title, task }` object runs a function in Node.js instead:
 
 ```js
 // staged.config.mjs

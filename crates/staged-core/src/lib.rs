@@ -565,8 +565,6 @@ struct CachePlan {
     keys: Vec<Option<String>>,
     cached: Vec<bool>,
     order: Vec<scheduler::DagNode>,
-    /// See [`cache::inputs::InputsCache::retyped`].
-    retyped: HashSet<String>,
 }
 
 impl CachePlan {
@@ -584,12 +582,7 @@ impl CachePlan {
             keys: vec![None; tasks.len()],
             cached: vec![false; tasks.len()],
             order: scheduler::plan_order(tasks),
-            retyped: HashSet::new(),
         };
-        if options.cache != CacheMode::Off && tasks.iter().any(|task| task.skippable_by().is_some())
-        {
-            plan.retyped = retyped_files(options, session);
-        }
         let needs_state = tasks.iter().any(|task| task.skippable_by().is_none());
         if options.cache == CacheMode::All && needs_state && !options.all && options.diff.is_none()
         {
@@ -665,9 +658,8 @@ impl CachePlan {
             relative: options.relative,
             max_arg_length,
             task_env: &options.task_env,
-            fail_on_changes: options.fail_on_changes,
+            fails_on: [options.fail_on_changes, options.fail_on_staged_changes],
             store: &self.store,
-            retyped: &self.retyped,
             results: Mutex::default(),
         })
     }
@@ -754,31 +746,6 @@ fn hidden_paths(options: &RunOptions, session: &GitSession) -> Vec<String> {
         options.hide_partially_staged,
         options.hide_unstaged || options.hide_all,
     )
-}
-
-/// Tracked files whose type on disk can differ from the index.
-fn retyped_files(options: &RunOptions, session: &GitSession) -> HashSet<String> {
-    if !options.all && options.diff.is_none() {
-        return session
-            .snapshot()
-            .unstaged_tracked
-            .iter()
-            .cloned()
-            .collect();
-    }
-    // Inspection does not look for unstaged edits in these modes.
-    let retyped = [
-        "diff",
-        "--name-only",
-        "-z",
-        "--no-renames",
-        "--diff-filter=T",
-    ];
-    let raw = session.git().run(&retyped).unwrap_or_default();
-    raw.split(|&byte| byte == 0)
-        .filter_map(|path| std::str::from_utf8(path).ok())
-        .map(str::to_owned)
-        .collect()
 }
 
 fn visibility<'a>(

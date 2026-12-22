@@ -5,11 +5,15 @@
 
 ### ⚠ BREAKING CHANGES
 
-* **core:** RunOptions and ApplyOptions have a new field, `fail_on_staged_changes`, and `snapshot_pre_task_worktree` takes whether to record the index.
-* `--serialize-overlapping` is gone. In staged-core, `RunOptions::cache` is a `CacheMode`, `ResolvedTask` has `access` and `inputs`, `StaticRule` has `label` and `files` instead of `pattern`, and
-* TaskResult has a new public field, `cached`.
-* **core:** inspect_repo_locked takes `include_untracked`, and
-* rules that match the same file now run in parallel. Put commands that write the same files in one rule's array, or set `serialize_overlapping`. RunOptions gains a public field.
+* Rules that match the same file now run in parallel, as in lint-staged. Rules that look like fixers, such as `eslint --fix`, still take turns. Put commands that have to run in order into the list of one rule.
+* In a glob with a slash, no part matches by file name only, as in lint-staged. `{*.ts,docs/*.md}` matches `*.ts` only at the top level. Write `{**/*.ts,docs/*.md}` for every directory.
+* `StaticRule` has `label` and `files` instead of `pattern`, and the new fields `access` and `inputs`. `StaticRule::new` and `StaticRule::with_steps` still make a lint-staged rule from a glob.
+* `ResolvedTask` has the new fields `access` and `inputs`. `ResolvedTask::new` sets them for a lint-staged rule.
+* `ResolveContext::matching_files` takes `&FilePatterns` instead of `&str`. Use `FilePatterns::glob` for one glob.
+* `RunOptions` has the new fields `cache` and `fail_on_staged_changes`, `ApplyOptions` has `fail_on_staged_changes`, and `TaskResult` has `cached`.
+* `ResolveError` has the new variant `InvalidInput`, and `GlobError` has `TooManyAlternatives`.
+* `inspect_repo_locked` takes `include_untracked`, and `RepoSnapshot::untracked_files` is empty unless it is set.
+* `GitSession::snapshot_pre_task_worktree` takes `record_index`.
 
 ### Features
 

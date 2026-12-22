@@ -5,10 +5,8 @@
 
 ### ⚠ BREAKING CHANGES
 
-* **core:** RunOptions and ApplyOptions have a new field, `fail_on_staged_changes`, and `snapshot_pre_task_worktree` takes whether to record the index.
-* `--serialize-overlapping` is gone. In staged-core, `RunOptions::cache` is a `CacheMode`, `ResolvedTask` has `access` and `inputs`, `StaticRule` has `label` and `files` instead of `pattern`, and
-* TaskResult has a new public field, `cached`.
-* rules that match the same file now run in parallel. Put commands that write the same files in one rule's array, or set `serialize_overlapping`. RunOptions gains a public field.
+* Rules that match the same file now run in parallel, as in lint-staged. Rules that look like fixers, such as `eslint --fix`, still take turns. Put commands that have to run in order into the list of one rule.
+* In a glob with a slash, no part matches by file name only, as in lint-staged. `{*.ts,docs/*.md}` matches `*.ts` only at the top level. Write `{**/*.ts,docs/*.md}` for every directory.
 
 ### Features
 

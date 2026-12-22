@@ -970,6 +970,13 @@ fn check_mode_fails_when_a_fixer_changes_something() {
     assert_eq!(fs::read_to_string(repo.join("a.ts")).unwrap(), "raw\n");
     assert_eq!(run_git(&repo, &["show", ":a.ts"]), "raw\n");
 
+    // `--fail-on-changes` alone keeps the change for review. `--check` still undoes it.
+    assert_eq!(
+        run_staged(&repo, &["--check", "--fail-on-changes"]).0,
+        Some(1)
+    );
+    assert_eq!(fs::read_to_string(repo.join("a.ts")).unwrap(), "raw\n");
+
     assert_eq!(run_staged(&repo, &[]).0, Some(0));
     assert_eq!(run_staged(&repo, &["--check"]).0, Some(0));
     let _ = fs::remove_dir_all(&repo);

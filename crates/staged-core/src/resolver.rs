@@ -165,7 +165,8 @@ impl From<CommandSpec> for TaskAction {
 }
 
 /// One logical task in declaration order.
-/// `files` drives both overlap serialization and scoped re-staging.
+/// `files` are the task's arguments, and order overlapping tasks when
+/// [`RunOptions::serialize_overlapping`](crate::RunOptions::serialize_overlapping) is set.
 #[derive(Debug, Clone)]
 pub struct ResolvedTask {
     pub label: String,

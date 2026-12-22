@@ -929,7 +929,8 @@ impl GitSession {
             });
         }
 
-        let (merged_outputs, conflicted_tracked) = self.merge_hidden_changes(&modified)?;
+        // Also the files that are not part of the commit: a task can change them too.
+        let (merged_outputs, conflicted_tracked) = self.merge_hidden_changes(&changed)?;
         let pre_collided_untracked = self.collided_hidden_untracked();
         let can_rollback = revert_on_error && self.stash_enabled;
         let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
@@ -1018,7 +1019,7 @@ impl GitSession {
 
             self.stage_paths(&modified)?;
             self.write_merged(merged_outputs)?;
-            let skip: HashSet<&str> = modified.iter().map(String::as_str).collect();
+            let skip: HashSet<&str> = changed.iter().map(String::as_str).collect();
             self.restore_untouched_unstaged(&skip)?;
             let actual_collided_untracked = self.restore_hidden_untracked_no_overwrite()?;
 
@@ -1067,12 +1068,12 @@ impl GitSession {
         self.write_merged(merged_outputs)?;
 
         // 3. Restore all hidden unstaged tracked files NOT modified by tasks from backup.index (B).
-        let modified_set: HashSet<&str> = modified.iter().map(String::as_str).collect();
+        let changed_set: HashSet<&str> = changed.iter().map(String::as_str).collect();
         let untouched_restore: Vec<&str> = self
             .hidden_paths
             .iter()
             .map(String::as_str)
-            .filter(|p| !modified_set.contains(p) && !deleted_set.contains(p))
+            .filter(|p| !changed_set.contains(p) && !deleted_set.contains(p))
             .collect();
 
         // The index is final after step 1, so check for an empty commit (step 5) while the
@@ -1096,7 +1097,7 @@ impl GitSession {
         restored?;
 
         for del in &self.snapshot.worktree_deleted {
-            if hidden_set.contains(del.as_str()) && !modified_set.contains(del.as_str()) {
+            if hidden_set.contains(del.as_str()) && !changed_set.contains(del.as_str()) {
                 remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
             }
         }

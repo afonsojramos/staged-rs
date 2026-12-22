@@ -235,6 +235,45 @@ fn commit_only_leaves_no_diff_after_task_fixes() {
     let _ = fs::remove_dir_all(&repo);
 }
 
+/// `git commit <paths>` only commits these files, but a task can change another one whose unstaged
+/// edits are hidden. The change belongs into the working tree, together with the edits.
+#[cfg(unix)]
+#[test]
+fn commit_only_keeps_changes_to_hidden_files_that_are_not_part_of_the_commit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = temp_repo("commit-only-hidden");
+    let bin = env!("CARGO_BIN_EXE_staged");
+    fs::write(
+        repo.join(".stagedrc.json"),
+        r#"{ "*.ts": "sh -c 'sed s/one/TASK/ b.md > .git/t && cat .git/t > b.md'" }"#,
+    )
+    .unwrap();
+    fs::write(repo.join("a.ts"), "init\n").unwrap();
+    fs::write(repo.join("b.md"), "one\n2\n3\n4\n5\n").unwrap();
+    run_git(&repo, &["add", ".stagedrc.json", "a.ts", "b.md"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    let hook_path = repo.join(".git/hooks/pre-commit");
+    fs::write(
+        &hook_path,
+        format!("#!/bin/sh\nexec \"{bin}\" --hide-unstaged\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(repo.join("a.ts"), "changed\n").unwrap();
+    fs::write(repo.join("b.md"), "one\n2\n3\n4\nunstaged\n").unwrap();
+    run_git(&repo, &["commit", "-m", "only a", "a.ts"]);
+
+    assert_eq!(run_git(&repo, &["show", "HEAD:a.ts"]), "changed\n");
+    assert_eq!(run_git(&repo, &["show", ":b.md"]), "one\n2\n3\n4\n5\n");
+    assert_eq!(
+        fs::read_to_string(repo.join("b.md")).unwrap(),
+        "TASK\n2\n3\n4\nunstaged\n"
+    );
+    let _ = fs::remove_dir_all(&repo);
+}
+
 /// Covers standalone lint-staged 17 CLI parity: `--all`, `package.yaml`, single-value brace
 /// rewriting with warning, empty config rejection, `--quiet` still reporting task error output,
 /// and `↓` lines for skipped commands.

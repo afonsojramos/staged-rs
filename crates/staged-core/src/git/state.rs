@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::inspect::{RepoLock, RepoSnapshot};
-use super::interrupted::{AtRisk, Progress, Vaulted, now_nanos};
+use super::interrupted::{AtRisk, Progress, Vaulted, delete_run_dir, now_nanos};
 use super::merge::{MergeFileResult, PartialMergeBatch, merge_partial_files, write_conflict_patch};
 use super::{Git, GitError, encode_nul_paths, join_scoped};
 
@@ -460,7 +460,7 @@ impl GitSession {
             }
             Err(err) => {
                 // Nothing is hidden yet, so the scratch directory holds no user data.
-                let _ = fs::remove_dir_all(&run_dir);
+                delete_run_dir(&run_dir);
                 Err(err)
             }
         }
@@ -480,7 +480,7 @@ impl GitSession {
                 Ok(())
             }
             Err(err) => {
-                let _ = fs::remove_dir_all(&run_dir);
+                delete_run_dir(&run_dir);
                 Err(err)
             }
         }
@@ -1825,7 +1825,7 @@ impl GitSession {
                     None,
                 );
             }
-            let _ = fs::remove_dir_all(&backup.run_dir);
+            delete_run_dir(&backup.run_dir);
         }
         self.finalized = true;
     }

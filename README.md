@@ -4,7 +4,7 @@
 
 **Fast, zero-C Rust engine and CLI for running tasks on Git staged files.**
 
-Drop-in replacement for `lint-staged` 17 and embeddable native engine for [`vite-plus`](https://github.com/voidzero-dev/vite-plus) (`vp staged`).
+Runs your `lint-staged` 17 config as it is, adds a config format that knows what fixes and what checks, and embeds as the native engine of [`vite-plus`](https://github.com/voidzero-dev/vite-plus) (`vp staged`).
 
 <p>
   <a href="https://crates.io/crates/staged-core"><img src="https://img.shields.io/crates/v/staged-core.svg?label=staged-core" alt="staged-core on crates.io" /></a>
@@ -62,18 +62,21 @@ cd staged-rs
 cargo build --release -p staged-cli
 ```
 
-The release binary (`target/release/staged`) is ~2.7 MB on Linux x86_64.
+The release binary (`target/release/staged`) is ~3.5 MB on Linux x86_64.
 
 ### Add a config and run
 
-Create `.stagedrc.json` (or reuse an existing `.lintstagedrc.json`, `package.json`, or `lint-staged.config.mjs`):
+Create `staged.json`:
 
 ```json
 {
-	"*.{ts,tsx,js,jsx}": ["oxlint --fix", "oxfmt"],
-	"*.{json,md,yaml,yml}": "oxfmt"
+	"format": { "files": "*.{ts,tsx,json,md}", "fix": "oxfmt", "check": "oxfmt --check" },
+	"lint": { "files": "*.{ts,tsx}", "fix": "oxlint --fix", "check": "oxlint" },
+	"types": { "files": "*.{ts,tsx}", "check": "tsc --noEmit", "passFiles": false }
 }
 ```
+
+If you already have a `lint-staged` config, you need no new file: `staged` [reads it as it is](#lint-staged-configs).
 
 Run it against your currently staged files:
 
@@ -86,6 +89,12 @@ To run before every commit, invoke `staged` from your `pre-commit` hook:
 ```sh
 #!/usr/bin/env sh
 staged
+```
+
+To run the `check` side of the same rules in CI:
+
+```sh
+staged --check --diff "origin/main...HEAD"
 ```
 
 ## Benchmarks
@@ -144,9 +153,102 @@ cargo run --release --example vs_lint_staged -p staged-core
 
 ## Configuration
 
-`staged` discovers configs from each staged file's directory up to the Git repository root, matching `lint-staged` 17 monorepo behavior. Each config runs its commands with that config's directory as the working directory.
+A config is a set of named rules. This one is `staged.toml`:
 
-### Discovery order
+```toml
+[format]
+files = "*.{ts,tsx,json,md}"
+fix = "oxfmt"
+check = "oxfmt --check"
+
+[lint]
+files = ["*.{ts,tsx}", "!*.gen.ts"]
+fix = "oxlint --fix"
+check = "oxlint"
+
+[types]
+files = "*.{ts,tsx}"
+check = "tsc --noEmit"
+passFiles = false
+inputs = ["src", "tsconfig.json", "pnpm-lock.yaml"]
+```
+
+| Option | Description |
+| --- | --- |
+| `files` | A glob or a list of globs, relative to the config's directory, or to `--cwd` with `--config`. A `!` at the start of an entry in a list excludes files. Required. |
+| `fix` | A command that may change the matched files. |
+| `check` | A command that only reads. A rule needs `fix`, `check`, or both. |
+| `passFiles` | Whether the commands get the names of the matched files as arguments (default: `true`). |
+| `inputs` | A glob or a list of globs for everything that decides the result of `check`. See [Skip rules that already passed](#skip-rules-that-already-passed). |
+
+`fix` and `check` accept a command, or a list of commands that run one after another. Commands in a nested list run in parallel: `["a", ["b", "c"], "d"]`.
+
+### Order
+
+Rules run in parallel, except where one changes what another one reads:
+
+- Rules with `fix` that match the same file take turns, in the order of the config.
+- A rule with `check` waits for every `fix` rule that matches one of its files or `inputs`. It therefore checks the content that you commit.
+
+`staged` only knows the files that a `fix` rule matches. If a rule writes other files too, such as generated code, the checks of those files do not wait for it. Put the generator and the check into the `fix` list of one rule instead.
+
+### Fix or check
+
+A normal run uses the `fix` command of a rule, or `check` if the rule has no `fix`. With `--check`, it is the other way around, and the run fails if a tracked file changes. A rule that has only `fix` still runs it. `staged` then undoes the change, except with `--all`, `--diff`, `--no-stash`, or `--no-revert`. Give every rule a `check` command to be sure that nothing is written.
+
+### Skip rules that already passed
+
+A `check` with `inputs` is skipped when it already passed and nothing that decides its result has changed. A `fix` command always runs, because it can change files that nobody listed. The following parts decide the result:
+
+- The content of the files that `inputs` match, and of the files that the rule matched
+- The names of the matched files, unless `passFiles` is `false`
+- The command and the program that it starts
+- The last installation in `node_modules`, from the config's directory up to the repository root
+- `PATH`, `NODE_ENV`, `NODE_OPTIONS`, and `CI`
+
+List everything else that the command reads, such as its config and the lockfile. A file that you leave out can change without the rule running again. Entries in `inputs` are globs like in `files`, with these additions:
+
+- An entry that matches a directory stands for everything in it. `src` and `packages/*/src` select whole directories, and `!src/*` excludes everything in `src`.
+- An entry with a slash also selects files that Git ignores, such as `dist/**/*.d.ts`. Installed packages only count when the entry names `node_modules`.
+- An entry without a slash, such as `tsconfig.json` or `*.json`, selects files with that name in every directory of the repository, except in directories that Git ignores and in submodules. Write `./tsconfig.json` for one file.
+- `../` works, also for a single file outside the repository.
+
+The rule always runs when `staged` cannot tell what an entry selects: it matches no file, or it reaches into a submodule, another repository, a symbolic link to a directory, or more than 20,000 ignored files. `staged` prints the reason.
+
+The time to decide depends on how much there is to read. When `inputs` cover a whole `src` directory, a run that skips its rule takes 9 ms with 1,000 files and 119 ms with 50,000 files of 2 KB.
+
+`staged` remembers a pass for 14 days, and only when the inputs did not change during the run. It never remembers a failure or a JavaScript task function. When another rule changes the inputs of a skipped rule, for example with generated code, `staged` starts over and runs every rule.
+
+Pass `--cache` to skip rules without `inputs` too. `staged` does not know what those rules read, so it skips them only when nothing in the repository has changed, including the branch and the Git configuration. The typical case is a retry after a `commit-msg` hook rejected the message. With a static config, such a retry takes [7 ms in a 1,000-file repository and 51 ms in a 50,000-file repository](#benchmarks), however long the rules take. Changes to ignored files, to files outside the repository, to other environment variables, and on the network go unnoticed, so these passes count for one day.
+
+To run every rule, pass `--no-cache`. When a rule fails there, `staged` forgets all passes.
+
+### Functions
+
+In a JavaScript or TypeScript config, `fix` and `check` can also be functions. They get the matched files and return a command or a list of commands:
+
+```js
+// staged.config.mjs
+export default {
+	lint: {
+		files: '*.ts',
+		fix: (files) => `oxlint --fix ${files.join(' ')}`,
+	},
+	locales: {
+		files: 'locales/*.json',
+		check: {
+			title: 'Validate messages',
+			async task(files) {
+				// Runs in Node.js. Throw an error to fail.
+			},
+		},
+	},
+};
+```
+
+### Config files
+
+`staged` discovers configs from each staged file's directory up to the Git repository root, matching `lint-staged` 17 monorepo behavior. Each config runs its commands with that config's directory as the working directory.
 
 Within each directory, `staged` checks these files in order:
 
@@ -160,60 +262,19 @@ Within each directory, `staged` checks these files in order:
 
 Static JSON, YAML, TOML, and manifest configs never spawn Node.js. A lightweight Node.js worker starts only when an active config file has a JS or TS extension.
 
-### Rule formats
+### `lint-staged` configs
 
-Commands in an array run sequentially. Nested arrays run their commands in parallel, matching `lint-staged` 17. Rules run in parallel, also when they match the same files, matching `lint-staged`. Put commands that write the same files in one rule's array, or pass `--serialize-overlapping` to run overlapping rules one after another in declaration order.
+A rule whose value is a command, a list, or a function is a `lint-staged` rule: the key is the glob, not a name. It works in every config file, next to named rules, so you can convert a config one rule at a time.
 
 ```json
 {
-	"*.ts": ["oxlint --fix", ["oxfmt", "tsc --noEmit"]],
-	"*.md": "oxfmt"
+	"*.{ts,tsx}": ["oxlint --fix", "oxfmt"],
+	"*.md": "oxfmt",
+	"types": { "files": "*.{ts,tsx}", "check": "tsc --noEmit", "passFiles": false }
 }
 ```
 
-Dynamic JS and TS configs support synchronous or async command functions and `{ title, task }` objects:
-
-```js
-// lint-staged.config.mjs
-export default {
-	'*.ts': (files) => `oxlint --fix ${files.join(' ')}`,
-	'*.json': {
-		title: 'Validate JSON',
-		async task(files) {
-			// runs in Node.js after unstaged changes are safely hidden
-		},
-	},
-};
-```
-
-### Skip rules that already passed
-
-Pass `--cache` in your `pre-commit` hook to skip the rules that passed in an earlier attempt at the same commit:
-
-```sh
-#!/usr/bin/env sh
-staged --cache
-```
-
-A retry is the typical case, for example after a `commit-msg` hook rejected the message. With a static config, a retry that skips every rule takes [7 ms in a 1,000-file repository and 51 ms in a 50,000-file repository](#benchmarks), however long the rules take.
-
-`staged` skips a rule only when all of these are the same as when it passed:
-
-- The staged files, and every other file that the rule can see and Git does not ignore
-- The branch, `HEAD`, all other refs, and the Git configuration
-- The command and the program it starts
-- The last installation in `node_modules`, at the root and next to each `package.json`
-- `PATH`, `NODE_ENV`, `NODE_OPTIONS`, and `CI`
-
-`staged` remembers a pass only when no file changed during the run. After a fix, the first retry therefore runs every rule again. It never skips JavaScript task functions, and it runs every rule in a repository that contains submodules or other repositories.
-
-`staged` does not notice changes to the following inputs, so a pass counts for one day:
-
-- Ignored files, including edits inside `node_modules`
-- Files outside the repository, such as a global config, or a tool version that `rustup` or `mise` selects
-- Other environment variables, and the network
-
-Leave `--cache` off if your rules depend on such inputs. To check everything once, run `staged --no-cache`. When a rule fails there, `staged` forgets all recorded passes.
+These rules do not say what they do, so `staged` looks at the command. When it has an option such as `--fix` or `--write`, a script name such as `lint:fix` or `format`, or a known formatter, the rule counts as `fix` for the [order](#order). Two such rules on the same file take turns, where `lint-staged` lets one overwrite the other. Every other rule runs in parallel, as in `lint-staged`, and can read a file before, while, or after a fixer changes it. With `--check`, the commands stay the same.
 
 ### Glob matching
 
@@ -239,8 +300,8 @@ Leave `--cache` off if your rules depend on such inputs. To check everything onc
 | `--color` / `--no-color` | Force or disable ANSI colors in child task output. |
 | `-p, --concurrent <N\|BOOL>` | Concurrency limit (positive integer, `true`, or `false` for serial). Alias: `--concurrency`. |
 | `--no-concurrent` | Run one task at a time (same as `--concurrent=false`). |
-| `--cache` / `--no-cache` | Skip rules that already passed in [exactly this state](#skip-rules-that-already-passed) (default: disabled). |
-| `--serialize-overlapping` | Run rules that match the same file one after another, in config order (default: in parallel). |
+| `--check` | Verify only: run `check` instead of `fix`, and fail if a file changes. See [Fix or check](#fix-or-check). |
+| `--cache` / `--no-cache` | [Also skip rules without `inputs`](#skip-rules-that-already-passed) that already passed, or skip nothing (default: skip only rules with `inputs`). |
 | `--continue-on-error` | Run all tasks to completion before rolling back on failure. |
 | `-d, --debug` | Print per-phase and per-command timing trace. |
 | `--diff <RANGE>` | Run on files from `git diff <RANGE>` (for example `origin/main...HEAD`) without touching the index. |

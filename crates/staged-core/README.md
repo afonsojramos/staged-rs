@@ -55,9 +55,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Type | Purpose |
 | --- | --- |
 | `run` | Entry point that locks the worktree, backs up and hides unstaged edits, runs tasks, stages fixes, and merges unstaged edits back. |
-| `RunOptions` | Configures `cwd`, `repo_root`, `all`, `stash`, `hide_partially_staged`, `hide_unstaged`, `revert`, `fail_on_changes`, `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `serialize_overlapping`, `cache`, `diff`, `diff_filter`, `max_arg_length`, and `task_env`. |
+| `RunOptions` | Configures `cwd`, `repo_root`, `all`, `stash`, `hide_partially_staged`, `hide_unstaged`, `revert`, `fail_on_changes`, `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `cache`, `diff`, `diff_filter`, `max_arg_length`, and `task_env`. |
 | `CommandResolver` | Extension point that maps staged files to `ResolvedTask` values. Override `is_pure()` or `is_pure_for()` to return `false` for side-effecting resolvers so they run only after unstaged edits are hidden. |
-| `StaticRules` / `StaticRule` | Built-in pure resolver supporting sequential steps and nested parallel steps. |
+| `StaticRules` / `StaticRule` | Built-in pure resolver for rules with sequential steps and nested parallel steps. `StaticRule::new` makes a `lint-staged` rule. Set `access` and `inputs` for a rule that says what it does. |
+| `ResolvedTask` / `Access` / `Inputs` | A task, whether it reads or writes its files (which decides what waits for what), and the files that decide the result of one that reads. |
+| `CacheMode` | Which tasks to skip because they already passed: none, those with inputs (the default), or all. |
 | `TaskAction` | Either `TaskAction::Command(CommandSpec)` (spawned process) or `TaskAction::Callback { title, callback, cwd }` (in-process host callback). |
 | `GlobMatcher` | Zero-dependency `picomatch`-compatible matcher with `!pattern`, extglobs, brace expansion, dotfiles, and `glob::fix_incorrect_braces`. |
 | `Event` / `EventSink` | Non-exhaustive structured lifecycle events (`SnapshotReady`, `BackupCreated`, `TaskQueued`, `CommandStarted`, `CommandFinished`, `CommandSkipped`, `TaskFinished`, `MergeConflict`, `Completed`, and others). |

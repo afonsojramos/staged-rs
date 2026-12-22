@@ -1,4 +1,9 @@
-//! Remembers which tasks passed, so a retried commit can skip them (`RunOptions::cache`).
+//! Remembers which tasks passed, so a later run can skip them.
+//!
+//! A task that declares its inputs is remembered by their content; see [`inputs`]. The rest of
+//! this module is about tasks that do not ([`CacheMode::All`]), whose result can depend on
+//! anything. They are remembered by the state of the whole repository, which mostly helps when a
+//! commit is retried.
 //!
 //! A wrong skip lets a bad commit through, so everything here errs towards running the task:
 //!
@@ -17,10 +22,13 @@
 //! The store is one small text file per worktree, written while the run lock is held. A missing,
 //! unreadable, or unwritable store only costs a skip.
 
+pub(crate) mod inputs;
+
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::hash::{DefaultHasher, Hasher};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -34,9 +42,13 @@ use crate::resolver::{CommandSpec, ResolvedTask, TaskAction};
 
 /// File name of the store inside `git_dir`.
 const STORE_FILE_NAME: &str = "staged-cache";
-const STORE_HEADER: &str = "staged-cache 1";
+const STORE_HEADER: &str = "staged-cache 2";
 /// How long a recorded pass counts.
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// The same for a task that declares its inputs.
+const MAX_INPUTS_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// Marks the digest of a task that declares its inputs.
+const INPUTS_KEY_PREFIX: char = 'i';
 /// Recorded passes kept, newest first.
 const MAX_ENTRIES: usize = 512;
 /// Two writes closer together than this can leave the same file times, because the kernel takes
@@ -58,6 +70,31 @@ const INSTALL_MARKERS: [&str; 6] = [
 ];
 /// Files in `git_dir` that hold the other side of an operation in progress.
 const OPERATION_HEADS: [&str; 3] = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
+/// Lists the whole index and all untracked files that are not ignored; see [`parse_listed_file`].
+const LIST_FILES: &[&str] = &[
+    "ls-files",
+    "-z",
+    "-t",
+    "--stage",
+    "--cached",
+    "--others",
+    "--exclude-standard",
+];
+
+/// Which tasks a run may skip because they already passed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CacheMode {
+    /// None. A failure forgets every earlier pass.
+    Off,
+    /// Tasks that declare their inputs, until one of them changes.
+    #[default]
+    Inputs,
+    /// Also the other tasks, when nothing in the repository changed since they passed. A change to
+    /// an ignored file, a file outside the repository, most environment variables, or the network
+    /// goes unnoticed, so those passes count for one day. Has no effect on them with
+    /// [`crate::RunOptions::all`] and [`crate::RunOptions::diff`].
+    All,
+}
 
 /// 128-bit digest from two differently seeded hash streams. Collisions matter only by
 /// accident: whoever can write this repository's files can skip its hooks anyway.
@@ -129,6 +166,54 @@ impl Digest {
         }
     }
 
+    /// The variables that commonly change what a tool does, and those that the host sets.
+    fn environment(&mut self, task_env: &[(OsString, OsString)]) {
+        for key in ENV_KEYS {
+            self.os_field(std::env::var_os(key).as_deref());
+        }
+        for (key, value) in task_env {
+            if !COLOR_KEYS.iter().any(|color| key == color) {
+                self.os_field(Some(key));
+                self.os_field(Some(value));
+            }
+        }
+    }
+
+    /// Type, executable bit, and content of a file. `None` for something else, such as a
+    /// directory, and for a file that cannot be read.
+    fn content(&mut self, path: &Path) -> Option<()> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.field("missing");
+                return Some(());
+            }
+            Err(_) => return None,
+        };
+        if meta.is_symlink() {
+            self.os_field(Some(fs::read_link(path).ok()?.as_os_str()));
+            // The target can be missing, or a directory, whose content is unknown.
+            return match fs::metadata(path) {
+                Ok(target) if target.is_file() => {
+                    self.field(fs::read(path).ok()?);
+                    Some(())
+                }
+                Ok(_) => None,
+                Err(_) => Some(()),
+            };
+        }
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            self.field([u8::from(meta.permissions().mode() & 0o111 != 0)]);
+        }
+        self.field(fs::read(path).ok()?);
+        Some(())
+    }
+
     fn finish(&self) -> String {
         format!("{:016x}{:016x}", self.0.finish(), self.1.finish())
     }
@@ -172,7 +257,6 @@ impl Files {
         }
     }
 
-    /// Add `<tag> <mode> <object> <stage>\t<path>` or `? <path>`.
     fn add(
         &mut self,
         entry: &[u8],
@@ -180,26 +264,26 @@ impl Files {
         hidden: &HashSet<&[u8]>,
         hidden_untracked: &HashSet<&[u8]>,
     ) -> Result<(), &'static str> {
-        let Some((&tag, rest)) = entry.split_first() else {
+        let Some(ListedFile {
+            path,
+            is_tracked,
+            is_repository,
+            may_be_symlink: _,
+        }) = parse_listed_file(entry)
+        else {
             return Ok(());
         };
-        let rest = rest.strip_prefix(b" ").unwrap_or(rest);
-        let path = if tag == b'?' {
-            if rest.ends_with(b"/") {
-                // Git does not report what is inside, and no option hides it from tasks.
-                return Err("the working tree contains another Git repository");
-            }
-            if hidden_untracked.contains(rest) {
-                return Ok(());
-            }
-            rest
-        } else {
-            if rest.starts_with(b"160000 ") {
-                return Err("the repository has submodules");
-            }
-            let tab = rest.iter().position(|&byte| byte == b'\t');
-            &rest[tab.map_or(0, |tab| tab + 1)..]
-        };
+        if is_repository {
+            // Git does not report what is inside, and no option hides it from tasks.
+            return Err(if is_tracked {
+                "the repository has submodules"
+            } else {
+                "the working tree contains another Git repository"
+            });
+        }
+        if !is_tracked && hidden_untracked.contains(path) {
+            return Ok(());
+        }
         self.visible.field(entry);
         let is_hidden = hidden.contains(path);
         let path = repo_root.join(path_from_git(path).ok_or("a file name is not valid UTF-8")?);
@@ -244,18 +328,6 @@ impl RunState {
         visibility: Visibility<'_>,
         task_env: &[(OsString, OsString)],
     ) -> Result<Self, &'static str> {
-        // The whole index and all untracked files.
-        let list_files = || {
-            git.run(&[
-                "ls-files",
-                "-z",
-                "-t",
-                "--stage",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-            ])
-        };
         let list_refs = || git.run(&["for-each-ref", "--format=%(refname) %(objectname)"]);
         let (files, refs, config, head) = thread::scope(|scope| {
             let refs = scope.spawn(list_refs);
@@ -266,7 +338,7 @@ impl RunState {
                     .or_else(|_| git.run(&["rev-parse", "HEAD"]))
             });
             (
-                list_files(),
+                git.run(LIST_FILES),
                 join_scoped(refs),
                 join_scoped(config),
                 join_scoped(head),
@@ -294,15 +366,7 @@ impl RunState {
         for name in OPERATION_HEADS {
             base.field(fs::read(snapshot.git_dir.join(name)).unwrap_or_default());
         }
-        for key in ENV_KEYS {
-            base.os_field(std::env::var_os(key).as_deref());
-        }
-        for (key, value) in task_env {
-            if !COLOR_KEYS.iter().any(|color| key == color) {
-                base.os_field(Some(key));
-                base.os_field(Some(value));
-            }
-        }
+        base.environment(task_env);
 
         let mut state = Self {
             base,
@@ -317,49 +381,26 @@ impl RunState {
         Ok(state)
     }
 
-    /// Add every file that `git ls-files` listed. Reading the metadata dominates in a large
-    /// repository, so threads share the work in chunks of a fixed size, which keeps the digest
-    /// independent of their number.
+    /// Add every file that `git ls-files` listed.
     fn add_files(
         &mut self,
         files: &[u8],
         repo_root: &Path,
         visibility: Visibility<'_>,
     ) -> Result<(), &'static str> {
-        const CHUNK: usize = 1024;
         let entries: Vec<&[u8]> = files.split(|&byte| byte == 0).collect();
         let set =
             |paths| -> HashSet<&[u8]> { <[String]>::iter(paths).map(String::as_bytes).collect() };
         let hidden = set(visibility.hidden);
         let hidden_untracked = set(visibility.hidden_untracked);
-        let chunks: Vec<&[&[u8]]> = entries.chunks(CHUNK).collect();
-        let next = AtomicUsize::new(0);
-        let work = || {
-            let mut done = Vec::new();
-            loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(chunk) = chunks.get(index) else {
-                    return done;
-                };
-                let mut part = Files::new();
-                let result = chunk
-                    .iter()
-                    .try_for_each(|entry| part.add(entry, repo_root, &hidden, &hidden_untracked));
-                done.push((index, result.map(|()| part)));
-            }
-        };
-        let threads = thread::available_parallelism()
-            .map_or(1, std::num::NonZeroUsize::get)
-            .min(8)
-            .min(chunks.len());
-        let mut parts = thread::scope(|scope| {
-            let others: Vec<_> = (1..threads).map(|_| scope.spawn(work)).collect();
-            let mut parts = work();
-            parts.extend(others.into_iter().flat_map(join_scoped));
-            parts
+        let parts = in_chunks(&entries, 1024, |chunk| {
+            let mut part = Files::new();
+            chunk
+                .iter()
+                .try_for_each(|entry| part.add(entry, repo_root, &hidden, &hidden_untracked))
+                .map(|()| part)
         });
-        parts.sort_by_key(|(index, _)| *index);
-        for (_, part) in parts {
+        for part in parts {
             let part = part?;
             self.base.field(part.visible.finish());
             self.newest = self.newest.max(part.newest);
@@ -395,23 +436,109 @@ impl RunState {
         max_arg_length: usize,
     ) -> Option<String> {
         let mut digest = self.base.clone();
-        digest.field([u8::from(relative)]);
-        // Decides how many processes share the files.
-        digest.field(max_arg_length.to_le_bytes());
-        for file in &task.files {
-            digest.field(file);
-        }
-        for step in &task.steps {
-            digest.field("step");
-            for action in step {
-                let TaskAction::Command(spec) = action else {
-                    return None;
-                };
-                command(&mut digest, spec, repo_root, default_cwd)?;
-            }
-        }
+        add_commands(
+            &mut digest,
+            &task.steps,
+            &task.files,
+            repo_root,
+            default_cwd,
+            relative,
+            max_arg_length,
+        )?;
         Some(digest.finish())
     }
+}
+
+/// One entry of [`LIST_FILES`].
+struct ListedFile<'a> {
+    path: &'a [u8],
+    is_tracked: bool,
+    /// A submodule, or an untracked repository inside this one.
+    is_repository: bool,
+    /// Git shows the type only for tracked files.
+    may_be_symlink: bool,
+}
+
+/// Parse `<tag> <mode> <object> <stage>\t<path>` or `? <path>`.
+fn parse_listed_file(entry: &[u8]) -> Option<ListedFile<'_>> {
+    let (&tag, rest) = entry.split_first()?;
+    let rest = rest.strip_prefix(b" ").unwrap_or(rest);
+    if tag == b'?' {
+        return Some(ListedFile {
+            path: rest,
+            is_tracked: false,
+            is_repository: rest.ends_with(b"/"),
+            may_be_symlink: true,
+        });
+    }
+    let tab = rest.iter().position(|&byte| byte == b'\t')?;
+    Some(ListedFile {
+        path: &rest[tab + 1..],
+        is_tracked: true,
+        is_repository: rest.starts_with(b"160000 "),
+        may_be_symlink: rest.starts_with(b"120000 "),
+    })
+}
+
+/// Run `work` on chunks of `items`, on several threads, and return the results in order. The size
+/// of a chunk is fixed, which keeps a digest independent of the number of threads.
+fn in_chunks<T: Sync, R: Send>(
+    items: &[T],
+    size: usize,
+    work: impl Fn(&[T]) -> R + Sync,
+) -> Vec<R> {
+    let chunks: Vec<&[T]> = items.chunks(size).collect();
+    let next = AtomicUsize::new(0);
+    let run = || {
+        let mut done = Vec::new();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(chunk) = chunks.get(index) else {
+                return done;
+            };
+            done.push((index, work(chunk)));
+        }
+    };
+    let threads = thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(8)
+        .min(chunks.len());
+    let mut results = thread::scope(|scope| {
+        let others: Vec<_> = (1..threads).map(|_| scope.spawn(run)).collect();
+        let mut results = run();
+        results.extend(others.into_iter().flat_map(join_scoped));
+        results
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
+}
+
+/// What a task runs, and how. `None` when it runs host code, which cannot be compared.
+fn add_commands(
+    digest: &mut Digest,
+    steps: &[Vec<TaskAction>],
+    files: &[String],
+    repo_root: &Path,
+    default_cwd: &Path,
+    relative: bool,
+    max_arg_length: usize,
+) -> Option<()> {
+    digest.field([u8::from(relative)]);
+    // Decides how many processes share the files.
+    digest.field(max_arg_length.to_le_bytes());
+    for file in files {
+        digest.field(file);
+    }
+    for step in steps {
+        digest.field("step");
+        for action in step {
+            let TaskAction::Command(spec) = action else {
+                return None;
+            };
+            command(digest, spec, repo_root, default_cwd)?;
+        }
+    }
+    Some(())
 }
 
 /// The directory that all worktrees of a repository share.
@@ -478,7 +605,12 @@ impl Store {
                     let time: u64 = time.parse().ok()?;
                     // A time in the future means the clock moved back; do not trust it.
                     let age = now.checked_sub(time)?;
-                    (key.len() == 32 && age < MAX_AGE.as_secs()).then(|| (key.to_owned(), time))
+                    let (length, max_age) = if key.starts_with(INPUTS_KEY_PREFIX) {
+                        (33, MAX_INPUTS_AGE)
+                    } else {
+                        (32, MAX_AGE)
+                    };
+                    (key.len() == length && age < max_age.as_secs()).then(|| (key.to_owned(), time))
                 })
                 .collect()
         } else {
@@ -494,6 +626,18 @@ impl Store {
     /// Forget everything recorded for the worktree.
     pub(crate) fn clear(git_dir: &Path) {
         let _ = fs::remove_file(git_dir.join(STORE_FILE_NAME));
+    }
+
+    /// Forget the tasks that were remembered by the state of the whole repository.
+    pub(crate) fn forget_states(&mut self) {
+        let states = |key: &String| !key.starts_with(INPUTS_KEY_PREFIX);
+        let states: Vec<String> = self
+            .passes
+            .keys()
+            .filter(|key| states(key))
+            .cloned()
+            .collect();
+        self.update(Vec::new(), &states);
     }
 
     /// Record tasks that passed, and forget tasks that failed. Two rules can run the same command
@@ -588,7 +732,7 @@ mod tests {
         // Another format version is ignored rather than guessed at.
         fs::write(
             dir.join(STORE_FILE_NAME),
-            format!("staged-cache 2\n{} {now}\n", key('b')),
+            format!("staged-cache 1\n{} {now}\n", key('b')),
         )
         .unwrap();
         assert!(!Store::open(&dir).contains(&key('b')));

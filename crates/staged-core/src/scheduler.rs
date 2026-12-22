@@ -1,10 +1,12 @@
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::access::Access;
+use crate::cache::inputs::{InputsCache, NoDigest};
 use crate::events::Event;
 use crate::exec::{CommandOutput, ExecContext, ExecOutcome, command_cwd, execute_command_spec};
 use crate::git::inspect::{StagedFile, relative_slash_path};
@@ -28,9 +30,12 @@ pub(crate) struct Schedule<'a> {
     pub relative_paths: bool,
     pub continue_on_error: bool,
     pub concurrency: usize,
-    pub serialize_overlapping: bool,
+    /// Which tasks wait for each other; see [`plan_order`].
+    pub order: &'a [DagNode],
     /// Per task: it already passed in this state, so report it without running it.
     pub cached: &'a [bool],
+    /// Decides about the other tasks that declare their inputs, right before they start.
+    pub inputs: Option<&'a InputsCache<'a>>,
 }
 
 /// Result of a task that is reported as passed without running.
@@ -54,13 +59,17 @@ pub(crate) struct ScheduleOutcome {
     pub cancelled: bool,
 }
 
-struct DagNode {
-    in_degree: usize,
-    dependents: Vec<usize>,
+/// How many tasks one task waits for, and which tasks wait for it.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct DagNode {
+    pub in_degree: usize,
+    pub dependents: Vec<usize>,
 }
 
 struct SchedulerState {
-    ready: VecDeque<usize>,
+    /// Tasks that can start. The first one in declaration order goes next, so that with one worker
+    /// the rules of a lint-staged config run in that order.
+    ready: BTreeSet<usize>,
     in_degree: Vec<usize>,
     started: Vec<bool>,
     in_flight: usize,
@@ -69,39 +78,45 @@ struct SchedulerState {
     results: Vec<Option<TaskResult>>,
 }
 
-/// Nodes without dependencies: every task may start as soon as a worker is free.
-fn independent_nodes(count: usize) -> Vec<DagNode> {
-    (0..count)
-        .map(|_| DagNode {
-            in_degree: 0,
-            dependents: Vec::new(),
-        })
-        .collect()
-}
-
-/// Build the overlap dependency DAG: task `j` depends on the latest earlier task `i < j`
-/// for each file in `task[j].files` that also belonged to an earlier task.
-fn build_overlap_dag(tasks: &[ResolvedTask]) -> Vec<DagNode> {
-    let mut nodes = independent_nodes(tasks.len());
-
-    let mut last_owner: HashMap<&str, usize> = HashMap::new();
-
-    for (j, task) in tasks.iter().enumerate() {
-        let mut deps_for_j = BTreeSet::new();
-        for file in &task.files {
-            if let Some(&prev) = last_owner.get(file.as_str())
-                && prev != j
-            {
-                deps_for_j.insert(prev);
+/// Decide which tasks wait for each other. Tasks that write the same file take turns in
+/// declaration order. A task that only reads waits for every task that writes one of its files,
+/// wherever it is declared. Writers never wait for readers, so there is no cycle.
+pub(crate) fn plan_order(tasks: &[ResolvedTask]) -> Vec<DagNode> {
+    // Waiting for the last writer of a file is enough: it waits for the one before it.
+    let mut last_writer: HashMap<&str, usize> = HashMap::new();
+    let mut waits_for: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); tasks.len()];
+    for (index, task) in tasks.iter().enumerate() {
+        if task.access == Access::Writes {
+            for file in &task.files {
+                if let Some(previous) = last_writer.insert(file, index)
+                    && previous != index
+                {
+                    waits_for[index].insert(previous);
+                }
             }
-            last_owner.insert(file.as_str(), j);
         }
-        nodes[j].in_degree = deps_for_j.len();
-        for prev in deps_for_j {
-            nodes[prev].dependents.push(j);
+    }
+    for (index, task) in tasks.iter().enumerate() {
+        if task.access == Access::Reads {
+            waits_for[index].extend(
+                task.files
+                    .iter()
+                    .filter_map(|f| last_writer.get(f.as_str())),
+            );
+            if let Some(inputs) = &task.inputs {
+                let read = last_writer.iter().filter(|(file, _)| inputs.covers(file));
+                waits_for[index].extend(read.map(|(_, writer)| *writer));
+            }
         }
     }
 
+    let mut nodes = vec![DagNode::default(); tasks.len()];
+    for (index, writers) in waits_for.into_iter().enumerate() {
+        nodes[index].in_degree = writers.len();
+        for writer in writers {
+            nodes[writer].dependents.push(index);
+        }
+    }
     nodes
 }
 
@@ -128,7 +143,7 @@ impl Drop for InFlightGuard<'_> {
 }
 
 /// Map each task's repo-relative file paths into command arguments and run the tasks, in
-/// parallel unless `serialize_overlapping` orders the ones that share files.
+/// parallel except where `order` makes one wait.
 pub(crate) fn run_tasks(
     tasks: &[ResolvedTask],
     repo_to_file: &HashMap<&str, &StagedFile>,
@@ -139,8 +154,9 @@ pub(crate) fn run_tasks(
         relative_paths,
         continue_on_error,
         concurrency,
-        serialize_overlapping,
+        order: dag,
         cached,
+        inputs,
     } = *schedule;
     let ExecContext { cancel, sink, .. } = *exec;
     if tasks.is_empty() {
@@ -168,12 +184,7 @@ pub(crate) fn run_tasks(
         });
     }
 
-    let dag = if serialize_overlapping {
-        build_overlap_dag(tasks)
-    } else {
-        independent_nodes(tasks.len())
-    };
-    let mut ready = VecDeque::new();
+    let mut ready = BTreeSet::new();
     let mut in_degree: Vec<usize> = dag.iter().map(|node| node.in_degree).collect();
     // Cached tasks count as completed, which also releases the tasks that wait for them.
     for (_, node) in dag.iter().enumerate().filter(|(idx, _)| is_cached(*idx)) {
@@ -183,7 +194,7 @@ pub(crate) fn run_tasks(
     }
     for (idx, &degree) in in_degree.iter().enumerate() {
         if degree == 0 && !is_cached(idx) {
-            ready.push_back(idx);
+            ready.insert(idx);
         }
     }
 
@@ -210,7 +221,6 @@ pub(crate) fn run_tasks(
         for _ in 0..workers {
             let state_ref = &state;
             let cv_ref = &cv;
-            let dag_ref = &dag;
             let abort_ref = internal_abort;
 
             scope.spawn(move || {
@@ -226,7 +236,7 @@ pub(crate) fn run_tasks(
                             {
                                 return;
                             }
-                            if let Some(idx) = guard.ready.pop_front() {
+                            if let Some(idx) = guard.ready.pop_first() {
                                 guard.started[idx] = true;
                                 guard.in_flight += 1;
                                 break idx;
@@ -248,132 +258,16 @@ pub(crate) fn run_tasks(
                     };
 
                     let task = &tasks[task_index];
-                    let mut seen_files = BTreeSet::new();
-                    let dedup_repo_paths: Vec<&str> = task
-                        .files
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|p| seen_files.insert(*p))
-                        .collect();
-
-                    sink.on_event(Event::TaskStarted {
+                    let run = TaskRun {
+                        task,
                         task_index,
-                        label: &task.label,
-                        file_count: dedup_repo_paths.len(),
-                    });
-
-                    let started = Instant::now();
-                    let mut all_outputs = Vec::new();
-                    let mut success = true;
-                    let mut was_cancelled = false;
-                    let mut spawn_error = None;
-
-                    let step_ctx = StepContext {
-                        task_index,
-                        repo_paths: &dedup_repo_paths,
                         repo_to_file,
                         relative_paths,
                         continue_on_error,
                         exec,
                     };
-                    for (step_idx, step) in task.steps.iter().enumerate() {
-                        let outcomes: Vec<ExecOutcome> = if let [action] = step.as_slice() {
-                            vec![run_action(action, &step_ctx)]
-                        } else {
-                            thread::scope(|step_scope| {
-                                let handles: Vec<_> = step
-                                    .iter()
-                                    .map(|action| {
-                                        let step_ctx = &step_ctx;
-                                        step_scope.spawn(move || run_action(action, step_ctx))
-                                    })
-                                    .collect();
-                                handles
-                                    .into_iter()
-                                    .map(|handle| {
-                                        handle.join().unwrap_or_else(|_| ExecOutcome::SpawnError {
-                                            command: String::from("task step"),
-                                            error: std::io::Error::other("task step panicked"),
-                                            outputs: Vec::new(),
-                                        })
-                                    })
-                                    .collect()
-                            })
-                        };
-
-                        let mut step_failed = false;
-                        // An action killed because a sibling in this step failed is part of that
-                        // failure. One killed because the run was cancelled, or because another
-                        // task failed, was cancelled.
-                        let sibling_failed = outcomes.iter().any(|outcome| {
-                            matches!(
-                                outcome,
-                                ExecOutcome::Failed(_) | ExecOutcome::SpawnError { .. }
-                            )
-                        });
-                        for outcome in outcomes {
-                            match outcome {
-                                ExecOutcome::Success(outs) => all_outputs.extend(outs),
-                                ExecOutcome::Failed(outs) => {
-                                    all_outputs.extend(outs);
-                                    step_failed = true;
-                                }
-                                ExecOutcome::Cancelled(outs) => {
-                                    all_outputs.extend(outs);
-                                    step_failed = true;
-                                    was_cancelled |= !sibling_failed || cancel.is_cancelled();
-                                }
-                                ExecOutcome::SpawnError {
-                                    command,
-                                    error,
-                                    outputs,
-                                } => {
-                                    all_outputs.extend(outputs);
-                                    step_failed = true;
-                                    spawn_error.get_or_insert(format!(
-                                        "failed to spawn `{command}`: {error}"
-                                    ));
-                                }
-                            }
-                        }
-                        if step_failed {
-                            success = false;
-                            if was_cancelled || cancel.is_cancelled() || !continue_on_error {
-                                for skipped_step in &task.steps[step_idx + 1..] {
-                                    for action in skipped_step {
-                                        sink.on_event(Event::CommandSkipped {
-                                            task_index,
-                                            command: action.title(),
-                                        });
-                                    }
-                                }
-                                break;
-                            }
-                        }
-                    }
-
-                    let duration = started.elapsed();
-                    sink.on_event(Event::TaskFinished {
-                        task_index,
-                        label: &task.label,
-                        success,
-                        duration,
-                    });
-
-                    if !success && !was_cancelled && !continue_on_error {
-                        abort_ref.store(true, Ordering::Release);
-                    }
-
-                    let result = TaskResult {
-                        task_index,
-                        label: task.label.clone(),
-                        success,
-                        cancelled: was_cancelled,
-                        cached: false,
-                        spawn_error,
-                        outputs: all_outputs,
-                        duration,
-                    };
+                    let result = run.run_unless_passed(inputs);
+                    let success = result.success;
 
                     in_flight_guard.armed = false;
                     let mut guard = state_ref
@@ -390,10 +284,10 @@ pub(crate) fn run_tasks(
                         }
                     }
 
-                    for &dep in &dag_ref[task_index].dependents {
+                    for &dep in &dag[task_index].dependents {
                         guard.in_degree[dep] -= 1;
                         if guard.in_degree[dep] == 0 {
-                            guard.ready.push_back(dep);
+                            guard.ready.insert(dep);
                         }
                     }
                     cv_ref.notify_all();
@@ -425,6 +319,192 @@ pub(crate) fn run_tasks(
         results,
         any_failed,
         cancelled,
+    }
+}
+
+/// One task that has to run.
+struct TaskRun<'a> {
+    task: &'a ResolvedTask,
+    task_index: usize,
+    repo_to_file: &'a HashMap<&'a str, &'a StagedFile>,
+    relative_paths: bool,
+    continue_on_error: bool,
+    exec: &'a ExecContext<'a>,
+}
+
+impl TaskRun<'_> {
+    /// Skip the task when it passed before with the same inputs, and remember it when it passes.
+    fn run_unless_passed(&self, inputs: Option<&InputsCache<'_>>) -> TaskResult {
+        let Self {
+            task, task_index, ..
+        } = *self;
+        let Some(cache) = inputs else {
+            return self.run();
+        };
+        match cache.key(task, &HashSet::new()) {
+            Ok(key) if cache.passed_before(&key) => {
+                self.exec.sink.on_event(Event::TaskCached {
+                    task_index,
+                    label: &task.label,
+                    file_count: task.files.len(),
+                });
+                cached_result(task_index, task)
+            }
+            Ok(key) => {
+                let result = self.run();
+                if !result.cancelled {
+                    cache.finished(task, key, result.success);
+                }
+                result
+            }
+            Err(reason) => {
+                if let NoDigest::Because(reason) = reason {
+                    self.exec.sink.on_event(Event::InputsUnusable {
+                        task_index,
+                        label: &task.label,
+                        reason: &reason,
+                    });
+                }
+                self.run()
+            }
+        }
+    }
+
+    /// Run the steps one after another, until one fails.
+    fn run(&self) -> TaskResult {
+        let Self {
+            task,
+            task_index,
+            repo_to_file,
+            relative_paths,
+            continue_on_error,
+            exec,
+        } = *self;
+        let ExecContext { cancel, sink, .. } = *exec;
+        let mut seen_files = BTreeSet::new();
+        let dedup_repo_paths: Vec<&str> = task
+            .files
+            .iter()
+            .map(String::as_str)
+            .filter(|p| seen_files.insert(*p))
+            .collect();
+
+        sink.on_event(Event::TaskStarted {
+            task_index,
+            label: &task.label,
+            file_count: dedup_repo_paths.len(),
+        });
+
+        let started = Instant::now();
+        let mut all_outputs = Vec::new();
+        let mut success = true;
+        let mut was_cancelled = false;
+        let mut spawn_error = None;
+
+        let step_ctx = StepContext {
+            task_index,
+            repo_paths: &dedup_repo_paths,
+            repo_to_file,
+            relative_paths,
+            continue_on_error,
+            exec,
+        };
+        for (step_idx, step) in task.steps.iter().enumerate() {
+            let outcomes: Vec<ExecOutcome> = if let [action] = step.as_slice() {
+                vec![run_action(action, &step_ctx)]
+            } else {
+                thread::scope(|step_scope| {
+                    let handles: Vec<_> = step
+                        .iter()
+                        .map(|action| {
+                            let step_ctx = &step_ctx;
+                            step_scope.spawn(move || run_action(action, step_ctx))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|handle| {
+                            handle.join().unwrap_or_else(|_| ExecOutcome::SpawnError {
+                                command: String::from("task step"),
+                                error: std::io::Error::other("task step panicked"),
+                                outputs: Vec::new(),
+                            })
+                        })
+                        .collect()
+                })
+            };
+
+            let mut step_failed = false;
+            // An action killed because a sibling in this step failed is part of that
+            // failure. One killed because the run was cancelled, or because another
+            // task failed, was cancelled.
+            let sibling_failed = outcomes.iter().any(|outcome| {
+                matches!(
+                    outcome,
+                    ExecOutcome::Failed(_) | ExecOutcome::SpawnError { .. }
+                )
+            });
+            for outcome in outcomes {
+                match outcome {
+                    ExecOutcome::Success(outs) => all_outputs.extend(outs),
+                    ExecOutcome::Failed(outs) => {
+                        all_outputs.extend(outs);
+                        step_failed = true;
+                    }
+                    ExecOutcome::Cancelled(outs) => {
+                        all_outputs.extend(outs);
+                        step_failed = true;
+                        was_cancelled |= !sibling_failed || cancel.is_cancelled();
+                    }
+                    ExecOutcome::SpawnError {
+                        command,
+                        error,
+                        outputs,
+                    } => {
+                        all_outputs.extend(outputs);
+                        step_failed = true;
+                        spawn_error.get_or_insert(format!("failed to spawn `{command}`: {error}"));
+                    }
+                }
+            }
+            if step_failed {
+                success = false;
+                if was_cancelled || cancel.is_cancelled() || !continue_on_error {
+                    for skipped_step in &task.steps[step_idx + 1..] {
+                        for action in skipped_step {
+                            sink.on_event(Event::CommandSkipped {
+                                task_index,
+                                command: action.title(),
+                            });
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        let duration = started.elapsed();
+        sink.on_event(Event::TaskFinished {
+            task_index,
+            label: &task.label,
+            success,
+            duration,
+        });
+
+        if !success && !was_cancelled && !continue_on_error {
+            exec.abort.store(true, Ordering::Release);
+        }
+
+        TaskResult {
+            task_index,
+            label: task.label.clone(),
+            success,
+            cancelled: was_cancelled,
+            cached: false,
+            spawn_error,
+            outputs: all_outputs,
+            duration,
+        }
     }
 }
 
@@ -582,48 +662,90 @@ mod tests {
     use super::*;
     use crate::resolver::CommandSpec;
 
-    #[test]
-    fn overlap_dag_serializes_overlapping_and_parallelizes_disjoint() {
-        let tasks = vec![
-            ResolvedTask {
-                label: "*".into(),
-                steps: vec![vec![CommandSpec::new("true", vec![]).into()]],
-                files: vec!["a.ts".into(), "b.css".into()],
-            },
-            ResolvedTask {
-                label: "*.ts".into(),
-                steps: vec![vec![CommandSpec::new("true", vec![]).into()]],
-                files: vec!["a.ts".into()],
-            },
-            ResolvedTask {
-                label: "*.rs".into(),
-                steps: vec![vec![CommandSpec::new("true", vec![]).into()]],
-                files: vec!["lib.rs".into()],
-            },
-            ResolvedTask {
-                label: "*.css".into(),
-                steps: vec![vec![CommandSpec::new("true", vec![]).into()]],
-                files: vec!["b.css".into()],
-            },
-        ];
+    fn task(access: Access, files: &[&str]) -> ResolvedTask {
+        let steps = vec![vec![CommandSpec::new("true", vec![]).into()]];
+        let files = files.iter().map(|file| (*file).to_owned()).collect();
+        ResolvedTask {
+            access,
+            ..ResolvedTask::new("task", steps, files)
+        }
+    }
 
-        let dag = build_overlap_dag(&tasks);
-        assert_eq!(dag[0].in_degree, 0);
-        assert_eq!(dag[1].in_degree, 1); // depends on task 0 (a.ts)
-        assert_eq!(dag[2].in_degree, 0); // disjoint (lib.rs)
-        assert_eq!(dag[3].in_degree, 1); // depends on task 0 (b.css)
-        assert_eq!(dag[0].dependents, vec![1, 3]);
+    /// For each task, the tasks it waits for.
+    fn waits(tasks: &[ResolvedTask]) -> Vec<Vec<usize>> {
+        let order = plan_order(tasks);
+        let waits: Vec<Vec<usize>> = (0..tasks.len())
+            .map(|index| {
+                (0..tasks.len())
+                    .filter(|&other| order[other].dependents.contains(&index))
+                    .collect()
+            })
+            .collect();
+        for (node, waits) in order.iter().zip(&waits) {
+            assert_eq!(node.in_degree, waits.len());
+        }
+        waits
     }
 
     #[test]
-    fn duplicate_files_in_single_task_do_not_create_self_cycle() {
-        let tasks = vec![ResolvedTask {
-            label: "dup".into(),
-            steps: vec![vec![CommandSpec::new("true", vec![]).into()]],
-            files: vec!["a.ts".into(), "a.ts".into()],
-        }];
-        let dag = build_overlap_dag(&tasks);
-        assert_eq!(dag[0].in_degree, 0);
-        assert_eq!(dag[0].dependents, Vec::<usize>::new());
+    fn writers_of_one_file_take_turns_in_declaration_order() {
+        let tasks = [
+            task(Access::Writes, &["a.ts", "b.css"]),
+            task(Access::Writes, &["a.ts"]),
+            task(Access::Writes, &["lib.rs"]),
+            task(Access::Writes, &["b.css", "a.ts"]),
+        ];
+        assert_eq!(waits(&tasks), [vec![], vec![0], vec![], vec![0, 1]]);
+    }
+
+    #[test]
+    fn readers_wait_for_the_writers_of_their_files_wherever_they_are_declared() {
+        let tasks = [
+            task(Access::Reads, &["a.ts", "b.css"]),
+            task(Access::Writes, &["a.ts"]),
+            task(Access::Writes, &["a.ts"]),
+            task(Access::Writes, &["b.css"]),
+            task(Access::Reads, &["lib.rs"]),
+            task(Access::Reads, &["a.ts"]),
+        ];
+        assert_eq!(
+            waits(&tasks),
+            [vec![2, 3], vec![], vec![1], vec![], vec![], vec![2]]
+        );
+    }
+
+    #[test]
+    fn a_reader_waits_for_the_writers_of_its_inputs() {
+        let mut types = task(Access::Reads, &["web/a.ts"]);
+        let inputs = vec!["src/**/*.json".into(), "!src/skip.json".into()];
+        types.inputs = Some(
+            crate::inputs::Inputs::new(Path::new("/repo"), Path::new("/repo/web"), inputs).unwrap(),
+        );
+        let tasks = [
+            types,
+            task(Access::Writes, &["web/src/deep/messages.json"]),
+            task(Access::Writes, &["web/src/skip.json"]),
+            task(Access::Writes, &["src/other.json"]),
+        ];
+        assert_eq!(waits(&tasks), [vec![1], vec![], vec![], vec![]]);
+    }
+
+    /// lint-staged runs every rule in parallel, and people split checks into rules for that.
+    #[test]
+    fn a_rule_that_does_not_say_what_it_does_waits_for_nothing() {
+        let tasks = [
+            task(Access::Unknown, &["a.ts"]),
+            task(Access::Writes, &["a.ts"]),
+            task(Access::Unknown, &["a.ts"]),
+        ];
+        assert_eq!(waits(&tasks), [vec![], vec![], vec![]] as [Vec<usize>; 3]);
+    }
+
+    #[test]
+    fn a_file_listed_twice_does_not_make_a_task_wait_for_itself() {
+        assert_eq!(
+            waits(&[task(Access::Writes, &["a.ts", "a.ts"])]),
+            [vec![]] as [Vec<usize>; 1]
+        );
     }
 }

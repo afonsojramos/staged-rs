@@ -1,0 +1,238 @@
+//! What a task does to the files it matches.
+//!
+//! A rule in the native format says so. A lint-staged rule is only a command, so [`Access::guess`]
+//! looks for the usual signs of a fixer. A wrong guess is cheap: a check that is taken for a fixer
+//! waits for no reason, and a fixer that is not recognized runs in parallel with the other rules,
+//! which is what lint-staged does with every rule.
+
+use crate::resolver::{CommandSpec, TaskAction};
+
+/// What a task does to the files it matches, which decides what it waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Access {
+    /// A lint-staged rule that does not look like a fixer. It waits for nothing, and nothing
+    /// waits for it.
+    Unknown,
+    /// Only reads files. It waits for every task that writes one of them, wherever that task is
+    /// declared, so it sees the content that is committed.
+    Reads,
+    /// Changes the files it matches. Tasks that write the same file run in declaration order.
+    Writes,
+}
+
+/// Options that make a tool change files.
+const WRITE_OPTIONS: [&str; 9] = [
+    "--fix",
+    "--write",
+    "--apply",
+    "--apply-unsafe",
+    "--in-place",
+    "--inplace",
+    "--autofix",
+    "--autocorrect",
+    "--auto-correct",
+];
+/// Options that keep a tool from writing, whatever else it is told.
+const DRY_RUN_OPTIONS: [&str; 3] = ["--dry-run", "--fix-dry-run", "--diff"];
+/// Options that make a tool only report, unless an option tells it to write too.
+const REPORT_OPTIONS: [&str; 3] = ["--check", "--list-different", "--verify"];
+/// Short options that mean "write" for these tools, and something else for others.
+const SHORT_WRITE_OPTIONS: [(&str, &[&str]); 11] = [
+    ("prettier", &["-w"]),
+    ("gofmt", &["-w"]),
+    ("goimports", &["-w"]),
+    ("gofumpt", &["-w"]),
+    ("shfmt", &["-w"]),
+    ("sed", &["-i"]),
+    ("perl", &["-i", "-pi"]),
+    ("clang-format", &["-i"]),
+    ("autopep8", &["-i"]),
+    ("rubocop", &["-a", "-A", "-x"]),
+    ("ktlint", &["-F"]),
+];
+/// Tools that change files unless they are told not to.
+const FIXERS: [&str; 22] = [
+    "alejandra",
+    "black",
+    "buildifier",
+    "csharpier",
+    "isort",
+    "nixfmt",
+    "nixpkgs-fmt",
+    "optipng",
+    "oxfmt",
+    "php-cs-fixer",
+    "phpcbf",
+    "pint",
+    "prettier-eslint",
+    "pretty-quick",
+    "rustfmt",
+    "scalafmt",
+    "sort-package-json",
+    "stylefmt",
+    "stylua",
+    "svgo",
+    "swiftformat",
+    "yapf",
+];
+/// Words in the name of a subcommand, a script, or a script file, such as `lint:fix` and
+/// `cargo fmt`.
+const WRITE_WORDS: [&str; 8] = [
+    "fix", "fixes", "autofix", "fmt", "format", "prettify", "pretty", "codemod",
+];
+
+impl Access {
+    /// Guess what a lint-staged rule does from its commands. Functions show nothing.
+    pub fn guess(steps: &[Vec<TaskAction>]) -> Self {
+        let writes = steps.iter().flatten().any(|action| match action {
+            TaskAction::Command(spec) => looks_like_fixer(spec),
+            TaskAction::Callback { .. } => false,
+        });
+        if writes { Self::Writes } else { Self::Unknown }
+    }
+}
+
+fn looks_like_fixer(spec: &CommandSpec) -> bool {
+    // A function interpolates the file names, which say nothing about the command, so stop at
+    // the first one. `sh -c "eslint --fix"` has the command in one argument.
+    let arguments: Vec<&str> = spec
+        .args
+        .iter()
+        .flat_map(|arg| arg.split([' ', '\t', '\n', ';', '&', '|', '(', ')']))
+        .filter(|word| !word.is_empty())
+        .take_while(|word| spec.append_files || !word.starts_with('/'))
+        .collect();
+    let has = |options: &[&str]| arguments.iter().any(|word| options.contains(word));
+    if has(&DRY_RUN_OPTIONS) {
+        return false;
+    }
+    let mut tool = "";
+    let mut named_like_a_fixer = false;
+    for word in std::iter::once(spec.program.as_str()).chain(arguments.iter().copied()) {
+        if word.starts_with('-') {
+            let name = word.split_once('=').map_or(
+                word,
+                |(name, value)| {
+                    if value == "false" { "" } else { name }
+                },
+            );
+            let short = SHORT_WRITE_OPTIONS
+                .iter()
+                .any(|(program, options)| *program == tool && options.contains(&word));
+            if short || WRITE_OPTIONS.contains(&name) {
+                return true;
+            }
+            continue;
+        }
+        let name = base_name(word);
+        named_like_a_fixer |= FIXERS.contains(&name) || names_a_fixer(name);
+        if SHORT_WRITE_OPTIONS
+            .iter()
+            .any(|(program, _)| *program == name)
+        {
+            tool = name;
+        }
+    }
+    named_like_a_fixer && !has(&REPORT_OPTIONS)
+}
+
+/// `./node_modules/.bin/eslint.cmd` is `eslint`, and `scripts/format.js` is `format`.
+fn base_name(word: &str) -> &str {
+    let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let extensions = [
+        ".cmd", ".exe", ".bat", ".ps1", ".sh", ".js", ".mjs", ".cjs", ".ts", ".mts", ".py", ".phar",
+    ];
+    extensions
+        .iter()
+        .find_map(|extension| name.strip_suffix(extension))
+        .unwrap_or(name)
+}
+
+/// The last word counts: `format:check` only reports, and `check:fix` writes.
+fn names_a_fixer(name: &str) -> bool {
+    name.split([':', '-', '_', '.'])
+        .rev()
+        .find(|part| WRITE_WORDS.contains(part) || ["check", "verify"].contains(part))
+        .is_some_and(|part| WRITE_WORDS.contains(&part))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn guess(command: &str) -> Access {
+        let spec = CommandSpec::parse_command_string(command).unwrap();
+        Access::guess(&[vec![spec.into()]])
+    }
+
+    #[test]
+    fn fixers_are_recognized() {
+        for command in [
+            "eslint --fix",
+            "eslint --cache --fix --max-warnings=0",
+            "prettier --write",
+            "prettier --cache --ignore-unknown -w",
+            "node_modules/.bin/eslint --fix",
+            r".\node_modules\.bin\eslint.cmd --fix",
+            "npx oxfmt",
+            "vp check --fix",
+            "vp fmt",
+            "cargo fmt --",
+            "ruff format",
+            "black",
+            "gofmt -w",
+            "sed -i s/a/b/",
+            "npm run lint:fix",
+            "yarn format",
+            "pnpm check:fix",
+            "prettier --write --list-different",
+            "pnpm --filter web run format:write",
+            "turbo staged:lint:fix",
+            "node scripts/format.js",
+            "sh -c 'eslint --fix \"$@\"' --",
+            "bash -c \"npm run fmt && git add .\"",
+            "biome check --write",
+            "forge fmt",
+            "phpcbf --standard=phpcs.xml",
+        ] {
+            assert_eq!(guess(command), Access::Writes, "{command}");
+        }
+    }
+
+    #[test]
+    fn checks_are_not_taken_for_fixers() {
+        for command in [
+            "eslint",
+            "eslint --format stylish",
+            "eslint --fix-dry-run",
+            "eslint --fix=false",
+            "tsc --noEmit",
+            "tsc -w",
+            "prettier --check",
+            "prettier --list-different",
+            "oxfmt --check",
+            "black --check --diff",
+            "npm run format:check",
+            "npm test",
+            "jest --bail --findRelatedTests",
+            "vp check",
+            "grep -i todo",
+            "node scripts/check-fixtures.js",
+            "cargo clippy",
+            "git add",
+        ] {
+            assert_eq!(guess(command), Access::Unknown, "{command}");
+        }
+    }
+
+    #[test]
+    fn file_names_from_a_function_say_nothing() {
+        let mut spec =
+            CommandSpec::parse_command_string("tsc --noEmit /repo/src/format.ts").unwrap();
+        spec.append_files = false;
+        assert_eq!(Access::guess(&[vec![spec.into()]]), Access::Unknown);
+        let mut spec = CommandSpec::parse_command_string("/repo/bin/eslint --fix /a.ts").unwrap();
+        spec.append_files = false;
+        assert_eq!(Access::guess(&[vec![spec.into()]]), Access::Writes);
+    }
+}

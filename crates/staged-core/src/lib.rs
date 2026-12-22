@@ -9,23 +9,27 @@
 //! `git stash` or `git reset --hard`, keeping `MERGE_HEAD`, `REBASE_HEAD`, untracked files, and
 //! concurrent worktrees safe.
 
+mod access;
 mod cache;
 pub mod events;
 pub mod exec;
 pub mod git;
 pub mod glob;
+mod inputs;
 pub mod resolver;
 pub mod scheduler;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use thiserror::Error;
 
+pub use crate::access::Access;
+pub use crate::cache::CacheMode;
 pub use crate::events::{Event, EventSink, NoopEventSink, RollbackReason};
 use crate::exec::ExecContext;
 pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH};
@@ -34,9 +38,10 @@ pub use crate::git::inspect::{RepoSnapshot, StagedFile, StagedState, inspect_rep
 use crate::git::interrupted::Interrupted;
 pub use crate::git::state::{ApplyOptions, ApplyOutcome, GitSession, RecoveryInfo};
 pub use crate::glob::{GlobError, GlobMatcher, GlobPattern};
+pub use crate::inputs::Inputs;
 pub use crate::resolver::{
-    CallbackResult, CommandResolver, CommandSpec, ResolveContext, ResolveError, ResolvedTask,
-    StaticRule, StaticRules, TaskAction, TaskCallback,
+    CallbackResult, CommandResolver, CommandSpec, CompiledPatterns, FilePatterns, ResolveContext,
+    ResolveError, ResolvedTask, StaticRule, StaticRules, TaskAction, TaskCallback,
 };
 pub use crate::scheduler::TaskResult;
 
@@ -94,18 +99,8 @@ pub struct RunOptions {
     pub diff_filter: Option<String>,
     /// Max tasks that run in parallel (defaults to available parallelism).
     pub concurrency: usize,
-    /// Run tasks that share a matched file one after another, in declaration order
-    /// (`--serialize-overlapping`, `false` by default). By default they run in parallel like every
-    /// other task, matching `lint-staged`, so tasks that write the same files belong in one rule's
-    /// command list. Turn this on when overlapping rules write the same files.
-    pub serialize_overlapping: bool,
-    /// Skip tasks that already passed in exactly this state (`--cache`, `false` by default), for
-    /// example when a commit is retried after its message was rejected. The state covers the
-    /// index, visible files, refs, Git configuration, the command and its program, the
-    /// `node_modules` install state, `PATH`, `NODE_ENV`, `NODE_OPTIONS`, and `CI`. It does not cover ignored files, files outside the
-    /// repository, other environment variables, or the network, so passes count for one day.
-    /// Only commands are skipped, never host callbacks. Ignored with `all` and `diff`.
-    pub cache: bool,
+    /// Which tasks to skip because they already passed (`--cache`, `--no-cache`).
+    pub cache: CacheMode,
     /// Max command-line length before chunking file arguments (24KB Win / 128KB Unix).
     pub max_arg_length: Option<usize>,
     /// Emit full task stdout/stderr even on success (`--verbose`).
@@ -135,8 +130,7 @@ impl Default for RunOptions {
             diff: None,
             diff_filter: None,
             concurrency,
-            serialize_overlapping: false,
-            cache: false,
+            cache: CacheMode::default(),
             max_arg_length: None,
             verbose: false,
             task_env: Vec::new(),
@@ -247,7 +241,7 @@ pub fn run(
     // Fast path for pure resolvers: match rules BEFORE creating backups or touching disk,
     // so commits with zero matching rules exit in ~5ms with zero repo mutation.
     let mut resolved_tasks: Option<Vec<ResolvedTask>> = None;
-    let mut cache_plan: Option<Option<CachePlan>> = None;
+    let mut cache_plan: Option<CachePlan> = None;
     let pre_ctx = ResolveContext {
         repo_root: &session.snapshot().repo_root,
         cwd: &options.cwd,
@@ -273,7 +267,7 @@ pub fn run(
         }
         // Everything passed before: exit without a backup or touching the working tree.
         let plan = CachePlan::new(options, &session, &tasks, max_arg_length, sink);
-        if plan.as_ref().is_some_and(CachePlan::all_cached) && !cancel.is_cancelled() {
+        if plan.all_cached() && !cancel.is_cancelled() {
             let task_results = CachePlan::report_all_cached(&tasks, sink);
             session.mark_finalized();
             sink.on_event(Event::Completed {
@@ -360,7 +354,7 @@ pub fn run(
         }
     };
 
-    // Phase 4b: Execute tasks in parallel, ordering overlapping ones when requested.
+    // Phase 4b: Execute tasks in parallel, except where one writes what another needs.
     let targeted_files: BTreeSet<String> =
         tasks.iter().flat_map(|t| t.files.iter().cloned()).collect();
     let mut cache_plan = match cache_plan {
@@ -387,18 +381,38 @@ pub fn run(
         abort: &abort,
         sink,
     };
-    let sched = scheduler::run_tasks(
-        &tasks,
-        &repo_to_file,
-        &scheduler::Schedule {
+    let inputs_cache = cache_plan.inputs_cache(options, &session, max_arg_length);
+    let run_tasks = |cached: &[bool], inputs| {
+        let schedule = scheduler::Schedule {
             relative_paths: options.relative,
             continue_on_error: options.continue_on_error,
             concurrency: options.concurrency,
-            serialize_overlapping: options.serialize_overlapping,
-            cached: cache_plan.as_ref().map_or(&[], |plan| &plan.cached),
-        },
-        &exec,
-    );
+            order: &cache_plan.order,
+            cached,
+            inputs,
+        };
+        scheduler::run_tasks(&tasks, &repo_to_file, &schedule, &exec)
+    };
+    let mut sched = run_tasks(&cache_plan.cached, inputs_cache.as_ref());
+    // A task can change more than the files that it matched, for example generate code. A skipped
+    // task did not wait for that. When it can matter, run everything, in the usual order.
+    if !sched.cancelled
+        && !sched.any_failed
+        && cache_plan.skipped_too_much(
+            options,
+            &session,
+            &tasks,
+            &sched.results,
+            inputs_cache.as_ref(),
+        )
+    {
+        sched = run_tasks(&vec![false; tasks.len()], None);
+    }
+    let inputs_results = inputs_cache.map(|cache| cache.results);
+    if let Some(results) = inputs_results {
+        let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+        cache_plan.store.update(results.passed, &results.failed);
+    }
 
     if sched.cancelled {
         let recovery = if effective_stash && options.revert {
@@ -428,12 +442,7 @@ pub fn run(
     if sched.any_failed {
         // Fixing one rule's failure usually changes files, but a retry of the same state (the
         // failure came from outside, or was a hook that runs after this one) can skip the rest.
-        if let Some(plan) = &mut cache_plan {
-            plan.record(options, &session, &sched.results);
-        } else {
-            // Something that earlier passes did not depend on may be broken now.
-            cache::Store::clear(&session.snapshot().git_dir);
-        }
+        cache_plan.record(options, &session, &sched.results);
         let (modified_files, recovery) = if effective_stash && options.revert {
             sink.on_event(Event::RollbackStarted {
                 reason: RollbackReason::TaskFailed,
@@ -495,8 +504,8 @@ pub fn run(
         },
     )?;
 
-    if let (Some(plan), ApplyOutcome::Clean { .. }) = (&mut cache_plan, &apply_outcome) {
-        plan.record(options, &session, &sched.results);
+    if let ApplyOutcome::Clean { .. } = &apply_outcome {
+        cache_plan.record(options, &session, &sched.results);
     }
 
     let outcome = match apply_outcome {
@@ -560,13 +569,15 @@ pub fn run(
     Ok(outcome)
 }
 
-/// Which tasks a run can skip, and how to remember the ones that pass (`RunOptions::cache`).
+/// Which tasks a run can skip, how to remember the ones that pass, and which ones wait for others.
 struct CachePlan {
     store: cache::Store,
-    state: cache::RunState,
-    /// Per task: its digest, or `None` when it must always run.
+    /// State of the whole repository, for [`CacheMode::All`].
+    state: Option<cache::RunState>,
+    /// Per task: its digest in that state, or `None` when it is not remembered that way.
     keys: Vec<Option<String>>,
     cached: Vec<bool>,
+    order: Vec<scheduler::DagNode>,
 }
 
 impl CachePlan {
@@ -576,53 +587,138 @@ impl CachePlan {
         tasks: &[ResolvedTask],
         max_arg_length: usize,
         sink: &dyn EventSink,
-    ) -> Option<Self> {
-        if !options.cache || options.all || options.diff.is_some() {
-            return None;
-        }
+    ) -> Self {
         let snapshot = session.snapshot();
-        let hidden = hidden_paths(options, session);
-        let state = match cache::RunState::capture(
-            session.git(),
-            snapshot,
-            visibility(options, session, &hidden),
-            &options.task_env,
-        ) {
-            Ok(state) => state,
-            Err(reason) => {
-                sink.on_event(Event::CacheUnavailable { reason });
-                return None;
-            }
+        let mut plan = Self {
+            store: cache::Store::open(&snapshot.git_dir),
+            state: None,
+            keys: vec![None; tasks.len()],
+            cached: vec![false; tasks.len()],
+            order: scheduler::plan_order(tasks),
         };
-        let store = cache::Store::open(&snapshot.git_dir);
-        let keys: Vec<Option<String>> = tasks
-            .iter()
-            .map(|task| {
-                state.task_key(
-                    task,
-                    &snapshot.repo_root,
-                    &options.cwd,
-                    options.relative,
-                    max_arg_length,
+        let needs_state = tasks.iter().any(|task| task.skippable_by().is_none());
+        if options.cache == CacheMode::All && needs_state && !options.all && options.diff.is_none()
+        {
+            let hidden = hidden_paths(options, session);
+            match cache::RunState::capture(
+                session.git(),
+                snapshot,
+                visibility(options, session, &hidden),
+                &options.task_env,
+            ) {
+                Ok(state) => plan.state = Some(state),
+                Err(reason) => sink.on_event(Event::CacheUnavailable { reason }),
+            }
+        }
+        // What a hidden file looks like to a task is unknown until it is hidden.
+        let hidden = hidden_paths(options, session);
+        let not_visible: HashSet<&str> = if session.is_hidden() {
+            HashSet::new()
+        } else {
+            let untracked = visibility(options, session, &hidden).hidden_untracked;
+            hidden.iter().chain(untracked).map(String::as_str).collect()
+        };
+        if let Some(inputs) = plan.inputs_cache(options, session, max_arg_length) {
+            let cached: Vec<bool> = tasks
+                .iter()
+                .map(|task| {
+                    let key = inputs.key(task, &not_visible);
+                    key.is_ok_and(|key| inputs.passed_before(&key))
+                })
+                .collect();
+            plan.cached = cached;
+        }
+        if let Some(state) = &plan.state {
+            for (index, task) in tasks.iter().enumerate() {
+                if task.skippable_by().is_none() {
+                    let key = state.task_key(
+                        task,
+                        &snapshot.repo_root,
+                        &options.cwd,
+                        options.relative,
+                        max_arg_length,
+                    );
+                    plan.cached[index] = key.as_ref().is_some_and(|key| plan.store.contains(key));
+                    plan.keys[index] = key;
+                }
+            }
+        }
+        // A task that waits for another one may see its changes, so when that one has to run, it
+        // has to run too, or at least look again.
+        let mut running: Vec<usize> = (0..tasks.len())
+            .filter(|&task| !plan.cached[task])
+            .collect();
+        while let Some(task) = running.pop() {
+            for &dependent in &plan.order[task].dependents {
+                if std::mem::take(&mut plan.cached[dependent]) {
+                    running.push(dependent);
+                }
+            }
+        }
+        plan
+    }
+
+    /// Whether the tasks that ran changed something that a skipped task depends on.
+    fn skipped_too_much(
+        &self,
+        options: &RunOptions,
+        session: &GitSession,
+        tasks: &[ResolvedTask],
+        results: &[TaskResult],
+        inputs: Option<&cache::inputs::InputsCache<'_>>,
+    ) -> bool {
+        if results.iter().all(|result| result.cached) {
+            return false;
+        }
+        let mut skipped = results.iter().filter(|result| result.cached).peekable();
+        if skipped.peek().is_none() {
+            return false;
+        }
+        let state_changed = || {
+            let hidden = hidden_paths(options, session);
+            !self.state.as_ref().is_some_and(|state| {
+                state.still_holds(
+                    session.git(),
+                    session.snapshot(),
+                    visibility(options, session, &hidden),
+                    &options.task_env,
                 )
             })
-            .collect();
-        let mut cached: Vec<bool> = keys
-            .iter()
-            .map(|key| key.as_ref().is_some_and(|key| store.contains(key)))
-            .collect();
-        // Ordered tasks build on the changes of earlier ones, so once one has to run, the
-        // following ones may see something new.
-        if options.serialize_overlapping
-            && let Some(first_miss) = cached.iter().position(|hit| !hit)
-        {
-            cached[first_miss..].fill(false);
+        };
+        let mut depends_on_state = false;
+        for result in skipped {
+            let task = &tasks[result.task_index];
+            if task.skippable_by().is_none() {
+                depends_on_state = true;
+                continue;
+            }
+            let still_passes = inputs.is_some_and(|cache| {
+                let key = cache.key(task, &HashSet::new());
+                key.is_ok_and(|key| cache.passed_before(&key))
+            });
+            if !still_passes {
+                return true;
+            }
         }
-        Some(Self {
-            store,
-            state,
-            keys,
-            cached,
+        depends_on_state && state_changed()
+    }
+
+    /// Decides about tasks that declare their inputs, unless the cache is off.
+    fn inputs_cache<'a>(
+        &'a self,
+        options: &'a RunOptions,
+        session: &'a GitSession,
+        max_arg_length: usize,
+    ) -> Option<cache::inputs::InputsCache<'a>> {
+        (options.cache != CacheMode::Off).then(|| cache::inputs::InputsCache {
+            git: session.git(),
+            repo_root: &session.snapshot().repo_root,
+            default_cwd: &options.cwd,
+            relative: options.relative,
+            max_arg_length,
+            task_env: &options.task_env,
+            store: &self.store,
+            results: Mutex::default(),
         })
     }
 
@@ -645,13 +741,24 @@ impl CachePlan {
             .collect()
     }
 
-    /// Remember the tasks that passed, unless anything changed since the state was captured: then
-    /// they saw content that the digests do not describe. Forget the tasks that failed.
+    /// Remember the tasks that passed in the state of the whole repository, unless anything changed
+    /// since it was captured: then they saw content that the digests do not describe. Forget the
+    /// tasks that failed.
     fn record(&mut self, options: &RunOptions, session: &GitSession, results: &[TaskResult]) {
         // Without its index the run is over, and nothing it saw will be committed.
         if session.discarded_index().is_some() {
             return;
         }
+        let any_failed = results.iter().any(|result| !result.success);
+        let Some(state) = &self.state else {
+            // Something that earlier passes did not depend on may be broken now.
+            if any_failed && options.cache == CacheMode::Off {
+                cache::Store::clear(&session.snapshot().git_dir);
+            } else if any_failed {
+                self.store.forget_states();
+            }
+            return;
+        };
         let keys = |success: bool| -> Vec<String> {
             results
                 .iter()
@@ -663,7 +770,7 @@ impl CachePlan {
         let hidden = hidden_paths(options, session);
         let nothing_changed = !passed.is_empty()
             && session.tasks_changed_nothing()
-            && self.state.still_holds(
+            && state.still_holds(
                 session.git(),
                 session.snapshot(),
                 visibility(options, session, &hidden),

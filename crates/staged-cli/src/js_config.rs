@@ -9,11 +9,11 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use staged_core::{
-    CallbackResult, CancelToken, CommandResolver, CommandSpec, ResolveContext, ResolveError,
-    ResolvedTask, StagedFile, TaskAction, TaskCallback,
+    Access, CallbackResult, CancelToken, CommandResolver, CommandSpec, FilePatterns, Inputs,
+    ResolveContext, ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
 };
 
-use crate::config::ConfigError;
+use crate::config::{ConfigError, GIT_ADD_WARNING, LoadOptions};
 
 /// File extensions evaluated via the on-demand Node.js bridge.
 pub fn is_js_config_path(path: &Path) -> bool {
@@ -64,6 +64,7 @@ function send(msg) {
 }
 
 const configPath = process.argv[1];
+const preferCheck = process.argv[2] === 'check';
 const INCORRECT_BRACES = /(?<![\\$])(\{)(?:(?!(?<!\\),|\.\.|\{|\}).)*?(?<!\\)(\})/g;
 const DOUBLE_BRACES = /(?<![\\$])\{\{[^}{]*\}\}/g;
 
@@ -98,7 +99,7 @@ function actionsOf(entry) {
   return Array.isArray(entry) ? entry.flatMap(actionsOf) : [entry];
 }
 
-async function prepare(commands, files, maxArgLength, depth = 0) {
+async function prepare(commands, files, maxArgLength, passFiles, depth = 0) {
   const isFn = typeof commands === 'function';
   const resolved = isFn ? await commands([...files]) : commands;
   if (!isSequentialTasks(resolved, depth, !isFn)) {
@@ -108,12 +109,12 @@ async function prepare(commands, files, maxArgLength, depth = 0) {
   }
   if (Array.isArray(commands)) {
     const children = await Promise.all(
-      commands.map((c) => prepare(c, files, maxArgLength, depth + 1))
+      commands.map((c) => prepare(c, files, maxArgLength, passFiles, depth + 1))
     );
     return [children.flat()];
   }
   const toAction = (cmd) =>
-    Array.isArray(cmd) ? cmd.map(toAction) : { command: String(cmd), append_files: !isFn };
+    Array.isArray(cmd) ? cmd.map(toAction) : { command: String(cmd), append_files: !isFn && passFiles };
   const prepared = toAction(resolved);
   const fits = (entry) =>
     Array.isArray(entry) ? entry.every(fits) : (entry.command?.length ?? 0) <= maxArgLength;
@@ -122,8 +123,8 @@ async function prepare(commands, files, maxArgLength, depth = 0) {
   }
   const mid = Math.ceil(files.length / 2);
   const halves = await Promise.all([
-    prepare(commands, files.slice(0, mid), maxArgLength, depth),
-    prepare(commands, files.slice(mid), maxArgLength, depth),
+    prepare(commands, files.slice(0, mid), maxArgLength, passFiles, depth),
+    prepare(commands, files.slice(mid), maxArgLength, passFiles, depth),
   ]);
   return halves.flat();
 }
@@ -163,43 +164,115 @@ const tasks = [];
 const warnings = [];
 let usesGitAdd = false;
 
-for (const [pattern, value] of entries) {
-  if (Array.isArray(value)) {
-    if (!isSequentialTasks(value)) {
-      send({ ok: false, error: `invalid command list for pattern '${pattern}'` });
-      process.exit(0);
-    }
-  } else if (isTaskObject(value)) {
-    if (typeof value.title !== 'string' || typeof value.task !== 'function') {
-      send({ ok: false, error: `function task for '${pattern}' must have string 'title' and function 'task'` });
-      process.exit(0);
-    }
-  } else if (typeof value !== 'string' && typeof value !== 'function') {
-    send({ ok: false, error: `invalid value for pattern '${pattern}'` });
-    process.exit(0);
-  }
+function fail(error) {
+  send({ ok: false, error });
+  process.exit(0);
+}
 
+function checked(pattern) {
   const fixed = fixBraces(pattern);
   if (fixed !== pattern) {
     warnings.push(`⚠ Detected incorrect braces with only single value: \`${pattern}\`. Reformatted as: \`${fixed}\``);
   }
+  return fixed;
+}
+
+function strings(value) {
+  const list = Array.isArray(value) ? value : [value];
+  return list.every((entry) => typeof entry === 'string') ? list : null;
+}
+
+const NAMED_RULE_OPTIONS = ['files', 'fix', 'check', 'passFiles', 'inputs'];
+
+// `null` when the value is not something to run.
+function kindOf(value) {
+  if (isTaskObject(value)) {
+    return typeof value.title === 'string' && typeof value.task === 'function' ? 'task' : null;
+  }
+  if (!isSequentialTasks(value)) return null;
+  return containsFunction(value) ? 'function' : 'command';
+}
+
+function isEmpty(value) {
+  const isBlank = (entry) =>
+    Array.isArray(entry) ? entry.every(isBlank) : typeof entry === 'string' && !entry.trim();
+  return value === undefined || value === null || isBlank(value);
+}
+
+// `{ files, fix, check, passFiles, inputs }`: the key is a name, and the rule says what it does.
+function namedRule(name, rule) {
+  const unknown = Object.keys(rule).find((key) => !NAMED_RULE_OPTIONS.includes(key));
+  if (unknown !== undefined) {
+    fail(`unknown option \`${unknown}\` in rule \`${name}\`, expected one of ${NAMED_RULE_OPTIONS.map((key) => `\`${key}\``).join(', ')}`);
+  }
+  const files = strings(rule.files);
+  if (!files || files.length === 0) {
+    fail(`\`files\` in rule \`${name}\` must be a glob or a list of globs`);
+  }
+  const inputs = strings(rule.inputs ?? []);
+  if (!inputs) fail(`\`inputs\` in rule \`${name}\` must be a glob or a list of globs`);
+  if (rule.passFiles !== undefined && typeof rule.passFiles !== 'boolean') {
+    fail(`\`passFiles\` in rule \`${name}\` must be true or false`);
+  }
+  const sides = ['fix', 'check'].filter((side) => !isEmpty(rule[side]));
+  const wrong = sides.find((side) => kindOf(rule[side]) === null);
+  if (wrong) {
+    fail(`\`${wrong}\` in rule \`${name}\` must be a command, a list of commands, a function, or { title, task }`);
+  }
+  if (sides.length === 0) fail(`rule \`${name}\` needs a \`fix\` or a \`check\` command`);
+  if (inputs.length > 0 && !sides.includes('check')) {
+    fail(`rule \`${name}\` has \`inputs\`, but no \`check\` command to skip. A fixer always runs`);
+  }
+  if (preferCheck && !sides.includes('check')) {
+    warnings.push(`⚠ Rule \`${name}\` has no \`check\` command, so \`--check\` runs its \`fix\` command.`);
+  }
+  const access = preferCheck ? sides.at(-1) : sides[0];
+  return {
+    value: rule[access],
+    about: {
+      label: name,
+      files: files.map(checked),
+      access,
+      inputs: inputs.map(checked),
+      pass_files: rule.passFiles ?? true,
+    },
+  };
+}
+
+for (const [key, entry] of entries) {
+  if (key === '$schema') continue;
+  const isNamed = isTaskObject(entry) && 'files' in entry && !('task' in entry);
+  const { value, about } = isNamed
+    ? namedRule(key, entry)
+    : { value: entry, about: { label: checked(key), files: [], access: null, inputs: [], pass_files: true } };
+  const kind = kindOf(value);
+  if (kind === null) {
+    fail(isTaskObject(value)
+      ? `the value for '${key}' must be a rule with \`files\`, or a function task with string 'title' and function 'task'`
+      : `invalid value for pattern '${key}'`);
+  }
   values.push(value);
-  if (containsFunction(value)) {
-    rules.push({ pattern: fixed, dynamic: true, steps: [] });
-  } else if (isTaskObject(value)) {
+  if (kind === 'function') {
+    rules.push({ ...about, dynamic: true, steps: [] });
+  } else if (kind === 'task') {
     const id = tasks.length;
     tasks.push(value);
-    rules.push({ pattern: fixed, dynamic: false, steps: [[{ task_id: id, title: value.title }]] });
+    rules.push({ ...about, dynamic: false, steps: [[{ task_id: id, title: value.title }]] });
   } else {
     const list = Array.isArray(value) ? value : [value];
-    const steps = list.map((entry) =>
-      (Array.isArray(entry) ? entry : [entry]).map((cmd) => ({ command: String(cmd), append_files: true }))
+    const append_files = about.pass_files;
+    const steps = list.map((commands) =>
+      (Array.isArray(commands) ? commands : [commands]).map((cmd) => ({ command: String(cmd), append_files }))
     );
     if (steps.some((step) => step.some((a) => a.command?.includes('git add')))) {
       usesGitAdd = true;
     }
-    rules.push({ pattern: fixed, dynamic: false, steps });
+    rules.push({ ...about, dynamic: false, steps });
   }
+}
+if (rules.length === 0) {
+  send({ ok: false, empty: true, error: 'configuration is empty' });
+  process.exit(0);
 }
 
 if (usesGitAdd) {
@@ -217,7 +290,7 @@ async function handleRequest(req) {
   const req_id = req.req_id;
   if (req.op === 'resolveRule') {
     try {
-      const prepared = await prepare(values[req.index], req.files, req.max_arg_length);
+      const prepared = await prepare(values[req.index], req.files, req.max_arg_length, rules[req.index].pass_files);
       const steps = prepared.flatMap((e) => (Array.isArray(e) ? e : [e])).map(actionsOf);
       const hasGitAdd = steps.some((step) => step.some((a) => a.command?.includes('git add')));
       send({ req_id, ok: true, steps, has_git_add: hasGitAdd });
@@ -225,7 +298,7 @@ async function handleRequest(req) {
       send({
         req_id,
         ok: false,
-        error: `function for '${rules[req.index].pattern}' failed: ${err instanceof Error ? err.message : inspect(err)}`,
+        error: `function for '${rules[req.index].label}' failed: ${err instanceof Error ? err.message : inspect(err)}`,
       });
     }
   } else if (req.op === 'runTask') {
@@ -265,9 +338,32 @@ pub struct JsActionSpec {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct JsRuleSpec {
-    pub pattern: String,
-    pub dynamic: bool,
-    pub steps: Vec<Vec<JsActionSpec>>,
+    /// The name of the rule, or the glob of a lint-staged rule.
+    label: String,
+    /// Globs of a named rule, or empty for a lint-staged rule.
+    files: Vec<String>,
+    access: Option<JsAccess>,
+    inputs: Vec<String>,
+    dynamic: bool,
+    steps: Vec<Vec<JsActionSpec>>,
+}
+
+/// Which command of a named rule was chosen.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum JsAccess {
+    Fix,
+    Check,
+}
+
+impl JsRuleSpec {
+    pub fn patterns(&self) -> FilePatterns {
+        if self.files.is_empty() {
+            FilePatterns::glob(&self.label)
+        } else {
+            FilePatterns::list(&self.files)
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -413,6 +509,7 @@ pub struct LoadedJsConfig {
     pub rules: Vec<JsRuleSpec>,
     pub warnings: Vec<String>,
     worker: Option<Arc<NodeWorker>>,
+    quiet: bool,
     warned_git_add: AtomicBool,
 }
 
@@ -420,9 +517,9 @@ impl LoadedJsConfig {
     pub fn load(
         path: &Path,
         explicit_cwd: Option<&Path>,
-        cancel: CancelToken,
-        quiet: bool,
+        options: &LoadOptions,
     ) -> Result<Self, ConfigError> {
+        let quiet = options.quiet;
         let canonical = canonicalize_clean(path);
         let dir = canonical
             .parent()
@@ -438,6 +535,7 @@ impl LoadedJsConfig {
         cmd.current_dir(&worker_cwd)
             .args(["--input-type=module", "-e", JS_BRIDGE_SCRIPT, "--"])
             .arg(&canonical)
+            .arg(if options.check { "check" } else { "fix" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -588,7 +686,7 @@ impl LoadedJsConfig {
                 stdin: Mutex::new(stdin),
                 pending,
                 next_req_id: AtomicU64::new(1),
-                cancel,
+                cancel: options.cancel.clone(),
             }))
         } else {
             drop(stdin);
@@ -604,6 +702,7 @@ impl LoadedJsConfig {
             rules: init.rules,
             warnings: init.warnings,
             worker,
+            quiet,
             warned_git_add: AtomicBool::new(false),
         })
     }
@@ -612,12 +711,39 @@ impl LoadedJsConfig {
         self.rules.iter().any(|r| r.dynamic)
     }
 
-    pub fn resolve_rule(
+    /// The task of a rule for `files`, or `None` when its function returned no commands.
+    /// `arguments` are the same files as a function gets them.
+    pub fn task(
+        &self,
+        index: usize,
+        files: Vec<String>,
+        arguments: &[String],
+        repo_root: &Path,
+        ctx: &ResolveContext<'_>,
+    ) -> Result<Option<ResolvedTask>, ResolveError> {
+        let steps = self.resolve_rule(index, arguments, ctx.max_arg_length)?;
+        if steps.is_empty() {
+            return Ok(None);
+        }
+        let rule = &self.rules[index];
+        let mut task = ResolvedTask::new(rule.label.clone(), steps, files);
+        match rule.access {
+            Some(JsAccess::Fix) => task.access = Access::Writes,
+            Some(JsAccess::Check) => task.access = Access::Reads,
+            None => {}
+        }
+        if !rule.inputs.is_empty() {
+            let dir = self.command_cwd.as_deref().unwrap_or(ctx.cwd);
+            task.inputs = Some(Inputs::new(repo_root, dir, rule.inputs.clone())?);
+        }
+        Ok(Some(task))
+    }
+
+    fn resolve_rule(
         &self,
         index: usize,
         files: &[String],
         max_arg_length: usize,
-        quiet: bool,
     ) -> Result<Vec<Vec<TaskAction>>, ResolveError> {
         let raw_steps = if self.rules[index].dynamic {
             let worker = self
@@ -643,10 +769,9 @@ impl LoadedJsConfig {
                         .unwrap_or_else(|| "JS command function failed".to_owned()),
                 ));
             }
-            if resp.has_git_add && !quiet && !self.warned_git_add.swap(true, Ordering::AcqRel) {
-                say!(
-                    "⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index."
-                );
+            if resp.has_git_add && !self.quiet && !self.warned_git_add.swap(true, Ordering::AcqRel)
+            {
+                say!("{GIT_ADD_WARNING}");
             }
             resp.steps
         } else {
@@ -731,7 +856,6 @@ impl TaskCallback for JsTaskCallback {
 pub struct ExplicitJsResolver<'a> {
     pub config: &'a LoadedJsConfig,
     pub relative: bool,
-    pub quiet: bool,
 }
 
 impl CommandResolver for ExplicitJsResolver<'_> {
@@ -742,35 +866,35 @@ impl CommandResolver for ExplicitJsResolver<'_> {
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
         let mut tasks = Vec::new();
         for (index, rule) in self.config.rules.iter().enumerate() {
-            let matched = ctx.matching_files(&rule.pattern)?;
+            let matched = ctx.matching_files(&rule.patterns())?;
             if matched.is_empty() {
                 continue;
             }
-            let fn_files: Vec<String> = matched
+            let arguments: Vec<String> = matched
                 .iter()
                 .map(|file| format_js_file_arg(file, self.relative))
                 .collect();
-            let steps =
-                self.config
-                    .resolve_rule(index, &fn_files, ctx.max_arg_length, self.quiet)?;
-            if steps.is_empty() {
-                continue;
-            }
-            tasks.push(ResolvedTask {
-                label: rule.pattern.clone(),
-                steps,
-                files: matched.iter().map(|f| f.repo_path.clone()).collect(),
-            });
+            let files = matched.iter().map(|f| f.repo_path.clone()).collect();
+            let task = self
+                .config
+                .task(index, files, &arguments, ctx.repo_root, ctx)?;
+            tasks.extend(task);
         }
         Ok(tasks)
     }
 }
 
-pub fn format_js_file_arg(file: &StagedFile, relative: bool) -> String {
+fn format_js_file_arg(file: &StagedFile, relative: bool) -> String {
     if relative {
-        return file.cwd_rel_path.clone();
+        file.cwd_rel_path.clone()
+    } else {
+        js_path(&file.abs_path)
     }
-    let path = file.abs_path.to_string_lossy();
+}
+
+/// lint-staged passes functions paths with forward slashes.
+pub fn js_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
     if cfg!(windows) {
         path.replace('\\', "/")
     } else {

@@ -281,11 +281,12 @@ fn main() -> ExitCode {
     };
     let stash = !cli.no_stash && cli.diff.is_none() && !cli.all;
     // lint-staged keeps a `--fail-on-changes` run's fixes in the working tree for review unless
-    // `--revert` is passed, and disables revert whenever backup stash is disabled.
+    // `--revert` is passed, and disables revert whenever backup stash is disabled. `--check` never
+    // leaves a change behind.
     let revert = if cli.no_revert || !stash {
         false
     } else {
-        cli.revert || !cli.fail_on_changes
+        cli.revert || cli.check || !cli.fail_on_changes
     };
 
     let colors = if cli.no_color {

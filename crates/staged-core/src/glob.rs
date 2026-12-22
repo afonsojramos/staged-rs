@@ -10,6 +10,8 @@ pub enum GlobError {
     UnclosedParen(String),
     #[error("unclosed brace `{{` in glob pattern `{0}`")]
     UnclosedBrace(String),
+    #[error("the braces in glob pattern `{0}` stand for more than {MAX_BRACE_EXPANSIONS} patterns")]
+    TooManyAlternatives(String),
 }
 
 /// Stateless helper passed to [`crate::CommandResolver`] implementations so dynamic
@@ -223,8 +225,13 @@ const MAX_BRACE_EXPANSIONS: usize = 4096;
 /// they stay scoped inside the extglob instead of turning into a top-level OR.
 fn expand_top_level_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     let mut out = Vec::new();
-    expand_top_level_braces_bounded(pattern, &mut out)?;
-    Ok(out)
+    match expand_top_level_braces_bounded(pattern, &mut out) {
+        // Name the whole pattern, not the part that was one too many.
+        Err(GlobError::TooManyAlternatives(_)) => {
+            Err(GlobError::TooManyAlternatives(pattern.to_owned()))
+        }
+        result => result.map(|()| out),
+    }
 }
 
 /// If `chars[i..]` starts with a valid POSIX character class atom (`[:alpha:]`, etc.),
@@ -241,7 +248,7 @@ fn parse_posix_class(chars: &[char], i: usize) -> Option<(PosixClass, usize)> {
 
 fn expand_top_level_braces_bounded(pattern: &str, out: &mut Vec<String>) -> Result<(), GlobError> {
     if out.len() >= MAX_BRACE_EXPANSIONS {
-        return Ok(());
+        return Err(GlobError::TooManyAlternatives(pattern.to_owned()));
     }
     let chars: Vec<char> = pattern.chars().collect();
     let mut paren_depth = 0usize;
@@ -291,9 +298,6 @@ fn expand_top_level_braces_bounded(pattern: &str, out: &mut Vec<String>) -> Resu
                     let prefix: String = chars[..i].iter().collect();
                     let suffix: String = chars[close_idx + 1..].iter().collect();
                     for part in parts {
-                        if out.len() >= MAX_BRACE_EXPANSIONS {
-                            break;
-                        }
                         let combined = format!("{prefix}{part}{suffix}");
                         expand_top_level_braces_bounded(&combined, out)?;
                     }
@@ -1177,6 +1181,17 @@ mod tests {
         // Mixed-case `{A..z}` is not expanded through `[` `\` `]`.
         let mixed = GlobPattern::compile("file{A..z}.ts").unwrap();
         assert!(mixed.is_match("file{A..z}.ts"));
+    }
+
+    /// Leaving some out would silently skip files.
+    #[test]
+    fn too_many_alternatives_are_an_error() {
+        assert!(GlobPattern::compile("{1..64}{1..64}.ts").is_ok());
+        let pattern = "{1..100}{1..100}.ts";
+        assert_eq!(
+            GlobPattern::compile(pattern).unwrap_err(),
+            GlobError::TooManyAlternatives(pattern.to_owned())
+        );
     }
 
     #[test]

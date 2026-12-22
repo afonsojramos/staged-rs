@@ -397,6 +397,38 @@ fn killed_run_that_left_every_edit_in_place_is_cleaned_up_silently() {
     assert_eq!(read(&fx, "other.txt"), "visible edit\n");
 }
 
+/// The run directory is inside `.git`, so a path can be fine for the file and too long there.
+#[test]
+fn killed_run_restores_a_file_with_a_very_long_path() {
+    let fx = Fixture::new("killed-long-path");
+    // The longest path that the system accepts, minus a few bytes.
+    let longest = if cfg!(target_os = "macos") {
+        1024
+    } else {
+        4096
+    } - 10;
+    let mut left = longest - fx.root.as_os_str().len() - 1;
+    let mut names = Vec::new();
+    while left > 0 {
+        let length = if left > 220 { 100 } else { left.min(110) };
+        names.push("d".repeat(length));
+        left = left.saturating_sub(length + 1);
+    }
+    let path = names.join("/");
+    let file = fx.root.join(&path);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "staged\n").unwrap();
+    git(&fx.root, &["add", &path]);
+    fs::write(&file, "staged\nunstaged\n").unwrap();
+    prepare_partial(&fx.root, "main");
+    run_killed(&fx, "true", &[]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "staged\n");
+
+    assert_success(&run_staged(&fx.root, &fx.config_running("noop", "true")));
+    assert_eq!(fs::read_to_string(&file).unwrap(), "staged\nunstaged\n");
+    assert_restored(&fx.root, "main");
+}
+
 /// The content of a file after `git add -N` is only on disk, so it needs the backup too.
 #[test]
 fn a_file_after_git_add_n_is_in_the_backup_of_a_killed_run() {

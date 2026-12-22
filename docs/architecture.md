@@ -17,7 +17,7 @@ Every run executes six phases inside a per-worktree lock:
 
 ### 1. Per-worktree locking
 
-Before inspecting Git state, `GitSession` acquires an exclusive non-blocking OS file lock (`flock` on Unix, `LockFileEx` on Windows) on `<git-dir>/staged.lock` plus an in-process registry keyed by canonical `<git-dir>`.
+Before inspecting Git state, `GitSession` acquires an exclusive OS file lock (`flock` on Unix, `LockFileEx` on Windows) on `<git-dir>/staged.lock` plus an in-process registry keyed by canonical `<git-dir>`. It waits up to 500 ms for another run that is about to end, and then fails.
 
 - Because the lock lives in `<git-dir>` (which is unique per linked worktree), two worktrees of the same repository run concurrently without blocking each other.
 - Because the kernel releases the file lock automatically on process exit or `SIGKILL`, a hard crash never leaves a stale lock behind.
@@ -95,7 +95,7 @@ Rollback never invokes `git reset --hard`:
 
 The next run holds the same worktree lock, so `staged` no longer runs for a leftover run directory. Its Git commands may still run. On Unix, each Git command that changes files or the index inherits the lock and keeps it held until it exits. The next run follows two rules (`interrupted.rs`):
 
-- It restores a hidden edit only when the file still has exactly the staged content of the killed run. The index and `HEAD` may have moved on. It moves untracked files back from the vault without overwriting anything.
+- It restores a hidden edit only when the file still has exactly the staged content of the killed run. The index and `HEAD` may have moved on. It copies untracked files back from the vault without overwriting anything, and keeps the vault as long as the backup.
 - It deletes a backup only when two runs in a row find every recorded edit on disk. Tasks can outlive the killed run and overwrite an edit after the first look.
 
 Otherwise a task or the user changed the file, and only the user can decide which version counts. The run reports the backup (`Event::InterruptedRunFound`) and continues. It repeats the report on every run while a hidden edit is missing. When only edits that were on disk before have changed, it reports them once. The user dismisses a backup by deleting its ref.

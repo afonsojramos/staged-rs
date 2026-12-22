@@ -274,7 +274,7 @@ flowchart LR
 - **Initial commits and hook indexes**: Works with unborn `HEAD` and honors the temporary `GIT_INDEX_FILE` Git passes during `git commit -a` and `git commit --only`.
 - **Literal pathspecs**: Every internal Git command runs with `GIT_LITERAL_PATHSPECS=1` and `core.quotepath=false`, so filenames with brackets (`src/routes/[id]/page.tsx`), spaces, or non-ASCII characters work reliably.
 - **Process-tree cancellation**: `SIGINT`, `SIGTERM`, and `SIGHUP` terminate the entire child process group (Unix `setpgid`/`killpg`) or Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before rolling back.
-- **Crash recovery**: If the process is killed with `SIGKILL`, the backup commit remains at `refs/staged-backup/<id>` in a `git stash apply --index`-compatible format. List leftover backups with `git for-each-ref refs/staged-backup/`.
+- **Crash recovery**: If the process is killed with `SIGKILL`, the next run puts the hidden edits back. It leaves files alone that changed since, and prints where the backup is. The backup commit at `refs/staged-backup/<id>` also works with `git stash apply --index`.
 
 </details>
 

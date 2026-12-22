@@ -1,4 +1,5 @@
 pub mod inspect;
+pub(crate) mod interrupted;
 pub mod merge;
 pub mod state;
 
@@ -96,8 +97,17 @@ impl Git {
 
     /// Run a git command and return raw output without failing on non-zero exit.
     pub fn raw(&self, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output, GitError> {
+        self.output(args, stdin_bytes, Stdio::piped())
+    }
+
+    fn output(
+        &self,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+        stdout: Stdio,
+    ) -> Result<Output, GitError> {
         let mut cmd = self.build_cmd(args);
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.stdout(stdout).stderr(Stdio::piped());
 
         if stdin_bytes.is_some() {
             cmd.stdin(Stdio::piped());
@@ -137,16 +147,20 @@ impl Git {
         args: &[&str],
         stdin_bytes: Option<&[u8]>,
     ) -> Result<Vec<u8>, GitError> {
-        let out = self.raw(args, stdin_bytes)?;
-        if out.status.success() {
-            Ok(out.stdout)
-        } else {
-            Err(GitError::CommandFailed {
-                cmd: args.join(" "),
-                code: out.status.code(),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-            })
-        }
+        checked(args, self.raw(args, stdin_bytes)?)
+    }
+
+    /// Run a git command that changes the working tree or the index, and that prints nothing to
+    /// stdout. It keeps `lock` held until it exits, even when this process is killed first, so no
+    /// other run sees its files half changed.
+    pub(crate) fn run_locked(
+        &self,
+        args: &[&str],
+        stdin_bytes: &[u8],
+        lock: &inspect::RepoLock,
+    ) -> Result<(), GitError> {
+        let stdout = lock.inheritable().unwrap_or_else(Stdio::null);
+        checked(args, self.output(args, Some(stdin_bytes), stdout)?).map(drop)
     }
 
     pub fn run_string(&self, args: &[&str]) -> Result<String, GitError> {
@@ -154,6 +168,19 @@ impl Git {
         Ok(String::from_utf8(bytes)?
             .trim_end_matches(['\r', '\n'])
             .to_owned())
+    }
+}
+
+/// Stdout of a command that succeeded.
+fn checked(args: &[&str], out: Output) -> Result<Vec<u8>, GitError> {
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(GitError::CommandFailed {
+            cmd: args.join(" "),
+            code: out.status.code(),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        })
     }
 }
 

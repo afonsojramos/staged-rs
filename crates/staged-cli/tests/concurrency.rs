@@ -4,6 +4,8 @@
 #![cfg(unix)]
 
 use std::fs;
+use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -119,6 +121,45 @@ impl Fixture {
         .lines()
         .map(str::to_owned)
         .collect()
+    }
+
+    fn run_dirs(&self) -> Vec<PathBuf> {
+        fs::read_dir(self.root.join(".git"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("staged-run-")
+            })
+            .collect()
+    }
+
+    fn assert_no_leftovers(&self) {
+        assert_eq!(self.backup_refs(), Vec::<String>::new());
+        let left: Vec<_> = self
+            .run_dirs()
+            .iter()
+            .map(|dir| {
+                fs::read_dir(dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(left, Vec::<Vec<PathBuf>>::new());
+    }
+
+    /// Runs after a killed run say nothing, and the last of `runs` deletes what it left.
+    fn assert_silent_cleanup(&self, runs: usize) {
+        let noop = self.config_running("noop", "true");
+        for _ in 0..runs {
+            assert_ne!(self.run_dirs(), Vec::<PathBuf>::new());
+            let out = run_staged(&self.root, &noop);
+            assert_success(&out);
+            assert!(!stderr(&out).contains("earlier run"), "{}", stderr(&out));
+        }
+        self.assert_no_leftovers();
     }
 
     fn stash_list(&self) -> Vec<String> {
@@ -283,9 +324,628 @@ fn hard_killed_run_leaves_a_stash_compatible_backup_and_no_lock() {
         "staged main\nunstaged main\n"
     );
 
-    // The OS released the dead run's lock; the next run proceeds immediately.
+    // The OS released the dead run's lock. The next run puts the hidden edits back, and keeps
+    // the backup once more because the killed run's tasks could still be writing.
     let noop = fx.config_running("noop", "true");
+    let out = run_staged(&fx.root, &noop);
+    assert_success(&out);
+    assert!(
+        stderr(&out).contains("Restored the unstaged changes it had hidden: README.md"),
+        "{}",
+        stderr(&out)
+    );
+    assert_restored(&fx.root, "main");
+    assert_eq!(fx.backup_refs(), refs);
+
+    fx.assert_silent_cleanup(1);
+    assert_restored(&fx.root, "main");
+}
+
+/// Run `staged` with a task that runs `script` and then kills it with SIGKILL.
+fn run_killed(fx: &Fixture, script: &str, args: &[&str]) {
+    let config = fx.config_running("killed", &format!("{script}\nkill -9 \"$PPID\"\nsleep 1"));
+    let out = Command::new(BIN)
+        .current_dir(&fx.root)
+        .args(args)
+        .arg("--config")
+        .arg(&config)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        None,
+        "expected SIGKILL: {}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn killed_run_without_a_backup_ref_is_restored() {
+    let fx = Fixture::new("killed-no-stash");
+    prepare_partial(&fx.root, "main");
+    run_killed(&fx, "true", &["--no-stash"]);
+    assert_eq!(read(&fx, "README.md"), "staged main\n");
+    assert_eq!(fx.backup_refs(), Vec::<String>::new());
+
+    let noop = fx.config_running("noop", "true");
+    let out = run_staged(&fx.root, &noop);
+    assert_success(&out);
+    assert!(stderr(&out).contains("README.md"), "{}", stderr(&out));
+    assert_restored(&fx.root, "main");
+    fx.assert_silent_cleanup(1);
+}
+
+/// Commit `other.txt`, stage `README.md`, and leave a visible unstaged edit in `other.txt`.
+fn prepare_visible_edit(fx: &Fixture) {
+    fs::write(fx.root.join("other.txt"), "base\n").unwrap();
+    git(&fx.root, &["add", "other.txt"]);
+    git(&fx.root, &["commit", "-q", "-m", "other"]);
+    fs::write(fx.root.join("README.md"), "staged main\n").unwrap();
+    git(&fx.root, &["add", "README.md"]);
+    fs::write(fx.root.join("other.txt"), "visible edit\n").unwrap();
+}
+
+#[test]
+fn killed_run_that_left_every_edit_in_place_is_cleaned_up_silently() {
+    let fx = Fixture::new("killed-nothing-missing");
+    prepare_visible_edit(&fx);
+    run_killed(&fx, "true", &[]);
+    assert_eq!(fx.backup_refs().len(), 1);
+
+    // Tasks of the killed run can still be writing during the first look.
+    fx.assert_silent_cleanup(2);
+    assert_eq!(read(&fx, "other.txt"), "visible edit\n");
+}
+
+/// Tasks see unstaged edits in files that are not staged. The backup is the only protection when a
+/// task is killed halfway through writing one, so the next run must not drop it silently.
+#[test]
+fn killed_run_that_damaged_a_visible_edit_keeps_its_backup() {
+    for hide_another in [false, true] {
+        let fx = Fixture::new("killed-visible");
+        prepare_visible_edit(&fx);
+        if hide_another {
+            fs::write(fx.root.join("README.md"), "staged main\nunstaged main\n").unwrap();
+        }
+        run_killed(&fx, "printf vis > other.txt", &[]);
+        let refs = fx.backup_refs();
+
+        let noop = fx.config_running("noop", "true");
+        let mut messages = String::new();
+        for _ in 0..3 {
+            let out = run_staged(&fx.root, &noop);
+            assert_success(&out);
+            messages += &stderr(&out);
+        }
+        assert_eq!(
+            messages.matches("Changed files:     other.txt").count(),
+            1,
+            "{messages}"
+        );
+        assert_eq!(fx.backup_refs(), refs);
+        let edit = git(&fx.root, &["show", &format!("{}:other.txt", refs[0])]);
+        assert_eq!(edit, "visible edit\n");
+
+        git(&fx.root, &["update-ref", "-d", &refs[0]]);
+        assert_success(&run_staged(&fx.root, &noop));
+        fx.assert_no_leftovers();
+    }
+}
+
+/// The edit stays in the backup when its file changed after the kill, whoever changed it. Every
+/// run says so until the backup is deleted with the command it prints.
+#[test]
+fn killed_run_keeps_its_backup_when_the_file_changed_since() {
+    for (name, script) in [("task", "echo from-task >> README.md"), ("user", "true")] {
+        let fx = Fixture::new(&format!("killed-changed-{name}"));
+        prepare_partial(&fx.root, "main");
+        run_killed(&fx, script, &[]);
+        if name == "user" {
+            fs::write(fx.root.join("README.md"), "typed again\n").unwrap();
+        }
+        let before = read(&fx, "README.md");
+        let refs = fx.backup_refs();
+        assert_eq!(refs.len(), 1, "{name}: {refs:?}");
+
+        let noop = fx.config_running("noop", "true");
+        for _ in 0..2 {
+            let out = run_staged(&fx.root, &noop);
+            assert_success(&out);
+            let stderr = stderr(&out);
+            assert!(stderr.contains("Changed files:     README.md"), "{stderr}");
+            assert_eq!(read(&fx, "README.md"), before, "{name}");
+            assert_eq!(fx.backup_refs(), refs, "{name}");
+
+            // The printed commands work as they are.
+            let command = |label: &str| -> Vec<String> {
+                let line = stderr
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix(label))
+                    .unwrap_or_else(|| panic!("{name}: no {label:?} in {stderr}"));
+                line.split_whitespace().skip(1).map(str::to_owned).collect()
+            };
+            let see = command("See the changes:");
+            let diff = git(
+                &fx.root,
+                &see.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            assert!(diff.contains("+unstaged main"), "{name}: {diff}");
+            assert_eq!(
+                command("Delete the backup:"),
+                ["update-ref", "-d", refs[0].as_str()]
+            );
+        }
+
+        git(&fx.root, &["update-ref", "-d", &refs[0]]);
+        let out = run_staged(&fx.root, &noop);
+        assert_success(&out);
+        assert!(!stderr(&out).contains("earlier run"), "{}", stderr(&out));
+        assert_eq!(read(&fx, "README.md"), before, "{name}");
+        fx.assert_no_leftovers();
+    }
+}
+
+/// Only the file itself matters: the index and `HEAD` can move on before the next run.
+#[test]
+fn killed_run_is_restored_after_another_commit() {
+    let fx = Fixture::new("killed-commit");
+    prepare_partial(&fx.root, "main");
+    run_killed(&fx, "true", &[]);
+    git(&fx.root, &["commit", "-q", "-m", "without the hook"]);
+    fs::write(fx.root.join("new.txt"), "new\n").unwrap();
+    git(&fx.root, &["add", "new.txt"]);
+
+    let out = run_staged(&fx.root, &fx.config_for("noop", "*", "true"));
+    assert_success(&out);
+    assert!(stderr(&out).contains("Restored"), "{}", stderr(&out));
+    assert_eq!(read(&fx, "README.md"), "staged main\nunstaged main\n");
+}
+
+/// A task can outlive the killed run, and write its result over an edit that was on disk when the
+/// next run looked. No kind of edit loses its backup that way.
+#[test]
+fn an_edit_that_a_late_task_overwrites_is_reported() {
+    type Between = fn(&Fixture);
+    let cases: [(&str, &str, &[&str], Between); 4] = [
+        ("restored", "README.md", &[], |_| {}),
+        ("put back by hand", "README.md", &[], |fx| {
+            fs::write(fx.root.join("README.md"), "staged main\nunstaged main\n").unwrap();
+        }),
+        ("visible", "other.txt", &[], |_| {}),
+        ("untracked", "draft.txt", &["--hide-all"], |_| {}),
+    ];
+    for (what, file, args, between) in cases {
+        let fx = Fixture::new(&format!("late-task-{}", what.replace(' ', "-")));
+        prepare_visible_edit(&fx);
+        prepare_partial(&fx.root, "main");
+        let edit = read(&fx, file);
+        let go = fx.control.join("go");
+        let done = fx.control.join("done");
+        let late_task = format!(
+            "(while ! test -e '{}'; do sleep 0.02; done; echo late > {file}; touch '{}') &",
+            go.display(),
+            done.display()
+        );
+        run_killed(&fx, &late_task, args);
+        between(&fx);
+        let refs = fx.backup_refs();
+        let noop = fx.config_running("noop", "true");
+        assert_success(&run_staged(&fx.root, &noop));
+        assert_eq!(read(&fx, file), edit, "{what}");
+        fs::write(&go, "").unwrap();
+        wait_for(&done, "the late task");
+
+        let message = stderr(&run_staged(&fx.root, &noop));
+        let label = if what == "untracked" {
+            "Untracked files:   "
+        } else {
+            "Changed files:     "
+        };
+        let line = format!("{label}{file}");
+        assert!(message.contains(&line), "{what}: {message}");
+        for _ in 0..2 {
+            let out = run_staged(&fx.root, &noop);
+            assert!(!stderr(&out).contains("earlier run"), "{what}: said twice");
+        }
+        assert_eq!(fx.backup_refs(), refs, "{what}");
+        if what == "untracked" {
+            let vaulted = fx.run_dirs()[0].join("untracked-vault/0");
+            assert_eq!(fs::read_to_string(vaulted).unwrap(), edit);
+        }
+    }
+}
+
+/// A warning is not an error, and must not turn recovery off.
+#[test]
+fn git_warnings_do_not_prevent_recovery() {
+    let fx = Fixture::new("killed-warning");
+    prepare_partial(&fx.root, "main");
+    // Deprecated, so every Git command prints a warning.
+    git(&fx.root, &["config", "core.fsyncObjectFiles", "true"]);
+    run_killed(&fx, "true", &[]);
+    assert_success(&run_staged(&fx.root, &fx.config_running("noop", "true")));
+    assert_restored(&fx.root, "main");
+    fx.assert_silent_cleanup(1);
+}
+
+/// The user decides from the message whether to delete the backup, so it names every file.
+#[test]
+fn the_message_names_missing_and_damaged_edits() {
+    let fx = Fixture::new("killed-both");
+    prepare_visible_edit(&fx);
+    prepare_partial(&fx.root, "main");
+    run_killed(
+        &fx,
+        "echo formatted > README.md; printf vis > other.txt",
+        &[],
+    );
+    let noop = fx.config_running("noop", "true");
+    for _ in 0..2 {
+        let message = stderr(&run_staged(&fx.root, &noop));
+        assert!(
+            message.contains("Changed files:     README.md, other.txt"),
+            "{message}"
+        );
+    }
+}
+
+/// The message tells the user where hidden untracked files are, so they may copy one back.
+#[test]
+fn an_untracked_file_that_the_user_copied_back_is_not_restored_again() {
+    let fx = Fixture::new("killed-copied-back");
+    fs::write(fx.root.join("README.md"), "staged main\n").unwrap();
+    git(&fx.root, &["add", "README.md"]);
+    fs::write(fx.root.join("draft.txt"), "draft\n").unwrap();
+    run_killed(&fx, "true", &["--hide-all"]);
+    let vaulted = fx.run_dirs()[0].join("untracked-vault/0");
+    fs::copy(vaulted, fx.root.join("draft.txt")).unwrap();
+    fx.assert_silent_cleanup(2);
+    assert_eq!(read(&fx, "draft.txt"), "draft\n");
+}
+
+/// Filters such as Git LFS can take a while. The user may save the file meanwhile.
+#[test]
+fn a_file_saved_during_the_restore_is_not_overwritten() {
+    let fx = Fixture::new("killed-save");
+    prepare_partial(&fx.root, "main");
+    run_killed(&fx, "true", &[]);
+    let save = fx.control.join("save.sh");
+    let target = fx.root.join("README.md");
+    fs::write(&save, format!("echo typed > '{}'\ncat\n", target.display())).unwrap();
+    git(
+        &fx.root,
+        &[
+            "config",
+            "filter.save.smudge",
+            &format!("sh '{}'", save.display()),
+        ],
+    );
+    let attributes = fx.root.join(".git/info/attributes");
+    fs::write(&attributes, "*.md filter=save\n").unwrap();
+
+    let out = run_staged(&fx.root, &fx.config_for("noop", "none", "true"));
+    assert!(
+        stderr(&out).contains("Changed files:     README.md"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(read(&fx, "README.md"), "typed\n");
+}
+
+/// Git keeps hiding files after `staged` is killed. The run lock stays held until it is done, so
+/// the next run cannot mistake the files that are not hidden yet for a finished recovery.
+#[test]
+fn the_lock_outlives_a_killed_run_until_git_is_done() {
+    let fx = Fixture::new("killed-while-hiding");
+    prepare_partial(&fx.root, "main");
+    // `git checkout-index` runs this filter for the file it hides, and only there: the content
+    // passes through unchanged.
+    let started = fx.control.join("started");
+    let go = fx.control.join("go");
+    let filter = fx.control.join("filter.sh");
+    fs::write(
+        &filter,
+        format!(
+            "touch '{}'\nwhile ! test -e '{}'; do sleep 0.02; done\ncat\n",
+            started.display(),
+            go.display()
+        ),
+    )
+    .unwrap();
+    let smudge = format!("sh '{}'", filter.display());
+    git(&fx.root, &["config", "filter.slow.smudge", &smudge]);
+    fs::write(fx.root.join(".git/info/attributes"), "*.md filter=slow\n").unwrap();
+
+    let noop = fx.config_running("noop", "true");
+    let mut child = Command::new(BIN)
+        .current_dir(&fx.root)
+        .arg("--config")
+        .arg(&noop)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&started, "git to hide the file");
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let out = run_staged(&fx.root, &noop);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(stderr(&out).contains("staged.lock"), "{}", stderr(&out));
+    fs::write(&go, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let out = run_staged(&fx.root, &noop);
+        if out.status.success() {
+            assert!(stderr(&out).contains("Restored"), "{}", stderr(&out));
+            break;
+        }
+        assert!(Instant::now() < deadline, "{}", stderr(&out));
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_restored(&fx.root, "main");
+}
+
+/// When two killed runs hid an edit to the same file, the newer edit is the one that was on disk.
+#[test]
+fn the_newest_of_several_killed_runs_is_restored() {
+    // Run directories have random names, so repeat to see both orders.
+    for _ in 0..6 {
+        let fx = Fixture::new("killed-twice");
+        prepare_partial(&fx.root, "main");
+        run_killed(&fx, "true", &[]);
+        fs::write(fx.root.join("README.md"), "staged main\nsecond edit\n").unwrap();
+        run_killed(&fx, "true", &[]);
+        assert_eq!(read(&fx, "README.md"), "staged main\n");
+
+        let noop = fx.config_running("noop", "true");
+        assert_success(&run_staged(&fx.root, &noop));
+        assert_eq!(read(&fx, "README.md"), "staged main\nsecond edit\n");
+        // The first edit is still in its backup.
+        assert_success(&run_staged(&fx.root, &noop));
+        assert_eq!(fx.backup_refs().len(), 1);
+    }
+}
+
+/// Damage is no reason to delete a backup or a file.
+#[test]
+fn damaged_leftovers_are_reported_and_kept() {
+    type Damage = fn(&Fixture, &Path);
+    let damages: [(&str, &[&str], Damage); 3] = [
+        ("state", &["--no-stash", "--hide-all"], |_, run_dir| {
+            fs::write(run_dir.join("state"), "").unwrap();
+        }),
+        ("state with a ref", &[], |_, run_dir| {
+            fs::write(run_dir.join("state"), "").unwrap();
+        }),
+        ("backup index", &["--no-stash"], |_, run_dir| {
+            fs::remove_file(run_dir.join("backup.index")).unwrap();
+        }),
+    ];
+    for (what, args, damage) in damages {
+        let fx = Fixture::new(&format!("damaged-{}", what.replace(' ', "-")));
+        prepare_partial(&fx.root, "main");
+        run_killed(&fx, "true", args);
+        let run_dirs = fx.run_dirs();
+        damage(&fx, &run_dirs[0]);
+        let noop = fx.config_running("noop", "true");
+        for _ in 0..2 {
+            let out = run_staged(&fx.root, &noop);
+            assert_success(&out);
+            assert!(stderr(&out).contains("earlier run"), "{what}");
+            assert_eq!(fx.run_dirs(), run_dirs, "{what}");
+            assert_eq!(read(&fx, "README.md"), "staged main\n", "{what}");
+        }
+    }
+}
+
+/// A damaged ref is not a deleted one, which would dismiss the backup.
+#[test]
+fn a_damaged_ref_does_not_prevent_recovery() {
+    let fx = Fixture::new("damaged-ref");
+    prepare_partial(&fx.root, "main");
+    run_killed(&fx, "true", &[]);
+    let name = &fx.backup_refs()[0];
+    fs::write(fx.root.join(".git").join(name), "").unwrap();
+    assert_success(&run_staged(&fx.root, &fx.config_running("noop", "true")));
+    assert_restored(&fx.root, "main");
+}
+
+/// Git removes a file before it runs the filter that fails, so files are checked out elsewhere
+/// first. The next run tries again.
+#[test]
+fn a_failed_restore_leaves_the_file_and_is_retried() {
+    let fx = Fixture::new("killed-filter");
+    prepare_partial(&fx.root, "main");
+    run_killed(&fx, "true", &[]);
+    git(&fx.root, &["config", "filter.lfs.smudge", "false"]);
+    git(&fx.root, &["config", "filter.lfs.required", "true"]);
+    let attributes = fx.root.join(".git/info/attributes");
+    fs::write(&attributes, "*.md filter=lfs\n").unwrap();
+
+    let noop = fx.config_running("noop", "true");
+    let out = run_staged(&fx.root, &noop);
+    assert!(stderr(&out).contains("earlier run"), "{}", stderr(&out));
+    assert_eq!(read(&fx, "README.md"), "staged main\n");
+
+    fs::remove_file(&attributes).unwrap();
     assert_success(&run_staged(&fx.root, &noop));
+    assert_restored(&fx.root, "main");
+}
+
+#[test]
+fn killed_hide_all_run_restores_deletions_and_untracked_files() {
+    let fx = Fixture::new("killed-hide-all");
+    fs::write(fx.root.join("deleted.txt"), "base\n").unwrap();
+    git(&fx.root, &["add", "deleted.txt"]);
+    git(&fx.root, &["commit", "-q", "-m", "deleted"]);
+    prepare_partial(&fx.root, "main");
+    fs::remove_file(fx.root.join("deleted.txt")).unwrap();
+    fs::create_dir_all(fx.root.join("notes/deep")).unwrap();
+    fs::write(fx.root.join("notes/deep/a.txt"), "a\n").unwrap();
+    std::os::unix::fs::symlink("nowhere", fx.root.join("link")).unwrap();
+    run_killed(&fx, "true", &["--hide-all"]);
+    assert!(fx.root.join("deleted.txt").exists());
+    assert!(!fx.root.join("draft.txt").exists());
+    assert!(!fx.root.join("notes").exists());
+
+    let noop = fx.config_running("noop", "true");
+    let out = run_staged(&fx.root, &noop);
+    assert_success(&out);
+    assert!(
+        stderr(&out).contains("README.md, deleted.txt, draft.txt, link, notes/deep/a.txt"),
+        "{}",
+        stderr(&out)
+    );
+    assert_restored(&fx.root, "main");
+    assert!(!fx.root.join("deleted.txt").exists());
+    assert_eq!(read(&fx, "notes/deep/a.txt"), "a\n");
+    assert_eq!(
+        fs::read_link(fx.root.join("link")).unwrap(),
+        Path::new("nowhere")
+    );
+    fx.assert_silent_cleanup(1);
+}
+
+#[test]
+fn killed_hide_all_run_never_overwrites_a_new_file() {
+    let fx = Fixture::new("killed-hide-all-collision");
+    prepare_partial(&fx.root, "main");
+    run_killed(&fx, "echo new > draft.txt", &["--hide-all"]);
+
+    let noop = fx.config_running("noop", "true");
+    let out = run_staged(&fx.root, &noop);
+    assert_success(&out);
+    let message = stderr(&out);
+    assert!(message.contains("had hidden: README.md\n"), "{message}");
+    assert!(
+        message.contains("Untracked files:   draft.txt"),
+        "{message}"
+    );
+    assert_eq!(read(&fx, "draft.txt"), "new\n");
+    let run_dirs = fx.run_dirs();
+    assert_eq!(run_dirs.len(), 1, "{run_dirs:?}");
+    let vaulted = run_dirs[0].join("untracked-vault/0");
+    assert_eq!(fs::read_to_string(&vaulted).unwrap(), "untracked main\n");
+
+    // Once the other file is gone, the next run finishes the job.
+    fs::remove_file(fx.root.join("draft.txt")).unwrap();
+    assert_success(&run_staged(&fx.root, &noop));
+    assert_restored(&fx.root, "main");
+    fx.assert_silent_cleanup(1);
+}
+
+/// Kill `staged` at a random moment, run it again, and check that no edit is lost: after the
+/// second run every file holds its unstaged edit, or the output says that a backup does.
+#[test]
+fn runs_killed_at_any_moment_lose_nothing() {
+    let runs: u64 = std::env::var("STAGED_CRASH_RUNS").map_or(40, |runs| runs.parse().unwrap());
+    let files = ["a.txt", "b.txt", "c.txt"];
+    let body = |staged: &str, unstaged: &str| format!("{staged}\n1\n2\n3\n4\n5\n{unstaged}");
+    let (mut killed, mut restored, mut kept) = (0, 0, 0);
+    for run in 0..runs {
+        let fx = Fixture::new("killed-anytime");
+        for file in files {
+            fs::write(fx.root.join(file), body("base", "")).unwrap();
+        }
+        git(&fx.root, &[&["add"][..], &files].concat());
+        git(&fx.root, &["commit", "-q", "-m", "files"]);
+        for file in files {
+            fs::write(fx.root.join(file), body("staged", "")).unwrap();
+        }
+        git(&fx.root, &[&["add"][..], &files].concat());
+        for file in files {
+            fs::write(fx.root.join(file), body("staged", "unstaged\n")).unwrap();
+        }
+        fs::write(fx.root.join("draft.txt"), "draft\n").unwrap();
+
+        let fixer = fx.config_for(
+            "fixer",
+            "*.txt",
+            "for file in \"$@\"; do printf 'fixed\\n1\\n2\\n3\\n4\\n5\\n' > \"$file\"; done",
+        );
+        // Git commands and the task outlive the killed process. They inherit this pipe, so it
+        // reaches its end once the last of them exits.
+        let (mut survivors, inherited) = std::io::pipe().unwrap();
+        let inherited_fd = inherited.as_raw_fd();
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(&fx.root)
+            .args(if run % 2 == 0 {
+                &["--hide-all"][..]
+            } else {
+                &[]
+            })
+            .arg("--config")
+            .arg(&fixer)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: `fcntl` is async-signal-safe, so it may run between `fork` and `exec`.
+        unsafe {
+            command.pre_exec(move || match libc::fcntl(inherited_fd, libc::F_SETFD, 0) {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        drop(inherited);
+        // Spread the kills over a run, which takes about 25 ms.
+        thread::sleep(Duration::from_micros(run * 7919 % 32_000));
+        let _ = child.kill();
+        killed += usize::from(child.wait().unwrap().code().is_none());
+        let noop = fx.config_running("noop", "true");
+        let mut wait_for_survivors = || survivors.read_to_end(&mut Vec::new()).unwrap();
+        let mut stderr = String::new();
+        if run % 3 == 0 {
+            wait_for_survivors();
+        } else {
+            // Retry at once, while Git or the task of the killed run may still be busy. This run
+            // may fail, because the lock or Git's own lock is still held.
+            stderr += &self::stderr(&run_staged(&fx.root, &noop));
+            wait_for_survivors();
+        }
+        // A backup goes when every edit was there twice, and at least once after a restore.
+        for _ in 0..3 {
+            let out = run_staged(&fx.root, &noop);
+            assert_success(&out);
+            stderr += &self::stderr(&out);
+            if fx.run_dirs().is_empty() || stderr.contains("Its backup has") {
+                break;
+            }
+        }
+        restored += usize::from(stderr.contains("Restored the unstaged"));
+        if stderr.contains("Its backup has") {
+            kept += 1;
+            let refs = fx.backup_refs();
+            assert_eq!(refs.len(), 1, "run {run}: {stderr}");
+            for file in files {
+                let backup = git(&fx.root, &["show", &format!("{}:{file}", refs[0])]);
+                assert_eq!(backup, body("staged", "unstaged\n"), "run {run}: {stderr}");
+            }
+            let untracked = fs::read_to_string(fx.root.join("draft.txt"));
+            assert_eq!(untracked.unwrap(), "draft\n", "run {run}: {stderr}");
+        } else {
+            for file in files {
+                let text = read(&fx, file);
+                assert!(
+                    text == body("staged", "unstaged\n") || text == body("fixed", "unstaged\n"),
+                    "run {run} lost the edit in {file}: {text:?}\n{stderr}"
+                );
+            }
+            assert_eq!(read(&fx, "draft.txt"), "draft\n", "run {run}: {stderr}");
+            fx.assert_no_leftovers();
+        }
+    }
+    eprintln!("{killed} of {runs} runs killed, {restored} restored, {kept} kept");
+    assert!(killed > 0, "no run was killed");
+}
+
+fn stderr(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn read(fx: &Fixture, name: &str) -> String {
+    fs::read_to_string(fx.root.join(name)).unwrap()
 }
 
 fn wait_for(path: &Path, what: &str) {

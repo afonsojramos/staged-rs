@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::inspect::{RepoLock, RepoSnapshot};
+use super::interrupted::{AtRisk, Progress, Vaulted, now_nanos};
 use super::merge::{MergeFileResult, PartialMergeBatch, merge_partial_files, write_conflict_patch};
 use super::{Git, GitError, encode_nul_paths, join_scoped};
 
@@ -97,7 +98,7 @@ struct BackupState {
 /// (`core.symlinks=false`), while `untracked.index` + the 3rd parent commit preserve
 /// `git stash apply --index` compatibility.
 #[derive(Debug, Clone)]
-struct VaultedFile {
+pub(crate) struct VaultedFile {
     repo_path: String,
     vault_path: PathBuf,
     is_symlink: bool,
@@ -105,12 +106,72 @@ struct VaultedFile {
     is_symlink_dir: bool,
 }
 
+impl VaultedFile {
+    /// The entry with this index in the vault of `run_dir`, or `None` when it is not there.
+    pub(crate) fn in_vault(
+        run_dir: &Path,
+        index: usize,
+        repo_path: &str,
+    ) -> std::io::Result<Option<Self>> {
+        let vault_path = run_dir
+            .join(UNTRACKED_VAULT_DIR_NAME)
+            .join(index.to_string());
+        let meta = match fs::symlink_metadata(&vault_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        Ok(Some(Self {
+            repo_path: repo_path.to_owned(),
+            vault_path,
+            is_symlink: meta.file_type().is_symlink(),
+            #[cfg(windows)]
+            is_symlink_dir: {
+                use std::os::windows::fs::FileTypeExt;
+                meta.file_type().is_symlink_dir()
+            },
+        }))
+    }
+
+    /// Whether the working tree has exactly this file.
+    pub(crate) fn is_in_place(&self, repo_root: &Path) -> bool {
+        let read = |path: &Path| raw_entry_fingerprint(path).ok().flatten();
+        let vaulted = read(&self.vault_path);
+        vaulted.is_some() && vaulted == read(&repo_root.join(&self.repo_path))
+    }
+
+    /// Put a copy into the working tree unless something else is in its place, and keep the entry
+    /// in the vault. Returns whether the file is back.
+    pub(crate) fn restore_copy(
+        &self,
+        repo_root: &Path,
+        scratch_dir: &Path,
+    ) -> std::io::Result<bool> {
+        fs::create_dir_all(scratch_dir)?;
+        // The copy is complete before it gets its name.
+        let copy = Self {
+            vault_path: scratch_dir.join("untracked"),
+            ..self.clone()
+        };
+        remove_path_if_exists(&copy.vault_path)?;
+        copy_entry_exact(
+            &self.vault_path,
+            &copy.vault_path,
+            true,
+            #[cfg(windows)]
+            self.is_symlink_dir,
+        )?;
+        let status = restore_vaulted_no_overwrite(repo_root, &copy)?;
+        Ok(matches!(status, RestoreStatus::Restored))
+    }
+}
+
 /// Manages the lifecycle of a single staged-file run.
 /// Dropping before `apply_and_merge()` or `rollback()` triggers a best-effort rollback automatically.
 pub struct GitSession {
     git: Git,
     snapshot: RepoSnapshot,
-    _lock: RepoLock,
+    lock: RepoLock,
     stash_enabled: bool,
     include_untracked: bool,
     backup: Option<BackupState>,
@@ -138,7 +199,7 @@ impl GitSession {
         Self {
             git,
             snapshot,
-            _lock: lock,
+            lock,
             stash_enabled,
             include_untracked: false,
             backup: None,
@@ -253,6 +314,7 @@ impl GitSession {
             Ok(backup) => {
                 let backup_ref = backup.backup_ref.clone();
                 self.backup = Some(backup);
+                self.record_edits_at_risk(Vec::new(), Vec::new())?;
                 Ok(backup_ref)
             }
             Err(err) => {
@@ -620,6 +682,14 @@ impl GitSession {
             planned
         };
 
+        if !paths_to_hide.is_empty() || !planned_untracked.is_empty() {
+            let untracked = planned_untracked
+                .iter()
+                .map(|(rel, _)| rel.clone())
+                .collect();
+            self.record_edits_at_risk(paths_to_hide.clone(), untracked)?;
+        }
+
         if !paths_to_hide.is_empty() {
             self.hidden_paths.clone_from(&paths_to_hide);
             // Mark hidden BEFORE mutating tracked files so a midway checkout-index error still
@@ -627,8 +697,7 @@ impl GitSession {
             self.worktree_touched = true;
             self.hidden = true;
             let stdin = encode_nul_paths(paths_to_hide.iter().map(String::as_str));
-            self.git
-                .run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
+            self.git.run_locked(CHECK_OUT, &stdin, &self.lock)?;
         }
 
         if !planned_untracked.is_empty() {
@@ -639,7 +708,12 @@ impl GitSession {
                 .run_dir
                 .join(UNTRACKED_VAULT_DIR_NAME);
             fs::create_dir_all(&vault_dir)?;
+            // For people who look into the vault of an interrupted run.
             let mut manifest = String::new();
+            for (idx, (rel, _)) in planned_untracked.iter().enumerate() {
+                let _ = writeln!(manifest, "{idx}\t{rel}");
+            }
+            let _ = fs::write(vault_dir.join("manifest.txt"), manifest);
             for (idx, (rel, expected)) in planned_untracked.into_iter().enumerate() {
                 let abs = self.snapshot.repo_root.join(&rel);
                 let meta = fs::symlink_metadata(&abs)?;
@@ -676,13 +750,50 @@ impl GitSession {
                     #[cfg(windows)]
                     is_symlink_dir,
                 });
-                let _ = writeln!(manifest, "{idx}\t{rel}");
                 prune_empty_parents(abs.parent(), &self.snapshot.repo_root);
             }
-            let _ = fs::write(vault_dir.join("manifest.txt"), manifest);
         }
 
         Ok(self.hidden_paths.len() + self.hidden_untracked.len())
+    }
+
+    /// Record which unstaged edits exist only in the backup if this run is killed from here on.
+    fn record_edits_at_risk(
+        &self,
+        hidden: Vec<String>,
+        untracked: Vec<String>,
+    ) -> Result<(), GitError> {
+        let Some(backup) = &self.backup else {
+            return Ok(());
+        };
+        let visible: Vec<String> = {
+            let hidden: HashSet<&String> = hidden.iter().collect();
+            self.snapshot
+                .unstaged_tracked
+                .iter()
+                .chain(&self.snapshot.intent_to_add)
+                .filter(|path| !hidden.contains(path))
+                .cloned()
+                .collect()
+        };
+        if hidden.is_empty() && visible.is_empty() && untracked.is_empty() {
+            return Ok(());
+        }
+        Progress::Running(AtRisk {
+            since: now_nanos(),
+            backup_ref: backup.backup_ref.clone(),
+            index_tree: backup.orig_index_tree.clone(),
+            hidden,
+            visible,
+            untracked: untracked
+                .into_iter()
+                .map(|path| (Vaulted::Hidden, path))
+                .collect(),
+            seen: false,
+            reported: false,
+        })
+        .write(&backup.run_dir)?;
+        Ok(())
     }
 
     /// Phase 5: Stage the tasks' changes, 3-way merge the hidden files they changed, and restore
@@ -909,7 +1020,7 @@ impl GitSession {
         let (restored, staged_diff_empty) = thread::scope(|scope| {
             let empty = (!allow_empty).then(|| scope.spawn(|| self.is_staged_diff_empty()));
             let restored = if untouched_restore.is_empty() {
-                Ok(Vec::new())
+                Ok(())
             } else {
                 let backup_index = &self
                     .backup
@@ -918,7 +1029,7 @@ impl GitSession {
                     .backup_index;
                 let backup_git = self.git.with_index(backup_index);
                 let stdin = encode_nul_paths(untouched_restore);
-                backup_git.run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))
+                backup_git.run_locked(CHECK_OUT, &stdin, &self.lock)
             };
             (restored, empty.map(join_scoped))
         });
@@ -1244,7 +1355,7 @@ impl GitSession {
         if !to_restore.is_empty() {
             let backup_git = self.git.with_index(&backup.backup_index);
             let stdin = encode_nul_paths(to_restore);
-            backup_git.run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
+            backup_git.run_locked(CHECK_OUT, &stdin, &self.lock)?;
         }
 
         let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
@@ -1344,15 +1455,17 @@ impl GitSession {
         }
         for git in &indexes {
             if !looked_up.is_empty() {
-                git.run_with_stdin(
+                git.run_locked(
                     &["update-index", "-z", "--add", "--remove", "--stdin"],
-                    Some(&encode_nul_paths(looked_up.iter().copied())),
+                    &encode_nul_paths(looked_up.iter().copied()),
+                    &self.lock,
                 )?;
             }
             if !added.is_empty() {
-                git.run_with_stdin(
+                git.run_locked(
                     &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                    Some(&encode_nul_paths(added.iter().copied())),
+                    &encode_nul_paths(added.iter().copied()),
+                    &self.lock,
                 )?;
             }
         }
@@ -1452,23 +1565,26 @@ impl GitSession {
             let index_discarded = self.discarded_index().is_some();
 
             if !index_discarded {
-                self.git
-                    .run(&["read-tree", "--reset", &backup.orig_index_tree])?;
+                self.git.run_locked(
+                    &["read-tree", "--reset", &backup.orig_index_tree],
+                    &[],
+                    &self.lock,
+                )?;
             }
 
             if !index_discarded && !self.snapshot.intent_to_add.is_empty() {
                 let stdin =
                     encode_nul_paths(self.snapshot.intent_to_add.iter().map(String::as_str));
-                let _ = self.git.run_with_stdin(
+                let _ = self.git.run_locked(
                     &["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                    Some(&stdin),
+                    &stdin,
+                    &self.lock,
                 );
             }
 
             if !to_restore.is_empty() {
                 let stdin = encode_nul_paths(to_restore.iter().map(String::as_str));
-                backup_git
-                    .run_with_stdin(&["checkout-index", "-f", "-z", "--stdin"], Some(&stdin))?;
+                backup_git.run_locked(CHECK_OUT, &stdin, &self.lock)?;
             }
 
             for del in &self.snapshot.worktree_deleted {
@@ -1481,14 +1597,31 @@ impl GitSession {
 
         self.hidden = false;
         self.hidden_paths.clear();
-        self.cleanup_artifacts(keep);
+        if keep && !preserve_recovery {
+            // Not every caller reports this, so leave the record as it is. The next run compares
+            // the backup with the files, and then deletes or reports it.
+            self.backup = None;
+            self.finalized = true;
+        } else {
+            self.cleanup_artifacts(keep);
+        }
         Ok(keep)
     }
 
     pub fn cleanup_artifacts(&mut self, preserve_recovery: bool) {
-        if let Some(backup) = self.backup.take()
-            && !preserve_recovery
-        {
+        if let Some(backup) = self.backup.take() {
+            let progress = if preserve_recovery {
+                Progress::Reported {
+                    backup_ref: backup.backup_ref.clone(),
+                }
+            } else {
+                Progress::NothingAtRisk
+            };
+            let _ = progress.write(&backup.run_dir);
+            if preserve_recovery {
+                self.finalized = true;
+                return;
+            }
             // Compare-and-delete: once something else repoints the ref, it no longer holds this
             // run's backup, so leave it to whoever owns it now.
             if let (Some(backup_ref), Some(backup_commit)) =
@@ -1505,6 +1638,9 @@ impl GitSession {
     }
 }
 
+/// Overwrite the listed files with their content in the index.
+const CHECK_OUT: &[&str] = &["checkout-index", "-f", "-z", "--stdin"];
+
 /// Most changed files that are staged with `git add`; see `GitSession::stage_paths`.
 const PATHSPEC_ADD_LIMIT: usize = 100;
 
@@ -1512,6 +1648,8 @@ const PATHSPEC_ADD_LIMIT: usize = 100;
 /// writes its own ref instead of pushing onto a shared list such as `refs/stash`, whose
 /// positional indexes shift under concurrent writers (lint-staged#1877).
 pub const BACKUP_REF_PREFIX: &str = "refs/staged-backup/";
+/// Name prefix of the per-run scratch directories in `git_dir`; the backup ref has the same ID.
+pub(crate) const RUN_DIR_PREFIX: &str = "staged-run-";
 
 fn backup_message(run_id: &str) -> String {
     format!("staged automatic backup ({run_id})")
@@ -1560,7 +1698,7 @@ fn merge_unique_paths(first: &[String], second: &[String]) -> Vec<String> {
 
 /// Refuse hiding a tracked path if it is occupied on disk by a directory (which could hold ignored
 /// files) or if any ancestor inside `repo_root` is a non-directory, symlink, or inaccessible.
-fn check_tracked_hide_safe(repo_root: &Path, rel: &str) -> Result<(), GitError> {
+pub(crate) fn check_tracked_hide_safe(repo_root: &Path, rel: &str) -> Result<(), GitError> {
     let rel_path = Path::new(rel);
     let mut cur = repo_root.to_path_buf();
     let mut cur_rel = PathBuf::new();
@@ -1600,7 +1738,7 @@ fn check_tracked_hide_safe(repo_root: &Path, rel: &str) -> Result<(), GitError> 
 /// Remove a tracked file that was deleted in the pre-run working tree ONLY when every ancestor
 /// inside `repo_root` is a real directory (never following a symlink outside the repository) and
 /// the leaf itself is not a directory.
-fn remove_worktree_deleted_safe(repo_root: &Path, rel: &str) {
+pub(crate) fn remove_worktree_deleted_safe(repo_root: &Path, rel: &str) {
     let rel_path = Path::new(rel);
     let mut cur = repo_root.to_path_buf();
     let comps: Vec<Component<'_>> = rel_path.components().collect();
@@ -1649,7 +1787,7 @@ enum RestoreStatus {
     Collided,
 }
 
-fn is_cross_device_or_unsupported(err: &std::io::Error) -> bool {
+pub(crate) fn is_cross_device_or_unsupported(err: &std::io::Error) -> bool {
     if matches!(
         err.kind(),
         ErrorKind::CrossesDevices | ErrorKind::Unsupported
@@ -1956,9 +2094,12 @@ fn create_run_dir(git_dir: &Path) -> Result<(String, PathBuf), GitError> {
     let mut collision = None;
     for _ in 0..8 {
         let run_id = new_run_id();
-        let run_dir = git_dir.join(format!("staged-run-{run_id}"));
+        let run_dir = git_dir.join(format!("{RUN_DIR_PREFIX}{run_id}"));
         match fs::create_dir(&run_dir) {
-            Ok(()) => return Ok((run_id, run_dir)),
+            Ok(()) => {
+                Progress::NothingAtRisk.write(&run_dir)?;
+                return Ok((run_id, run_dir));
+            }
             Err(err) if err.kind() == ErrorKind::AlreadyExists => collision = Some(err),
             Err(err) => return Err(err.into()),
         }

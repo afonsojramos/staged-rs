@@ -156,6 +156,34 @@ impl Progress {
     }
 }
 
+/// Delete a run directory that is recorded as [`Progress::NothingAtRisk`]. The record goes last. When
+/// this is killed halfway, or Git still writes to a backup that a killed run never finished, the
+/// next run sees the record and tries again. Without one, it would keep the rest forever.
+pub(crate) fn delete_run_dir(run_dir: &Path) {
+    let Ok(entries) = fs::read_dir(run_dir) else {
+        return;
+    };
+    let mut is_empty = true;
+    for entry in entries.flatten() {
+        if entry.file_name() == STATE_FILE_NAME {
+            continue;
+        }
+        let path = entry.path();
+        let deleted = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_file(path)
+        };
+        is_empty &= deleted.is_ok();
+    }
+    if is_empty {
+        let _ = fs::remove_file(run_dir.join(STATE_FILE_NAME));
+        if fs::remove_dir(run_dir).is_err() {
+            let _ = Progress::NothingAtRisk.write(run_dir);
+        }
+    }
+}
+
 pub(crate) fn now_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -365,16 +393,14 @@ impl Recovery<'_> {
     }
 
     fn delete(&self, name: &str, backup_ref: &BackupRef) {
+        // First, so that a kill in between leaves a directory that the next run deletes.
+        let _ = Progress::NothingAtRisk.write(self.run_dir);
         if let BackupRef::At(commit) = backup_ref {
             let _ = self
                 .git
                 .raw(&["update-ref", "--no-deref", "-d", name, commit], None);
         }
-        // Git may still be writing to a backup that the killed run never finished. Then a later run
-        // deletes what is left.
-        if fs::remove_dir_all(self.run_dir).is_err() {
-            let _ = Progress::NothingAtRisk.write(self.run_dir);
-        }
+        delete_run_dir(self.run_dir);
     }
 
     /// Put back what is safe to put back, and compare the rest with the backup.
@@ -539,6 +565,34 @@ fn paths(raw: &[u8]) -> HashSet<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Something can stop the deletion at any entry: a kill, or here a directory without permission.
+    #[cfg(unix)]
+    #[test]
+    fn a_run_directory_that_is_half_deleted_keeps_its_record() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("staged-half-deleted-{}", std::process::id()));
+        let locked = dir.join("merge/b");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("file"), "x").unwrap();
+        fs::write(dir.join("base.index"), "x").unwrap();
+        Progress::NothingAtRisk.write(&dir).unwrap();
+        let set_mode =
+            |mode| fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+
+        set_mode(0o500);
+        delete_run_dir(&dir);
+        // Permissions do not stop root.
+        if dir.exists() {
+            let text = fs::read_to_string(dir.join(STATE_FILE_NAME)).unwrap();
+            assert_eq!(Progress::parse(&text), Some(Progress::NothingAtRisk));
+            assert!(!dir.join("base.index").exists());
+            set_mode(0o700);
+            delete_run_dir(&dir);
+        }
+        assert!(!dir.exists());
+    }
 
     #[test]
     fn progress_round_trips_and_rejects_a_cut_file() {

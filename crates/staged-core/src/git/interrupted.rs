@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::inspect::RepoLock;
-use super::merge::checkout_prefix_arg;
+use super::merge::{checkout_prefix_arg, exceeds_prefixed_path_limit};
 use super::state::{
     BACKUP_REF_PREFIX, RUN_DIR_PREFIX, VaultedFile, check_tracked_hide_safe,
     is_cross_device_or_unsupported, remove_worktree_deleted_safe,
@@ -447,8 +447,11 @@ impl Recovery<'_> {
         let staging = self.run_dir.join("restore");
         let _ = fs::remove_dir_all(&staging);
         fs::create_dir_all(&staging)?;
-        if !edited.is_empty() {
-            let stdin = encode_nul_paths(edited.iter().map(|path| path.as_str()));
+        // Below the run directory, a long path can be too long for the system.
+        let fits = |path: &str| !exceeds_prefixed_path_limit(&staging, path.len());
+        let mut complete_first = edited.iter().filter(|path| fits(path)).peekable();
+        if complete_first.peek().is_some() {
+            let stdin = encode_nul_paths(complete_first.map(|path| path.as_str()));
             let prefix = checkout_prefix_arg(&staging);
             backup.run_with_stdin(
                 &["checkout-index", &prefix, "-f", "-z", "--stdin"],
@@ -475,15 +478,22 @@ impl Recovery<'_> {
                 outcome.missing.push((*path).clone());
                 continue;
             }
-            match fs::rename(staging.join(path), self.repo_root.join(path)) {
-                Ok(()) => {}
-                // `git_dir` is on another file system.
-                Err(err) if is_cross_device_or_unsupported(&err) => backup.run_locked(
+            let in_place = if fits(path) {
+                match fs::rename(staging.join(path), self.repo_root.join(path)) {
+                    Ok(()) => false,
+                    // `git_dir` is on another file system.
+                    Err(err) if is_cross_device_or_unsupported(&err) => true,
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                true
+            };
+            if in_place {
+                backup.run_locked(
                     &["checkout-index", "-f", "-z", "--stdin"],
                     &encode_nul_paths([path.as_str()]),
                     self.lock,
-                )?,
-                Err(err) => return Err(err.into()),
+                )?;
             }
             outcome.restored.push((*path).clone());
         }

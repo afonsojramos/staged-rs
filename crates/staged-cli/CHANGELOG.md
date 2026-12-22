@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.2.0...staged-cli-v0.3.0) (2026-12-22)
+
+
+### Miscellaneous Chores
+
+* **staged-cli:** Synchronize staged-rs versions
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.2.0 to 0.3.0
+
 ## [0.2.0](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.1.0...staged-cli-v0.2.0) (2026-12-22)
 
 

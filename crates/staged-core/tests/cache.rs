@@ -1499,7 +1499,11 @@ fn a_change_to_a_hidden_file_reaches_the_rules_without_inputs() {
 #[test]
 fn a_skipped_check_runs_after_all_when_a_generator_changes_its_inputs() {
     let fx = Fixture::new("generator-check");
-    let generate = fx.tool("generate", "sleep 0.1; cat a.txt > other.md");
+    // A check is not remembered when its input changes meanwhile, so this only writes when it has to.
+    let generate = fx.tool(
+        "generate",
+        "sleep 0.1; cmp -s a.txt other.md || cat a.txt > other.md",
+    );
     let check = fx.tool("check", "! grep -q BAD other.md");
     let rules = StaticRules::new(vec![
         StaticRule {
@@ -1521,6 +1525,7 @@ fn a_skipped_check_runs_after_all_when_a_generator_changes_its_inputs() {
     fx.git(&["add", "x.log"]);
     run();
     run();
+    assert_eq!(cached(&run()), [true, false]);
     let before = fx.runs("generate");
     fx.write("a.txt", "BAD\n");
     fx.git(&["add", "a.txt"]);

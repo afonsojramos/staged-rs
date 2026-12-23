@@ -44,7 +44,7 @@ pub struct RepoSnapshot {
     /// `HEAD`, so every backup commit shares one base even if `HEAD` moves mid-run.
     pub head_oid: Option<String>,
     pub in_merge_or_rebase: bool,
-    /// The files to check (excludes staged deletions).
+    /// The files to check. Staged deletions are only among them when `--diff-filter` asks for them.
     pub staged_files: Vec<StagedFile>,
     /// All tracked files with unstaged working-tree edits or deletions (includes partially staged).
     pub unstaged_tracked: Vec<String>,
@@ -65,6 +65,11 @@ pub(crate) struct Details {
     pub unmerged: Vec<String>,
     /// Every file with a staged change, also a deletion.
     pub staged: HashSet<String>,
+    /// Files whose deletion is staged, and that are not on disk either.
+    pub gone: Vec<String>,
+    /// Files whose deletion is staged, and that the user kept on disk (`git rm --cached`). Git
+    /// has their content nowhere.
+    pub kept: Vec<String>,
 }
 
 /// Exclusive per-worktree run lock on `<git_dir>/staged.lock`.
@@ -369,7 +374,10 @@ pub(crate) fn inspect_staged(
     });
     let head_oid = head_oid?;
 
-    let mut parsed = parse_porcelain_z(&raw_status?, &Paths::new(&repo_root, cwd))?.merged()?;
+    // Without a filter, a staged deletion leaves nothing to check.
+    let with_deleted = diff_filter.is_some();
+    let mut parsed =
+        parse_porcelain_z(&raw_status?, &Paths::new(&repo_root, cwd), with_deleted)?.merged()?;
     let partially_staged = parsed.partially_staged;
 
     // Authoritatively filter staged files by their Git index mode (excluding `120000` symlinks
@@ -507,7 +515,7 @@ fn inspect_listed(
     });
     let head_oid = head_oid?;
     let paths = Paths::new(&repo_root, cwd);
-    let status = parse_porcelain_z(&raw_status?, &paths)?;
+    let status = parse_porcelain_z(&raw_status?, &paths, false)?;
 
     let partial: HashSet<&str> = status.partially_staged.iter().map(String::as_str).collect();
     let staged_files = parse(&raw_files?)?
@@ -656,7 +664,12 @@ impl ParsedStatus {
     }
 }
 
-fn parse_porcelain_z(raw: &[u8], paths: &Paths<'_>) -> Result<ParsedStatus, GitError> {
+/// `with_deleted` counts a staged deletion as a staged file.
+fn parse_porcelain_z(
+    raw: &[u8],
+    paths: &Paths<'_>,
+    with_deleted: bool,
+) -> Result<ParsedStatus, GitError> {
     let mut staged_files = Vec::new();
     let mut partially_staged = Vec::new();
     let mut unstaged_tracked = Vec::new();
@@ -704,15 +717,27 @@ fn parse_porcelain_z(raw: &[u8], paths: &Paths<'_>) -> Result<ParsedStatus, GitE
         }
 
         let is_deleted = x == b'D';
+        let mut is_directory = false;
+        if is_deleted {
+            match fs::symlink_metadata(paths.repo_root.join(&repo_path)) {
+                Err(_) => details.gone.push(repo_path.clone()),
+                Ok(meta) if meta.is_file() || meta.is_symlink() => {
+                    details.kept.push(repo_path.clone());
+                }
+                Ok(meta) => is_directory = meta.is_dir(),
+            }
+        }
         let is_changed = matches!(x, b'M' | b'A' | b'R' | b'C' | b'T');
         if is_changed || is_deleted {
             details.staged.insert(repo_path.clone());
         }
 
+        // A task that gets a directory would work on files that nobody meant.
+        let staged = is_changed || (with_deleted && is_deleted && !is_directory);
         let unstaged_modified = matches!(y, b'M' | b'T');
         let unstaged_deleted = y == b'D';
 
-        if is_changed {
+        if staged {
             let state = if unstaged_modified || unstaged_deleted {
                 partially_staged.push(repo_path.clone());
                 StagedState::PartiallyStaged
@@ -749,7 +774,7 @@ pub(crate) fn list_untracked(snapshot: &RepoSnapshot) -> Result<Vec<String>, Git
     }
     let status = read_status(&git, true)?;
     let paths = Paths::new(&snapshot.repo_root, &snapshot.repo_root);
-    Ok(parse_porcelain_z(&status, &paths)?.untracked_files)
+    Ok(parse_porcelain_z(&status, &paths, false)?.untracked_files)
 }
 
 /// Compute a forward-slash relative path from `base` to `target`.

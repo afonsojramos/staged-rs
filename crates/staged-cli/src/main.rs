@@ -58,7 +58,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Args, Parser};
 use staged_core::{CacheMode, CancelToken, CommandResolver, RunOptions, RunStatus};
 
 use crate::config::{ExplicitConfigResolver, LoadOptions, load_explicit_config};
@@ -88,7 +88,9 @@ fn parse_concurrent(raw: &str) -> Result<ConcurrentArg, String> {
 #[command(
     name = "staged",
     version,
-    about = "Fast native runner for tasks on Git staged files"
+    about = "Fast native runner for tasks on Git staged files",
+    // A flag that a script passes twice counts once, and the last value counts.
+    args_override_self = true
 )]
 struct Cli {
     /// Path to a JSON, YAML, TOML, JS, or TS staged config file, or `-` to read JSON from stdin.
@@ -103,12 +105,18 @@ struct Cli {
     #[arg(long = "repo-root")]
     repo_root: Option<PathBuf>,
 
-    /// Run tasks on all files tracked in Git instead of only staged files.
-    #[arg(short = 'a', long = "all", conflicts_with = "diff")]
+    /// Run tasks on all files tracked in Git instead of only staged files. Implies `--no-stash`
+    /// and `--allow-empty`.
+    #[arg(
+        short = 'a',
+        long = "all",
+        conflicts_with = "diff",
+        overrides_with = "no_all"
+    )]
     all: bool,
 
     /// Allow tasks to leave an empty staged diff without failing.
-    #[arg(long = "allow-empty")]
+    #[arg(long = "allow-empty", overrides_with = "no_allow_empty")]
     allow_empty: bool,
 
     /// Force ANSI color output in tasks (`--no-color` disables it).
@@ -150,14 +158,15 @@ struct Cli {
     no_cache: bool,
 
     /// Run all tasks to completion even if one fails before rolling back.
-    #[arg(long = "continue-on-error")]
+    #[arg(long = "continue-on-error", overrides_with = "no_continue_on_error")]
     continue_on_error: bool,
 
     /// Enable detailed debug trace with per-step timings.
-    #[arg(short = 'd', long = "debug")]
+    #[arg(short = 'd', long = "debug", overrides_with = "no_debug")]
     debug: bool,
 
     /// Override the default staged file lookup with a `git diff` range (e.g. `origin/main...HEAD`).
+    /// Implies `--no-stash`.
     #[arg(long = "diff")]
     diff: Option<String>,
 
@@ -166,7 +175,7 @@ struct Cli {
     diff_filter: Option<String>,
 
     /// Fail with exit code 1 if any task changes a tracked file.
-    #[arg(long = "fail-on-changes")]
+    #[arg(long = "fail-on-changes", overrides_with = "no_fail_on_changes")]
     fail_on_changes: bool,
 
     /// Hide unstaged changes from partially-staged files before running tasks (default: true).
@@ -181,12 +190,17 @@ struct Cli {
     no_hide_partially_staged: bool,
 
     /// Hide ALL unstaged tracked changes before running tasks.
-    #[arg(long = "hide-unstaged")]
+    #[arg(long = "hide-unstaged", overrides_with = "no_hide_unstaged")]
     hide_unstaged: bool,
 
     /// Hide ALL unstaged tracked changes and untracked files before running tasks.
-    #[arg(long = "hide-all")]
+    #[arg(long = "hide-all", overrides_with = "no_hide_all")]
     hide_all: bool,
+
+    /// Back up the original state and restore it on error (default: true, or false with `--all` or
+    /// `--diff`).
+    #[arg(long = "stash", overrides_with = "no_stash")]
+    stash: bool,
 
     /// Disable the backup snapshot and rollback on error (partially-staged hunks are still hidden
     /// unless `--no-hide-partially-staged` is also passed).
@@ -194,11 +208,11 @@ struct Cli {
     no_stash: bool,
 
     /// Suppress console output.
-    #[arg(short = 'q', long = "quiet")]
+    #[arg(short = 'q', long = "quiet", overrides_with = "no_quiet")]
     quiet: bool,
 
     /// Pass file paths relative to cwd instead of absolute paths.
-    #[arg(short = 'r', long = "relative")]
+    #[arg(short = 'r', long = "relative", overrides_with = "no_relative")]
     relative: bool,
 
     /// Revert to original state in case of errors (default: true, or false with
@@ -211,12 +225,41 @@ struct Cli {
     no_revert: bool,
 
     /// Show full task stdout/stderr even when tasks succeed.
-    #[arg(short = 'v', long = "verbose")]
+    #[arg(short = 'v', long = "verbose", overrides_with = "no_verbose")]
     verbose: bool,
 
     /// Maximum command-line length (bytes) before chunking file arguments.
     #[arg(long = "max-arg-length")]
     max_arg_length: Option<usize>,
+
+    #[command(flatten)]
+    negated: Negated,
+}
+
+/// lint-staged accepts every flag with `no-`. The last one counts, so most of these only turn off
+/// what a script passes before them, and clap needs no more than to know them.
+#[derive(Debug, Args)]
+struct Negated {
+    #[arg(long, hide = true)]
+    no_all: bool,
+    #[arg(long, hide = true)]
+    no_allow_empty: bool,
+    #[arg(long, hide = true)]
+    no_continue_on_error: bool,
+    #[arg(long, hide = true)]
+    no_debug: bool,
+    #[arg(long, hide = true)]
+    no_fail_on_changes: bool,
+    #[arg(long, hide = true)]
+    no_hide_unstaged: bool,
+    #[arg(long, hide = true)]
+    no_hide_all: bool,
+    #[arg(long, hide = true)]
+    no_quiet: bool,
+    #[arg(long, hide = true)]
+    no_relative: bool,
+    #[arg(long, hide = true)]
+    no_verbose: bool,
 }
 
 fn main() -> ExitCode {
@@ -280,7 +323,7 @@ fn main() -> ExitCode {
         let _ = cli.hide_partially_staged;
         true
     };
-    let stash = !cli.no_stash && cli.diff.is_none() && !cli.all;
+    let stash = cli.stash || !(cli.no_stash || cli.all || cli.diff.is_some());
     // lint-staged keeps a `--fail-on-changes` run's fixes in the working tree for review unless
     // `--revert` is passed, and disables revert whenever backup stash is disabled. `--check` never
     // leaves a change behind.
@@ -332,7 +375,7 @@ fn main() -> ExitCode {
         revert,
         fail_on_changes: cli.fail_on_changes || cli.check,
         fail_on_staged_changes: cli.check,
-        allow_empty: cli.allow_empty || cli.all,
+        allow_empty: cli.allow_empty || (cli.all && !cli.negated.no_allow_empty),
         relative: cli.relative,
         continue_on_error: cli.continue_on_error,
         cache: if cli.no_cache {

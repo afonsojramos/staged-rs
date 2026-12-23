@@ -49,11 +49,17 @@ jobs:
       - name: Install lint-staged and picomatch
         run: npm ci --ignore-scripts
         working-directory: fuzz
+      - name: Pass the tests of lint-staged
+        run: python3 fuzz/suite.py
       - name: Match globs like picomatch
+        if: ${{ !cancelled() }}
         run: python3 fuzz/globs.py --seed "$SEED" --count "$((20000 * SCALE))"
       - name: End like lint-staged
         if: ${{ !cancelled() }}
         run: python3 fuzz/lint_staged.py --seed "$SEED" --count "$((1000 * SCALE))"
+      - name: Check a monorepo like lint-staged
+        if: ${{ !cancelled() }}
+        run: python3 fuzz/discovery.py --seed "$SEED" --count "$((1000 * SCALE))"
       - name: Never skip a check that fails
         if: ${{ !cancelled() }}
         run: python3 fuzz/skips.py --seed "$SEED" --count "$((100 * SCALE))"

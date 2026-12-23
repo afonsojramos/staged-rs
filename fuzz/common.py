@@ -39,12 +39,13 @@ def write(path, lines):
     path.write_text("".join(f"{line}\n" for line in lines))
 
 
-def arguments(description, count):
+def arguments(description, count=None):
     parser = argparse.ArgumentParser(
         description=description, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--seed", type=int, default=1, help="the first seed (default: 1)")
-    parser.add_argument("--count", type=int, default=count, help=f"how many (default: {count})")
+    if count:
+        parser.add_argument("--seed", type=int, default=1, help="the first seed (default: 1)")
+        parser.add_argument("--count", type=int, default=count, help=f"how many (default: {count})")
     parser.add_argument(
         "--staged",
         default=HERE.parent / "target/release/staged",

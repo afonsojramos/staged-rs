@@ -1,11 +1,13 @@
-# Random tests
+# Comparisons with lint-staged
 
-These scripts run `staged` on random repositories and compare the result with a reference. They need Python 3.10, Node.js 22.22.1 or later, and a Unix shell.
+These scripts compare `staged` with `lint-staged` and `picomatch`, or with itself. They need Python 3.10, Node.js 22.22.1 or later, and a Unix shell.
 
 | Script | Compares | Reference |
 | --- | --- | --- |
-| `lint_staged.py` | The exit status, files, modes, index, and commit after a run | `lint-staged` 17.7.0 |
-| `globs.py` | The paths that a glob matches | `picomatch` 4.0.7 |
+| `suite.py` | The end-to-end and integration tests of `lint-staged`, with `staged` in its place | The expectations of these tests |
+| `lint_staged.py` | The exit status, files, modes, index, and commit after a run in a random repository | `lint-staged` 17.7.1 |
+| `discovery.py` | The commands that run in a random monorepo, their directories, and their files | `lint-staged` 17.7.1 |
+| `globs.py` | The paths that a random glob matches | `picomatch` 4.0.7 |
 | `skips.py` | Runs that may skip a `check` with `inputs` | The same run with `--no-cache` |
 
 ## Run them
@@ -14,12 +16,14 @@ These scripts run `staged` on random repositories and compare the result with a 
 cargo build --release -p staged-cli
 cargo build --release -p staged-core --example match_globs
 npm ci --prefix fuzz --ignore-scripts
+python3 fuzz/suite.py
 python3 fuzz/globs.py
+python3 fuzz/discovery.py
 python3 fuzz/lint_staged.py
 python3 fuzz/skips.py
 ```
 
-`--seed` sets the first seed, and `--count` sets how many cases to run. `--staged` tests another build.
+`--staged` tests another build. In the scripts with random cases, `--seed` sets the first seed, and `--count` sets how many cases to run.
 
 ## Repeat a failure
 
@@ -29,9 +33,19 @@ A failure prints the seed of its case:
 python3 fuzz/lint_staged.py --seed 975 --count 1
 ```
 
-`globs.py` prints the globs instead.
+`globs.py` prints the globs instead, and `suite.py` prints the name of the test.
 
-`lint_staged.py` leaves out the cases in which `staged` differs from `lint-staged` on purpose. The start of the script lists them. When you find a new difference, decide whether it is a bug before you add it to the list.
+## Differences on purpose
+
+`staged` differs from `lint-staged` on purpose in some cases. `suite.py` lists the tests that expect something else, and says why. The other scripts leave such cases out, and list them at the start. When you find a new difference, decide whether it is a bug before you add it to a list.
+
+## Update lint-staged
+
+1. Change the version of `lint-staged` in `package.json`, and run `npm install --package-lock-only`.
+2. Set `COMMIT` in `suite.py` to the commit of that release.
+3. Run `suite.py`, `lint_staged.py`, and `discovery.py`.
+
+`suite.py` does not change the tests of `lint-staged`. It replaces `lib/index.js` and `bin/lint-staged.js` with the files in `suite/`, which run `staged` and add the words that the tests look for.
 
 ## In CI
 

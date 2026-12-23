@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::inspect::{RepoLock, RepoSnapshot};
+use super::inspect::{Details, RepoLock, RepoSnapshot};
 use super::interrupted::{AtRisk, Progress, Vaulted, delete_run_dir, now_nanos};
 use super::merge::{MergeFileResult, PartialMergeBatch, merge_partial_files, write_conflict_patch};
 use super::{Git, GitError, encode_nul_paths, join_scoped};
@@ -208,6 +208,10 @@ impl VaultedFile {
 pub struct GitSession {
     git: Git,
     snapshot: RepoSnapshot,
+    details: Details,
+    /// Whether `--all` or `--diff` chose the files, so that tasks also change files that are not
+    /// staged.
+    chooses_files: bool,
     lock: RepoLock,
     stash_enabled: bool,
     include_untracked: bool,
@@ -243,6 +247,8 @@ impl GitSession {
         Self {
             git,
             snapshot,
+            details: Details::default(),
+            chooses_files: false,
             lock,
             stash_enabled,
             include_untracked: false,
@@ -257,6 +263,13 @@ impl GitSession {
             hidden: false,
             finalized: false,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_details(mut self, details: Details, chooses_files: bool) -> Self {
+        self.details = details;
+        self.chooses_files = chooses_files;
+        self
     }
 
     /// Enable backing up, hiding, and restoring untracked non-ignored files (`--hide-all`).
@@ -277,7 +290,10 @@ impl GitSession {
         self.pre_task_index_tree = match &self.backup {
             Some(backup) => Some(backup.orig_index_tree.clone()),
             // Fails for an index with conflicts, which only `--diff` accepts.
-            None if record_index || self.pending_default_index().is_some() => {
+            None if record_index
+                || self.pending_default_index().is_some()
+                || !self.drafts().is_empty() =>
+            {
                 self.git.run_string(&["write-tree"]).ok()
             }
             None => None,
@@ -322,21 +338,22 @@ impl GitSession {
     /// Whether a hidden file has the content that hiding gave it. Git can report such a file as
     /// modified, because a filter does not have to turn it back into what is in the index.
     fn is_checked_out(&self, path: &str) -> bool {
-        let Some(backup) = &self.backup else {
-            return true;
-        };
-        let blob = format!("{}:{path}", backup.orig_index_tree);
+        self.backup
+            .as_ref()
+            .is_none_or(|backup| self.is_version_of(&backup.orig_index_tree, path))
+    }
+
+    /// Whether a file on disk is what Git would check out from `tree`.
+    fn is_version_of(&self, tree: &str, path: &str) -> bool {
         let on_disk = self.snapshot.repo_root.join(path);
-        match (
-            self.git.run(&["cat-file", "--filters", &blob]),
-            fs::symlink_metadata(&on_disk),
-        ) {
-            // Filters do not apply to symlinks, so Git reports one only when it changed.
-            (Ok(staged), Ok(meta)) if meta.is_file() => {
-                fs::read(&on_disk).is_ok_and(|bytes| bytes == staged)
-            }
-            _ => false,
+        // Filters do not apply to symlinks, so Git reports one only when it changed.
+        if !fs::symlink_metadata(&on_disk).is_ok_and(|meta| meta.is_file()) {
+            return false;
         }
+        let blob = format!("{tree}:{path}");
+        self.git
+            .run(&["cat-file", "--filters", &blob])
+            .is_ok_and(|version| fs::read(&on_disk).is_ok_and(|bytes| bytes == version))
     }
 
     /// What the tasks changed, anywhere in the repository. Empty when no tasks ran.
@@ -841,16 +858,16 @@ impl GitSession {
         }
 
         if !planned_untracked.is_empty() {
-            let vault_dir = self
+            let backup = self
                 .backup
                 .as_ref()
-                .expect("backup must exist before vaulting")
-                .run_dir
-                .join(UNTRACKED_VAULT_DIR_NAME);
+                .expect("backup must exist before vaulting");
+            let vault_dir = backup.run_dir.join(UNTRACKED_VAULT_DIR_NAME);
             fs::create_dir_all(&vault_dir)?;
             // For people who look into the vault of an interrupted run.
+            let moved = planned_untracked.iter().map(|(rel, _)| rel);
             let mut manifest = String::new();
-            for (idx, (rel, _)) in planned_untracked.iter().enumerate() {
+            for (idx, rel) in moved.enumerate() {
                 let _ = writeln!(manifest, "{idx}\t{rel}");
             }
             let _ = fs::write(vault_dir.join("manifest.txt"), manifest);
@@ -967,8 +984,8 @@ impl GitSession {
     }
 
     /// Phase 5: Stage the tasks' changes, 3-way merge the hidden files they changed, and restore
-    /// untouched hidden edits. When `opts.stage_changes` is `false` (e.g. `--diff` mode), checks
-    /// `--fail-on-changes` without mutating the Git index.
+    /// untouched hidden edits. When `opts.stage_changes` is `false`, checks `--fail-on-changes`
+    /// without mutating the Git index.
     pub fn apply_and_merge(
         &mut self,
         targeted_files: &BTreeSet<String>,
@@ -1009,7 +1026,7 @@ impl GitSession {
             }
         }
 
-        // `--diff` mode: never mutate the index. If a direct caller hid changes before passing
+        // Never mutate the index. If a direct caller hid changes before passing
         // `stage_changes = false`, still restore hidden edits instead of discarding the vault.
         if !stage_changes {
             if self.hidden {
@@ -1325,7 +1342,7 @@ impl GitSession {
         Ok((modified, recovery))
     }
 
-    /// The changed files to stage. `git commit <paths>` only takes the files that rules matched.
+    /// The changed files that count. `git commit <paths>` only takes the files that rules matched.
     fn part_of_commit(&self, changed: &[String], targeted_files: &BTreeSet<String>) -> Vec<String> {
         let all = self.pending_default_index().is_none();
         changed
@@ -1619,17 +1636,90 @@ impl GitSession {
         by_tasks: &TaskChanges,
         targeted_files: &BTreeSet<String>,
     ) -> Result<(), GitError> {
-        let unstaged = self.part_of_commit(&by_tasks.unstaged, targeted_files);
+        let default_index = self.pending_default_index();
+        let drafts = self.drafts();
+        self.unstage(
+            by_tasks
+                .index
+                .iter()
+                .map(String::as_str)
+                .filter(|path| drafts.contains(path)),
+        )?;
+        let to_stage = |changed: &[String]| -> Vec<String> {
+            let mut paths = self.part_of_commit(changed, targeted_files);
+            paths.retain(|path| {
+                // With `--all` or `--diff`, rules also match files outside a `git commit <paths>`,
+                // which can have something else staged for a later commit.
+                let is_outside = self.chooses_files
+                    && default_index.is_some()
+                    && !self.details.staged.contains(path);
+                !is_outside && !drafts.contains(path.as_str())
+            });
+            paths
+        };
+        let unstaged = to_stage(&by_tasks.unstaged);
         self.stage_paths(&self.git, &unstaged)?;
-        if let Some(default_index) = self.pending_default_index() {
+        if let Some(default_index) = &default_index {
             let git = self.git.with_index(default_index);
             self.stage_paths(&git, &unstaged)?;
             // Tasks staged these only in the other index. Git refuses some of them, such as files
             // outside a sparse checkout, and the commit is right without it.
-            let self_staged = self.part_of_commit(&by_tasks.self_staged, targeted_files);
+            let self_staged = to_stage(&by_tasks.self_staged);
             let _ = self.stage_paths(&git, &self_staged);
         }
         Ok(())
+    }
+
+    /// Give these files the index entries that they had before the tasks, because a task ran
+    /// `git add` on a draft.
+    fn unstage<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Result<(), GitError> {
+        let paths: Vec<&str> = paths.collect();
+        let Some(tree) = self
+            .pre_task_index_tree
+            .as_deref()
+            .filter(|_| !paths.is_empty())
+        else {
+            return Ok(());
+        };
+        let from_stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
+        let source = format!("--source={tree}");
+        self.git.run_locked(
+            &[&["restore", "--staged", &source], &from_stdin[..]].concat(),
+            &encode_nul_paths(paths.iter().copied()),
+            &self.lock,
+        )?;
+        // A tree cannot have these entries.
+        let intended: Vec<&str> = self
+            .snapshot
+            .intent_to_add
+            .iter()
+            .map(String::as_str)
+            .filter(|path| paths.contains(path))
+            .collect();
+        if !intended.is_empty() {
+            self.git.run_locked(
+                &[&["add", "-N"], &from_stdin[..]].concat(),
+                &encode_nul_paths(intended),
+                &self.lock,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Files that only have unstaged changes, which the tasks saw. Staging what a task changed
+    /// there would stage the changes of the user too, and the file is not part of the commit.
+    fn drafts(&self) -> HashSet<&str> {
+        if !self.chooses_files {
+            return HashSet::new();
+        }
+        let hidden: HashSet<&String> = self.hidden_paths.iter().collect();
+        self.snapshot
+            .unstaged_tracked
+            .iter()
+            .chain(&self.snapshot.intent_to_add)
+            .filter(|path| !hidden.contains(path) && !self.details.staged.contains(*path))
+            .map(String::as_str)
+            .collect()
     }
 
     /// Stage `paths` from the working tree into the index of `git`.

@@ -1141,3 +1141,168 @@ fn hidden_file_with_a_lossy_filter_is_not_a_task_change() {
     );
     assert_eq!(repo.git(&["cat-file", "-p", ":f.lossy"]), "x\n");
 }
+
+/// `--all` and `--diff` only choose the files. A fix is staged, and what the user did not stage
+/// stays out of the index, also when a task fails.
+#[cfg(unix)]
+#[test]
+fn all_and_diff_keep_unstaged_changes_out_of_the_index() {
+    for (all, diff) in [(true, None), (false, Some("HEAD~1".to_owned()))] {
+        for (stash, fails) in [(false, false), (false, true), (true, false), (true, true)] {
+            let context = format!("all: {all}, stash: {stash}, fails: {fails}");
+            let repo = Repo::new("all-and-diff");
+            fs::write(repo.root.join("b.txt"), "raw\n").unwrap();
+            repo.git(&["add", "b.txt"]);
+            repo.git(&["commit", "-q", "-m", "b"]);
+            repo.stage_partial();
+
+            let script = format!(
+                r#"grep -q unstaged "$@" && exit 9
+                for f; do sed 's/^raw$/fixed/; s/^staged$/fixed/' "$f" > .git/new && cat .git/new > "$f"; done
+                exit {}"#,
+                i32::from(fails)
+            );
+            let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh(&script)])]);
+            let options = RunOptions {
+                all,
+                diff: diff.clone(),
+                stash,
+                ..repo.options()
+            };
+            let outcome =
+                staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+            let status = if fails {
+                RunStatus::TaskFailed
+            } else {
+                RunStatus::Success
+            };
+            assert_eq!(outcome.status, status, "{context}");
+
+            // Without a backup, the fixes stay, like in a run on staged files.
+            let is_restored = fails && stash;
+            let (a, b) = if is_restored {
+                (STAGED.to_owned(), "raw\n")
+            } else {
+                (STAGED.replace("staged", "fixed"), "fixed\n")
+            };
+            let on_disk = |name: &str| fs::read_to_string(repo.root.join(name)).unwrap();
+            assert_eq!(repo.git(&["show", ":a.txt"]), a, "{context}");
+            assert_eq!(on_disk("a.txt"), format!("{a}unstaged\n"), "{context}");
+            assert_eq!(repo.git(&["show", ":b.txt"]), b, "{context}");
+            assert_eq!(on_disk("b.txt"), b, "{context}");
+            assert_eq!(repo.git(&["for-each-ref", "refs/staged-backup"]), "");
+        }
+    }
+}
+
+/// `--diff` can check a repository in the middle of a merge, where Git cannot make a backup.
+#[cfg(unix)]
+#[test]
+fn diff_works_next_to_conflicts_but_not_with_a_backup() {
+    let repo = Repo::new("diff-conflict");
+    fs::write(repo.root.join("b.txt"), "b\n").unwrap();
+    repo.git(&["add", "b.txt"]);
+    repo.git(&["commit", "-q", "-m", "b"]);
+    repo.git(&["checkout", "-q", "-b", "other", "HEAD~1"]);
+    fs::write(repo.root.join("a.txt"), "other\n").unwrap();
+    repo.git(&["commit", "-q", "-am", "other"]);
+    repo.git(&["checkout", "-q", "main"]);
+    fs::write(repo.root.join("a.txt"), "main\n").unwrap();
+    repo.git(&["commit", "-q", "-am", "main"]);
+    let merge = Command::new("git")
+        .current_dir(&repo.root)
+        .args(["merge", "-q", "other"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success());
+
+    let index = repo.git(&["ls-files", "--stage"]);
+    let rules = StaticRules::new(vec![StaticRule::new("b.txt", vec![sh("echo x >> b.txt")])]);
+    let options = RunOptions {
+        diff: Some("HEAD~2..HEAD".to_owned()),
+        stash: false,
+        ..repo.options()
+    };
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(repo.git(&["ls-files", "--stage"]), index);
+
+    let options = RunOptions {
+        stash: true,
+        ..options
+    };
+    let error = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new());
+    assert!(error.unwrap_err().to_string().contains("unmerged"));
+}
+
+/// `--all` and `--diff` also run tasks on files that only have unstaged changes. To stage the fix
+/// would stage these changes too.
+#[cfg(unix)]
+#[test]
+fn a_fix_in_a_file_with_only_unstaged_changes_is_not_staged() {
+    for (all, diff) in [(true, None), (false, Some("HEAD".to_owned()))] {
+        for (fails, adds) in [(false, ""), (true, ""), (false, "git add -- \"$@\";")] {
+            let repo = Repo::new("drafts");
+            fs::write(repo.root.join("a.txt"), "draft\n").unwrap();
+            fs::write(repo.root.join("new.txt"), "draft\n").unwrap();
+            repo.git(&["add", "-N", "new.txt"]);
+            fs::write(repo.root.join("staged.txt"), "staged\n").unwrap();
+            repo.git(&["add", "staged.txt"]);
+
+            let script = format!(
+                r#"for f; do echo fixed >> "$f"; done; {adds} exit {}"#,
+                i32::from(fails)
+            );
+            let options = RunOptions {
+                all,
+                diff: diff.clone(),
+                stash: false,
+                ..repo.options()
+            };
+            let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh(&script)])]);
+            staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+
+            let context = format!("all: {all}, {script}");
+            let on_disk = |name: &str| fs::read_to_string(repo.root.join(name)).unwrap();
+            assert_eq!(repo.git(&["show", ":a.txt"]), "base\n", "{context}");
+            assert_eq!(on_disk("a.txt"), "draft\nfixed\n", "{context}");
+            assert_eq!(repo.git(&["show", ":new.txt"]), "", "{context}");
+            let status = repo.git(&["status", "--porcelain", "new.txt"]);
+            assert_eq!(status, " A new.txt\n", "{context}");
+            assert_eq!(on_disk("new.txt"), "draft\nfixed\n", "{context}");
+            let staged = repo.git(&["show", ":staged.txt"]);
+            assert_eq!(staged, "staged\nfixed\n", "{context}");
+        }
+    }
+}
+
+/// A run with `--all` or `--diff` does not need a commit. But when there is one, it must not
+/// become empty.
+#[cfg(unix)]
+#[test]
+fn all_and_diff_notice_an_empty_commit() {
+    for (all, diff) in [(true, None), (false, Some("HEAD~1".to_owned()))] {
+        let repo = Repo::new("empty-commit");
+        fs::write(repo.root.join("a.txt"), "second\n").unwrap();
+        repo.git(&["commit", "-q", "-am", "second"]);
+        let undo = sh("git show HEAD:a.txt > .git/a && cat .git/a > a.txt");
+        let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![undo])]);
+        let run = |allow_empty: bool| {
+            let options = RunOptions {
+                all,
+                diff: diff.clone(),
+                allow_empty,
+                ..repo.options()
+            };
+            staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
+                .unwrap()
+                .status
+        };
+        assert_eq!(run(false), RunStatus::Success, "nothing staged");
+        for (allow_empty, status) in [(false, RunStatus::EmptyCommit), (true, RunStatus::Success)] {
+            fs::write(repo.root.join("a.txt"), "third\n").unwrap();
+            repo.git(&["add", "a.txt"]);
+            assert_eq!(run(allow_empty), status, "all: {all}");
+        }
+    }
+}

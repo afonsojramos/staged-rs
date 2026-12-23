@@ -237,6 +237,52 @@ fn commit_only_leaves_no_diff_after_task_fixes() {
 
 /// `git commit <paths>` only commits these files, but a task can change another one whose unstaged
 /// edits are hidden. The change belongs into the working tree, together with the edits.
+/// With `--diff` or `--all`, a hook also checks files that are not part of `git commit <paths>`.
+/// What the user staged there for the next commit stays, and nothing else gets into this one.
+#[cfg(unix)]
+#[test]
+fn commit_only_takes_no_other_files_that_a_task_fixes() {
+    for (flags, adds) in [
+        ("--diff HEAD", ""),
+        ("--all", ""),
+        ("--diff HEAD", "git add -- \"$@\"\n"),
+        ("--all", "git add -- \"$@\"\n"),
+    ] {
+        let repo = temp_repo("commit-only-other-files");
+        let bin = env!("CARGO_BIN_EXE_staged");
+        fs::write(repo.join("a.ts"), "a\n").unwrap();
+        fs::write(repo.join("b.ts"), "b\n").unwrap();
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        fs::write(
+            repo.join(".git/config.json"),
+            r#"{ "*.ts": "sh .git/fix" }"#,
+        )
+        .unwrap();
+        write_executable(
+            &repo.join(".git/hooks/pre-commit"),
+            &format!("#!/bin/sh\nexec \"{bin}\" {flags} --config .git/config.json\n"),
+        );
+        fs::write(
+            repo.join(".git/fix"),
+            format!("for f; do echo fixed >> \"$f\"; done\n{adds}"),
+        )
+        .unwrap();
+
+        fs::write(repo.join("b.ts"), "next commit\n").unwrap();
+        run_git(&repo, &["add", "b.ts"]);
+        fs::write(repo.join("b.ts"), "private\n").unwrap();
+        fs::write(repo.join("a.ts"), "changed\n").unwrap();
+        run_git(&repo, &["commit", "-m", "only a", "--", "a.ts"]);
+
+        let show = |spec: &str| run_git(&repo, &["show", spec]);
+        assert_eq!(show("HEAD:a.ts"), "changed\nfixed\n", "{flags} {adds}");
+        assert_eq!(show("HEAD:b.ts"), "b\n", "{flags} {adds}");
+        assert_eq!(show(":b.ts"), "next commit\n", "{flags} {adds}");
+        let _ = fs::remove_dir_all(&repo);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn commit_only_keeps_changes_to_hidden_files_that_are_not_part_of_the_commit() {

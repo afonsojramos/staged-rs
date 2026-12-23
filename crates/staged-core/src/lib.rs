@@ -71,7 +71,11 @@ pub struct RunOptions {
     /// Optional explicit repo root (for monorepo sub-package invocations, e.g. vite-plus#2177).
     pub repo_root: Option<PathBuf>,
     /// Run tasks against all tracked files in the repository instead of only staged files (`--all`).
-    /// Implies `stash = false` and `allow_empty = true`, matching `lint-staged --all`.
+    /// `lint-staged --all` also turns `stash` off and `allow_empty` on, unless the user says
+    /// otherwise.
+    ///
+    /// Tasks can then change files that only have unstaged changes. When tasks see these changes,
+    /// the file is not staged, also when a task runs `git add` on it.
     pub all: bool,
     /// Create backup snapshot before running tasks (`false` for `--no-stash`).
     pub stash: bool,
@@ -89,16 +93,18 @@ pub struct RunOptions {
     pub fail_on_changes: bool,
     /// With `fail_on_changes`, changes that a task stages itself count too (`--check`).
     pub fail_on_staged_changes: bool,
-    /// Allow tasks to produce an empty staged diff without failing.
+    /// Allow tasks to undo everything that is staged. Without it, the run fails, because the commit
+    /// would be empty.
     pub allow_empty: bool,
     /// Pass file paths relative to each command's cwd instead of absolute paths (`--relative`).
     pub relative: bool,
     /// Run all tasks to completion even if one fails before rolling back (`--continue-on-error`).
     pub continue_on_error: bool,
     /// Optional Git diff range (e.g. `"origin/main...HEAD"`) to run against instead of staged files.
-    /// Implies `stash = false` and skips re-staging, matching `lint-staged --diff`.
+    /// `lint-staged --diff` also turns `stash` off, unless the user passes `--stash`. As with `all`,
+    /// files that only have unstaged changes are not staged.
     pub diff: Option<String>,
-    /// Optional `--diff-filter` for `--diff` mode (defaults to `"ACMR"`).
+    /// Optional `--diff-filter` (defaults to `"ACMR"`).
     pub diff_filter: Option<String>,
     /// Max tasks that run in parallel (defaults to available parallelism).
     pub concurrency: usize,
@@ -194,18 +200,15 @@ pub fn run(
     let (repo_root, git_dir) = git::inspect::resolve_repo_paths(search_dir)?;
     let lock = git::inspect::RepoLock::acquire(&git_dir)?;
     report_interrupted_runs(&lock, &repo_root, &git_dir, sink);
-    let is_diff_mode = options.diff.is_some();
-    let effective_stash = options.stash && !is_diff_mode && !options.all;
-    let effective_allow_empty = options.allow_empty || options.all;
 
-    let snapshot = if options.all {
-        git::inspect::inspect_all_locked(repo_root, git_dir, &options.cwd)?
+    let (mut snapshot, details) = if options.all {
+        git::inspect::inspect_all(repo_root, git_dir, &options.cwd)?
     } else if let Some(ref diff_spec) = options.diff {
         let diff_args = resolver::split_shell_words(diff_spec);
         let filter = options.diff_filter.as_deref().unwrap_or("ACMR");
-        git::inspect::inspect_diff_locked(repo_root, git_dir, &options.cwd, &diff_args, filter)?
+        git::inspect::inspect_diff(repo_root, git_dir, &options.cwd, &diff_args, filter)?
     } else {
-        git::inspect::inspect_repo_locked(
+        git::inspect::inspect_staged(
             repo_root,
             git_dir,
             &options.cwd,
@@ -213,6 +216,16 @@ pub fn run(
             options.hide_all,
         )?
     };
+    if options.hide_all && (options.all || options.diff.is_some()) {
+        snapshot.untracked_files = git::inspect::list_untracked(&snapshot)?;
+    }
+    // Git can neither back up, hide, nor stage anything next to a file with conflicts.
+    let is_merged = details.unmerged.is_empty();
+    if !is_merged && (options.stash || options.hide_unstaged || options.hide_all) {
+        return Err(GitError::UnmergedEntries(details.unmerged).into());
+    }
+    let nothing_staged = details.staged.is_empty();
+    let chooses_files = options.all || options.diff.is_some();
 
     let partial_count = snapshot.partially_staged.len();
 
@@ -221,8 +234,9 @@ pub fn run(
         partial_count,
     });
 
-    let mut session = GitSession::begin(snapshot, lock, effective_stash)
-        .with_hide_untracked(options.hide_all && !is_diff_mode && !options.all);
+    let mut session = GitSession::begin(snapshot, lock, options.stash)
+        .with_details(details, chooses_files)
+        .with_hide_untracked(options.hide_all);
 
     if session.snapshot().staged_files.is_empty() {
         session.mark_finalized();
@@ -292,17 +306,19 @@ pub fn run(
     // Phase 2 & 3: Backup O + B (when stash is enabled) and hide unstaged working-tree edits.
     // Even with `--no-stash`, partially-staged unstaged edits are still hidden and restored
     // unless `--no-hide-partially-staged` is set, matching lint-staged 17.
-    if effective_stash && let Some(backup_ref) = session.create_backup()? {
+    if options.stash
+        && let Some(backup_ref) = session.create_backup()?
+    {
         sink.on_event(Event::BackupCreated {
             backup_ref: &backup_ref,
         });
     }
-    if !is_diff_mode && !options.all {
+    if is_merged {
         let hidden_count = session.hide_unstaged(
             options.hide_partially_staged,
             options.hide_unstaged || options.hide_all,
         )?;
-        if effective_stash || hidden_count > 0 {
+        if options.stash || hidden_count > 0 {
             sink.on_event(Event::UnstagedHidden {
                 file_count: hidden_count,
             });
@@ -323,7 +339,7 @@ pub fn run(
         };
         match resolver.resolve(&ctx) {
             Ok(tasks) if tasks.is_empty() => {
-                if effective_stash || session.is_hidden() {
+                if options.stash || session.is_hidden() {
                     session.rollback(false)?;
                 } else {
                     session.mark_finalized();
@@ -342,7 +358,7 @@ pub fn run(
             }
             Ok(tasks) => tasks,
             Err(err) => {
-                if effective_stash && options.revert {
+                if options.stash && options.revert {
                     sink.on_event(Event::RollbackStarted {
                         reason: RollbackReason::ResolveFailed,
                     });
@@ -407,7 +423,7 @@ pub fn run(
     }
 
     if sched.cancelled {
-        let recovery = if effective_stash && options.revert {
+        let recovery = if options.stash && options.revert {
             sink.on_event(Event::RollbackStarted {
                 reason: RollbackReason::Cancelled,
             });
@@ -435,7 +451,7 @@ pub fn run(
         // Fixing one rule's failure usually changes files, but a retry of the same state (the
         // failure came from outside, or was a hook that runs after this one) can skip the rest.
         cache_plan.record(options, &session, &sched.results);
-        let (modified_files, recovery) = if effective_stash && options.revert {
+        let (modified_files, recovery) = if options.stash && options.revert {
             sink.on_event(Event::RollbackStarted {
                 reason: RollbackReason::TaskFailed,
             });
@@ -444,7 +460,7 @@ pub fn run(
                 preserved_recovery: false,
             });
             (Vec::new(), None)
-        } else if !is_diff_mode && !options.fail_on_changes && session.discarded_index().is_none() {
+        } else if is_merged && !options.fail_on_changes && session.discarded_index().is_none() {
             // Like lint-staged (`updateIndexSkipped`), when rollback is disabled (`--no-stash` or
             // `--no-revert`), still stage fixes from tasks that ran before the failure and restore
             // any hidden unstaged edits.
@@ -470,10 +486,10 @@ pub fn run(
     // Git dropped its index while tasks ran, so its commit is dead. Staging into that path would
     // re-create Git's lock file, and a commit that survived (its SIGHUP ignored) would record an
     // empty tree. Restore the working tree and fail instead.
-    if !is_diff_mode && let Some(index) = session.discarded_index().map(Path::to_path_buf) {
-        if effective_stash && options.revert {
+    if let Some(index) = session.discarded_index().map(Path::to_path_buf) {
+        if options.stash && options.revert {
             session.rollback(false)?;
-        } else if effective_stash || session.is_hidden() {
+        } else if options.stash || session.is_hidden() {
             session.keep_task_changes()?;
         } else {
             session.mark_finalized();
@@ -491,9 +507,10 @@ pub fn run(
         ApplyOptions {
             fail_on_changes: options.fail_on_changes,
             fail_on_staged_changes: options.fail_on_staged_changes,
-            allow_empty: effective_allow_empty,
+            // With `all` or `diff`, a run does not need a commit.
+            allow_empty: options.allow_empty || nothing_staged,
             revert_on_error: options.revert,
-            stage_changes: !is_diff_mode,
+            stage_changes: is_merged,
         },
     );
     let apply_outcome = match apply_outcome {
@@ -517,7 +534,7 @@ pub fn run(
             modified_files,
             recovery,
         } => {
-            if effective_stash && options.revert {
+            if options.stash && options.revert {
                 sink.on_event(Event::RollbackStarted {
                     reason: RollbackReason::FailedOnChanges,
                 });
@@ -542,7 +559,7 @@ pub fn run(
             sink.on_event(Event::MergeConflict {
                 recovery: &recovery,
             });
-            if effective_stash && options.revert {
+            if options.stash && options.revert {
                 sink.on_event(Event::RollbackStarted {
                     reason: RollbackReason::MergeConflict,
                 });

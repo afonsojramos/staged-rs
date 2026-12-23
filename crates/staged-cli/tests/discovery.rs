@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -417,4 +417,36 @@ fn a_config_can_come_from_stdin() {
             "{text}: {stderr}"
         );
     }
+}
+
+/// lint-staged accepts every flag with `no-`, and any flag more than once. The last one counts.
+#[test]
+fn flags_can_be_repeated_and_negated() {
+    let config = rule("root", "*.ts");
+    let repo = Repo::with(&[("x.ts", ""), ("staged.json", &config)]);
+    let relative = Ok(vec!["root x.ts".to_owned()]);
+    for args in [
+        &["--allow-empty", "--allow-empty"][..],
+        &["--concurrent", "false", "--concurrent=2"],
+        &["--no-relative", "--relative"],
+        &["--no-stash", "--stash"],
+        &["--all", "--no-all", "--diff", "HEAD"],
+        &[
+            "--no-allow-empty",
+            "--no-continue-on-error",
+            "--no-debug",
+            "--no-fail-on-changes",
+            "--no-hide-unstaged",
+            "--no-hide-all",
+            "--no-quiet",
+        ],
+    ] {
+        assert_eq!(repo.run("", args), relative, "{args:?}");
+    }
+    let absolute = repo.run("", &["--no-relative"]).unwrap();
+    assert!(
+        Path::new(&absolute[0]["root ".len()..]).is_absolute(),
+        "{absolute:?}"
+    );
+    assert_eq!(repo.run("", &["--no-verbose"]), Ok(Vec::new()));
 }

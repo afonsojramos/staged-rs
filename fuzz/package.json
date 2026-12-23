@@ -2,7 +2,7 @@
 	"private": true,
 	"description": "The reference implementations that the scripts in this directory compare staged with.",
 	"dependencies": {
-		"lint-staged": "17.7.0",
+		"lint-staged": "17.7.1",
 		"picomatch": "4.0.7"
 	}
 }

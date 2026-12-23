@@ -11,8 +11,19 @@ The repositories leave out what the two do differently on purpose:
   a file, lint-staged can drop or commit the unstaged version. staged reports a conflict.
 - Line endings that Git converts. lint-staged can change them in files that no task touched.
 - `git commit <paths>` with tasks that run `git add`. lint-staged leaves the fix out of the index.
-- `--no-stash` with `--hide-unstaged` or `--hide-all`. lint-staged then hides nothing, but still
-  restores what it did not hide.
+- `--stash` with `--all` or `--diff` when nothing is changed. lint-staged then fails, because Git has
+  nothing to put into the stash.
+- `--hide-unstaged` or `--hide-all` without a backup, so with `--no-stash`, `--all`, or `--diff`.
+  lint-staged then hides nothing, but still restores what it did not hide.
+- A file that only has unstaged changes, with `--all` or `--diff`. When a task changes such a file,
+  lint-staged stages it with everything the user changed. staged does not stage it.
+- `git commit <paths>` with `--all` or `--diff`. lint-staged also commits files that a task changed
+  and that are not among the paths, and stages them for the next commit. staged does neither.
+- With `--diff-filter`, lint-staged calls a commit empty when no file matches it any more. Without
+  it, deleted files do not count. staged only looks at the commit.
+- A task that writes a new file in the place of a deleted one, and then fails. staged keeps the file.
+- A file after `git rm --cached` with `--hide-unstaged` or `--hide-all`. lint-staged deletes it from
+  the disk, also when the run succeeds.
 - `--fail-on-changes` with a task that stages what the user left unstaged. lint-staged counts that
   as a change, although no file changed.
 
@@ -45,14 +56,16 @@ GENERATED = "src/generated.ts"
 
 # What a task does to its files. A temporary file stays inside `.git`, because a task that is
 # killed leaves it behind.
-FOR_EACH = 'sh -c \'for f; do {} "$f" > .git/new && cat .git/new > "$f"; done\' sh'
+FOR_EACH = (
+    'sh -c \'for f; do test ! -e "$f" || {{ {} "$f" > .git/new && cat .git/new > "$f"; }}; done\' sh'
+)
 TASKS = [
     "true",
     FOR_EACH.format("sed 1s/^/T/"),
     FOR_EACH.format("sed s/staged/fixed/"),
     FOR_EACH.format("sed s/line/LINE/"),
     FOR_EACH.format("tail -n 1"),
-    "sh -c 'chmod +x \"$@\"' sh",
+    "sh -c 'for f; do test ! -e \"$f\" || chmod +x \"$f\"; done' sh",
     f"sh -c 'echo generated > {GENERATED}'",
     "sh -c 'echo new > created.ts'",
     "sh -c 'exit 3'",
@@ -72,6 +85,7 @@ FLAGS = [
     ("--no-hide-partially-staged", 0.1),
     ("--relative", 0.2),
     ("--diff-filter=AM", 0.1),
+    ("--diff-filter=ACMRD", 0.1),
 ]
 
 
@@ -95,6 +109,7 @@ class Case:
         git(self.repo, "add", "--", ".gitignore", GENERATED, *committed)
         git(self.repo, "commit", "-q", "-m", "init")
 
+        kept = False
         for name in NAMES:
             action = rng.random()
             if action < 0.5:
@@ -108,8 +123,14 @@ class Case:
                 moved = name.replace(".", "-moved.", 1)
                 git(self.repo, "mv", "--", name, moved)
                 contents[moved] = contents.pop(name)
+            elif action < 0.64 and name in contents:
+                git(self.repo, "rm", "-q", "--cached", "--", name)
+                write(self.repo / name, self.edit(rng, contents.pop(name), "kept"))
+                kept = True
+        source = rng.choices(["staged", "--all", "--diff=HEAD"], [8, 1, 1])[0]
+        staged = git(self.repo, "diff", "--cached", "--name-only", "-z").split("\0")
         for name in contents:
-            if rng.random() < 0.4:
+            if rng.random() < 0.4 and (source == "staged" or name in staged):
                 write(self.repo / name, self.edit(rng, contents[name], "unstaged"))
         for name in ["untracked.ts", "ignored/x.ts"]:
             if rng.random() < 0.3:
@@ -123,7 +144,21 @@ class Case:
         # Without concurrency, no result depends on timing.
         self.flags = ["--concurrent", "false"]
         self.flags += [flag for flag, probability in FLAGS if rng.random() < probability]
-        if "--no-stash" in self.flags:
+        if self.mode == "commit --only":
+            source = "staged"
+        if source != "staged":
+            self.flags.append(source)
+        if any(flag.startswith("--diff-filter") for flag in self.flags):
+            self.flags.append("--allow-empty")
+        elif source == "--all" and self.mode == "direct" and rng.random() < 0.5:
+            if not git(self.repo, "diff", "--cached", "--name-only", "--diff-filter=D"):
+                self.flags.append("--no-allow-empty")
+        has_backup = "--no-stash" not in self.flags and source == "staged"
+        is_changed = git(self.repo, "status", "--porcelain", "--untracked-files=no") != ""
+        if source != "staged" and rng.random() < 0.5 and is_changed:
+            self.flags.append("--stash")
+            has_backup = True
+        if kept or not has_backup:
             self.flags = [
                 flag for flag in self.flags if flag not in ("--hide-unstaged", "--hide-all")
             ]

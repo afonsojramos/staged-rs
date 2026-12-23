@@ -51,7 +51,7 @@ impl<'a> ResolveContext<'a> {
 
 /// Globs that select files relative to one directory, with lint-staged's matching: a glob without
 /// a `/` matches the base name, and a glob only reaches files outside the directory when it starts
-/// with `..`.
+/// with `../`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilePatterns {
     include: Vec<String>,
@@ -98,7 +98,7 @@ impl FilePatterns {
                             source,
                         }
                     })?;
-                    Ok((glob, pattern.starts_with("..")))
+                    Ok((glob, pattern.starts_with("../")))
                 })
                 .collect::<Result<Vec<_>, ResolveError>>()
         };

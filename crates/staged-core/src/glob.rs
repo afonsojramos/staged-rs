@@ -44,6 +44,9 @@ pub struct GlobPattern {
 #[derive(Debug, Clone)]
 struct CompiledBranch {
     match_base: bool,
+    /// How many `../` the pattern starts with. No wildcard matches `..`, so a path needs as many.
+    parents: usize,
+    /// The rest of the pattern.
     tokens: Vec<Token>,
 }
 
@@ -175,6 +178,7 @@ impl GlobPattern {
         let mut branches = Vec::with_capacity(expanded.len());
         for raw_branch in expanded {
             let normalized = raw_branch.strip_prefix("./").unwrap_or(&raw_branch);
+            let (parents, normalized) = split_parents(normalized);
             // As in picomatch, `src/**` matches `src` itself, which can be a file, and `s*/**` does not.
             let itself = strip_globstar_end(normalized)
                 .filter(|start| ends_in_braces || !ends_in_star(start));
@@ -186,7 +190,11 @@ impl GlobPattern {
                 }
                 None => parse_tokens(normalized, &raw_branch)?,
             };
-            branches.push(CompiledBranch { match_base, tokens });
+            branches.push(CompiledBranch {
+                match_base,
+                parents,
+                tokens,
+            });
         }
 
         Ok(Self { negated, branches })
@@ -196,18 +204,27 @@ impl GlobPattern {
     pub fn is_match(&self, path: &str) -> bool {
         let normalized = path.strip_prefix("./").unwrap_or(path);
         let basename = normalized.rsplit('/').next().unwrap_or(normalized);
+        let (parents, below) = split_parents(normalized);
 
         let matched = self.branches.iter().any(|branch| {
-            let target = if branch.match_base {
-                basename
+            if branch.match_base {
+                match_tokens(&branch.tokens, basename)
             } else {
-                normalized
-            };
-            match_tokens(&branch.tokens, target)
+                branch.parents == parents && match_tokens(&branch.tokens, below)
+            }
         });
 
         if self.negated { !matched } else { matched }
     }
+}
+
+/// How many `../` a path starts with, and what follows them.
+fn split_parents(path: &str) -> (usize, &str) {
+    let mut below = path;
+    while let Some(rest) = below.strip_prefix("../") {
+        below = rest;
+    }
+    ((path.len() - below.len()) / "../".len(), below)
 }
 
 /// What comes before `/**` at the end of the pattern. More of them mean the same as one.
@@ -1233,6 +1250,25 @@ mod tests {
             ("src/*/**", "src/a.ts", false),
             ("src/*/**", "src/lib/a.ts", true),
             ("src/**/*", "src", false),
+        ] {
+            let glob = GlobPattern::compile(pattern).unwrap();
+            assert_eq!(glob.is_match(path), matches, "{pattern}: {path}");
+        }
+    }
+
+    /// Checked against picomatch 4.0.7.
+    #[test]
+    fn wildcards_do_not_match_parent_directories() {
+        for (pattern, path, matches) in [
+            ("../*.ts", "../a.ts", true),
+            ("../*.ts", "../../a.ts", false),
+            ("../**/*.ts", "../a.ts", true),
+            ("../**/*.ts", "../b/a.ts", true),
+            ("../**/*.ts", "../../b/a.ts", false),
+            ("../**", "../../a.ts", false),
+            ("../*/a.ts", "../../a.ts", false),
+            ("../../{a,b}/*.ts", "../../b/a.ts", true),
+            ("**/*.ts", "../a.ts", false),
         ] {
             let glob = GlobPattern::compile(pattern).unwrap();
             assert_eq!(glob.is_match(path), matches, "{pattern}: {path}");

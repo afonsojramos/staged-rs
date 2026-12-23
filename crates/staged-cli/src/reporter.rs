@@ -186,7 +186,13 @@ impl EventSink for TerminalReporter {
                     let ms = duration.as_millis();
                     if failed {
                         if show_info {
-                            say!("{pfx}  ✖ `{command}` failed (exit {exit_code:?}, {ms}ms)");
+                            // Without a code, a signal ended it, for example because another task
+                            // failed.
+                            if let Some(code) = exit_code {
+                                say!("{pfx}  ✖ `{command}` failed (exit code {code}, {ms}ms)");
+                            } else {
+                                say!("{pfx}  ✖ `{command}` was killed ({ms}ms)");
+                            }
                         }
                     } else if show_info {
                         say!("{pfx}  ✓ `{command}` ({ms}ms)");

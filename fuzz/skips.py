@@ -617,7 +617,7 @@ class Repo:
         totals["skipped"] += skipped
         totals["failed"] += self.failed
         check_failed = any(
-            "spec.json` failed (exit Some(1)" in line for line in control_output.splitlines()
+            "spec.json` failed (exit code 1" in line for line in control_output.splitlines()
         )
         problem = None
         if skipped and check_failed and code == 0:

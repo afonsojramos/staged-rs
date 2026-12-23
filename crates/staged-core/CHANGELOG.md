@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.2](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.1...staged-core-v0.2.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cli:** find and apply configs like lint-staged ([37e4655](https://github.com/afonsojramos/staged-rs/commit/37e465589e287d284e79f041bb51b74958e8994b))
+* **core:** do not match parent directories with wildcards ([afd9f41](https://github.com/afonsojramos/staged-rs/commit/afd9f41023c68a1812e2b61fc97fe321a4148ee9))
+* **core:** give tasks the deleted files that --diff-filter asks for ([a404698](https://github.com/afonsojramos/staged-rs/commit/a404698588b58d9c833df2a1f6d93a59dcafb15a))
+* **core:** keep unstaged changes out of the index with --all and --diff ([36872d4](https://github.com/afonsojramos/staged-rs/commit/36872d4684e5bde080dced002a43a09497db4fa8))
+
 ## [0.2.1](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.0...staged-core-v0.2.1) (2026-12-22)
 
 

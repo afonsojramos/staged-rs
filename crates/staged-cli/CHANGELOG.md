@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.2](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.2.1...staged-cli-v0.2.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cli:** accept --stash, negated flags, and repeated flags ([f2858cf](https://github.com/afonsojramos/staged-rs/commit/f2858cf99a1084f62cbe1280e147f0a265c30f93))
+* **cli:** find and apply configs like lint-staged ([37e4655](https://github.com/afonsojramos/staged-rs/commit/37e465589e287d284e79f041bb51b74958e8994b))
+* **cli:** print the exit code of a failed command as a number ([a059701](https://github.com/afonsojramos/staged-rs/commit/a0597016f5e6a4da2433fcad53884838ead56f92))
+* **cli:** read a config from stdin with --config - ([cd4f06d](https://github.com/afonsojramos/staged-rs/commit/cd4f06daccf44959668a157fb4f621dca92a66dc))
+* **core:** keep unstaged changes out of the index with --all and --diff ([36872d4](https://github.com/afonsojramos/staged-rs/commit/36872d4684e5bde080dced002a43a09497db4fa8))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.2.1 to 0.2.2
+
 ## [0.2.1](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.2.0...staged-cli-v0.2.1) (2026-12-22)
 
 

@@ -1091,7 +1091,7 @@ fn every_file_that_a_pattern_selects_is_an_input() {
         let run = || {
             let mut rule = StaticRule {
                 access: Some(Access::Reads),
-                files: FilePatterns::list(["**", "../**"]),
+                files: FilePatterns::list(["**", "../**", "../../**"]),
                 inputs: inputs.iter().map(|input| (*input).to_owned()).collect(),
                 ..lint_staged_rule("*", &check)
             };

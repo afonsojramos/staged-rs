@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Match random globs with staged and with picomatch, which lint-staged uses, and compare.
 
-The globs leave out `**/` at the start of an option in braces, as in `{**/*.js,*.ts}`. staged matches
-`a.js` with it, like without the braces. picomatch wants at least one directory there.
+The globs leave out what the two do differently on purpose:
+
+- `**/` at the start of an option in braces, as in `{**/*.js,*.ts}`. staged matches `a.js` with it,
+  like without the braces. picomatch wants at least one directory there.
+- `!(a)` after `../`. In picomatch, it also matches `..`.
+- `/**/` before nothing but options that can be empty, as in `a/**/!(b)/**`. In picomatch, it also
+  matches a file with the name `a`.
 
 Needs the example that reads globs: cargo build --release -p staged-core --example match_globs
 """
 
 import json
 import random
+import re
 import subprocess
 
 from common import HERE, NODE, NODE_MODULES, arguments
@@ -25,7 +31,9 @@ for (const glob of globs) {
 			posixSlashes: true,
 			strictBrackets: true,
 		});
-		console.log(paths.map((path) => (matches(path) ? '1' : '0')).join(''));
+		// Only a glob like this reaches files outside the directory.
+		const reaches = (path) => glob.startsWith('../') || !path.startsWith('../');
+		console.log(paths.map((path) => (reaches(path) && matches(path) ? '1' : '0')).join(''));
 	} catch {
 		console.log('error');
 	}
@@ -67,6 +75,13 @@ PATHS = [
     "packages/ui/src/a.ts",
     "packages/ui/package.json",
     "packages/app/src/lib/b.tsx",
+    "../a.ts",
+    "../.hidden",
+    "../src/a.ts",
+    "../src/lib/a.ts",
+    "../../a.ts",
+    "../../lib/b.min.js",
+    "../../src/lib/deep/c.d.ts",
 ] + ["docs/a b.md"]
 
 NAMES = [
@@ -139,6 +154,13 @@ LAST = [
 ]
 
 
+CAN_BE_EMPTY = re.compile(r"/\*\*/([!*?]\([^)]*\)/?)+(\*\*)?$")
+
+
+def is_different_on_purpose(glob):
+    return CAN_BE_EMPTY.search(glob) or (glob.startswith("../") and "!(" in glob)
+
+
 def random_glob(rng):
     kind = rng.random()
     if kind < 0.3:
@@ -160,6 +182,8 @@ def random_glob(rng):
         glob = "/".join([*parts, rng.choice(LAST)])
     if rng.random() < 0.05:
         glob = "./" + glob
+    elif rng.random() < 0.1:
+        glob = "../" * rng.randint(1, 2) + glob
     if rng.random() < 0.05:
         glob = "!" + glob
     return glob
@@ -173,7 +197,8 @@ def lines(command, text):
 if __name__ == "__main__":
     options = arguments(__doc__, count=20_000)
     rng = random.Random(options.seed)
-    globs = sorted({random_glob(rng) for _ in range(options.count)})
+    globs = {random_glob(rng) for _ in range(options.count)}
+    globs = sorted(glob for glob in globs if not is_different_on_purpose(glob))
     ours = lines(
         [str(HERE.parent / "target/release/examples/match_globs")],
         "".join("\t".join([glob, *PATHS]) + "\n" for glob in globs),

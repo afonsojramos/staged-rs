@@ -127,6 +127,9 @@ struct BackupState {
     /// Exact pre-run tracked working tree (Theirs B).
     orig_worktree_tree: String,
     stash_compatible: bool,
+    /// Copies of the files that the user took out of Git and kept on disk ([`Details::kept`]).
+    /// They come first in the vault, before the files that `--hide-all` moves there.
+    kept_copies: Vec<VaultedFile>,
 }
 
 /// An untracked filesystem entry moved into `<run_dir>/untracked-vault/` while hidden.
@@ -561,6 +564,7 @@ impl GitSession {
         } else {
             UntrackedBackupSnapshot::default()
         };
+        let kept_copies = self.copy_kept(run_dir)?;
 
         let (backup_ref, backup_commit, stash_compatible) = if pin_ref {
             let backup_commit = self.create_backup_commit(
@@ -597,8 +601,64 @@ impl GitSession {
             orig_index_tree,
             orig_worktree_tree,
             stash_compatible,
+            kept_copies,
         };
         Ok(backup)
+    }
+
+    /// Copy the files that the user took out of Git and kept on disk. Tasks can change them, and
+    /// Git has their content nowhere. It is not stored in Git here either: a filter could change
+    /// it, or fail, and the reason to take a file out is often that Git should not have it.
+    fn copy_kept(&self, run_dir: &Path) -> Result<Vec<VaultedFile>, GitError> {
+        // `--hide-all` moves them into the vault itself.
+        let moved: HashSet<&String> = if self.include_untracked {
+            self.snapshot.untracked_files.iter().collect()
+        } else {
+            HashSet::new()
+        };
+        let mut copies = Vec::new();
+        let mut manifest = String::new();
+        let vault_dir = run_dir.join(UNTRACKED_VAULT_DIR_NAME);
+        for path in self
+            .details
+            .kept
+            .iter()
+            .filter(|path| !moved.contains(path))
+        {
+            fs::create_dir_all(&vault_dir)?;
+            let index = copies.len();
+            let copy = vault_dir.join(index.to_string());
+            let source = self.snapshot.repo_root.join(path);
+            let result = copy_entry_exact(
+                &source,
+                &copy,
+                true,
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::FileTypeExt;
+                    fs::symlink_metadata(&source)?.file_type().is_symlink_dir()
+                },
+            );
+            if let Err(err) = result {
+                remove_path_if_exists(&copy)?;
+                // Nobody asked to check it, so it must not stop the commit.
+                if !self
+                    .snapshot
+                    .staged_files
+                    .iter()
+                    .any(|f| f.repo_path == *path)
+                {
+                    continue;
+                }
+                return Err(err.into());
+            }
+            copies.extend(VaultedFile::in_vault(run_dir, index, path)?);
+            let _ = writeln!(manifest, "{index}\t{path}");
+        }
+        if !manifest.is_empty() {
+            let _ = fs::write(vault_dir.join("manifest.txt"), manifest);
+        }
+        Ok(copies)
     }
 
     /// Bring the backup index up to date with every tracked file on disk.
@@ -865,13 +925,18 @@ impl GitSession {
             let vault_dir = backup.run_dir.join(UNTRACKED_VAULT_DIR_NAME);
             fs::create_dir_all(&vault_dir)?;
             // For people who look into the vault of an interrupted run.
+            let copies: Vec<String> = backup
+                .kept_copies
+                .iter()
+                .map(|copy| copy.repo_path.clone())
+                .collect();
             let moved = planned_untracked.iter().map(|(rel, _)| rel);
             let mut manifest = String::new();
-            for (idx, rel) in moved.enumerate() {
+            for (idx, rel) in copies.iter().chain(moved).enumerate() {
                 let _ = writeln!(manifest, "{idx}\t{rel}");
             }
             let _ = fs::write(vault_dir.join("manifest.txt"), manifest);
-            for (idx, (rel, expected)) in planned_untracked.into_iter().enumerate() {
+            for (idx, (rel, expected)) in (copies.len()..).zip(planned_untracked) {
                 let abs = self.snapshot.repo_root.join(&rel);
                 let meta = fs::symlink_metadata(&abs)?;
                 let is_symlink = meta.file_type().is_symlink();
@@ -933,6 +998,11 @@ impl GitSession {
                 .cloned()
                 .collect()
         };
+        let kept = backup.kept_copies.iter().map(|copy| copy.repo_path.clone());
+        let untracked: Vec<(Vaulted, String)> = kept
+            .map(|path| (Vaulted::Back, path))
+            .chain(untracked.into_iter().map(|path| (Vaulted::Hidden, path)))
+            .collect();
         if hidden.is_empty() && visible.is_empty() && untracked.is_empty() {
             return Ok(());
         }
@@ -942,10 +1012,7 @@ impl GitSession {
             index_tree: backup.orig_index_tree.clone(),
             hidden,
             visible,
-            untracked: untracked
-                .into_iter()
-                .map(|path| (Vaulted::Hidden, path))
-                .collect(),
+            untracked,
             seen: false,
             reported: false,
         })
@@ -1873,10 +1940,24 @@ impl GitSession {
             for del in &self.snapshot.worktree_deleted {
                 remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
             }
+            // A task brought these back, which no index shows now. Something else than the version
+            // in `HEAD` exists nowhere else, so leave it.
+            if let Some(head) = &self.snapshot.head_oid {
+                for path in &self.details.gone {
+                    if self.is_version_of(head, path) {
+                        remove_worktree_deleted_safe(&self.snapshot.repo_root, path);
+                    }
+                }
+            }
         }
 
         let keep = preserve_recovery || !restore_set_complete;
         self.restore_hidden_untracked_force(keep)?;
+        for copy in self.backup.iter().flat_map(|backup| &backup.kept_copies) {
+            if !copy.is_in_place(&self.snapshot.repo_root) {
+                restore_vaulted_force(&self.snapshot.repo_root, copy, true)?;
+            }
+        }
 
         self.hidden = false;
         self.hidden_paths.clear();
@@ -2251,6 +2332,9 @@ fn copy_entry_exact(
     let bytes = fs::read(src)?;
     let mut opts = OpenOptions::new();
     opts.write(true);
+    // Until it has the permissions of the original, which can have secrets.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     if create_new {
         opts.create_new(true);
     } else {

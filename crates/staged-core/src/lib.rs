@@ -104,7 +104,8 @@ pub struct RunOptions {
     /// `lint-staged --diff` also turns `stash` off, unless the user passes `--stash`. As with `all`,
     /// files that only have unstaged changes are not staged.
     pub diff: Option<String>,
-    /// Optional `--diff-filter` (defaults to `"ACMR"`).
+    /// Optional `--diff-filter` (defaults to `"ACMR"`). With `D`, tasks get the names of deleted
+    /// files.
     pub diff_filter: Option<String>,
     /// Max tasks that run in parallel (defaults to available parallelism).
     pub concurrency: usize,

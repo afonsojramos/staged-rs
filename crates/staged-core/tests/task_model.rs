@@ -1235,6 +1235,68 @@ fn diff_works_next_to_conflicts_but_not_with_a_backup() {
     assert!(error.unwrap_err().to_string().contains("unmerged"));
 }
 
+/// With `D` in `--diff-filter`, tasks get the names of files whose deletion is staged.
+#[cfg(unix)]
+#[test]
+fn a_task_can_get_and_restore_deleted_files() {
+    let names = r#"test "$(basename "$1") $(basename "$2")" = "a.txt b.txt""#;
+    let restore = "git reset -q -- a.txt && git checkout -q -- a.txt";
+    // The script, what to do before it, its status, and a.txt afterwards.
+    let cases = [
+        (names, "", RunStatus::Success, None),
+        (restore, "", RunStatus::Success, Some("base\n")),
+        // A failure undoes that too.
+        (
+            "git reset -q -- a.txt && git checkout -q -- a.txt && false",
+            "",
+            RunStatus::TaskFailed,
+            None,
+        ),
+        // Nobody could get this back.
+        (
+            "echo new > a.txt && false",
+            "",
+            RunStatus::TaskFailed,
+            Some("new\n"),
+        ),
+        // The user kept the file, but not in Git, which has this version nowhere.
+        ("false", "base\n", RunStatus::TaskFailed, Some("base\n")),
+        (
+            "echo new > a.txt && false",
+            "user\n",
+            RunStatus::TaskFailed,
+            Some("user\n"),
+        ),
+        (
+            "rm a.txt && false",
+            "user\n",
+            RunStatus::TaskFailed,
+            Some("user\n"),
+        ),
+    ];
+    for (script, kept, status, expected) in cases {
+        let repo = Repo::new("deleted");
+        repo.git(&["rm", "-q", "a.txt"]);
+        fs::write(repo.root.join("b.txt"), "b\n").unwrap();
+        repo.git(&["add", "b.txt"]);
+        if !kept.is_empty() {
+            fs::write(repo.root.join("a.txt"), kept).unwrap();
+            // The usual reason to take a file out of Git.
+            fs::write(repo.root.join(".git/info/exclude"), "a.txt\n").unwrap();
+        }
+        let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh(script)])]);
+        let options = RunOptions {
+            diff_filter: Some("ACMRD".to_owned()),
+            ..repo.options()
+        };
+        let outcome =
+            staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+        assert_eq!(outcome.status, status, "{script}");
+        let on_disk = fs::read_to_string(repo.root.join("a.txt")).ok();
+        assert_eq!(on_disk.as_deref(), expected, "{script}");
+    }
+}
+
 /// `--all` and `--diff` also run tasks on files that only have unstaged changes. To stage the fix
 /// would stage these changes too.
 #[cfg(unix)]
@@ -1304,5 +1366,81 @@ fn all_and_diff_notice_an_empty_commit() {
             repo.git(&["add", "a.txt"]);
             assert_eq!(run(allow_empty), status, "all: {all}");
         }
+    }
+}
+
+/// After `git rm --cached`, only the disk has the file. A rollback restores its bytes and its
+/// permissions, although Git would change both.
+#[cfg(unix)]
+#[test]
+fn a_file_that_left_git_is_restored_exactly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (hide_all, is_ignored) in [(false, false), (false, true), (true, false), (true, true)] {
+        let repo = Repo::new("left-git");
+        fs::write(repo.root.join(".gitattributes"), "a.txt text eol=lf\n").unwrap();
+        fs::write(repo.root.join("b.txt"), "b\n").unwrap();
+        repo.git(&["add", ".gitattributes", "b.txt"]);
+        repo.git(&["rm", "-q", "--cached", "a.txt"]);
+        let secret = repo.root.join("a.txt");
+        fs::write(&secret, "secret\r\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        if is_ignored {
+            fs::write(repo.root.join(".git/info/exclude"), "a.txt\n").unwrap();
+        }
+        if !hide_all {
+            // Git refuses to store this file now, which is no reason to refuse the commit.
+            repo.git(&["config", "core.safecrlf", "true"]);
+        }
+
+        let context = format!("hide all: {hide_all}, ignored: {is_ignored}");
+        let run = |script: &str, diff_filter: Option<&str>| {
+            let options = RunOptions {
+                hide_all,
+                diff_filter: diff_filter.map(str::to_owned),
+                ..repo.options()
+            };
+            let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh(script)])]);
+            staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
+                .unwrap()
+                .status
+        };
+        let write_and_fail = "rm -f a.txt; echo task > a.txt; false";
+        for (script, filter, status) in [
+            (write_and_fail, Some("ACMRD"), RunStatus::TaskFailed),
+            (write_and_fail, None, RunStatus::TaskFailed),
+            ("true", None, RunStatus::Success),
+        ] {
+            assert_eq!(run(script, filter), status, "{context}");
+            assert_eq!(fs::read(&secret).unwrap(), b"secret\r\n", "{context}");
+            let mode = fs::metadata(&secret).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{context}");
+        }
+    }
+}
+
+/// A formatter would work on everything in the directory.
+#[cfg(unix)]
+#[test]
+fn a_task_does_not_get_a_directory_in_the_place_of_a_file() {
+    let repo = Repo::new("directory-in-place");
+    repo.git(&["rm", "-q", "a.txt"]);
+    fs::create_dir(repo.root.join("a.txt")).unwrap();
+    fs::write(repo.root.join("a.txt/draft"), "draft\n").unwrap();
+    let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh("rm -rf \"$@\"")])]);
+    for (all, diff) in [
+        (false, None),
+        (true, None),
+        (false, Some("HEAD".to_owned())),
+    ] {
+        let options = RunOptions {
+            all,
+            diff,
+            diff_filter: Some("ACMRD".to_owned()),
+            ..repo.options()
+        };
+        staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+        let draft = fs::read_to_string(repo.root.join("a.txt/draft")).unwrap();
+        assert_eq!(draft, "draft\n");
     }
 }

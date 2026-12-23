@@ -182,7 +182,7 @@ inputs = ["src", "tsconfig.json", "pnpm-lock.yaml"]
 
 | Option | Description |
 | --- | --- |
-| `files` | A glob or a list of globs, relative to the config's directory, or to `--cwd` with `--config`. A `!` at the start of an entry in a list excludes files. Required. |
+| `files` | A glob or a list of globs, relative to the config's directory, or to `--cwd`. A glob only matches files outside that directory when it starts with `../`. A `!` at the start of an entry in a list excludes files. Required. |
 | `fix` | A command that may change the matched files. |
 | `check` | A command that only reads. A rule needs `fix`, `check`, or both. |
 | `passFiles` | Whether the commands get the names of the matched files as arguments (default: `true`). |
@@ -201,7 +201,7 @@ Rules run in parallel, except where one changes what another one reads:
 
 ### Fix or check
 
-A normal run uses the `fix` command of a rule, or `check` if the rule has no `fix`. With `--check`, it is the other way around, and the run fails if a tracked file or the index changes. A rule that has only `fix` still runs it. `staged` then undoes the change, except with `--all`, `--diff`, `--no-stash`, or `--no-revert`. Give every rule a `check` command to be sure that nothing is written.
+A normal run uses the `fix` command of a rule, or `check` if the rule has no `fix`. With `--check`, it is the other way around, and the run fails if a tracked file or the index changes. A rule that has only `fix` still runs it. `staged` then undoes the change, except with `--no-revert` or without a backup. `--all`, `--diff`, and `--no-stash` turn the backup off, and `--stash` turns it on again. Give every rule a `check` command to be sure that nothing is written.
 
 ### Skip rules that already passed
 
@@ -239,7 +239,7 @@ To run every rule, pass `--no-cache`. When a rule fails there, `staged` forgets 
 
 ### Functions
 
-In a JavaScript or TypeScript config, `fix` and `check` can also be functions. They get the matched files, whatever `passFiles` says, and return a command or a list of commands. A `{ title, task }` object runs a function in Node.js instead:
+In a JavaScript or TypeScript config, `fix` and `check` can also be functions. They get the matched files, whatever `passFiles` says, and return a command or a list of commands. Such a function should not change files, because `staged` does not notice it. To run your own code, use a `{ title, task }` object:
 
 ```js
 // staged.config.mjs
@@ -262,7 +262,11 @@ export default {
 
 ### Config files
 
-`staged` discovers configs from each staged file's directory up to the Git repository root, matching `lint-staged` 17 monorepo behavior. Each config runs its commands with that config's directory as the working directory.
+Every staged file uses the closest config: the one in its directory, or in the first directory above that has one. The commands of a config run in the directory of that config.
+
+`staged` only checks files in the directory where you run it, so `cd packages/app && staged` checks one package. `--cwd packages/app` does the same, and also runs the commands there. A pattern that starts with `../` can match files outside the directory of its config, also when another config is closer to them. When that config is not the closest one of any staged file, `staged` only finds such a pattern if Git tracks the config, and if the pattern does not come from an installed package.
+
+When neither the current directory nor a directory above it in the repository has any of the files below, `staged` looks above the repository. A submodule can use the config of the repository around it that way. On Linux and macOS, that config has to belong to you, to the owner of the repository, or to root.
 
 Within each directory, `staged` checks these files in order:
 
@@ -290,6 +294,15 @@ A rule whose value is a command, a list, or a function is a `lint-staged` rule: 
 
 These rules do not say what they do, so `staged` looks at the command. When it has an option such as `--fix` or `--write`, a script name such as `lint:fix` or `format`, or a known formatter, the rule counts as `fix` for the [order](#order). Two such rules on the same file take turns, where `lint-staged` lets one overwrite the other. Every other rule runs in parallel, as in `lint-staged`, and can read a file before, while, or after a fixer changes it. With `--check`, the commands stay the same.
 
+A `lint-staged` config is a file with one of the `lint-staged` names, or the `lint-staged` key of a manifest. When it is the only config that `staged` finds, its commands run where you run `staged`, and its globs are relative to that directory. `lint-staged` does the same. With several configs, each one runs in its own directory.
+
+CI runs the end-to-end and integration tests of `lint-staged` 17.7.1 with `staged` in its place. [`fuzz/suite.py`](fuzz/suite.py) lists the tests that expect something else, and says why. The most important differences are:
+
+- After `git add --intent-to-add`, `staged` leaves that file out and checks the others. `lint-staged` refuses to run.
+- With `--all` or `--diff`, tasks also see files that only have unstaged changes. `staged` does not stage these files after a fix, also when a task runs `git add`. `lint-staged` stages them, with everything you changed.
+- When a fix conflicts with unstaged changes under `--no-stash`, `staged` saves these changes as a patch. `lint-staged` writes conflict markers into the file.
+- A JavaScript config loads, and its functions run, after `staged` hides unstaged changes. `lint-staged` does both before.
+
 ### Glob matching
 
 `staged-core` includes a zero-dependency `picomatch`-compatible glob engine supporting:
@@ -302,16 +315,20 @@ These rules do not say what they do, so `staged` looks at the command. When it h
 - Basename matching when a pattern contains no `/`
 - Dotfile matching
 
-There is one difference: in `{**/*.js,*.ts}`, `**/*.js` also matches `a.js`, as it does without the braces. `picomatch` skips the files that are not in a directory.
+There are three differences:
+
+- In `{**/*.js,*.ts}`, `**/*.js` also matches `a.js`, as it does without the braces. `picomatch` skips the files that are not in a directory.
+- In `../!(dist)/*.js`, `!(dist)` does not match `..`. In `picomatch`, it does.
+- `src/**/!(dist)/**` does not match a file with the name `src`. In `picomatch`, it does.
 
 ## CLI reference
 
 | Flag | Description |
 | --- | --- |
-| `-c, --config <PATH>` | Load an explicit JSON, YAML, TOML, JS, or TS config file. |
-| `--cwd <DIR>` | Anchor glob patterns and relative paths in `<DIR>`. |
+| `-c, --config <PATH>` | Load an explicit JSON, YAML, TOML, JS, or TS config file. `-` reads a JSON object from stdin, up to the end of its last line. |
+| `--cwd <DIR>` | Only check files in `<DIR>`, run all commands there, and make globs relative to it. |
 | `--repo-root <DIR>` | Override Git repository root detection. |
-| `-a, --all` | Run tasks on all Git-tracked files instead of only staged files (conflicts with `--diff`). |
+| `-a, --all` | Run tasks on all Git-tracked files instead of only staged files (conflicts with `--diff`). Implies `--no-stash` and `--allow-empty`. See [the differences to `lint-staged`](#lint-staged-configs) for files with unstaged changes. |
 | `--allow-empty` | Allow tasks to revert all staged changes without failing. |
 | `--color` / `--no-color` | Force or disable ANSI colors in child task output. |
 | `-p, --concurrent <N\|BOOL>` | Concurrency limit (positive integer, `true`, or `false` for serial). Alias: `--concurrency`. |
@@ -320,18 +337,20 @@ There is one difference: in `{**/*.js,*.ts}`, `**/*.js` also matches `a.js`, as 
 | `--cache` / `--no-cache` | [Also skip rules without `inputs`](#skip-rules-that-already-passed) that already passed, or skip nothing (default: skip only rules with `inputs`). |
 | `--continue-on-error` | Run all tasks to completion before rolling back on failure. |
 | `-d, --debug` | Print per-phase and per-command timing trace. |
-| `--diff <RANGE>` | Run on files from `git diff <RANGE>` (for example `origin/main...HEAD`) without touching the index. |
-| `--diff-filter <FILTER>` | Override `git diff --diff-filter=ACMR` in staged or `--diff` mode. |
+| `--diff <RANGE>` | Run on files from `git diff <RANGE>` (for example `origin/main...HEAD`). Implies `--no-stash`. See [the differences to `lint-staged`](#lint-staged-configs) for files with unstaged changes. |
+| `--diff-filter <FILTER>` | Override `git diff --diff-filter=ACMR` in staged or `--diff` mode. With `D`, tasks also get the names of deleted files. |
 | `--fail-on-changes` | Exit with code `1` if tasks modify tracked files. As in `lint-staged`, a change that a task stages itself does not count. |
 | `--hide-partially-staged` / `--no-hide-partially-staged` | Hide unstaged hunks of partially staged files before running tasks (default: enabled). |
 | `--hide-unstaged` | Hide all unstaged tracked changes before running tasks. |
 | `--hide-all` | Hide all unstaged tracked changes and untracked files before running tasks. |
-| `--no-stash` | Disable the backup ref and rollback on error (partially staged hunks are still hidden unless `--no-hide-partially-staged` is set). |
+| `--stash` / `--no-stash` | Back up the original state and restore it on error (default: enabled, or disabled with `--all` and `--diff`). Without a backup, partially staged hunks are still hidden unless `--no-hide-partially-staged` is set. |
 | `-q, --quiet` | Suppress progress output while keeping failures and `--verbose` output. |
 | `-r, --relative` | Pass file paths relative to `--cwd` (or each monorepo config's directory) instead of absolute paths. |
 | `--revert` / `--no-revert` | Roll back on error or conflict (default: enabled, or disabled under `--fail-on-changes` without `--check`). |
 | `-v, --verbose` | Show task stdout and stderr even when tasks succeed. |
 | `--max-arg-length <BYTES>` | Override command-line argument chunking threshold (default: 128 KB Unix, 24 KB Windows). |
+
+As in `lint-staged`, `--no-` in front of a flag turns it off again, and the last flag counts. `--all --no-all` is the same as neither.
 
 ## Embedding `staged-core`
 

@@ -3,8 +3,9 @@
 //! random repositories.
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 struct Repo {
@@ -377,4 +378,43 @@ fn a_config_above_the_repository_applies_when_there_is_none_inside() {
     repo.write("package.json", "{}");
     let error = repo.run("a", &[]).unwrap_err();
     assert!(error.contains("no staged configuration found"), "{error}");
+}
+
+#[test]
+fn a_config_can_come_from_stdin() {
+    let repo = Repo::with(&[("a/x.ts", ""), ("x.ts", "")]);
+    let start = || {
+        repo.staged("a")
+            .args(["--config", "-"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let config = rule("stdin", "*.ts");
+    for text in [config.replace("{ ", "{\n\t"), config] {
+        let mut child = start();
+        let mut stdin = child.stdin.take().unwrap();
+        // Like for lint-staged, the config ends with its line, and nobody has to close the pipe.
+        stdin.write_all(format!("{text}\n").as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        drop(stdin);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("ran stdin x.ts\n"), "{text}: {stderr}");
+    }
+
+    for text in ["{ broken".to_owned(), rule("stdin", "*.ts") + "junk\n"] {
+        let mut child = start();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(text.as_bytes()).unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "{text}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("failed to read config from stdin"),
+            "{text}: {stderr}"
+        );
+    }
 }

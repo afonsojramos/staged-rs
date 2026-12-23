@@ -91,7 +91,7 @@ fn parse_concurrent(raw: &str) -> Result<ConcurrentArg, String> {
     about = "Fast native runner for tasks on Git staged files"
 )]
 struct Cli {
-    /// Path to a JSON, YAML, TOML, JS, or TS staged config file.
+    /// Path to a JSON, YAML, TOML, JS, or TS staged config file, or `-` to read JSON from stdin.
     #[arg(short = 'c', long = "config")]
     config: Option<PathBuf>,
 

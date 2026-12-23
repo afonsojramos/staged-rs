@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
+use std::io::{BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ pub enum ConfigError {
         path: PathBuf,
         message: String,
     },
+    Stdin(String),
     /// A JavaScript config loads after `--hide-all` hides untracked files.
     Hidden(PathBuf),
 }
@@ -54,6 +56,7 @@ impl fmt::Display for ConfigError {
             Self::InvalidManifest { path, message } | Self::Parse { path, message } => {
                 write!(f, "failed to parse config `{}`: {message}", path.display())
             }
+            Self::Stdin(message) => write!(f, "failed to read config from stdin: {message}"),
             Self::Hidden(path) => write!(
                 f,
                 "`--hide-all` hides the config `{path}`, because Git does not track it. Run `git add` on it first, or pass it with `--config`",
@@ -442,6 +445,9 @@ pub fn load_explicit_config(
     cwd: &Path,
     options: &LoadOptions,
 ) -> Result<LoadedConfig, ConfigError> {
+    if path == Path::new("-") {
+        return parse_stdin(std::io::stdin().lock(), options);
+    }
     if is_js_config_path(path) {
         return load_js(path, cwd, None, options);
     }
@@ -459,6 +465,24 @@ fn load_js(
         warnings: loaded.warnings.clone(),
         rules: ConfigRules::Js(loaded),
     })
+}
+
+/// Read one JSON object, up to the end of the line that closes it. As with lint-staged, whoever
+/// writes the line can keep the pipe open.
+fn parse_stdin(stdin: impl Read, options: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
+    let mut stdin = BufReader::new(stdin);
+    let mut json = serde_json::Deserializer::from_reader(&mut stdin);
+    let ordered =
+        OrderedRules::deserialize(&mut json).map_err(|err| ConfigError::Stdin(err.to_string()))?;
+    for byte in stdin.bytes() {
+        match byte {
+            Ok(b'\n') => break,
+            Ok(byte) if byte.is_ascii_whitespace() => {}
+            Ok(_) => return Err(ConfigError::Stdin("text after the config".to_owned())),
+            Err(err) => return Err(ConfigError::Stdin(err.to_string())),
+        }
+    }
+    finalize_loaded_config(Path::new("-"), ordered, options)
 }
 
 /// Whether lint-staged would count this file as a config: one that it can read, and a manifest
@@ -1013,5 +1037,36 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
         assert_eq!(yaml_patterns, vec!["*.ts", "*"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_config_from_stdin_ends_with_the_line_that_closes_it() {
+        /// A pipe that nobody closes.
+        struct Open<'a>(&'a [u8]);
+        impl Read for Open<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.is_empty(), "would wait forever");
+                self.0.read(buffer)
+            }
+        }
+
+        let json = b"{\n  \"*.ts\": [\"a\", \"b\"],\n  \"*.md\": \"c {}\"\n}\n";
+        let config = parse_stdin(Open(json), &options(false)).ok().unwrap();
+        assert_eq!(describe(&config).len(), 2);
+
+        for (text, message) in [
+            ("{ \"*.ts\": \"a\"", "EOF while parsing an object"),
+            ("", "EOF while parsing a value"),
+            ("[]", "invalid type: sequence"),
+            ("{ \"*.ts\": \"a\" }junk\n", "text after the config"),
+            ("{ \"*.ts\": \"a\" } }", "text after the config"),
+        ] {
+            let error = parse_stdin(text.as_bytes(), &options(false)).err().unwrap();
+            let error = error.to_string();
+            assert!(
+                error.starts_with("failed to read config from stdin: ") && error.contains(message),
+                "{error}"
+            );
+        }
     }
 }

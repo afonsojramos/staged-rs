@@ -201,6 +201,7 @@ pub fn run(
     let (repo_root, git_dir) = git::inspect::resolve_repo_paths(search_dir)?;
     let lock = git::inspect::RepoLock::acquire(&git_dir)?;
     report_interrupted_runs(&lock, &repo_root, &git_dir, sink);
+    resolver.started(&repo_root);
 
     let (mut snapshot, details) = if options.all {
         git::inspect::inspect_all(repo_root, git_dir, &options.cwd)?

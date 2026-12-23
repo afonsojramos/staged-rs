@@ -8,6 +8,7 @@ macro_rules! say {
 }
 
 mod config;
+mod discovery;
 mod js_config;
 mod reporter;
 
@@ -60,9 +61,8 @@ use std::process::ExitCode;
 use clap::Parser;
 use staged_core::{CacheMode, CancelToken, CommandResolver, RunOptions, RunStatus};
 
-use crate::config::{
-    ExplicitConfigResolver, LoadOptions, MultiDirConfigResolver, load_explicit_config,
-};
+use crate::config::{ExplicitConfigResolver, LoadOptions, load_explicit_config};
+use crate::discovery::DiscoveredConfigResolver;
 use crate::reporter::TerminalReporter;
 
 #[derive(Debug, Clone)]
@@ -95,7 +95,7 @@ struct Cli {
     #[arg(short = 'c', long = "config")]
     config: Option<PathBuf>,
 
-    /// Working directory where glob patterns and relative paths are anchored.
+    /// Run in this directory: only check files in it, and run all commands there.
     #[arg(long = "cwd")]
     cwd: Option<PathBuf>,
 
@@ -222,6 +222,7 @@ struct Cli {
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
+    let explicit_cwd = cli.cwd.is_some();
     let cwd = match cli.cwd {
         Some(dir) => dir,
         None => match std::env::current_dir() {
@@ -298,26 +299,22 @@ fn main() -> ExitCode {
     };
 
     if !cli.quiet {
-        if cli.diff.is_some() {
-            say!("⚠ Skipping backup because `--diff` was used.");
-        } else if cli.all {
-            say!("⚠ Skipping backup because `--all` was used. This might result in data loss.");
-        } else if cli.no_stash {
-            say!(
-                "⚠ Skipping backup because `--no-stash` was used. This might result in data loss."
-            );
+        if !stash {
+            let reason = if cli.diff.is_some() {
+                "--diff"
+            } else if cli.all {
+                "--all"
+            } else {
+                "--no-stash"
+            };
+            say!("⚠ Skipping backup because `{reason}` was used. This might result in data loss.");
         }
         if cli.cache && (cli.all || cli.diff.is_some()) {
             say!(
                 "⚠ With `--all` or `--diff`, only rules with `inputs` are skipped, also with `--cache`."
             );
         }
-        if cli.no_hide_partially_staged
-            && !cli.hide_unstaged
-            && !cli.hide_all
-            && cli.diff.is_none()
-            && !cli.all
-        {
+        if cli.no_hide_partially_staged && !cli.hide_unstaged && !cli.hide_all {
             say!(
                 "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used."
             );
@@ -378,20 +375,20 @@ fn main() -> ExitCode {
 
     let reporter = TerminalReporter::new(options.verbose, cli.quiet, cli.debug);
 
-    let explicit_resolver = explicit_cfg.as_ref().map(|cfg| ExplicitConfigResolver {
-        config: cfg,
-        relative: options.relative,
-    });
-    let multi_resolver = MultiDirConfigResolver {
-        relative: options.relative,
-        load,
-    };
-    let resolver: &dyn CommandResolver = match explicit_resolver.as_ref() {
-        Some(res) => res,
-        None => &multi_resolver,
+    let resolver: Box<dyn CommandResolver + '_> = if let Some(config) = &explicit_cfg {
+        Box::new(ExplicitConfigResolver {
+            config,
+            relative: options.relative,
+        })
+    } else {
+        Box::new(DiscoveredConfigResolver::new(
+            options.relative,
+            load,
+            explicit_cwd,
+        ))
     };
 
-    match staged_core::run(&options, resolver, &reporter, &cancel) {
+    match staged_core::run(&options, resolver.as_ref(), &reporter, &cancel) {
         Ok(outcome) => {
             // Merge conflicts report recovery through their event; other failures here.
             if outcome.status != RunStatus::MergeConflict

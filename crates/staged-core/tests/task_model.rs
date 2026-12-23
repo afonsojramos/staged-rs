@@ -1369,6 +1369,63 @@ fn all_and_diff_notice_an_empty_commit() {
     }
 }
 
+/// A resolver can start to read files when no other run hides them. This run hides them later.
+#[cfg(unix)]
+#[test]
+fn a_resolver_is_called_at_the_right_moments() {
+    struct Moments {
+        root: PathBuf,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+    impl Moments {
+        fn note(&self, moment: &str) {
+            let content = fs::read_to_string(self.root.join("a.txt")).unwrap();
+            let sees = content.lines().last().unwrap_or_default();
+            self.log.lock().unwrap().push(format!("{moment}: {sees}"));
+        }
+    }
+    impl CommandResolver for Moments {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn started(&self, repo_root: &Path) {
+            let git_dir = repo_root.join(".git");
+            let lock = staged_core::git::inspect::RepoLock::acquire(&git_dir);
+            assert!(lock.is_err(), "the run has the lock");
+            self.note("started");
+        }
+        fn resolve(&self, _ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            self.note("resolve");
+            fs::write(self.root.join("a.txt"), "changed\n").unwrap();
+            Err(ResolveError::Custom("broken config".to_owned()))
+        }
+    }
+    struct Backup(Arc<Mutex<Vec<String>>>);
+    impl EventSink for Backup {
+        fn on_event(&self, event: Event<'_>) {
+            if let Event::BackupCreated { .. } = event {
+                self.0.lock().unwrap().push("backup".to_owned());
+            }
+        }
+    }
+
+    let repo = Repo::new("moments");
+    repo.stage_partial();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let moments = Moments {
+        root: repo.root.clone(),
+        log: Arc::clone(&log),
+    };
+    let sink = Backup(Arc::clone(&log));
+    let outcome = staged_core::run(&repo.options(), &moments, &sink, &CancelToken::new());
+    assert!(outcome.unwrap_err().to_string().contains("broken config"));
+    let expected = ["started: unstaged", "backup", "resolve: three"];
+    assert_eq!(*log.lock().unwrap(), expected);
+    // Whatever it wrote is undone.
+    let on_disk = fs::read_to_string(repo.root.join("a.txt")).unwrap();
+    assert_eq!(on_disk, format!("{STAGED}unstaged\n"));
+}
+
 /// After `git rm --cached`, only the disk has the file. A rollback restores its bytes and its
 /// permissions, although Git would change both.
 #[cfg(unix)]

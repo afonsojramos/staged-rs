@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -7,15 +7,12 @@ use std::sync::Arc;
 use serde::Deserialize;
 use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
-use staged_core::git::Git;
 use staged_core::{
     Access, CancelToken, CommandResolver, CommandSpec, FilePatterns, ResolveContext, ResolveError,
-    ResolvedTask, StaticRule, StaticRules, TaskAction,
+    ResolvedTask, StaticRule, StaticRules,
 };
 
-use crate::js_config::{
-    ExplicitJsResolver, LoadedJsConfig, canonicalize_clean, is_js_config_path, js_path,
-};
+use crate::js_config::{ExplicitJsResolver, LoadedJsConfig, is_js_config_path};
 
 #[derive(Debug)]
 pub enum ConfigError {
@@ -37,6 +34,8 @@ pub enum ConfigError {
         path: PathBuf,
         message: String,
     },
+    /// A JavaScript config loads after `--hide-all` hides untracked files.
+    Hidden(PathBuf),
 }
 
 impl fmt::Display for ConfigError {
@@ -55,6 +54,11 @@ impl fmt::Display for ConfigError {
             Self::InvalidManifest { path, message } | Self::Parse { path, message } => {
                 write!(f, "failed to parse config `{}`: {message}", path.display())
             }
+            Self::Hidden(path) => write!(
+                f,
+                "`--hide-all` hides the config `{path}`, because Git does not track it. Run `git add` on it first, or pass it with `--config`",
+                path = path.display()
+            ),
         }
     }
 }
@@ -67,10 +71,53 @@ pub enum ConfigRules {
 }
 
 pub struct LoadedConfig {
-    pub path: PathBuf,
-    pub dir: PathBuf,
     pub rules: ConfigRules,
     pub warnings: Vec<String>,
+}
+
+impl LoadedConfig {
+    /// Whether the tasks are known without running a function.
+    pub fn is_pure(&self) -> bool {
+        match &self.rules {
+            ConfigRules::Static(_) => true,
+            ConfigRules::Js(js) => !js.has_dynamic_rules(),
+        }
+    }
+
+    /// Whether a rule can match files outside the directory of the config.
+    pub fn reaches_outside(&self) -> bool {
+        match &self.rules {
+            ConfigRules::Static(rules) => rules.rules.iter().any(|r| r.files.reaches_outside()),
+            ConfigRules::Js(js) => js.rules.iter().any(|r| r.patterns().reaches_outside()),
+        }
+    }
+}
+
+/// A config in the directory where somebody put it, which is not where a link leads to.
+pub struct ConfigFile {
+    pub path: PathBuf,
+    pub dir: PathBuf,
+    /// Whether `lint-staged` reads it too, and it should mean the same.
+    pub is_lint_staged: bool,
+    /// `None` for a JavaScript config, which only loads when it is needed.
+    loaded: Option<Arc<LoadedConfig>>,
+}
+
+impl ConfigFile {
+    /// The rules, for commands that run in `run_in`.
+    pub fn load(
+        &self,
+        run_in: &Path,
+        options: &LoadOptions,
+    ) -> Result<Arc<LoadedConfig>, ConfigError> {
+        if let Some(loaded) = &self.loaded {
+            return Ok(Arc::clone(loaded));
+        }
+        if !self.path.is_file() {
+            return Err(ConfigError::Hidden(self.path.clone()));
+        }
+        load_js(&self.path, run_in, Some(run_in.to_path_buf()), options).map(Arc::new)
+    }
 }
 
 /// Resolver wrapper for an explicitly passed `--config <path>` (static or JS/TS).
@@ -81,10 +128,7 @@ pub struct ExplicitConfigResolver<'a> {
 
 impl CommandResolver for ExplicitConfigResolver<'_> {
     fn is_pure(&self) -> bool {
-        match &self.config.rules {
-            ConfigRules::Static(_) => true,
-            ConfigRules::Js(js) => !js.has_dynamic_rules(),
-        }
+        self.config.is_pure()
     }
 
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
@@ -349,7 +393,7 @@ impl NamedRule {
     }
 }
 
-const CANDIDATE_FILES: &[&str] = &[
+pub const CANDIDATE_FILES: &[&str] = &[
     ".stagedrc.json",
     "staged.json",
     ".stagedrc.toml",
@@ -392,322 +436,85 @@ const CANDIDATE_FILES: &[&str] = &[
     "package.yml",
 ];
 
+/// Load the config that the user names with `--config`. Its commands run in `cwd`.
 pub fn load_explicit_config(
     path: &Path,
     cwd: &Path,
     options: &LoadOptions,
 ) -> Result<LoadedConfig, ConfigError> {
-    parse_file(path, Some(cwd), options)
+    if is_js_config_path(path) {
+        return load_js(path, cwd, None, options);
+    }
+    parse_file(path, options)
 }
 
-/// Fast check for whether the closest config for `start_dir` (walking up to `repo_root`) could
-/// be a JS/TS config file, without parsing configs or spawning Node.
-///
-/// Stops early at any non-manifest static config (which shadows ancestor configs). Keeps walking
-/// past `package.{json,yaml,yml}` because a manifest without a `staged`/`lint-staged` key falls
-/// through to ancestor configs.
-fn closest_config_might_be_js(
-    start_dir: &Path,
-    repo_root: &Path,
-    cache: &mut HashMap<PathBuf, bool>,
-) -> bool {
-    let mut visited = Vec::new();
-    let mut cur = Some(start_dir);
-    let mut found_js = false;
+fn load_js(
+    path: &Path,
+    cwd: &Path,
+    command_cwd: Option<PathBuf>,
+    options: &LoadOptions,
+) -> Result<LoadedConfig, ConfigError> {
+    let loaded = LoadedJsConfig::load(path, cwd, command_cwd, options)?;
+    Ok(LoadedConfig {
+        warnings: loaded.warnings.clone(),
+        rules: ConfigRules::Js(loaded),
+    })
+}
 
-    while let Some(dir) = cur {
-        if let Some(&cached) = cache.get(dir) {
-            found_js = cached;
-            break;
-        }
-        let mut shadowed_by_static = false;
-        for name in CANDIDATE_FILES {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                if is_js_config_path(&candidate) {
-                    found_js = true;
-                    break;
-                }
-                if !is_manifest(name) {
-                    shadowed_by_static = true;
-                    break;
-                }
-            }
-        }
-        visited.push(dir.to_path_buf());
-        if found_js || shadowed_by_static || dir == repo_root {
-            break;
-        }
-        cur = dir.parent();
+/// Whether lint-staged would count this file as a config: one that it can read, and a manifest
+/// only when it has rules. A JavaScript config counts without a look at its rules.
+pub fn is_config(path: &Path, options: &LoadOptions) -> bool {
+    if is_js_config_path(path) {
+        true
+    } else if path.file_name().is_some_and(is_manifest) {
+        matches!(parse_package_manifest(path, options), Ok(Some(_)))
+    } else {
+        parse_file(path, options).is_ok()
     }
-
-    for dir in visited {
-        cache.insert(dir, found_js);
-    }
-    found_js
 }
 
 /// Discover a single config in `dir` (ignoring broken `package.{json,yaml,yml}` manifest syntax
 /// during auto-discovery, while still surfacing invalid `staged`/`lint-staged` values).
-fn find_config_in_dir(
+pub fn find_config_in_dir(
     dir: &Path,
     options: &LoadOptions,
-) -> Result<Option<LoadedConfig>, ConfigError> {
+) -> Result<Option<ConfigFile>, ConfigError> {
     for name in CANDIDATE_FILES {
-        let candidate = dir.join(name);
-        if !candidate.is_file() {
+        let path = dir.join(name);
+        if !path.is_file() {
             continue;
         }
-        if is_manifest(name) {
-            match parse_package_manifest(&candidate, options) {
-                Ok(Some(cfg)) => return Ok(Some(cfg)),
+        let mut is_lint_staged =
+            name.starts_with(".lintstagedrc") || name.starts_with("lint-staged.config.");
+        let loaded = if is_js_config_path(&path) {
+            None
+        } else if is_manifest(name) {
+            match parse_package_manifest(&path, options) {
+                Ok(Some((loaded, key))) => {
+                    is_lint_staged = key == LINT_STAGED_KEY;
+                    Some(loaded)
+                }
                 // Skip manifests without a staged key or with invalid manifest syntax.
                 Ok(None) | Err(ConfigError::InvalidManifest { .. }) => continue,
                 // Propagate invalid `staged`/`lint-staged` field values inside a valid manifest.
                 Err(err) => return Err(err),
             }
-        }
-        return parse_file(&candidate, None, options).map(Some);
+        } else {
+            Some(parse_file(&path, options)?)
+        };
+        return Ok(Some(ConfigFile {
+            path,
+            dir: dir.to_path_buf(),
+            is_lint_staged,
+            loaded: loaded.map(Arc::new),
+        }));
     }
     Ok(None)
 }
 
-/// Multi-directory monorepo config resolver (matching `lint-staged` 17):
-/// each staged file is matched against its closest ancestor config directory up to `repo_root`,
-/// with commands executed in that config's directory.
-pub struct MultiDirConfigResolver {
-    pub relative: bool,
-    pub load: LoadOptions,
-}
-
-/// A loaded config and the staged files it applies to.
-struct ConfigScope {
-    config: Arc<LoadedConfig>,
-    files: Vec<ScopedFile>,
-}
-
-struct ScopedFile {
-    repo_path: String,
-    /// Path relative to the config's directory, which its globs match.
-    relative: String,
-    absolute: PathBuf,
-}
-
-impl ConfigScope {
-    fn matching(&self, patterns: &FilePatterns) -> Result<Vec<&ScopedFile>, ResolveError> {
-        let compiled = patterns.compile()?;
-        Ok(self
-            .files
-            .iter()
-            .filter(|file| compiled.matches(&file.relative))
-            .collect())
-    }
-}
-
-fn repo_paths(files: &[&ScopedFile]) -> Vec<String> {
-    files.iter().map(|file| file.repo_path.clone()).collect()
-}
-
-impl CommandResolver for MultiDirConfigResolver {
-    fn is_pure(&self) -> bool {
-        false
-    }
-
-    fn is_pure_for(&self, ctx: &ResolveContext<'_>) -> bool {
-        let canonical_root = canonicalize_clean(ctx.repo_root);
-        let mut dir_cache: HashMap<PathBuf, bool> = HashMap::new();
-        for file in ctx.staged_files {
-            let abs = canonicalize_clean(&file.abs_path);
-            let start_dir = abs.parent().unwrap_or(&canonical_root);
-            if closest_config_might_be_js(start_dir, &canonical_root, &mut dir_cache) {
-                return false;
-            }
-        }
-        let canonical_cwd = canonicalize_clean(ctx.cwd);
-        !closest_config_might_be_js(&canonical_cwd, &canonical_root, &mut dir_cache)
-    }
-
-    fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
-        let canonical_root = canonicalize_clean(ctx.repo_root);
-
-        // Cache per-directory lookup results so thousands of files in the same dir hit disk once.
-        let mut dir_cache: HashMap<PathBuf, Option<Arc<LoadedConfig>>> = HashMap::new();
-        // Map config file path -> (LoadedConfig, matched files in that config's scope).
-        let mut grouped: BTreeMap<PathBuf, ConfigScope> = BTreeMap::new();
-
-        for file in ctx.staged_files {
-            let abs = canonicalize_clean(&file.abs_path);
-            let start_dir = abs.parent().unwrap_or(&canonical_root);
-
-            let config =
-                find_closest_config(start_dir, &canonical_root, &self.load, &mut dir_cache)
-                    .map_err(|e| ResolveError::Custom(e.to_string()))?;
-
-            if let Some(cfg) = config {
-                let rel_to_cfg = relative_slash_path(&abs, &cfg.dir);
-                grouped
-                    .entry(cfg.path.clone())
-                    .or_insert_with(|| ConfigScope {
-                        config: Arc::clone(&cfg),
-                        files: Vec::new(),
-                    })
-                    .files
-                    .push(ScopedFile {
-                        repo_path: file.repo_path.clone(),
-                        relative: rel_to_cfg,
-                        absolute: file.abs_path.clone(),
-                    });
-            }
-        }
-
-        if grouped.is_empty() {
-            // If no config exists even at cwd/repo_root, surface ConfigError::NotFound cleanly
-            // (matching lint-staged exiting non-zero when no config exists in the repo).
-            let canonical_cwd = canonicalize_clean(ctx.cwd);
-            let fallback =
-                find_closest_config(&canonical_cwd, &canonical_root, &self.load, &mut dir_cache)
-                    .map_err(|e| ResolveError::Custom(e.to_string()))?;
-            // Like lint-staged, only fail when the whole repository has no config: in a monorepo,
-            // the staged files can all be outside the packages that have one.
-            if fallback.is_none() && !has_config_anywhere(&canonical_root, &self.load) {
-                return Err(ResolveError::Custom(ConfigError::NotFound.to_string()));
-            }
-            return Ok(Vec::new());
-        }
-
-        let mut tasks = Vec::new();
-        let multiple_configs = grouped.len() > 1;
-
-        for scope in grouped.into_values() {
-            let cfg = &scope.config;
-            if !self.load.quiet {
-                for warning in &cfg.warnings {
-                    say!("{warning}");
-                }
-            }
-            let cfg_rel_prefix = if multiple_configs {
-                let rel = relative_slash_path(&cfg.dir, &canonical_root);
-                if rel == "." {
-                    String::new()
-                } else {
-                    format!("{rel}: ")
-                }
-            } else {
-                String::new()
-            };
-            let mut push = |mut task: ResolvedTask| {
-                task.label.insert_str(0, &cfg_rel_prefix);
-                tasks.push(task);
-            };
-
-            match &cfg.rules {
-                ConfigRules::Static(static_rules) => {
-                    for rule in &static_rules.rules {
-                        let matched = scope.matching(&rule.files)?;
-                        if matched.is_empty() {
-                            continue;
-                        }
-                        let mut task =
-                            rule.task(&canonical_root, &cfg.dir, repo_paths(&matched))?;
-                        for action in task.steps.iter_mut().flatten() {
-                            if let TaskAction::Command(command) = action {
-                                command.cwd = Some(cfg.dir.clone());
-                            }
-                        }
-                        push(task);
-                    }
-                }
-                ConfigRules::Js(js_cfg) => {
-                    for (index, rule) in js_cfg.rules.iter().enumerate() {
-                        let matched = scope.matching(&rule.patterns())?;
-                        if matched.is_empty() {
-                            continue;
-                        }
-                        let arguments: Vec<String> = matched
-                            .iter()
-                            .map(|file| {
-                                if self.relative {
-                                    file.relative.clone()
-                                } else {
-                                    js_path(&file.absolute)
-                                }
-                            })
-                            .collect();
-                        let files = repo_paths(&matched);
-                        if let Some(task) =
-                            js_cfg.task(index, files, &arguments, &canonical_root, ctx)?
-                        {
-                            push(task);
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(tasks)
-    }
-}
-
-/// Whether Git lists a config file in any directory. Files that Git ignores do not count.
-fn has_config_anywhere(repo_root: &Path, options: &LoadOptions) -> bool {
-    let listed = Git::new(repo_root).run(&[
-        "ls-files",
-        "-z",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-    ]);
-    let listed = listed.unwrap_or_default();
-    listed
-        .split(|&byte| byte == 0)
-        .filter_map(|path| std::str::from_utf8(path).ok())
-        .any(|path| {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            let file = repo_root.join(path);
-            CANDIDATE_FILES.contains(&name)
-                && file.is_file()
-                // Most packages have a manifest without rules.
-                && (!is_manifest(name)
-                    || matches!(parse_package_manifest(&file, options), Ok(Some(_))))
-        })
-}
-
-fn is_manifest(name: &str) -> bool {
-    matches!(name, "package.json" | "package.yaml" | "package.yml")
-}
-
-fn find_closest_config(
-    start_dir: &Path,
-    repo_root: &Path,
-    options: &LoadOptions,
-    cache: &mut HashMap<PathBuf, Option<Arc<LoadedConfig>>>,
-) -> Result<Option<Arc<LoadedConfig>>, ConfigError> {
-    let mut visited = Vec::new();
-    let mut cur = Some(start_dir);
-    let mut found: Option<Arc<LoadedConfig>> = None;
-
-    while let Some(dir) = cur {
-        if let Some(cached) = cache.get(dir) {
-            found.clone_from(cached);
-            break;
-        }
-        if let Some(cfg) = find_config_in_dir(dir, options)? {
-            let arc = Arc::new(cfg);
-            cache.insert(dir.to_path_buf(), Some(Arc::clone(&arc)));
-            found = Some(arc);
-            break;
-        }
-        visited.push(dir.to_path_buf());
-        if dir == repo_root {
-            break;
-        }
-        cur = dir.parent();
-    }
-
-    for dir in visited {
-        cache.insert(dir, found.clone());
-    }
-    Ok(found)
+pub fn is_manifest(name: impl AsRef<OsStr>) -> bool {
+    let name = name.as_ref();
+    name == "package.json" || name == "package.yaml" || name == "package.yml"
 }
 
 fn finalize_loaded_config(
@@ -763,45 +570,26 @@ fn finalize_loaded_config(
         warnings.push(GIT_ADD_WARNING.to_owned());
     }
 
-    let canonical = canonicalize_clean(path);
-    let dir = canonical
-        .parent()
-        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-
     Ok(LoadedConfig {
-        path: canonical,
-        dir,
         rules: ConfigRules::Static(StaticRules::new(rules)),
         warnings,
     })
 }
 
-fn parse_file(
-    path: &Path,
-    explicit_cwd: Option<&Path>,
-    options: &LoadOptions,
-) -> Result<LoadedConfig, ConfigError> {
-    if is_js_config_path(path) {
-        let loaded = LoadedJsConfig::load(path, explicit_cwd, options)?;
-        return Ok(LoadedConfig {
-            path: loaded.path.clone(),
-            dir: loaded.dir.clone(),
-            warnings: loaded.warnings.clone(),
-            rules: ConfigRules::Js(loaded),
-        });
-    }
-    if path
-        .file_name()
-        .is_some_and(|name| name.to_str().is_some_and(is_manifest))
-    {
-        return parse_package_manifest(path, options)?.ok_or_else(|| ConfigError::Parse {
-            path: path.to_path_buf(),
-            message: format!(
-                "{} contains neither a `staged` nor a `lint-staged` field",
-                path.file_name()
-                    .map_or("package manifest".into(), |n| n.to_string_lossy())
-            ),
-        });
+/// Load a config that is not JavaScript.
+fn parse_file(path: &Path, options: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
+    if path.file_name().is_some_and(is_manifest) {
+        let config = parse_package_manifest(path, options)?;
+        return config
+            .map(|(loaded, _)| loaded)
+            .ok_or_else(|| ConfigError::Parse {
+                path: path.to_path_buf(),
+                message: format!(
+                    "{} contains neither a `staged` nor a `lint-staged` field",
+                    path.file_name()
+                        .map_or("package manifest".into(), |n| n.to_string_lossy())
+                ),
+            });
     }
 
     let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
@@ -860,10 +648,13 @@ struct PackageManifest {
     lint_staged: Option<OrderedRules>,
 }
 
+const LINT_STAGED_KEY: &str = "lint-staged";
+
+/// The config in a manifest, and the key that it has there.
 fn parse_package_manifest(
     path: &Path,
     options: &LoadOptions,
-) -> Result<Option<LoadedConfig>, ConfigError> {
+) -> Result<Option<(LoadedConfig, &'static str)>, ConfigError> {
     let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
@@ -916,13 +707,15 @@ fn parse_package_manifest(
         }
     };
 
-    let Some(ordered) = manifest.staged.or(manifest.lint_staged) else {
-        return Ok(None);
+    let (ordered, key) = match (manifest.staged, manifest.lint_staged) {
+        (Some(staged), _) => (staged, "staged"),
+        (None, Some(lint_staged)) => (lint_staged, LINT_STAGED_KEY),
+        (None, None) => return Ok(None),
     };
-    finalize_loaded_config(path, ordered, options).map(Some)
+    Ok(Some((finalize_loaded_config(path, ordered, options)?, key)))
 }
 
-fn relative_slash_path(target: &Path, base: &Path) -> String {
+pub fn relative_slash_path(target: &Path, base: &Path) -> String {
     let target_comps: Vec<Component<'_>> = target.components().collect();
     let base_comps: Vec<Component<'_>> = base.components().collect();
 
@@ -980,7 +773,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         fs::write(&path, text).unwrap();
-        let loaded = parse_file(&path, None, &options(check)).map_err(|err| err.to_string());
+        let loaded = parse_file(&path, &options(check)).map_err(|err| err.to_string());
         let _ = fs::remove_dir_all(&dir);
         loaded
     }
@@ -1194,9 +987,10 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
             r#"{ "name": "order-test", "lint-staged": { "*.ts": "eslint --fix", "*": "prettier --write" } }"#,
         )
         .unwrap();
-        let cfg = parse_package_manifest(&pkg_json, &options(false))
+        let (cfg, key) = parse_package_manifest(&pkg_json, &options(false))
             .unwrap()
             .unwrap();
+        assert_eq!(key, "lint-staged");
         let ConfigRules::Static(rules) = cfg.rules else {
             panic!("expected static rules");
         };
@@ -1209,7 +1003,7 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
             "name: order-test\nlint-staged:\n  '*.ts': eslint --fix\n  '*': prettier --write\n",
         )
         .unwrap();
-        let cfg_yaml = parse_package_manifest(&pkg_yaml, &options(false))
+        let (cfg_yaml, _) = parse_package_manifest(&pkg_yaml, &options(false))
             .unwrap()
             .unwrap();
         let ConfigRules::Static(yaml_rules) = cfg_yaml.rules else {
@@ -1217,67 +1011,6 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
         };
         let yaml_patterns: Vec<&str> = yaml_rules.rules.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(yaml_patterns, vec!["*.ts", "*"]);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn multi_dir_purity_detects_subpackage_js_config() {
-        let dir = std::env::temp_dir().join(format!(
-            "staged-purity-mono-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(dir.join("packages/app/src")).unwrap();
-        fs::write(dir.join(".stagedrc.json"), r#"{ "*.md": "true" }"#).unwrap();
-        fs::write(
-            dir.join("packages/app/lint-staged.config.mjs"),
-            "export default { '*.ts': () => 'true' };\n",
-        )
-        .unwrap();
-        fs::write(dir.join("README.md"), "hi\n").unwrap();
-        fs::write(dir.join("packages/app/src/a.ts"), "export {};\n").unwrap();
-
-        let resolver = MultiDirConfigResolver {
-            relative: false,
-            load: options(false),
-        };
-        let matcher = staged_core::GlobMatcher;
-
-        // Only a root file staged -> closest config is static `.stagedrc.json` -> pure fast path.
-        let root_file = staged_core::StagedFile {
-            repo_path: "README.md".into(),
-            cwd_rel_path: "README.md".into(),
-            abs_path: dir.join("README.md"),
-            state: staged_core::StagedState::FullyStaged,
-        };
-        let root_ctx = ResolveContext {
-            repo_root: &dir,
-            cwd: &dir,
-            staged_files: std::slice::from_ref(&root_file),
-            matcher: &matcher,
-            max_arg_length: 8192,
-        };
-        assert!(resolver.is_pure_for(&root_ctx));
-
-        // Sub-package file staged -> closest config is `packages/app/lint-staged.config.mjs` -> impure!
-        let sub_file = staged_core::StagedFile {
-            repo_path: "packages/app/src/a.ts".into(),
-            cwd_rel_path: "packages/app/src/a.ts".into(),
-            abs_path: dir.join("packages/app/src/a.ts"),
-            state: staged_core::StagedState::FullyStaged,
-        };
-        let sub_ctx = ResolveContext {
-            repo_root: &dir,
-            cwd: &dir,
-            staged_files: std::slice::from_ref(&sub_file),
-            matcher: &matcher,
-            max_arg_length: 8192,
-        };
-        assert!(!resolver.is_pure_for(&sub_ctx));
 
         let _ = fs::remove_dir_all(&dir);
     }

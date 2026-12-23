@@ -87,6 +87,13 @@ impl FilePatterns {
         list
     }
 
+    /// Whether a glob can match files outside the directory, because it starts with `../`.
+    pub fn reaches_outside(&self) -> bool {
+        self.include
+            .iter()
+            .any(|pattern| pattern.starts_with("../"))
+    }
+
     pub fn compile(&self) -> Result<CompiledPatterns, ResolveError> {
         let compile = |patterns: &[String]| {
             patterns
@@ -305,6 +312,11 @@ pub trait CommandResolver: Send + Sync {
     fn is_pure_for(&self, _ctx: &ResolveContext<'_>) -> bool {
         self.is_pure()
     }
+
+    /// Called when the run has the lock of the repository, and before it reads the status. From
+    /// here on, no other run hides files, so slow work that reads them can start in a thread. It
+    /// has to end before [`Self::is_pure_for`] returns, because this run hides files afterwards.
+    fn started(&self, _repo_root: &Path) {}
 
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError>;
 }

@@ -511,10 +511,8 @@ impl Drop for NodeWorker {
 }
 
 pub struct LoadedJsConfig {
-    pub path: PathBuf,
-    pub dir: PathBuf,
     /// Optional working directory override for commands/callbacks (`None` for `--config` so they
-    /// run in `options.cwd`, `Some(cfg.dir)` for auto-discovered monorepo configs).
+    /// run in `options.cwd`).
     command_cwd: Option<PathBuf>,
     pub rules: Vec<JsRuleSpec>,
     pub warnings: Vec<String>,
@@ -524,25 +522,18 @@ pub struct LoadedJsConfig {
 }
 
 impl LoadedJsConfig {
+    /// Functions see `cwd` as the working directory of the process.
     pub fn load(
         path: &Path,
-        explicit_cwd: Option<&Path>,
+        cwd: &Path,
+        command_cwd: Option<PathBuf>,
         options: &LoadOptions,
     ) -> Result<Self, ConfigError> {
         let quiet = options.quiet;
         let canonical = canonicalize_clean(path);
-        let dir = canonical
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let worker_cwd = explicit_cwd.map_or_else(|| dir.clone(), strip_windows_verbatim_prefix);
-        let command_cwd = if explicit_cwd.is_some() {
-            None
-        } else {
-            Some(dir.clone())
-        };
 
         let mut cmd = Command::new("node");
-        cmd.current_dir(&worker_cwd)
+        cmd.current_dir(strip_windows_verbatim_prefix(cwd))
             .args(["--input-type=module", "-e", JS_BRIDGE_SCRIPT, "--"])
             .arg(&canonical)
             .arg(if options.check { "check" } else { "fix" })
@@ -706,8 +697,6 @@ impl LoadedJsConfig {
         };
 
         Ok(Self {
-            path: canonical,
-            dir,
             command_cwd,
             rules: init.rules,
             warnings: init.warnings,

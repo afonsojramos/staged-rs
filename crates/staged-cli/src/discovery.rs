@@ -14,9 +14,9 @@
 //! - A directory has one config, the first one that works. In `lint-staged`, another one there can
 //!   match files with a pattern that starts with `../`.
 //! - `lint-staged` loads every config of the repository in every run, and fails when one has wrong
-//!   values. This only runs a JavaScript config when it can make a difference: when it is the closest
-//!   one of a staged file, when its text does not prove that no pattern starts with `../`, or when it
-//!   decides whether another config is the only one.
+//!   values. This only runs a program, which is a JavaScript config that is more than data, when it can
+//!   make a difference: when it is the closest one of a staged file, when its text does not prove that
+//!   no pattern starts with `../`, or when it decides whether another config is the only one.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -44,7 +44,7 @@ pub struct DiscoveredConfigResolver {
     programs: Programs,
     /// What can be known without running code of the user, before unstaged changes are hidden.
     plan: OnceLock<Result<Plan, String>>,
-    /// The configs with their rules. A JavaScript config is a program, so it loads after that.
+    /// The configs with their rules. Some JavaScript configs are programs, so they load after that.
     scopes: OnceLock<Result<Vec<Scope>, String>>,
 }
 
@@ -392,7 +392,7 @@ impl CommandResolver for DiscoveredConfigResolver {
         false
     }
 
-    /// A JavaScript config is a program, also when it exports no functions.
+    /// A config that is a program can do anything, also when it exports no functions.
     fn is_pure_for(&self, ctx: &ResolveContext<'_>) -> bool {
         // An error is better reported before anything is hidden.
         self.plan(ctx).map_or(true, |plan| {

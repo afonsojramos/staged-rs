@@ -38,7 +38,7 @@ Runs your `lint-staged` 17 config as it is, adds a config format that knows what
 `staged-rs` splits staged-file task execution into two crates:
 
 - **[`staged-core`](crates/staged-core/README.md)** is a pure-Rust library crate with a single dependency (`thiserror`). It has no async runtime, no `libgit2`, no C toolchain, and no config parser. Hosts such as `vite-plus` link it directly into an existing binary or N-API addon.
-- **[`staged-cli`](crates/staged-cli/README.md)** is the standalone `staged` binary. It reads existing `lint-staged` and `staged` configs (JSON, TOML, YAML, `package.json`, `package.yaml`, and JS/TS modules on demand), discovers per-package configs in monorepos, and runs hooks without starting Node.js unless a JS or TS config is present.
+- **[`staged-cli`](crates/staged-cli/README.md)** is the standalone `staged` binary. It reads existing `lint-staged` and `staged` configs (JSON, TOML, YAML, `package.json`, `package.yaml`, and JS/TS modules on demand), discovers per-package configs in monorepos, and runs hooks without starting Node.js unless a JS or TS config has code.
 
 ## Quick start
 
@@ -46,7 +46,7 @@ Runs your `lint-staged` 17 config as it is, adds a config format that knows what
 
 - Git `2.32.0` or later on `PATH`
 - Rust toolchain (managed via [`mise`](https://mise.jdx.dev/) and [`mr-boxington`](https://github.com/afonsojramos/mr-boxington) in this repository)
-- Node.js only if you use `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, or `.cts` config files
+- Node.js only if you have a JavaScript or TypeScript config with [code](#config-files), such as a function or an import
 
 ### Install the standalone CLI
 
@@ -112,7 +112,8 @@ Each cell shows `staged`, then `lint-staged`, then the speedup:
 | 10 partially staged files | **19 ms** / 104 ms (**5.5x**) | **87 ms** / 209 ms (**2.4x**) |
 | 100 partially staged files | **28 ms** / 118 ms (**4.3x**) | **94 ms** / 259 ms (**2.7x**) |
 | 10 partially staged files, edited by `sed` and merged | **26 ms** / 107 ms (**4.1x**) | **110 ms** / 226 ms (**2.1x**) |
-| 10 partially staged files, `.mjs` config | **40 ms** / 105 ms (**2.7x**) | **107 ms** / 208 ms (**1.9x**) |
+| 10 partially staged files, `.mjs` config with only data | **20 ms** / 106 ms (**5.4x**) | **87 ms** / 211 ms (**2.4x**) |
+| 10 partially staged files, `.mjs` config with a function | **44 ms** / 106 ms (**2.4x**) | **113 ms** / 211 ms (**1.9x**) |
 | 10% of the files staged, rewritten by `sed` | **23 ms** / 106 ms (**4.6x**) | **277 ms** / 2,527 ms (**9.1x**) |
 
 In a large repository, Git takes most of the time, because it reads or writes its whole index for each step. `lint-staged` pays the same price and adds the start of Node.js.
@@ -143,7 +144,7 @@ The size of the repository makes no difference. Each number is the median peak o
 | Runner | Peak memory |
 | --- | ---: |
 | `staged` | **4.8 MiB** |
-| `staged`, `.mjs` config | **4.8 MiB**, and 51 MiB for the Node.js process that reads the config |
+| `staged`, `.mjs` config with a function | **4.8 MiB**, and 51 MiB for the Node.js process that reads the config |
 | `lint-staged 17.7.0` | 70 MiB |
 | `vp staged` with `staged-core` | 84 MiB |
 | `vp staged` with `lint-staged` | 82 MiB |
@@ -280,9 +281,22 @@ Within each directory, `staged` checks these files in order:
 6. `lint-staged.config.{cjs,cts,js,mjs,mts,ts}`
 7. `package.json`, `package.yaml`, `package.yml` (`staged` key first, then `lint-staged`)
 
-JSON, YAML, TOML, and manifest configs do not need Node.js. For JavaScript and TypeScript configs, `staged` starts one Node.js process, which loads all the configs that it needs. A config that is not the closest one of any staged file can be one of them. If its text does not show all its patterns, for example because it imports them from a package, one of them could start with `../`. In the code of a config, `process.cwd()` starts as the directory where you run `staged`. The run waits until no code of a config runs any more. An error in that code fails the run, also after the config loaded.
+JSON, YAML, TOML, and manifest configs do not need Node.js. A JavaScript or TypeScript config does not need it either when it is only data: one object with commands, lists, and named rules. The file can export the object directly or through one constant. It can have comments, and types that are only a name:
 
-A config with wrong values, such as an empty object, fails the run also when no staged file needs it. `staged` skips a file that it cannot read as a config, prints a warning, and uses the next name in the list. `lint-staged` does the same. When no config in the closest directory works, the run fails.
+```ts
+import type { Configuration } from 'lint-staged';
+
+const config: Configuration = {
+	'*.{ts,tsx}': ['oxlint --fix', 'oxfmt'],
+	'*.md': 'oxfmt',
+};
+
+export default config;
+```
+
+For JavaScript and TypeScript configs with code, such as a function, a spread, or an import, `staged` starts one Node.js process, which loads all the configs that it needs. A config that is not the closest one of any staged file can be one of them. If its text does not show all its patterns, for example because it imports them from a package, one of them could start with `../`. In the code of a config, `process.cwd()` starts as the directory where you run `staged`. The run waits until no code of a config runs any more. An error in that code fails the run, also after the config loaded.
+
+A config with wrong values, such as an empty object, fails the run also when no staged file needs it. In a config with code, `staged` only finds them when it loads that config. `staged` skips a file that it cannot read as a config, prints a warning, and uses the next name in the list. `lint-staged` does the same. When no config in the closest directory works, the run fails.
 
 ### `lint-staged` configs
 
@@ -305,7 +319,7 @@ CI runs the end-to-end and integration tests of `lint-staged` 17.7.1 with `stage
 - After `git add --intent-to-add`, `staged` leaves that file out and checks the others. `lint-staged` refuses to run.
 - With `--all` or `--diff`, tasks also see files that only have unstaged changes. `staged` does not stage these files after a fix, also when a task runs `git add`. `lint-staged` stages them, with everything you changed.
 - When a fix conflicts with unstaged changes under `--no-stash`, `staged` saves these changes as a patch. `lint-staged` writes conflict markers into the file.
-- A JavaScript config loads, and its functions run, after `staged` hides unstaged changes. `lint-staged` does both before.
+- A JavaScript config with [code](#config-files) loads, and its functions run, after `staged` hides unstaged changes. `lint-staged` does both before.
 
 ### Glob matching
 

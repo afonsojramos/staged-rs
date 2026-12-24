@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.3](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.2.2...staged-cli-v0.2.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **cli:** find every config that can match a staged file ([a6a2d11](https://github.com/afonsojramos/staged-rs/commit/a6a2d11423c4921d0b8d5c84e6929611c1261e6c))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.2.2 to 0.2.3
+
 ## [0.2.2](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.2.1...staged-cli-v0.2.2) (2026-12-23)
 
 

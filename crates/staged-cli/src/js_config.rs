@@ -218,7 +218,7 @@ function describe(raw) {
   function isEmpty(value) {
     const isBlank = (entry) =>
       Array.isArray(entry) ? entry.every(isBlank) : typeof entry === 'string' && !entry.trim();
-    return value === undefined || value === null || isBlank(value);
+    return value === undefined || value === null || (isSequentialTasks(value) && isBlank(value));
   }
 
   // `{ files, fix, check, passFiles, inputs }`: the key is a name, and the rule says what it does.

@@ -548,7 +548,7 @@ fn finalize_loaded_config(
         .0
         .iter()
         .any(|(key, body)| key == "files" && matches!(body, RuleBody::LintStaged(_)));
-    if lists_files && (has("fix") || has("check")) {
+    if lists_files && ["fix", "check", "task"].into_iter().any(has) {
         return Err(ConfigError::Parse {
             path: path.to_path_buf(),
             message: RULE_WITHOUT_NAME.to_owned(),
@@ -558,15 +558,11 @@ fn finalize_loaded_config(
     let mut rules = Vec::with_capacity(ordered.0.len());
     for (key, body) in ordered.0 {
         match body {
-            // lint-staged accepts a rule without commands, for example to turn it off.
+            // lint-staged accepts a rule without commands, for example to turn it off. Its pattern can
+            // still start with `../`.
             RuleBody::LintStaged(commands) => {
-                let steps = commands.into_steps();
-                if !steps.is_empty() {
-                    rules.push(StaticRule::with_steps(
-                        fix_braces(&key, &mut warnings),
-                        steps,
-                    ));
-                }
+                let pattern = fix_braces(&key, &mut warnings);
+                rules.push(StaticRule::with_steps(pattern, commands.into_steps()));
             }
             RuleBody::Named(rule) => {
                 let rule = rule

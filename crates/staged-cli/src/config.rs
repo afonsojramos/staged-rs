@@ -13,7 +13,7 @@ use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor};
 use staged_core::{Access, CancelToken, CommandSpec, FilePatterns, StaticRule, StaticRules};
 
-use crate::js_config::{LoadedJsConfig, is_js_config_path};
+use crate::js_config::{LoadedJsConfig, is_js_config_path, node_accepts};
 use crate::js_text;
 
 #[derive(Debug, Clone)]
@@ -115,8 +115,8 @@ pub struct ConfigFile {
 
 pub enum Content {
     Rules(Arc<LoadedConfig>),
-    /// A JavaScript config is a program that has to run first. Its text can prove that no pattern
-    /// starts with `../`.
+    /// A JavaScript config that is more than data is a program, which has to run first. Its text
+    /// can prove that no pattern starts with `../`.
     Program {
         stays_inside: bool,
     },
@@ -133,8 +133,12 @@ impl ConfigFile {
         let content = if is_js_config_path(&path) {
             // When nobody can read it, Node.js says why.
             let text = read(&path).unwrap_or_default();
-            Content::Program {
-                stays_inside: js_text::stays_inside(&text),
+            match parse_javascript(&path, &text, options) {
+                Some(Ok(config)) => Content::Rules(Arc::new(config.into())),
+                Some(Err(error)) => Content::Broken(error),
+                None => Content::Program {
+                    stays_inside: js_text::stays_inside(&text),
+                },
             }
         } else if is_manifest(&*name) {
             match parse_package_manifest(&path, options) {
@@ -180,7 +184,7 @@ pub struct LoadOptions {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "expected a command, or a list of commands")]
 enum CommandList {
     Single(String),
     Multiple(Vec<CommandEntry>),
@@ -189,7 +193,10 @@ enum CommandList {
 /// One entry of a command array. A nested array runs its commands in parallel, as in
 /// lint-staged 17: `["a", ["b", "c"], "d"]`.
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "expected a command, or a list of commands to run in parallel"
+)]
 enum CommandEntry {
     Command(String),
     Parallel(Vec<String>),
@@ -219,7 +226,7 @@ impl CommandList {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "expected a glob, or a list of globs")]
 enum OneOrMany {
     One(String),
     Many(Vec<String>),
@@ -353,7 +360,9 @@ impl<'de> Deserialize<'de> for OrderedRules {
                         map.next_value::<IgnoredAny>()?;
                         continue;
                     }
-                    let body = map.next_value()?;
+                    let body = map
+                        .next_value()
+                        .map_err(|error| name_rule::<A::Error>(&key, error))?;
                     // As in JavaScript, the last one of several equal keys counts, in the place of
                     // the first.
                     match places.entry(key) {
@@ -369,6 +378,20 @@ impl<'de> Deserialize<'de> for OrderedRules {
         }
 
         deserializer.deserialize_map(RulesVisitor)
+    }
+}
+
+/// Says in which rule a mistake is. YAML (`staged.lint.files: …`) and TOML (``… in `lint` ``) already
+/// do that.
+fn name_rule<E: serde::de::Error>(rule: &str, error: E) -> E {
+    let message = error.to_string();
+    let (place, _) = message.split_once(": ").unwrap_or_default();
+    let is_named = format!(".{place}.").contains(&format!(".{rule}."))
+        || message.contains(&format!("in `{rule}"));
+    if is_named {
+        error
+    } else {
+        E::custom(format_args!("in rule `{rule}`: {message}"))
     }
 }
 
@@ -503,19 +526,23 @@ pub const CANDIDATE_FILES: &[&str] = &[
     "package.yml",
 ];
 
-/// Load the config that the user names with `--config`, unless it is JavaScript.
+/// Load the config that the user names with `--config`. `None` when it is a program, which has to
+/// run.
 pub fn load_explicit_config(
     path: &Path,
     options: &LoadOptions,
-) -> Result<StaticConfig, ConfigError> {
+) -> Result<Option<StaticConfig>, ConfigError> {
     if path == Path::new("-") {
-        parse_stdin(std::io::stdin().lock(), options)
+        parse_stdin(std::io::stdin().lock(), options).map(Some)
+    } else if is_js_config_path(path) {
+        let text = read(path).unwrap_or_default();
+        parse_javascript(path, &text, options).transpose()
     } else {
-        parse_file(path, options)
+        parse_file(path, options).map(Some)
     }
 }
 
-/// A config that is not JavaScript.
+/// A config that does not need Node.js.
 pub struct StaticConfig {
     pub rules: StaticRules,
     pub warnings: Vec<String>,
@@ -673,6 +700,25 @@ fn parse_file(path: &Path, options: &LoadOptions) -> Result<StaticConfig, Config
     let ordered: OrderedRules = parsed.map_err(|mistake| mistake.into_error(path))?;
 
     finalize_loaded_config(path, ordered, options)
+}
+
+/// Load a JavaScript config that is only data. `None` when it is a program, or when Node.js cannot
+/// load it.
+fn parse_javascript(
+    path: &Path,
+    text: &str,
+    options: &LoadOptions,
+) -> Option<Result<StaticConfig, ConfigError>> {
+    let data = js_text::data(text).filter(|data| node_accepts(path, data))?;
+    let ordered = serde_json::from_str(&data.json).map_err(|error| {
+        // It is about the JSON, which nobody has seen.
+        let position = format!(" at line {} column {}", error.line(), error.column());
+        ConfigError::Parse {
+            path: path.to_path_buf(),
+            message: error.to_string().replace(&position, ""),
+        }
+    });
+    Some(ordered.and_then(|ordered| finalize_loaded_config(path, ordered, options)))
 }
 
 /// What is wrong with the text of a config.
@@ -1186,6 +1232,54 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
         assert_eq!(yaml_patterns, vec!["*.ts", "*"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mistake_has_the_name_of_its_rule_once() {
+        for (name, text, position) in [
+            (
+                "staged.json",
+                r#"{ "a.b": { "files": "x", "fixes": "y" } }"#,
+                "column 32",
+            ),
+            ("staged.json", r#"{ "a.b": 3 }"#, "column 10"),
+            ("staged.yaml", "a.b:\n  files: x\n  fixes: y\n", "line 3"),
+            (
+                "staged.yaml",
+                "a.b:\n  files: x\n  passFiles: y\n",
+                "line 3",
+            ),
+            (
+                "staged.toml",
+                "['a.b']\nfiles = 'x'\nfixes = 'y'\n",
+                "line 3",
+            ),
+            (
+                "staged.toml",
+                "'a.b' = { files = 'x', passFiles = 'y' }\n",
+                "line 1",
+            ),
+            (
+                "package.json",
+                r#"{ "staged": { "a.b": { "fix": "y" } } }"#,
+                "column 35",
+            ),
+            (
+                "package.yaml",
+                "name: x\nstaged:\n  a.b:\n    files: x\n    fixes: y\n",
+                "line 5",
+            ),
+        ] {
+            let error = load(name, text, false).err().expect(text);
+            // TOML shows the line itself instead.
+            let is_shown = name.ends_with("toml");
+            assert!(
+                is_shown || error.matches("a.b").count() == 1,
+                "{name}: {error}"
+            );
+            assert_eq!(error.matches(" line ").count(), 1, "{name}: {error}");
+            assert!(error.contains(position), "{name}: {error}");
+        }
     }
 
     #[test]

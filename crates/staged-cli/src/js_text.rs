@@ -1,9 +1,35 @@
-//! What the text of a JavaScript config proves about its rules.
+//! What the text of a JavaScript config says about its rules.
 //!
 //! To load such a config takes a Node.js process, which costs more time than the rest of the run.
-//! When no staged file needs the config, it only matters if a pattern starts with `../`. Most
-//! configs are one object with plain keys, so their text shows that there is none. This module only
-//! accepts what it understands completely. Node.js loads every other config.
+//! Many configs are only data, so [`data`] can read them without it. For the others, it often does
+//! not matter what they do: when no staged file needs the config, it only counts if a pattern starts
+//! with `../`. Most configs are one object with plain keys, so [`stays_inside`] can see that there is
+//! none. This module only accepts what it understands completely. Node.js loads every other config.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::string::String as Text;
+
+/// A config that is only data.
+pub struct Data {
+    /// The same object as JSON.
+    pub json: Text,
+    /// Whether the file is a module (`export default`), not `CommonJS` (`module.exports`).
+    pub is_module: bool,
+    /// Whether it has types, which only a TypeScript file can have.
+    pub has_types: bool,
+}
+
+/// Reads a config without any code. The text has to be valid, because Node.js does not check it.
+///
+/// In a file, nothing except types can be next to the config. So no code can change it, and to load
+/// it has no other effect.
+pub fn data(text: &str) -> Option<Data> {
+    if has_rare_syntax(text) {
+        return None;
+    }
+    Scanner::new(text, &[]).data()
+}
 
 /// Whether the text proves that no pattern of the config starts with `../`: the config is a
 /// function, or an object that has all its patterns in the text. When the text is not valid, there
@@ -12,15 +38,14 @@
 /// This does not expect another module to change what the config exports, or code before the export
 /// to do that later through the module cache.
 pub fn stays_inside(text: &str) -> bool {
-    // Rare ways to end a line and to start a comment.
+    let exports = &["module", "exports", "export"];
+    !has_rare_syntax(text) && Scanner::new(text, exports).module().is_some()
+}
+
+/// Rare ways to end a line and to start a comment.
+fn has_rare_syntax(text: &str) -> bool {
     let rare = ["\u{2028}", "\u{2029}", "<!--", "-->"];
-    let mut scanner = Scanner {
-        text,
-        at: 0,
-        is_on_new_line: false,
-        mentions: 0,
-    };
-    !rare.iter().any(|rare| text.contains(rare)) && scanner.module().is_some()
+    rare.iter().any(|rare| text.contains(rare))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -29,39 +54,296 @@ enum Token<'a> {
     Word(&'a str),
     /// The text between the quotes.
     String(&'a str),
-    Template,
+    /// The text between the backticks.
+    Template(&'a str),
+    RegularExpression,
     Arrow,
     Mark(u8),
     End,
 }
 
-use Token::{Arrow, End, Mark, String, Template, Word};
+use Token::{Arrow, End, Mark, RegularExpression, String, Template, Word};
 
-/// Reads tokens. Every method returns `None` for text that proves nothing.
+/// Reads tokens. Every method returns `None` for text that proves nothing. Nothing can be read after
+/// that.
 struct Scanner<'a> {
     text: &'a str,
     at: usize,
     /// Whether a line ends before the last token.
     is_on_new_line: bool,
-    /// How often the text has a word that can change what a module exports.
+    /// Whether an expression can end with the last token. Then a slash after it is a division.
+    ends_value: Option<bool>,
+    /// Whether the name of a property comes next.
+    is_before_name: bool,
+    /// Words to count.
+    counted: &'a [&'a str],
+    /// How often the text up to here has one of these words.
     mentions: usize,
 }
 
 impl<'a> Scanner<'a> {
+    fn new(text: &'a str, counted: &'a [&'a str]) -> Self {
+        Self {
+            text,
+            at: 0,
+            is_on_new_line: false,
+            ends_value: Some(false),
+            is_before_name: false,
+            counted,
+            mentions: 0,
+        }
+    }
+
+    fn data(&mut self) -> Option<Data> {
+        let mut data = Data {
+            json: Text::new(),
+            is_module: true,
+            has_types: false,
+        };
+        let mut token = self.next()?;
+        if token == String("use strict") {
+            token = self.next()?;
+            token = self.next_statement(token)?;
+        }
+        while token == Word("import") {
+            data.has_types = true;
+            token = self.type_import()?;
+            token = self.next_statement(token)?;
+        }
+        let mut constant = None;
+        if token == Word("const") {
+            constant = Some(self.next()?);
+            if !matches!(constant, Some(Word(name)) if is_name(name)) {
+                return None;
+            }
+            token = self.next()?;
+            if token == Mark(b':') {
+                data.has_types = true;
+                let first = self.next()?;
+                token = self.type_name(first)?;
+            }
+            if token != Mark(b'=') {
+                return None;
+            }
+            let first = self.next()?;
+            self.object(first, 0, &mut data.json)?;
+            token = self.types(&mut data.has_types)?;
+            token = self.next_statement(token)?;
+        }
+        data.is_module = match token {
+            Word("export") if self.next()? == Word("default") => true,
+            Word("module") if self.next()? == Mark(b'.') => {
+                if self.next()? != Word("exports") || self.next()? != Mark(b'=') {
+                    return None;
+                }
+                false
+            }
+            _ => return None,
+        };
+        let first = self.next()?;
+        match constant {
+            Some(constant) if first == constant => {}
+            Some(_) => return None,
+            None => self.object(first, 0, &mut data.json)?,
+        }
+        token = self.types(&mut data.has_types)?;
+        (self.next_statement(token)? == End).then_some(data)
+    }
+
+    /// Writes an object without code, which starts with `first`, as JSON.
+    fn object(&mut self, first: Token<'a>, depth: usize, json: &mut Text) -> Option<()> {
+        if first != Mark(b'{') {
+            return None;
+        }
+        // As in JavaScript, the last one of several equal keys counts, in the place of the first.
+        // The values before it can be wrong.
+        let mut entries: Vec<(Text, Text)> = Vec::new();
+        let mut places: HashMap<Text, usize> = HashMap::new();
+        loop {
+            let key = match self.next()? {
+                Mark(b'}') => break,
+                Word(key) if !key.starts_with(|char: char| char.is_ascii_digit()) => key.to_owned(),
+                String(key) => unescape(key)?,
+                _ => return None,
+            };
+            // JavaScript gives a special meaning to some keys, and puts numbers first.
+            let is_special = matches!(&*key, "__proto__" | "__esModule" | "then")
+                || !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_digit());
+            if is_special || self.next()? != Mark(b':') {
+                return None;
+            }
+            let first = self.next()?;
+            let mut value = Text::new();
+            self.value(first, depth + 1, &mut value)?;
+            match places.entry(key) {
+                Entry::Occupied(place) => entries[*place.get()].1 = value,
+                Entry::Vacant(place) => {
+                    entries.push((place.key().clone(), value));
+                    place.insert(entries.len() - 1);
+                }
+            }
+            match self.next()? {
+                Mark(b',') => {}
+                Mark(b'}') => break,
+                _ => return None,
+            }
+        }
+        json.push('{');
+        for (index, (key, value)) in entries.iter().enumerate() {
+            if index > 0 {
+                json.push(',');
+            }
+            push_string(key, json);
+            json.push(':');
+            json.push_str(value);
+        }
+        json.push('}');
+        Some(())
+    }
+
+    /// Writes a value without code, which starts with `first`, as JSON.
+    fn value(&mut self, first: Token<'a>, depth: usize, json: &mut Text) -> Option<()> {
+        // No config has more, for example in `{ lint: { fix: ['a', ['b']] } }`.
+        const MAX_DEPTH: usize = 4;
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        match first {
+            String(raw) => push_string(&unescape(raw)?, json),
+            // A line of a template always ends with `\n`.
+            Template(raw) if !raw.contains("${") && !raw.contains('\r') => {
+                push_string(&unescape(raw)?, json);
+            }
+            Word(word @ ("true" | "false" | "null")) => json.push_str(word),
+            Mark(b'{') => self.object(first, depth, json)?,
+            Mark(b'[') => {
+                json.push('[');
+                let mut is_first = true;
+                loop {
+                    let first = self.next()?;
+                    if first == Mark(b']') {
+                        break;
+                    }
+                    if !is_first {
+                        json.push(',');
+                    }
+                    is_first = false;
+                    self.value(first, depth + 1, json)?;
+                    match self.next()? {
+                        Mark(b',') => {}
+                        Mark(b']') => break,
+                        _ => return None,
+                    }
+                }
+                json.push(']');
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// The first token of the next statement, when a statement can end before `token`.
+    fn next_statement(&mut self, token: Token<'a>) -> Option<Token<'a>> {
+        match token {
+            Mark(b';') => self.next(),
+            End => Some(End),
+            // In any other case, the expression goes on.
+            Word(word) if self.is_on_new_line && !matches!(word, "in" | "instanceof") => {
+                Some(token)
+            }
+            _ => None,
+        }
+    }
+
+    /// `import type { Configuration } from 'lint-staged'`, after the first word. Returns the token
+    /// after it. Node.js does not load that module.
+    fn type_import(&mut self) -> Option<Token<'a>> {
+        if self.next()? != Word("type") {
+            return None;
+        }
+        match self.next()? {
+            Word(name) if is_type_name(name) => {}
+            Mark(b'{') => loop {
+                match self.next()? {
+                    Mark(b'}') => break,
+                    Word(name) if is_type_name(name) => {}
+                    _ => return None,
+                }
+                match self.next()? {
+                    Mark(b',') => {}
+                    Mark(b'}') => break,
+                    _ => return None,
+                }
+            },
+            _ => return None,
+        }
+        if self.next()? != Word("from") {
+            return None;
+        }
+        self.module_name()?;
+        self.next()
+    }
+
+    /// The module of a type. Its text has to be valid too.
+    fn module_name(&mut self) -> Option<()> {
+        matches!(self.next()?, String(name) if !name.contains('\\')).then_some(())
+    }
+
+    /// The types after a value, such as `satisfies Configuration`. Returns the token after them.
+    fn types(&mut self, has_types: &mut bool) -> Option<Token<'a>> {
+        let mut token = self.next()?;
+        while !self.is_on_new_line && matches!(token, Word("as" | "satisfies")) {
+            *has_types = true;
+            token = match self.next()? {
+                Word("const") if token == Word("as") => self.next()?,
+                first => self.type_name(first)?,
+            };
+        }
+        Some(token)
+    }
+
+    /// The name of a type that starts with `first`, such as `Configuration` or
+    /// `import('lint-staged').Configuration`. Returns the token after it.
+    fn type_name(&mut self, first: Token<'a>) -> Option<Token<'a>> {
+        let mut token = match first {
+            Word("import") => {
+                if self.next()? != Mark(b'(') {
+                    return None;
+                }
+                self.module_name()?;
+                match (self.next()?, self.next()?) {
+                    (Mark(b')'), dot @ Mark(b'.')) => dot,
+                    _ => return None,
+                }
+            }
+            Word(name) if is_type_name(name) => self.next()?,
+            _ => return None,
+        };
+        while token == Mark(b'.') {
+            token = match self.next()? {
+                Word(name) if is_type_name(name) => self.next()?,
+                _ => return None,
+            };
+        }
+        Some(token)
+    }
+
     /// Everything before the statement that exports the config, and that statement. It has to be the
     /// last one, because code after it could change the config.
     fn module(&mut self) -> Option<()> {
         let mut previous = Mark(b';');
+        let mut constants = Vec::new();
         loop {
             let token = self.next()?;
             match token {
+                Word("const") => constants.push(self.at),
                 Word("export") => {
                     // Another export can be the default one too, or make a promise of the module.
                     let is_only = self.next()? == Word("default") && self.mentions == 1;
                     if !is_only {
                         return None;
                     }
-                    return self.config();
+                    return self.config(&constants);
                 }
                 Word("module") => {
                     // In `rules = module.exports = {}`, something else gets the value too.
@@ -81,7 +363,11 @@ impl<'a> Scanner<'a> {
                     }
                     // Nothing else in the file has the module or its exports.
                     let is_only = self.mentions == 2;
-                    return if is_only { self.config() } else { None };
+                    return if is_only {
+                        self.config(&constants)
+                    } else {
+                        None
+                    };
                 }
                 _ => self.skip(token)?,
             }
@@ -94,10 +380,12 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// An exported value: rules, or a function that gets all files.
-    fn config(&mut self) -> Option<()> {
+    /// An exported value: rules, or a function that gets all files. `constants` says where the
+    /// declarations of constants start.
+    fn config(&mut self, constants: &[usize]) -> Option<()> {
         match self.next()? {
             Mark(b'{') => self.rules()?,
+            Word(name) if self.is_constant_with_rules(name, constants) => {}
             first => {
                 if self.function(first, false)? {
                     return self.rest_of_arrow_function();
@@ -105,16 +393,44 @@ impl<'a> Scanner<'a> {
             }
         }
         // The value can be a part of something larger, such as `{}.rules`.
-        let mut token = self.next()?;
-        if matches!(token, Word("as" | "satisfies")) {
-            while matches!(token, Word(_) | Mark(b'.')) {
-                token = self.next()?;
-            }
-        }
+        let mut token = self.types(&mut false)?;
         if token == Mark(b';') {
             token = self.next()?;
         }
         (token == End).then_some(())
+    }
+
+    /// Whether `name` is a constant with rules, and no other code uses it, which could change them.
+    fn is_constant_with_rules(&self, name: &str, constants: &[usize]) -> bool {
+        // `eval` can use every name.
+        let counted = &[name, "eval"];
+        let mut all = Scanner::new(self.text, counted);
+        while all.next().is_some_and(|token| token != End) {}
+        // One is the declaration, and one the export.
+        all.mentions == 2
+            && constants.iter().any(|&at| {
+                let mut declaration = Scanner::new(self.text, &[]);
+                declaration.at = at;
+                declaration.constant_with_rules(name).is_some()
+            })
+    }
+
+    /// The declaration of a constant with rules, after `const`.
+    fn constant_with_rules(&mut self, name: &str) -> Option<()> {
+        if self.next()? != Word(name) {
+            return None;
+        }
+        let mut token = self.next()?;
+        if token == Mark(b':') {
+            let first = self.next()?;
+            token = self.type_name(first)?;
+        }
+        if token != Mark(b'=') || self.next()? != Mark(b'{') {
+            return None;
+        }
+        self.rules()?;
+        token = self.types(&mut false)?;
+        self.next_statement(token).map(|_| ())
     }
 
     /// Goes on to the end of the text. The function ends where another statement could start.
@@ -137,8 +453,11 @@ impl<'a> Scanner<'a> {
         loop {
             match self.next()? {
                 Mark(b'}') => return Some(()),
-                // An object with `then` is a promise, which can stand for anything.
-                Word("then" | "__proto__") | String("then" | "__proto__") => return None,
+                // An object with `then` is a promise, which can stand for anything. With `__esModule`, the
+                // rules are in `default`.
+                Word(key) | String(key) if matches!(key, "then" | "__proto__" | "__esModule") => {
+                    return None;
+                }
                 Word(_) => {}
                 String(pattern) if stays(pattern) => {}
                 _ => return None,
@@ -159,7 +478,7 @@ impl<'a> Scanner<'a> {
     /// The value of a rule. Returns the token after it.
     fn rule(&mut self) -> Option<Token<'a>> {
         match self.next()? {
-            String(_) | Template => {}
+            String(_) | Template(_) => {}
             open @ Mark(b'[') => self.skip(open)?,
             Mark(b'{') => self.named_rule()?,
             first => {
@@ -301,6 +620,26 @@ impl<'a> Scanner<'a> {
     }
 
     fn next(&mut self) -> Option<Token<'a>> {
+        let token = self.token()?;
+        self.ends_value = match token {
+            Word("return") if !self.is_before_name => Some(false),
+            // A keyword can be here too, such as in `typeof /x/`.
+            Word(word) => (!is_reserved(word)).then_some(true),
+            String(_) | Template(_) | RegularExpression | Mark(b']') => Some(true),
+            Arrow | Mark(b'(' | b'[' | b',' | b';' | b':' | b'=' | b'?' | b'&' | b'|') => {
+                Some(false)
+            }
+            // In TypeScript, `!` can also be after a value. On a new line, it can start a statement.
+            Mark(b'!') if self.is_on_new_line && self.ends_value == Some(true) => None,
+            Mark(b'!') => self.ends_value,
+            // A block or an object, a condition or a value, `x++` or `x + y`.
+            _ => None,
+        };
+        self.is_before_name = matches!(token, Mark(b'.' | b'#'));
+        Some(token)
+    }
+
+    fn token(&mut self) -> Option<Token<'a>> {
         let end_of_last = self.at;
         let first = loop {
             match (self.byte(0), self.byte(1)) {
@@ -311,8 +650,15 @@ impl<'a> Scanner<'a> {
                     self.at += rest.find(['\r', '\n']).unwrap_or(rest.len());
                 }
                 (Some(b'/'), Some(b'*')) => self.at += self.text[self.at + 2..].find("*/")? + 4,
-                // A division, or a regular expression, which can have any quote or bracket.
-                (Some(b'/'), _) => return None,
+                // A regular expression can have any quote or bracket.
+                // On a new line, it can also start a statement, for example after `let x`.
+                (Some(b'/'), _) if self.ends_value? => {
+                    if self.text[end_of_last..self.at].contains(['\r', '\n']) {
+                        return None;
+                    }
+                    break b'/';
+                }
+                (Some(b'/'), _) => return self.regular_expression(),
                 (Some(first), _) => break first,
             }
         };
@@ -328,7 +674,7 @@ impl<'a> Scanner<'a> {
                     self.at += 1;
                 }
                 let word = &self.text[start..self.at];
-                if matches!(word, "module" | "exports" | "export") {
+                if self.counted.contains(&word) {
                     self.mentions += 1;
                 }
                 Some(Word(word))
@@ -348,9 +694,10 @@ impl<'a> Scanner<'a> {
                 self.at += 1;
                 match byte {
                     b'\\' => self.at += 1,
-                    b'`' => return Some(Template),
+                    b'`' => return self.text.get(start + 1..self.at - 1).map(Template),
                     b'$' if self.byte(0) == Some(b'{') => {
                         self.at += 1;
+                        self.ends_value = Some(false);
                         self.skip(Mark(b'{'))?;
                     }
                     _ => {}
@@ -365,6 +712,86 @@ impl<'a> Scanner<'a> {
             mark => Some(Mark(mark)),
         }
     }
+
+    /// Goes on to the end of a regular expression.
+    fn regular_expression(&mut self) -> Option<Token<'a>> {
+        let mut is_in_class = false;
+        loop {
+            self.at += 1;
+            if self.byte(0)? == b'\\' {
+                self.at += 1;
+                // What comes after the backslash is a part of the text, unless the line ends.
+                if !matches!(self.byte(0)?, b'\r' | b'\n') {
+                    continue;
+                }
+            }
+            match self.byte(0)? {
+                b'\r' | b'\n' => return None,
+                b'[' => is_in_class = true,
+                b']' => is_in_class = false,
+                b'/' if !is_in_class => break,
+                _ => {}
+            }
+        }
+        self.at += 1;
+        while self
+            .byte(0)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        {
+            self.at += 1;
+        }
+        Some(RegularExpression)
+    }
+}
+
+/// The value of a string or a template from its text. `None` for escapes that no config needs.
+fn unescape(raw: &str) -> Option<Text> {
+    let mut value = Text::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(char) = chars.next() {
+        value.push(match char {
+            '\\' => match chars.next()? {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                'v' => '\u{b}',
+                // The number of a character, or a line that goes on.
+                '0'..='9' | 'x' | 'u' | '\r' | '\n' => return None,
+                char => char,
+            },
+            char => char,
+        });
+    }
+    Some(value)
+}
+
+fn push_string(value: &str, json: &mut Text) {
+    json.push_str(&serde_json::Value::from(value).to_string());
+}
+
+/// Whether a constant can have this name in every file.
+fn is_name(word: &str) -> bool {
+    let is_in_scope = matches!(
+        word,
+        "module" | "exports" | "require" | "__filename" | "__dirname" | "undefined"
+    );
+    !is_in_scope && !is_reserved(word) && !word.starts_with(|char: char| char.is_ascii_digit())
+}
+
+/// Whether this is the name of a type for sure. The words with a meaning in types are not.
+fn is_type_name(word: &str) -> bool {
+    word.starts_with(|char: char| char.is_ascii_uppercase())
+}
+
+/// Whether the word can be something else than a name, at least in some places.
+fn is_reserved(word: &str) -> bool {
+    const WORDS: &str = "arguments as async await break case catch class const continue debugger \
+        default delete do else enum eval export extends false finally for function if implements \
+        import in instanceof interface let new null of package private protected public return \
+        satisfies static super switch this throw true try typeof var void while with yield";
+    WORDS.split(' ').any(|reserved| reserved == word)
 }
 
 /// Whether the text between two quotes is a pattern that cannot match files outside a directory.
@@ -403,8 +830,203 @@ mod tests {
             "export default { '*': 'x' } satisfies Config;",
             "export default { '*': 'x' } as const satisfies LintStaged.Configuration",
             "import type { Configuration } from 'lint-staged'\nconst a = 1\nexport default {} ",
+            // A constant that nothing else uses.
+            "const config = { '*': (f) => f }\nexport default config",
+            "const a = 1; const config = { '*': [a] }; const b = { a }.x; module.exports = config",
+            "const config = { '*': () => 'x' };\nmodule.exports = config;",
+            "const config: Configuration = { '*': (f) => f };\n\nexport default config;",
+            "const a: import('lint-staged').Configuration = { '*': (f) => f }\nexport default a",
+            "const a = { '*': (f) => f } satisfies Configuration\nexport default a as Configuration",
+            "function lint(f) { return f }\nconst a = { '*': lint(1) }\nconst b = { '*': [lint] }\nexport default b",
+            // Regular expressions and divisions.
+            "export default { '*': (f) => f.filter((f) => !/^'[/`]\\/{/.test(f)) }",
+            "const x = /[\"/]/g, y = 4 / x / 2\nexport default { '*': (f) => { return /'/.test(f) } }",
+            "const n = files.length / 2\nexport default { '*': (f) => [f[0] / 2, 1 / 2, `a` / 2] }",
         ] {
             assert!(stays_inside(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_config_that_is_only_data_becomes_json() {
+        let plain = r#"{"*":"x"}"#;
+        for (text, json) in [
+            ("export default { '*': 'x' }", plain),
+            ("module.exports = {'*':\"x\",};\n", plain),
+            ("'use strict'\n\nmodule.exports = { '*': `x` }", plain),
+            ("\"use strict\"; module.exports = { '*': 'x' }", plain),
+            (
+                "// @ts-check\n/** @type {import('lint-staged').Configuration} */\nexport default { '*': 'x' } // The end.",
+                plain,
+            ),
+            (
+                "const config = { '*': 'x' };\nexport default config;\n",
+                plain,
+            ),
+            ("const a$1 = { '*': 'x' }\nmodule.exports = a$1", plain),
+            (
+                "export default { \"*.{ts,js}\": ['a', [\"b 'c'\", `d`]], default: [], '': 'e' }",
+                r#"{"*.{ts,js}":["a",["b 'c'","d"]],"default":[],"":"e"}"#,
+            ),
+            (
+                "export default { a: null, b: 'x', 'a': { files: 'y', fix: 'z', files: 'v' } }",
+                r#"{"a":{"files":"v","fix":"z"},"b":"x"}"#,
+            ),
+            (
+                "export default { lint: { files: ['*.ts', '!a'], fix: null, passFiles: false } }",
+                r#"{"lint":{"files":["*.ts","!a"],"fix":null,"passFiles":false}}"#,
+            ),
+            (
+                r#"export default { '\\*': 'a \'b\' "c" \"d\" \t\d', "é": `\`
+  x\`` }"#,
+                r#"{"\\*":"a 'b' \"c\" \"d\" \td","é":"`\n  x`"}"#,
+            ),
+        ] {
+            let data = data(text).expect(text);
+            assert_eq!(data.json, json, "{text}");
+            assert_eq!(data.is_module, text.contains("export "), "{text}");
+            assert!(!data.has_types, "{text}");
+        }
+        for text in [
+            "import type { Configuration } from 'lint-staged'\nexport default { '*': 'x' } satisfies Configuration",
+            "import type Config from 'x';\nconst config: Config = { '*': 'x' }\nexport default config",
+            "const config: import('lint-staged').Configuration = { '*': 'x' };\nexport default config;",
+            "export default { '*': 'x' } as const satisfies LintStaged.Configuration;",
+        ] {
+            let data = data(text).expect(text);
+            assert_eq!(data.json, plain, "{text}");
+            assert!(data.has_types, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_config_with_code_is_not_data() {
+        for text in [
+            "",
+            "export default {",
+            "export default 'x'",
+            "export default ['x']",
+            "export default ({ '*': 'x' })",
+            "export default { '*': 'x' }, 1",
+            "export default { '*': 'x' };;",
+            "export default { '*': 'x' } }",
+            "export default { '*': 'x' }\nconst x = 1",
+            "export default { '*': 'x' }.y",
+            "export default { '*': 'x' }\n['*']",
+            "export default defineConfig({ '*': 'x' })",
+            "export default { '*': x }",
+            "export default { '*': () => 'x' }",
+            "export default { '*'() { return 'x' } }",
+            "export default { '*': 'x' + 'y' }",
+            "export default { '*': 'x'.y }",
+            "export default { '*': ('x') }",
+            "export default { '*': `x ${y}` }",
+            "export default { '*': `x\r\ny` }",
+            "export default { '*': /x/ }",
+            "export default { '*': 'x', /x/: 'y' }",
+            "export default { '*': 3 }",
+            "export default { '*': undefined }",
+            "export default { '*': ['x',,] }",
+            "export default { '*': ['x' 'y'] }",
+            "export default { '*': ['x', ...y] }",
+            "export default { '*': [[[[['x']]]]] }",
+            "export default { '*': 'x',, }",
+            "export default { '*': 'x' 'y': 'z' }",
+            "export default { '*' }",
+            "export default { x }",
+            "export default { ...x }",
+            "export default { [x]: 'x' }",
+            "export default { `x`: 'x' }",
+            // Keys with another meaning, and keys that JavaScript puts in another order.
+            "export default { __proto__: { '*': 'x' } }",
+            "export default { '__proto__': 'x', '*': 'x' }",
+            "export default { then: 'x' }",
+            "export default { __esModule: 'x', default: 'y' }",
+            "export default { a: 'x', 1: 'y' }",
+            "export default { a: 'x', '1': 'y' }",
+            "export default { a: 'x', 1e3: 'y' }",
+            "export default { a: 'x', 0x10: 'y' }",
+            // Escapes that no config needs.
+            "export default { '*': '\\x41' }",
+            "export default { '*': '\\u0041' }",
+            "export default { '*': '\\0' }",
+            "export default { '*': 'a\\\nb' }",
+            "export default { '*': 'a\nb' }",
+            // Other statements.
+            "import x from 'x'\nexport default { '*': 'x' }",
+            "import 'x'\nexport default { '*': 'x' }",
+            "import type from 'x'\nexport default { '*': 'x' }",
+            "import type { Configuration, x } from 'x'\nexport default { '*': 'x' }",
+            "import type { Configuration } from 'x' with { type: 'json' }\nexport default { '*': 'x' }",
+            "import type { Configuration } from 'x' export default { '*': 'x' }",
+            "import type { Configuration } from '\\x'\nexport default { '*': 'x' }",
+            "export default { '*': 'x' } satisfies import('\\x').Configuration",
+            "'use strict' + x\nmodule.exports = { '*': 'x' }",
+            "'use strict' module.exports = { '*': 'x' }",
+            "x()\nmodule.exports = { '*': 'x' }",
+            "exports = module.exports = { '*': 'x' }",
+            "module.exports.x = { '*': 'x' }",
+            "module.exports == { '*': 'x' }",
+            "exports.default = { '*': 'x' }",
+            "export const config = { '*': 'x' }",
+            "export { config as default }",
+            // Constants.
+            "const config = { '*': 'x' } export default config",
+            "const config = { '*': 'x' }\nexport default other",
+            "const config = { '*': 'x' }\nexport default config.x",
+            "const config = { '*': 'x' }\nexport default { '*': 'x' }",
+            "const config = { '*': 'x' }\nconfig.x = 'y'\nexport default config",
+            "const config = { '*': 'x' }, x = 1\nexport default config",
+            "const config = 'x'\nexport default config",
+            "const { config } = { '*': 'x' }\nexport default config",
+            "const 1 = { '*': 'x' }\nexport default 1",
+            "const default = { '*': 'x' }\nexport default default",
+            "const let = { '*': 'x' }\nexport default let",
+            "const module = { '*': 'x' }\nmodule.exports = module",
+            "let config = { '*': 'x' }\nexport default config",
+            // Types that say more than a name.
+            "const config: { [key: string]: string } = { '*': 'x' }\nexport default config",
+            "const config: Record<string, string> = { '*': 'x' }\nexport default config",
+            "export default { '*': 'x' } satisfies keyof",
+            "export default { '*': 'x' } satisfies const",
+            "export default { '*': 'x' } as Config || y",
+            "export default { '*': 'x' }\nas Config",
+            // Text that does not mean what it looks like.
+            "<!-- x\nexport default { '*': 'x' }",
+            "// \u{2028}x()\nexport default { '*': 'x' }",
+            "\u{feff}export default { '*': 'x' }",
+            "#!/usr/bin/env node\nexport default { '*': 'x' }",
+            "export default { '*':\u{a0}'x' }",
+            "export default { '*': 'x' } satisfies import(\u{a0}'x').Configuration",
+            "export default { '*': 'x' } satisfies import('x'\u{a0}).Configuration",
+            "export default { \\u0061: 'x' }",
+        ] {
+            assert!(data(text).is_none(), "{text}");
+        }
+    }
+
+    #[test]
+    fn no_text_is_too_broken_to_read() {
+        for text in [
+            "'use strict'; import type { A } from 'a'\n\
+             const b: import('b').B = { 'c\\'': [`d`, \"e\"], f: { files: 'g' } } as const satisfies H.I\n\
+             export default b as J;",
+            "const a = /[b/]\\/c/d, e = 1 / 2 // f\n\
+             module.exports = { '*': async (g) => { return `${h[`i`]} j` }, k() {}, 'l': m => m }",
+        ] {
+            assert!(data(text).is_some() || stays_inside(text), "{text}");
+            for at in 0..=text.len() {
+                let (start, end) = text.split_at(at);
+                for between in ["", "\u{a0}", "é", "😀", "\\", "'", "`", "/", "${", "\r"] {
+                    for broken in [
+                        format!("{start}{between}{end}"),
+                        format!("{start}{between}"),
+                    ] {
+                        data(&broken);
+                        stays_inside(&broken);
+                    }
+                }
+            }
         }
     }
 
@@ -455,6 +1077,26 @@ mod tests {
             "module.exports['../*'] = 'x'",
             "module.exports == { '*': 'x' }",
             "exports.default = { '../*': 'x' }",
+            // A constant that something else can change, or that has a pattern.
+            "const config = { '../*': 'x' }\nexport default config",
+            "const config = { ...up }\nexport default config",
+            "const config = { '*': 'x' }\nconfig['../*'] = 'x'\nexport default config",
+            "const config = { '*': 'x' }\nfunction f() { `${config}` }\nexport default config",
+            "const config = { '*': 'x' }\neval(\"config['../*'] = 'x'\")\nexport default config",
+            "const config = { '*': 'x' }.y || up\nexport default config",
+            "const config = { '*': 'x' }\n[0] || up\nexport default config",
+            "const config = { '*': 'x' } in up ? 1 : up\nexport default config",
+            "const config = { '*': 'x' }\nin up ? 1 : up\nexport default config",
+            "const config = { '*': 'x' }\ninstanceof up ? 1 : up\nexport default config",
+            "const config = { '*': 'x' } satisfies\nX || up\nexport default config",
+            "const config = { '*': 'x' }, x = 1\nexport default config",
+            "const x = 1, config = { '*': 'x' }\nexport default config",
+            "const config = base\nexport default config",
+            "let config = { '*': 'x' }\nexport default config",
+            "{ const config = { '*': 'x' } }\nexport default config",
+            "const config = { '*': 'x' }\nexport default config.x",
+            "const config = { '*': 'x' }\nexport default config(up)",
+            "const config = { '*': 'x' }\nexport default { ...config, ...up }",
             // The value has another name, which can change it later.
             "const rules = module.exports = {}; rules['../*'] = 'x'",
             "const f = () => module.exports = { '*': 'x' }",
@@ -470,6 +1112,9 @@ mod tests {
             // A promise.
             "export default { then(done) { done({ '../*': 'x' }) } }",
             "export default { 'then': (done) => done({ '../*': 'x' }) }",
+            // A module that another tool made.
+            "module.exports = { __esModule: 'x', default: { '../*': 'x' } }",
+            "module.exports = { default: { '../*': 'x' }, '__esModule': () => 1 }",
             // The prototype has the pattern.
             "export default { lint: { __proto__: up, fix: 'x' } }",
             "export default { lint: { '__proto__': up, fix: 'x' } }",
@@ -482,6 +1127,24 @@ mod tests {
             "export default { lint: { files: '.{./*.ts}', fix: 'x' } }",
             // Quotes and comments that are not what they look like.
             "const x = /'/; export default { '*': up } // '",
+            "const x = a / '/; export default {} //'; export default up",
+            "const x = a! / '/; export default {} //'; export default up",
+            "const x = a.return / '/; export default {} //'; export default up",
+            "const x = a[0] / '/; export default {} //'; export default up",
+            "const x = (a) / '/; export default {} //'; export default up",
+            "const x = {} / '/; export default {} //'; export default up",
+            "const x = a++ / '/; export default {} //'; export default up",
+            "const x = /a/ / '/; export default {} //'; export default up",
+            "const x = `a` / '/; export default {} //'; export default up",
+            "const x = 1 / '/; export default {} //'; export default up",
+            "const x = a.#return / '/; export default {} //'; export default up",
+            "a\n!/'/; export default up //'; export default {}",
+            "let x\n/'/; export default up //'; export default {}",
+            "import 'a'\n/'/; export default up //'; export default {}",
+            "let x: A /*\n*/ /'/; export default up //'; export default {}",
+            "x`${/'/}`; export default up //'}`; export default {}",
+            "typeof /'/; export default up //'; export default {}",
+            "const x = /[/'\"]/, y = /\n/; export default { '*': 'x' }",
             "const x = '\\'; export default { \"*\": \"x\" } //'; export default up",
             "/* export default { '*': 'x' } */ export default up",
             "// \u{2028}export default up\nmodule.exports = { '*': 'x' }",

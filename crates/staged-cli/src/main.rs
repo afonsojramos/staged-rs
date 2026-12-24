@@ -65,7 +65,7 @@ use staged_core::{CacheMode, CancelToken, CommandResolver, RunOptions, RunStatus
 
 use crate::config::{LoadOptions, load_explicit_config};
 use crate::discovery::DiscoveredConfigResolver;
-use crate::js_config::{ExplicitProgramResolver, is_js_config_path};
+use crate::js_config::ExplicitProgramResolver;
 use crate::reporter::TerminalReporter;
 
 #[derive(Debug, Clone)]
@@ -297,18 +297,9 @@ fn main() -> ExitCode {
         quiet: cli.quiet,
         check: cli.check,
     };
-    let program = cli.config.clone().filter(|path| is_js_config_path(path));
-    let explicit_rules = match cli.config.as_deref().filter(|_| program.is_none()) {
+    let explicit = match cli.config.as_deref() {
         Some(path) => match load_explicit_config(path, &load) {
-            Ok(mut config) => {
-                config.rules.rules.retain(|rule| !rule.steps.is_empty());
-                if !cli.quiet {
-                    for warning in &config.warnings {
-                        say!("{warning}");
-                    }
-                }
-                Some(config.rules)
-            }
+            Ok(config) => config,
             Err(err) => {
                 say!("staged: {err}");
                 return ExitCode::from(1);
@@ -316,6 +307,17 @@ fn main() -> ExitCode {
         },
         None => None,
     };
+    // Any other config that the user names is a program.
+    let program = cli.config.clone().filter(|_| explicit.is_none());
+    let explicit_rules = explicit.map(|mut config| {
+        config.rules.rules.retain(|rule| !rule.steps.is_empty());
+        if !cli.quiet {
+            for warning in &config.warnings {
+                say!("{warning}");
+            }
+        }
+        config.rules
+    });
     if let Some(path) = program.as_deref().filter(|path| !path.is_file()) {
         say!("staged: there is no config `{}`", path.display());
         return ExitCode::from(1);

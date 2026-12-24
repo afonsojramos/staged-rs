@@ -149,13 +149,16 @@ During `git commit -a` or `git commit --only <files>`, Git passes a temporary in
 `discovery.rs` decides which config applies to which file, and its module comment lists the deliberate differences to `lint-staged`. It has two steps:
 
 1. `make_plan` runs before the run hides anything, and runs no code of the user. It lists and reads all files with the name of a config (`listing.rs`), and finds the closest one of each staged file. It adds every config that can have a pattern that starts with `../`.
-2. `load` runs after the backup and after files are hidden, when the plan has a JavaScript config.
+2. `load` runs after the backup and after files are hidden, when the plan has a JavaScript config with code.
 
-To run a JavaScript config takes longer than the rest of the run. So `js_text.rs` reads the text of each one, and looks for a proof that no pattern starts with `../`. It accepts only what it understands completely. A config without that proof runs, also when no staged file is close to it. When hiding changes a config, the proof does not count, because another version of the config runs.
+To run a JavaScript config takes longer than the rest of the run. So `js_text.rs` reads the text of each one, and accepts only what it understands completely:
+
+- `data` turns a config that is only data into JSON. The config then takes the way of a JSON config: `make_plan` reads it as it is on disk, and Node.js does not start. `node_accepts` first checks that Node.js would load the file. That depends on the extension and on the `type` of the closest `package.json`.
+- `stays_inside` looks for a proof that no pattern of a config with code starts with `../`. A config without that proof runs, also when no staged file is close to it. When hiding changes a config, the proof does not count, because another version of the config runs.
 
 ## JavaScript configs (`staged-cli`)
 
-`js_config.rs` starts one Node.js process, which loads all configs that a run needs and calls their functions.
+For configs with code, `js_config.rs` starts one Node.js process, which loads all configs that a run needs and calls their functions.
 
 - The process keeps its protocol apart from `console.log`, `process.stdout`, and `process.stdin`. It ignores what other programs write to the same pipe.
 - A thread reads `stderr` all the time, so that large output cannot block Node.js.

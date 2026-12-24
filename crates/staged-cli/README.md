@@ -21,7 +21,7 @@ cargo install --path crates/staged-cli
 `staged` auto-discovers the closest configuration file for every staged file, walking up to the Git repository root:
 
 - **Static formats (zero Node.js startup)**: `.stagedrc.{json,toml,yaml,yml}`, `staged.{json,toml,yaml,yml}`, `.stagedrc`, `.lintstagedrc.{json,yaml,yml}`, `.lintstagedrc`, `package.json`, `package.yaml`, `package.yml`.
-- **Dynamic formats (on-demand Node.js worker)**: `.stagedrc.{mjs,mts,js,ts,cjs,cts}`, `staged.config.*`, `.lintstagedrc.{mjs,mts,js,ts,cjs,cts}`, `lint-staged.config.*`.
+- **Dynamic formats (Node.js only starts when the config has code, such as a function or an import)**: `.stagedrc.{mjs,mts,js,ts,cjs,cts}`, `staged.config.*`, `.lintstagedrc.{mjs,mts,js,ts,cjs,cts}`, `lint-staged.config.*`.
 
 Pass `-c, --config <PATH>` to load one explicit config file instead of auto-discovering.
 

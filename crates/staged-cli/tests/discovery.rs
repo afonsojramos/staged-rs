@@ -352,7 +352,7 @@ fn a_javascript_config_can_reach_outside_too() {
     assert!(stderr.contains("Ignoring a config that does not work"));
     assert!(stderr.contains("broken"), "{stderr}");
     // But one with wrong rules does, as in lint-staged, because it can be about these files.
-    for wrong in ["{ '../b/*.ts': 3 }", "{}", "3"] {
+    for wrong in ["{ '../b/*.ts': 3 }", "{}", "{ '*.ts': null }", "3"] {
         repo.write(
             "a/lint-staged.config.mjs",
             &format!("const rules = {wrong};\nexport default rules;"),
@@ -488,18 +488,9 @@ fn a_program_that_keeps_running_does_not_stop_the_run() {
     assert!(started.elapsed().as_secs() < 90, "{:?}", started.elapsed());
 }
 
-/// Without Node.js, everything works that does not depend on a program.
+/// A directory with the programs that a run needs, but without Node.js.
 #[cfg(unix)]
-#[test]
-fn node_is_only_needed_for_what_the_text_does_not_show() {
-    let root = rule("root", "*.ts");
-    let plain = "export default { '*.ts': ['x'] };";
-    let repo = Repo::with(&[
-        ("x.ts", ""),
-        (".lintstagedrc.json", &root),
-        ("a/staged.config.mjs", plain),
-    ]);
-    repo.change_only("x.ts");
+fn bin_without_node(repo: &Repo) -> PathBuf {
     let bin = repo.outside.join("bin");
     fs::create_dir(&bin).unwrap();
     for program in ["git", "echo", "sh"] {
@@ -515,6 +506,22 @@ fn node_is_only_needed_for_what_the_text_does_not_show() {
         };
         std::os::unix::fs::symlink(target, bin.join(program)).unwrap();
     }
+    bin
+}
+
+/// Without Node.js, everything works that does not depend on a program.
+#[cfg(unix)]
+#[test]
+fn node_is_only_needed_for_what_the_text_does_not_show() {
+    let root = rule("root", "*.ts");
+    let plain = "export default { '*.ts': () => 'x' };";
+    let repo = Repo::with(&[
+        ("x.ts", ""),
+        (".lintstagedrc.json", &root),
+        ("a/staged.config.mjs", plain),
+    ]);
+    repo.change_only("x.ts");
+    let bin = bin_without_node(&repo);
     let run = || finish(repo.staged("").env("PATH", &bin));
     assert_eq!(run(), Ok(vec!["root x.ts".to_owned()]));
     repo.write(
@@ -524,6 +531,141 @@ fn node_is_only_needed_for_what_the_text_does_not_show() {
     let error = run().unwrap_err();
     assert!(error.contains("b/lint-staged.config.mjs"), "{error}");
     assert!(error.contains("require `node` on PATH"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_javascript_config_that_is_only_data_does_not_need_node() {
+    let repo = Repo::with(&[("x.ts", ""), ("a/x.ts", "")]);
+    let bin = bin_without_node(&repo);
+    let run = |args: &[&str]| finish(repo.staged("").args(args).env("PATH", &bin));
+    let module = format!("export default {};\n", rule("a", "*.ts"));
+    let common = format!("module.exports = {};\n", rule("a", "*.ts"));
+    let typed = format!(
+        "import type {{ Configuration }} from 'lint-staged';\n\n\
+         const config: Configuration = {};\n\nexport default config;\n",
+        rule("a", "*.ts")
+    );
+    // Whether Node.js accepts the text depends on the name of the file, and on its package.
+    let (any, is_module, is_common) =
+        ("{}", r#"{ "type": "module" }"#, r#"{ "type": "commonjs" }"#);
+    for (name, text, manifest, is_valid) in [
+        ("lint-staged.config.mjs", &module, is_common, true),
+        ("lint-staged.config.mjs", &common, any, false),
+        (".lintstagedrc.cjs", &common, is_module, true),
+        (".lintstagedrc.cjs", &module, any, false),
+        (".lintstagedrc.js", &module, any, true),
+        (".lintstagedrc.js", &module, is_module, true),
+        (".lintstagedrc.js", &module, is_common, false),
+        (".lintstagedrc.js", &common, any, true),
+        (".lintstagedrc.js", &common, is_common, true),
+        (".lintstagedrc.js", &common, is_module, false),
+        (".lintstagedrc.js", &common, r#"{ "type": 1 }"#, false),
+        (".lintstagedrc.js", &common, r#"{ "name": 1 }"#, false),
+        (".lintstagedrc.js", &common, r#"{ "type": null }"#, false),
+        (".lintstagedrc.js", &common, r#"["commonjs"]"#, false),
+        // Node.js looks at both.
+        (
+            ".lintstagedrc.js",
+            &common,
+            r#"{ "type": "module", "type": "x" }"#,
+            false,
+        ),
+        (
+            ".lintstagedrc.js",
+            &common,
+            r#"{ "name": 1, "name": "a" }"#,
+            false,
+        ),
+        (".lintstagedrc.js", &common, "{", false),
+        (".lintstagedrc.js", &typed, any, false),
+        ("staged.config.ts", &typed, any, true),
+        ("staged.config.mts", &typed, is_common, true),
+        ("staged.config.cts", &typed, any, false),
+    ] {
+        let what = format!("{name} {manifest}: {text}");
+        // The manifest of a directory above counts too.
+        repo.write("package.json", manifest);
+        repo.write(&format!("a/{name}"), text);
+        for args in [&[][..], &["--config", &format!("a/{name}")]] {
+            let ran = run(args);
+            if is_valid {
+                let ran = ran.expect(&what);
+                assert!(ran.len() == 1 && ran[0].contains("x.ts"), "{what}: {ran:?}");
+            } else {
+                let error = ran.unwrap_err();
+                assert!(error.contains("require `node` on PATH"), "{what}: {error}");
+            }
+        }
+        fs::remove_file(repo.root.join(format!("a/{name}"))).unwrap();
+    }
+
+    // The file that a link leads to has the extension that counts.
+    repo.write("package.json", any);
+    repo.write("rules/shared.cjs", &common);
+    let link = repo.root.join("a/.lintstagedrc.js");
+    std::os::unix::fs::symlink("../rules/shared.cjs", &link).unwrap();
+    repo.write("a/package.json", is_module);
+    assert_eq!(run(&[]), Ok(vec!["a a/x.ts".to_owned()]));
+    repo.write("rules/shared.cjs", &module);
+    assert!(run(&[]).unwrap_err().contains("require `node` on PATH"));
+    fs::remove_file(link).unwrap();
+
+    // A package without a manifest does not belong to the one around `node_modules`. Node.js does not
+    // read types there.
+    repo.write("package.json", is_common);
+    repo.write("a/package.json", any);
+    for (ending, is_valid) in [("js", true), ("mjs", true), ("ts", false)] {
+        repo.write(&format!("node_modules/shared.{ending}"), &module);
+        let link = repo.root.join(format!("a/staged.config.{ending}"));
+        std::os::unix::fs::symlink(format!("../node_modules/shared.{ending}"), &link).unwrap();
+        assert_eq!(run(&[]).is_ok(), is_valid, "{ending}");
+        fs::remove_file(link).unwrap();
+    }
+}
+
+/// Like lint-staged, this reads a config before it hides anything, unless the config is a program.
+#[test]
+fn a_config_that_is_only_data_counts_as_it_is_on_disk() {
+    let old = rule("old", "*.ts");
+    let new = rule("new", "*.ts");
+    for (name, old, new) in [
+        ("staged.json", old.clone(), new.clone()),
+        (
+            "staged.config.mjs",
+            format!("export default {old};"),
+            format!("export default {new};"),
+        ),
+    ] {
+        let repo = Repo::with(&[("x.ts", ""), (name, &old)]);
+        repo.write(name, &new);
+        for args in [&[][..], &["--hide-unstaged"], &["--config", name]] {
+            assert_eq!(
+                repo.run("", args),
+                Ok(vec!["new x.ts".to_owned()]),
+                "{name} {args:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(repo.root.join(name)).unwrap(),
+                new,
+                "{name}"
+            );
+        }
+        let repo = Repo::with(&[("x.ts", "")]);
+        repo.write(name, &new);
+        for args in [&["--hide-all"][..], &["--hide-all", "--config", name]] {
+            assert_eq!(
+                repo.run("", args),
+                Ok(vec!["new x.ts".to_owned()]),
+                "{name} {args:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(repo.root.join(name)).unwrap(),
+                new,
+                "{name}"
+            );
+        }
+    }
 }
 
 /// JSON and JavaScript take the last value. YAML does not allow the same key twice.
@@ -720,7 +862,10 @@ fn a_config_loads_after_the_backup_also_when_the_user_names_it() {
     let repo = Repo::with(&[("x.ts", "")]);
     let error = repo.run("", &["--config", "none.mjs"]).unwrap_err();
     assert!(error.contains("there is no config `none.mjs`"), "{error}");
-    repo.write("custom.mjs", "export default { '*.ts': 'echo ran a' };");
+    repo.write(
+        "custom.mjs",
+        "export default { '*.ts': () => 'echo ran a' };",
+    );
     let args = ["--config", "custom.mjs", "--hide-all"];
     let error = repo.run("", &args).unwrap_err();
     assert!(error.contains("Run `git add` on it first"), "{error}");
@@ -891,8 +1036,8 @@ fn the_version_of_a_config_that_runs_decides() {
     ]);
     repo.change_only("b/x.ts");
     for unstaged in [
-        "export default { '*.ts': 'x' };",
-        "const rules = { '*.ts': 'x' };\nexport default rules;",
+        "export default { '*.ts': () => 'x' };",
+        "const rules = Object({ '*.ts': 'x' });\nexport default rules;",
     ] {
         repo.write("a/lint-staged.config.mjs", unstaged);
         let expected = Ok(vec!["a ../b/x.ts".to_owned()]);
@@ -920,7 +1065,7 @@ fn the_version_that_a_link_leads_to_decides() {
     std::os::unix::fs::symlink("../rules.mjs", link).unwrap();
     repo.git(&["add", "a"]);
     repo.change_only("b/x.ts");
-    repo.write("rules.mjs", "export default { '*.ts': 'x' };");
+    repo.write("rules.mjs", "export default { '*.ts': () => 'x' };");
     let expected = Ok(vec!["a ../b/x.ts".to_owned()]);
     assert_eq!(repo.run("", &["--hide-unstaged"]), expected);
 }
@@ -999,7 +1144,7 @@ fn git_can_have_a_relative_directory() {
 #[test]
 fn hide_all_says_when_it_hides_the_config() {
     let repo = Repo::with(&[("x.ts", "")]);
-    repo.write("staged.config.mjs", "export default {};\n");
+    repo.write("staged.config.mjs", "export default Object();\n");
     let error = repo.run("", &["--hide-all"]).unwrap_err();
     assert!(error.contains("Run `git add` on it first"), "{error}");
 
@@ -1009,7 +1154,7 @@ fn hide_all_says_when_it_hides_the_config() {
     repo.write("staged.json", &config);
     repo.write(
         "a/staged.config.mjs",
-        "const rules = {};\nexport default rules;\n",
+        "const rules = Object();\nexport default rules;\n",
     );
     let error = repo.run("", &["--hide-all"]).unwrap_err();
     assert!(error.contains("Run `git add` on it first"), "{error}");

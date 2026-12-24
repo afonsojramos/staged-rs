@@ -6,16 +6,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
-use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
-use staged_core::{
-    Access, CancelToken, CommandResolver, CommandSpec, FilePatterns, ResolveContext, ResolveError,
-    ResolvedTask, StaticRule, StaticRules,
-};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor};
+use staged_core::{Access, CancelToken, CommandSpec, FilePatterns, StaticRule, StaticRules};
 
-use crate::js_config::{ExplicitJsResolver, LoadedJsConfig, is_js_config_path};
+use crate::js_config::{LoadedJsConfig, is_js_config_path};
+use crate::js_text;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ConfigError {
     NotFound,
     Empty {
@@ -23,11 +22,11 @@ pub enum ConfigError {
     },
     Io {
         path: PathBuf,
-        source: std::io::Error,
+        message: String,
     },
-    /// Broken `package.{json,yaml,yml}` manifest syntax (skipped during auto-discovery, reported
-    /// when passed explicitly via `--config`).
-    InvalidManifest {
+    /// The file is not valid, or has no config. lint-staged goes on without it, but fails for a
+    /// config with wrong values, which is [`Self::Parse`] or [`Self::Empty`].
+    Unreadable {
         path: PathBuf,
         message: String,
     },
@@ -36,6 +35,8 @@ pub enum ConfigError {
         message: String,
     },
     Stdin(String),
+    /// Git cannot say which configs there are.
+    Listing(String),
     /// A JavaScript config loads after `--hide-all` hides untracked files.
     Hidden(PathBuf),
 }
@@ -50,16 +51,17 @@ impl fmt::Display for ConfigError {
             Self::Empty { path } => {
                 write!(f, "staged configuration in `{}` is empty", path.display())
             }
-            Self::Io { path, source } => {
-                write!(f, "failed to read config `{}`: {source}", path.display())
+            Self::Io { path, message } => {
+                write!(f, "failed to read config `{}`: {message}", path.display())
             }
-            Self::InvalidManifest { path, message } | Self::Parse { path, message } => {
+            Self::Unreadable { path, message } | Self::Parse { path, message } => {
                 write!(f, "failed to parse config `{}`: {message}", path.display())
             }
             Self::Stdin(message) => write!(f, "failed to read config from stdin: {message}"),
+            Self::Listing(message) => write!(f, "failed to look for configs: {message}"),
             Self::Hidden(path) => write!(
                 f,
-                "`--hide-all` hides the config `{path}`, because Git does not track it. Run `git add` on it first, or pass it with `--config`",
+                "`--hide-all` hides the config `{path}`, because Git does not track it. Run `git add` on it first",
                 path = path.display()
             ),
         }
@@ -67,6 +69,13 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+impl ConfigError {
+    /// Whether lint-staged goes on without the config.
+    pub fn is_unreadable(&self) -> bool {
+        matches!(self, Self::Unreadable { .. } | Self::Io { .. })
+    }
+}
 
 pub enum ConfigRules {
     Static(StaticRules),
@@ -79,12 +88,9 @@ pub struct LoadedConfig {
 }
 
 impl LoadedConfig {
-    /// Whether the tasks are known without running a function.
-    pub fn is_pure(&self) -> bool {
-        match &self.rules {
-            ConfigRules::Static(_) => true,
-            ConfigRules::Js(js) => !js.has_dynamic_rules(),
-        }
+    /// Whether Node.js has to call a function of it.
+    pub fn needs_node(&self) -> bool {
+        matches!(&self.rules, ConfigRules::Js(js) if js.needs_node)
     }
 
     /// Whether a rule can match files outside the directory of the config.
@@ -96,52 +102,68 @@ impl LoadedConfig {
     }
 }
 
-/// A config in the directory where somebody put it, which is not where a link leads to.
+/// A file with the name of a config. It belongs to the directory where somebody put it, which is not
+/// where a link leads to.
 pub struct ConfigFile {
     pub path: PathBuf,
-    pub dir: PathBuf,
     /// Whether `lint-staged` reads it too, and it should mean the same.
     pub is_lint_staged: bool,
-    /// `None` for a JavaScript config, which only loads when it is needed.
-    loaded: Option<Arc<LoadedConfig>>,
+    pub content: Content,
+}
+
+pub enum Content {
+    Rules(Arc<LoadedConfig>),
+    /// A JavaScript config is a program that has to run first. Its text can prove that no pattern
+    /// starts with `../`.
+    Program {
+        stays_inside: bool,
+    },
+    /// A manifest without rules, or one that is not valid.
+    Nothing,
+    Broken(ConfigError),
 }
 
 impl ConfigFile {
-    /// The rules, for commands that run in `run_in`.
-    pub fn load(
-        &self,
-        run_in: &Path,
-        options: &LoadOptions,
-    ) -> Result<Arc<LoadedConfig>, ConfigError> {
-        if let Some(loaded) = &self.loaded {
-            return Ok(Arc::clone(loaded));
-        }
-        if !self.path.is_file() {
-            return Err(ConfigError::Hidden(self.path.clone()));
-        }
-        load_js(&self.path, run_in, Some(run_in.to_path_buf()), options).map(Arc::new)
-    }
-}
-
-/// Resolver wrapper for an explicitly passed `--config <path>` (static or JS/TS).
-pub struct ExplicitConfigResolver<'a> {
-    pub config: &'a LoadedConfig,
-    pub relative: bool,
-}
-
-impl CommandResolver for ExplicitConfigResolver<'_> {
-    fn is_pure(&self) -> bool {
-        self.config.is_pure()
-    }
-
-    fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
-        match &self.config.rules {
-            ConfigRules::Static(rules) => rules.resolve(ctx),
-            ConfigRules::Js(js) => ExplicitJsResolver {
-                config: js,
-                relative: self.relative,
+    pub fn read(path: PathBuf, options: &LoadOptions) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut is_lint_staged =
+            name.starts_with(".lintstagedrc") || name.starts_with("lint-staged.config.");
+        let content = if is_js_config_path(&path) {
+            // When nobody can read it, Node.js says why.
+            let text = read(&path).unwrap_or_default();
+            Content::Program {
+                stays_inside: js_text::stays_inside(&text),
             }
-            .resolve(ctx),
+        } else if is_manifest(&*name) {
+            match parse_package_manifest(&path, options) {
+                Ok(Some((config, key))) => {
+                    is_lint_staged = key == LINT_STAGED_KEY;
+                    Content::Rules(Arc::new(config.into()))
+                }
+                Ok(None) | Err(ConfigError::Unreadable { .. }) => Content::Nothing,
+                Err(error) => Content::Broken(error),
+            }
+        } else {
+            match parse_file(&path, options) {
+                Ok(config) => Content::Rules(Arc::new(config.into())),
+                Err(error) => Content::Broken(error),
+            }
+        };
+        Self {
+            path,
+            is_lint_staged,
+            content,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(&self.path)
+    }
+
+    pub fn rules(&self) -> Option<&Arc<LoadedConfig>> {
+        match &self.content {
+            Content::Rules(config) => Some(config),
+            _ => None,
         }
     }
 }
@@ -396,6 +418,8 @@ impl NamedRule {
     }
 }
 
+/// Every name of a config. The first one in a directory wins. The names of lint-staged have the
+/// order of lint-staged, which is the one of the alphabet.
 pub const CANDIDATE_FILES: &[&str] = &[
     ".stagedrc.json",
     "staged.json",
@@ -418,58 +442,66 @@ pub const CANDIDATE_FILES: &[&str] = &[
     "staged.config.ts",
     "staged.config.cjs",
     "staged.config.cts",
-    ".lintstagedrc.json",
-    ".lintstagedrc.yaml",
-    ".lintstagedrc.yml",
     ".lintstagedrc",
-    ".lintstagedrc.mjs",
-    ".lintstagedrc.mts",
-    ".lintstagedrc.js",
-    ".lintstagedrc.ts",
     ".lintstagedrc.cjs",
     ".lintstagedrc.cts",
-    "lint-staged.config.mjs",
-    "lint-staged.config.mts",
-    "lint-staged.config.js",
-    "lint-staged.config.ts",
+    ".lintstagedrc.js",
+    ".lintstagedrc.json",
+    ".lintstagedrc.mjs",
+    ".lintstagedrc.mts",
+    ".lintstagedrc.ts",
+    ".lintstagedrc.yaml",
+    ".lintstagedrc.yml",
     "lint-staged.config.cjs",
     "lint-staged.config.cts",
+    "lint-staged.config.js",
+    "lint-staged.config.mjs",
+    "lint-staged.config.mts",
+    "lint-staged.config.ts",
     "package.json",
     "package.yaml",
     "package.yml",
 ];
 
-/// Load the config that the user names with `--config`. Its commands run in `cwd`.
+/// Load the config that the user names with `--config`, unless it is JavaScript.
 pub fn load_explicit_config(
     path: &Path,
-    cwd: &Path,
     options: &LoadOptions,
-) -> Result<LoadedConfig, ConfigError> {
+) -> Result<StaticConfig, ConfigError> {
     if path == Path::new("-") {
-        return parse_stdin(std::io::stdin().lock(), options);
+        parse_stdin(std::io::stdin().lock(), options)
+    } else {
+        parse_file(path, options)
     }
-    if is_js_config_path(path) {
-        return load_js(path, cwd, None, options);
-    }
-    parse_file(path, options)
 }
 
-fn load_js(
-    path: &Path,
-    cwd: &Path,
-    command_cwd: Option<PathBuf>,
-    options: &LoadOptions,
-) -> Result<LoadedConfig, ConfigError> {
-    let loaded = LoadedJsConfig::load(path, cwd, command_cwd, options)?;
-    Ok(LoadedConfig {
-        warnings: loaded.warnings.clone(),
-        rules: ConfigRules::Js(loaded),
-    })
+/// A config that is not JavaScript.
+pub struct StaticConfig {
+    pub rules: StaticRules,
+    pub warnings: Vec<String>,
+}
+
+impl From<StaticConfig> for LoadedConfig {
+    fn from(config: StaticConfig) -> Self {
+        Self {
+            rules: ConfigRules::Static(config.rules),
+            warnings: config.warnings,
+        }
+    }
+}
+
+impl From<LoadedJsConfig> for LoadedConfig {
+    fn from(mut loaded: LoadedJsConfig) -> Self {
+        Self {
+            warnings: std::mem::take(&mut loaded.warnings),
+            rules: ConfigRules::Js(loaded),
+        }
+    }
 }
 
 /// Read one JSON object, up to the end of the line that closes it. As with lint-staged, whoever
 /// writes the line can keep the pipe open.
-fn parse_stdin(stdin: impl Read, options: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
+fn parse_stdin(stdin: impl Read, options: &LoadOptions) -> Result<StaticConfig, ConfigError> {
     let mut stdin = BufReader::new(stdin);
     let mut json = serde_json::Deserializer::from_reader(&mut stdin);
     let ordered =
@@ -485,55 +517,13 @@ fn parse_stdin(stdin: impl Read, options: &LoadOptions) -> Result<LoadedConfig, 
     finalize_loaded_config(Path::new("-"), ordered, options)
 }
 
-/// Whether lint-staged would count this file as a config: one that it can read, and a manifest
-/// only when it has rules. A JavaScript config counts without a look at its rules.
-pub fn is_config(path: &Path, options: &LoadOptions) -> bool {
-    if is_js_config_path(path) {
-        true
-    } else if path.file_name().is_some_and(is_manifest) {
-        matches!(parse_package_manifest(path, options), Ok(Some(_)))
-    } else {
-        parse_file(path, options).is_ok()
-    }
-}
-
-/// Discover a single config in `dir` (ignoring broken `package.{json,yaml,yml}` manifest syntax
-/// during auto-discovery, while still surfacing invalid `staged`/`lint-staged` values).
-pub fn find_config_in_dir(
-    dir: &Path,
-    options: &LoadOptions,
-) -> Result<Option<ConfigFile>, ConfigError> {
-    for name in CANDIDATE_FILES {
-        let path = dir.join(name);
-        if !path.is_file() {
-            continue;
-        }
-        let mut is_lint_staged =
-            name.starts_with(".lintstagedrc") || name.starts_with("lint-staged.config.");
-        let loaded = if is_js_config_path(&path) {
-            None
-        } else if is_manifest(name) {
-            match parse_package_manifest(&path, options) {
-                Ok(Some((loaded, key))) => {
-                    is_lint_staged = key == LINT_STAGED_KEY;
-                    Some(loaded)
-                }
-                // Skip manifests without a staged key or with invalid manifest syntax.
-                Ok(None) | Err(ConfigError::InvalidManifest { .. }) => continue,
-                // Propagate invalid `staged`/`lint-staged` field values inside a valid manifest.
-                Err(err) => return Err(err),
-            }
-        } else {
-            Some(parse_file(&path, options)?)
-        };
-        return Ok(Some(ConfigFile {
-            path,
-            dir: dir.to_path_buf(),
-            is_lint_staged,
-            loaded: loaded.map(Arc::new),
-        }));
-    }
-    Ok(None)
+/// Like Node.js, this replaces what is not UTF-8.
+fn read(path: &Path) -> Result<String, ConfigError> {
+    let bytes = fs::read(path).map_err(|error| ConfigError::Io {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub fn is_manifest(name: impl AsRef<OsStr>) -> bool {
@@ -545,7 +535,7 @@ fn finalize_loaded_config(
     path: &Path,
     ordered: OrderedRules,
     options: &LoadOptions,
-) -> Result<LoadedConfig, ConfigError> {
+) -> Result<StaticConfig, ConfigError> {
     if ordered.0.is_empty() {
         return Err(ConfigError::Empty {
             path: path.to_path_buf(),
@@ -594,14 +584,14 @@ fn finalize_loaded_config(
         warnings.push(GIT_ADD_WARNING.to_owned());
     }
 
-    Ok(LoadedConfig {
-        rules: ConfigRules::Static(StaticRules::new(rules)),
+    Ok(StaticConfig {
+        rules: StaticRules::new(rules),
         warnings,
     })
 }
 
 /// Load a config that is not JavaScript.
-fn parse_file(path: &Path, options: &LoadOptions) -> Result<LoadedConfig, ConfigError> {
+fn parse_file(path: &Path, options: &LoadOptions) -> Result<StaticConfig, ConfigError> {
     if path.file_name().is_some_and(is_manifest) {
         let config = parse_package_manifest(path, options)?;
         return config
@@ -616,60 +606,168 @@ fn parse_file(path: &Path, options: &LoadOptions) -> Result<LoadedConfig, Config
             });
     }
 
-    let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let contents = read(path)?;
 
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_ascii_lowercase());
 
-    let ordered: OrderedRules = match ext.as_deref() {
-        Some("toml") => toml::from_str(&contents).map_err(|e| ConfigError::Parse {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?,
-        Some("json") => serde_json::from_str(&contents).map_err(|e| ConfigError::Parse {
-            path: path.to_path_buf(),
-            message: e.to_string(),
-        })?,
-        Some("yaml" | "yml") => {
-            serde_yaml_ng::from_str(&contents).map_err(|e| ConfigError::Parse {
-                path: path.to_path_buf(),
-                message: e.to_string(),
-            })?
-        }
+    let parsed = match ext.as_deref() {
+        Some("toml") => from_toml(&contents),
+        Some("json") => from_json(&contents),
+        Some("yaml" | "yml") => from_yaml(&contents),
         _ => {
             // Extensionless files (`.stagedrc`, `.lintstagedrc`): try JSON first, then YAML, which
             // can also start with a brace. Report the error of the format that it looks like.
             let looks_like_json = contents.trim_start().starts_with('{');
-            serde_json::from_str(&contents)
-                .or_else(|json_error| {
-                    serde_yaml_ng::from_str(&contents).map_err(|yaml_error| {
-                        if looks_like_json {
-                            json_error.to_string()
-                        } else {
-                            yaml_error.to_string()
-                        }
-                    })
+            from_json(&contents).or_else(|json_error| {
+                from_yaml(&contents).map_err(|yaml_error| Mistake {
+                    message: if looks_like_json {
+                        json_error.message
+                    } else {
+                        yaml_error.message
+                    },
+                    ..yaml_error
                 })
-                .map_err(|message| ConfigError::Parse {
-                    path: path.to_path_buf(),
-                    message,
-                })?
+            })
         }
     };
+    let ordered: OrderedRules = parsed.map_err(|mistake| mistake.into_error(path))?;
 
     finalize_loaded_config(path, ordered, options)
 }
 
+/// What is wrong with the text of a config.
+struct Mistake {
+    message: String,
+    found: Found,
+}
+
+#[derive(PartialEq)]
+enum Found {
+    /// Text that is not valid, or a value that lint-staged takes for a missing config.
+    Nothing,
+    Object,
+    Other,
+}
+
+impl Mistake {
+    /// `error` is about the values that a config needs, and `parsed` about the text.
+    fn new<E: fmt::Display>(error: impl fmt::Display, parsed: Result<Found, E>) -> Self {
+        match parsed {
+            Ok(found) => Self {
+                message: error.to_string(),
+                found,
+            },
+            Err(error) => Self {
+                message: error.to_string(),
+                found: Found::Nothing,
+            },
+        }
+    }
+
+    fn into_error(self, path: &Path) -> ConfigError {
+        let (path, message) = (path.to_path_buf(), self.message);
+        if self.found == Found::Nothing {
+            ConfigError::Unreadable { path, message }
+        } else {
+            ConfigError::Parse { path, message }
+        }
+    }
+}
+
+fn from_json<T: DeserializeOwned>(text: &str) -> Result<T, Mistake> {
+    use serde_json::Value;
+    serde_json::from_str(text).map_err(|error| {
+        let parsed = serde_json::from_str(text).map(|value| match value {
+            Value::Object(_) => Found::Object,
+            Value::Null | Value::Bool(false) => Found::Nothing,
+            Value::String(text) if text.is_empty() => Found::Nothing,
+            Value::Number(number) if number.as_f64() == Some(0.0) => Found::Nothing,
+            _ => Found::Other,
+        });
+        Mistake::new(error, parsed)
+    })
+}
+
+fn from_yaml<T: DeserializeOwned>(text: &str) -> Result<T, Mistake> {
+    use serde_yaml_ng::Value;
+    serde_yaml_ng::from_str(text).map_err(|error| {
+        let parsed = serde_yaml_ng::from_str(text).map(|value| match value {
+            Value::Mapping(_) => Found::Object,
+            Value::Null | Value::Bool(false) => Found::Nothing,
+            Value::String(text) if text.is_empty() => Found::Nothing,
+            Value::Number(number) if number.as_f64() == Some(0.0) => Found::Nothing,
+            _ => Found::Other,
+        });
+        Mistake::new(error, parsed)
+    })
+}
+
+fn from_toml<T: DeserializeOwned>(text: &str) -> Result<T, Mistake> {
+    toml::from_str(text)
+        .map_err(|error| Mistake::new(error, text.parse::<toml::Table>().map(|_| Found::Object)))
+}
+
 #[derive(Deserialize)]
 struct PackageManifest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "rules_or_nothing")]
     staged: Option<OrderedRules>,
-    #[serde(rename = "lint-staged", default)]
+    #[serde(rename = "lint-staged", default, deserialize_with = "rules_or_nothing")]
     lint_staged: Option<OrderedRules>,
+}
+
+/// For lint-staged, `null`, `false`, `0`, and an empty text mean that there is no config.
+fn rules_or_nothing<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OrderedRules>, D::Error> {
+    struct FieldVisitor;
+
+    fn wrong<E: serde::de::Error>(value: Unexpected<'_>) -> Result<Option<OrderedRules>, E> {
+        Err(E::invalid_type(value, &FieldVisitor))
+    }
+
+    impl<'de> Visitor<'de> for FieldVisitor {
+        type Value = Option<OrderedRules>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a mapping of rules")
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+            if value {
+                wrong(Unexpected::Bool(value))
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            if value == 0 {
+                Ok(None)
+            } else {
+                wrong(Unexpected::Unsigned(value))
+            }
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            if value.is_empty() {
+                Ok(None)
+            } else {
+                wrong(Unexpected::Str(value))
+            }
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            OrderedRules::deserialize(MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+
+    deserializer.deserialize_any(FieldVisitor)
 }
 
 const LINT_STAGED_KEY: &str = "lint-staged";
@@ -678,57 +776,25 @@ const LINT_STAGED_KEY: &str = "lint-staged";
 fn parse_package_manifest(
     path: &Path,
     options: &LoadOptions,
-) -> Result<Option<(LoadedConfig, &'static str)>, ConfigError> {
-    let contents = fs::read_to_string(path).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+) -> Result<Option<(StaticConfig, &'static str)>, ConfigError> {
+    let contents = read(path)?;
+    // Most packages have a manifest without rules. An escape can stand for any letter.
+    if !contents.contains("staged") && !contents.contains('\\') {
+        return Ok(None);
+    }
     let is_yaml = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
 
-    // Stream directly into `OrderedRules` so rule declaration order is preserved without
-    // `serde_json::Value`'s `BTreeMap` sorting. Fall back to `Value` only on error to distinguish
-    // broken manifest syntax (`InvalidManifest`, skipped on auto-discovery) from an invalid
-    // `staged`/`lint-staged` value inside an otherwise valid manifest (`Parse`, surfaced).
-    let manifest = if is_yaml {
-        match serde_yaml_ng::from_str::<PackageManifest>(&contents) {
-            Ok(manifest) => manifest,
-            Err(parse_err) => {
-                let root: serde_yaml_ng::Value =
-                    serde_yaml_ng::from_str(&contents).map_err(|e| {
-                        ConfigError::InvalidManifest {
-                            path: path.to_path_buf(),
-                            message: e.to_string(),
-                        }
-                    })?;
-                if !root.is_mapping() {
-                    return Ok(None);
-                }
-                return Err(ConfigError::Parse {
-                    path: path.to_path_buf(),
-                    message: parse_err.to_string(),
-                });
-            }
-        }
+    let parsed = if is_yaml {
+        from_yaml(&contents)
     } else {
-        match serde_json::from_str::<PackageManifest>(&contents) {
-            Ok(manifest) => manifest,
-            Err(parse_err) => {
-                let root: serde_json::Value =
-                    serde_json::from_str(&contents).map_err(|e| ConfigError::InvalidManifest {
-                        path: path.to_path_buf(),
-                        message: e.to_string(),
-                    })?;
-                if !root.is_object() {
-                    return Ok(None);
-                }
-                return Err(ConfigError::Parse {
-                    path: path.to_path_buf(),
-                    message: parse_err.to_string(),
-                });
-            }
-        }
+        from_json(&contents)
+    };
+    let manifest: PackageManifest = match parsed {
+        Ok(manifest) => manifest,
+        Err(mistake) if mistake.found == Found::Other => return Ok(None),
+        Err(mistake) => return Err(mistake.into_error(path)),
     };
 
     let (ordered, key) = match (manifest.staged, manifest.lint_staged) {
@@ -787,7 +853,7 @@ mod tests {
     }
 
     /// Load `text` as a config file with this name.
-    fn load(name: &str, text: &str, check: bool) -> Result<LoadedConfig, String> {
+    fn load(name: &str, text: &str, check: bool) -> Result<StaticConfig, String> {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!(
             "staged-config-{}-{}",
@@ -802,16 +868,10 @@ mod tests {
         loaded
     }
 
-    fn rules(config: &LoadedConfig) -> &[StaticRule] {
-        match &config.rules {
-            ConfigRules::Static(rules) => &rules.rules,
-            ConfigRules::Js(_) => panic!("expected static rules"),
-        }
-    }
-
     /// One line per rule, to compare formats.
-    fn describe(config: &LoadedConfig) -> Vec<String> {
-        rules(config)
+    fn describe(config: &StaticConfig) -> Vec<String> {
+        let rules = &config.rules.rules;
+        rules
             .iter()
             .map(|rule| {
                 let steps: Vec<Vec<String>> = rule
@@ -842,7 +902,9 @@ mod tests {
             false,
         )
         .unwrap();
-        let titles: Vec<(&str, Vec<Vec<&str>>)> = rules(&config)
+        let titles: Vec<(&str, Vec<Vec<&str>>)> = config
+            .rules
+            .rules
             .iter()
             .map(|rule| {
                 let steps = rule.steps.iter();
@@ -857,7 +919,7 @@ mod tests {
                 ("*.md", vec![vec!["g"]]),
             ]
         );
-        assert_eq!(rules(&config)[0].steps[1][1].args, ["d e"]);
+        assert_eq!(config.rules.rules[0].steps[1][1].args, ["d e"]);
     }
 
     #[test]
@@ -938,7 +1000,7 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
         }"#;
         let commands = |check| -> Vec<(String, Option<Access>)> {
             let config = load("staged.json", text, check).unwrap();
-            let rules = rules(&config).iter();
+            let rules = config.rules.rules.iter();
             rules
                 .map(|rule| (rule.steps[0][0].title.clone(), rule.access))
                 .collect()
@@ -1015,10 +1077,7 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
             .unwrap()
             .unwrap();
         assert_eq!(key, "lint-staged");
-        let ConfigRules::Static(rules) = cfg.rules else {
-            panic!("expected static rules");
-        };
-        let patterns: Vec<&str> = rules.rules.iter().map(|r| r.label.as_str()).collect();
+        let patterns: Vec<&str> = cfg.rules.rules.iter().map(|r| r.label.as_str()).collect();
         assert_eq!(patterns, vec!["*.ts", "*"]);
 
         let pkg_yaml = dir.join("package.yaml");
@@ -1030,10 +1089,12 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
         let (cfg_yaml, _) = parse_package_manifest(&pkg_yaml, &options(false))
             .unwrap()
             .unwrap();
-        let ConfigRules::Static(yaml_rules) = cfg_yaml.rules else {
-            panic!("expected static rules");
-        };
-        let yaml_patterns: Vec<&str> = yaml_rules.rules.iter().map(|r| r.label.as_str()).collect();
+        let yaml_patterns: Vec<&str> = cfg_yaml
+            .rules
+            .rules
+            .iter()
+            .map(|r| r.label.as_str())
+            .collect();
         assert_eq!(yaml_patterns, vec!["*.ts", "*"]);
 
         let _ = fs::remove_dir_all(&dir);

@@ -1,63 +1,67 @@
 //! Finds the config of each staged file when the user does not name one, like `lint-staged` 17.
 //!
-//! Three things are different on purpose:
+//! These things are different on purpose:
 //!
-//! - Files outside the working directory only match patterns that start with `..`. When a config is
+//! - Files outside the working directory only match patterns that start with `../`. When a config is
 //!   above the working directory and another one is below, `lint-staged` runs the upper one on the
 //!   whole repository.
-//! - A pattern that starts with `..` finds files in addition to the closest config of each file. In
+//! - A pattern that starts with `../` finds files in addition to the closest config of each file. In
 //!   `lint-staged`, the config with the pattern takes the files away from all configs above it.
 //! - A manifest without rules in the working directory does not hide the config of a directory
 //!   above.
-//!
-//! A pattern that starts with `..` can go unnoticed when its config is not the closest one of any
-//! staged file, and:
-//!
-//! - Git does not track the config yet. To find it, Git would have to read every directory in every
-//!   run.
-//! - A JavaScript config has the pattern from an installed package, or from an expression without
-//!   `..` in quotes. See [`Candidate`].
-//!
-//! For the same reason, a JavaScript config counts as a second config although it may turn out to be
-//! broken, which `lint-staged` only finds out because it loads all of them.
+//! - In the closest directory with a config, one has to work. When `lint-staged` can read none of
+//!   them, it uses the config above.
+//! - A directory has one config, the first one that works. In `lint-staged`, another one there can
+//!   match files with a pattern that starts with `../`.
+//! - `lint-staged` loads every config of the repository in every run, and fails when one has wrong
+//!   values. This only runs a JavaScript config when it can make a difference: when it is the closest
+//!   one of a staged file, when its text does not prove that no pattern starts with `../`, or when it
+//!   decides whether another config is the only one.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, OnceLock};
 
-use staged_core::git::Git;
 use staged_core::{
     CommandResolver, FilePatterns, ResolveContext, ResolveError, ResolvedTask, TaskAction,
 };
 
 use crate::config::{
-    CANDIDATE_FILES, ConfigError, ConfigFile, ConfigRules, LoadOptions, LoadedConfig,
-    find_config_in_dir, is_config, is_manifest, relative_slash_path,
+    CANDIDATE_FILES, ConfigError, ConfigFile, ConfigRules, Content, LoadOptions, LoadedConfig,
+    relative_slash_path,
 };
-use crate::js_config::{canonicalize_clean, is_js_config_path, js_path};
+use crate::js_config::{Programs, canonicalize_clean, js_path};
+use crate::listing::Listing;
 
 /// Resolver for discovered configs.
 pub struct DiscoveredConfigResolver {
     relative: bool,
     load: LoadOptions,
+    cwd: PathBuf,
     explicit_cwd: bool,
-    tracked: Listing,
-    /// Which config applies to which files. This runs no code of the user, so it happens before
-    /// unstaged changes are hidden.
-    located: OnceLock<Result<Vec<Located>, String>>,
-    /// The same with the rules. A JavaScript config is a program, so it loads after that.
+    listing: Listing,
+    programs: Programs,
+    /// What can be known without running code of the user, before unstaged changes are hidden.
+    plan: OnceLock<Result<Plan, String>>,
+    /// The configs with their rules. A JavaScript config is a program, so it loads after that.
     scopes: OnceLock<Result<Vec<Scope>, String>>,
 }
 
-/// A config that was found, and may still have to load.
-struct Located {
+struct Plan {
+    /// The configs that staged files may need. The deepest come first, as in lint-staged. When there
+    /// are several in a directory, only the first one that works counts there.
+    found: Vec<Found>,
+    /// Whether there is another config, or it makes no difference.
+    has_other: bool,
+    /// JavaScript files that are another config if they load. Empty with `has_other`.
+    others: Vec<Arc<ConfigFile>>,
+}
+
+struct Found {
     config: Arc<ConfigFile>,
-    /// Where its commands run.
-    dir: PathBuf,
-    /// Indexes of the staged files that it is the closest config of.
+    /// Indexes of the staged files that it is the closest config of. The other files only matter
+    /// for patterns that start with `../`.
     own: HashSet<usize>,
 }
 
@@ -95,174 +99,217 @@ fn repo_paths(files: &[&ScopedFile]) -> Vec<String> {
 
 impl DiscoveredConfigResolver {
     /// `explicit_cwd` says that the user passed `--cwd`. All commands then run there.
-    pub fn new(relative: bool, load: LoadOptions, explicit_cwd: bool) -> Self {
+    pub fn new(relative: bool, load: LoadOptions, cwd: PathBuf, explicit_cwd: bool) -> Self {
         Self {
             relative,
+            programs: Programs::new(load.clone()),
             load,
+            cwd,
             explicit_cwd,
-            tracked: Listing::default(),
-            located: OnceLock::new(),
+            listing: Listing::default(),
+            plan: OnceLock::new(),
             scopes: OnceLock::new(),
         }
     }
 
-    fn located(&self, ctx: &ResolveContext<'_>) -> Result<&[Located], ResolveError> {
-        self.located
-            .get_or_init(|| self.locate(ctx).map_err(|error| error.to_string()))
-            .as_deref()
-            .map_err(|message| ResolveError::Custom(message.clone()))
+    fn plan(&self, ctx: &ResolveContext<'_>) -> Result<&Plan, String> {
+        self.plan
+            .get_or_init(|| self.make_plan(ctx).map_err(|error| error.to_string()))
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
-    fn scopes(&self, ctx: &ResolveContext<'_>) -> Result<&[Scope], ResolveError> {
+    fn scopes(&self, ctx: &ResolveContext<'_>) -> Result<&[Scope], String> {
         self.scopes
             .get_or_init(|| {
-                let located = self.located(ctx).map_err(|error| match error {
-                    ResolveError::Custom(message) => message,
-                    other => other.to_string(),
-                })?;
-                self.load(located, ctx).map_err(|error| error.to_string())
+                let plan = self.plan(ctx)?;
+                self.load(plan, ctx).map_err(|error| error.to_string())
             })
             .as_deref()
-            .map_err(|message| ResolveError::Custom(message.clone()))
+            .map_err(Clone::clone)
     }
 
-    fn locate(&self, ctx: &ResolveContext<'_>) -> Result<Vec<Located>, ConfigError> {
-        let places = Places::new(ctx);
-        let mut finder = self.finder(&places);
-        let files = absolute_paths(ctx, &places.root);
-        let start = &places.start;
-        let mut found: Vec<(Arc<ConfigFile>, HashSet<usize>)> = Vec::new();
-        let mut position: HashMap<PathBuf, usize> = HashMap::new();
-        let mut add = |config: Arc<ConfigFile>| {
-            *position.entry(config.path.clone()).or_insert_with(|| {
-                found.push((config, HashSet::new()));
-                found.len() - 1
-            })
-        };
-        let mut owners = Vec::with_capacity(files.len());
-        for file in &files {
-            let own = match file.parent().filter(|_| file.starts_with(start)) {
-                Some(dir) => finder.closest(dir)?.map(&mut add),
-                None => None,
-            };
-            owners.push(own);
-        }
-        for config in finder.may_reach_outside() {
-            add(config);
-        }
-        for (file, own) in owners.into_iter().enumerate() {
-            if let Some(own) = own {
-                found[own].1.insert(file);
+    fn make_plan(&self, ctx: &ResolveContext<'_>) -> Result<Plan, ConfigError> {
+        let places = Places::new(ctx.repo_root, &self.cwd);
+        let listed = self
+            .listing
+            .files(&places.root, &places.start, &self.load)
+            .map_err(ConfigError::Listing)?;
+        let mut finder = Finder::new(&places, &self.load, listed);
+        // The staged files of each directory with a config, by their index.
+        let mut owners: HashMap<PathBuf, HashSet<usize>> = HashMap::new();
+        for (index, file) in absolute_paths(ctx, &places.root).iter().enumerate() {
+            let dir = file.parent().filter(|_| file.starts_with(&places.start));
+            if let Some(dir) = dir.and_then(|dir| finder.closest_dir(dir)) {
+                owners.entry(dir).or_default().insert(index);
             }
         }
 
-        // Like lint-staged, only fail when there is no config at all: in a monorepo, the staged
-        // files can all be outside the packages that have one.
-        if found.is_empty() && !finder.has_any()? {
+        // The version of a program that will run can have other patterns than the one on disk.
+        let hidden: HashSet<PathBuf> = ctx.hidden.iter().map(|it| places.root.join(it)).collect();
+        let can_change = |path: &Path| {
+            // What a link leads to can change as well, and so can every link on the way.
+            hidden.contains(path) || !hidden.is_empty() && path.is_symlink()
+        };
+        let may_reach_outside = |config: &ConfigFile| match &config.content {
+            Content::Rules(rules) => rules.reaches_outside(),
+            Content::Program { stays_inside } => !stays_inside || can_change(&config.path),
+            Content::Nothing | Content::Broken(_) => false,
+        };
+        let mut found: Vec<Found> = Vec::new();
+        let mut others = Vec::new();
+        for (dir, configs) in finder.all() {
+            let own = owners.remove(&dir).unwrap_or_default();
+            let mut usable: Vec<Arc<ConfigFile>> = Vec::new();
+            let mut unreadable = Vec::new();
+            for config in configs {
+                match &config.content {
+                    Content::Broken(error) if error.is_unreadable() => {
+                        unreadable.push(error.clone());
+                    }
+                    // As in lint-staged, but one of our own configs replaces the ones of
+                    // lint-staged in its directory.
+                    Content::Broken(error) => {
+                        if usable.iter().all(|config| config.is_lint_staged) {
+                            return Err(error.clone());
+                        }
+                    }
+                    Content::Nothing => {}
+                    Content::Rules(_) | Content::Program { .. } => usable.push(config),
+                }
+            }
+            if !own.is_empty() && usable.is_empty() {
+                return Err(unreadable.swap_remove(0));
+            }
+            unreadable.iter().for_each(warn_about_broken);
+            // The ones that can be the first one that works, up to the last that matters.
+            let certain = usable.iter().position(|config| config.rules().is_some());
+            let mut choices = certain.map_or(usable.len(), |at| at + 1);
+            if own.is_empty() {
+                let matters = |config: &Arc<ConfigFile>| may_reach_outside(config);
+                let last = usable[..choices].iter().rposition(matters);
+                choices = last.map_or(0, |at| at + 1);
+            }
+            found.extend(usable.drain(..choices).map(|config| Found {
+                config,
+                own: own.clone(),
+            }));
+            others.extend(usable);
+        }
+        found.sort_by_cached_key(|found| {
+            let config = &found.config;
+            let depth = Reverse(config.dir().components().count());
+            let dir = format!("{}/", js_path(config.dir()));
+            (depth, locale_key(&dir), precedence(&config.path))
+        });
+
+        // Whether there are other configs decides where the only one runs, and whether there is any
+        // at all. It makes no difference when enough of these work for sure.
+        let mut is_certain = found.iter().filter(|found| found.config.rules().is_some());
+        let depends = |found: &Found| self.can_run_at_start(&found.config, &places);
+        let is_open = match (is_certain.next(), is_certain.next()) {
+            (None, _) => {
+                found.iter().all(|found| found.own.is_empty()) || found.iter().any(depends)
+            }
+            (Some(only), None) => depends(only),
+            (Some(_), Some(_)) => false,
+        };
+        let has_other = !is_open || others.iter().any(|config| config.rules().is_some());
+        if has_other {
+            others.clear();
+        }
+        // lint-staged only fails when there is no config at all: in a monorepo, the staged files
+        // can all be outside the packages that have one.
+        if found.is_empty() && !has_other && others.is_empty() {
             return Err(ConfigError::NotFound);
         }
-        let is_alone = found.len() == 1;
-        // The deepest config first, which is the order of lint-staged.
-        found.sort_by_cached_key(|(config, _)| {
-            (
-                Reverse(config.dir.components().count()),
-                config.path.clone(),
-            )
-        });
-        Ok(found
-            .into_iter()
-            .map(|(config, own)| Located {
-                dir: self.run_dir(&config, &places, || {
-                    is_alone && finder.is_only(&config, &[])
-                }),
-                config,
-                own,
-            })
-            .collect())
+        Ok(Plan {
+            found,
+            has_other,
+            others,
+        })
     }
 
-    /// Where the commands of a config run.
-    fn run_dir(
-        &self,
-        config: &ConfigFile,
-        places: &Places,
-        is_only: impl FnOnce() -> bool,
-    ) -> PathBuf {
-        if self.explicit_cwd {
-            places.cwd.clone()
-        } else if config.is_lint_staged && is_only() {
-            // lint-staged documents the directory of the config, but does that only when it finds
-            // several.
-            places.start.clone()
-        } else {
-            config.dir.clone()
-        }
+    /// Whether the commands of this config run where the run starts when it is the only one.
+    /// lint-staged documents the directory of the config, but does that only with several.
+    fn can_run_at_start(&self, config: &ConfigFile, places: &Places) -> bool {
+        !self.explicit_cwd && config.is_lint_staged && config.dir() != places.start
     }
 
-    fn finder<'a>(&'a self, places: &'a Places) -> Finder<'a> {
-        let tracked = self.tracked.files(&places.root).iter();
-        Finder {
-            root: &places.root,
-            start: &places.start,
-            options: &self.load,
-            closest: HashMap::new(),
-            tracked: tracked
-                .filter(|file| file.path.starts_with(&places.start))
-                .collect(),
-        }
-    }
-
-    fn load(
-        &self,
-        located: &[Located],
-        ctx: &ResolveContext<'_>,
-    ) -> Result<Vec<Scope>, ConfigError> {
-        let places = Places::new(ctx);
-        let mut broken = Vec::new();
-        let mut loaded = HashMap::new();
-        // No staged file needs these. They may not even have a rule for one.
-        for unneeded in located.iter().filter(|found| found.own.is_empty()) {
-            match unneeded.config.load(&unneeded.dir, &self.load) {
-                Ok(config) => {
-                    loaded.insert((&unneeded.config.path, unneeded.dir.clone()), config);
-                }
-                Err(error) => {
-                    if !self.load.quiet {
-                        say!("⚠ Ignoring a config that staged files do not need: {error}");
+    fn load(&self, plan: &Plan, ctx: &ResolveContext<'_>) -> Result<Vec<Scope>, ConfigError> {
+        let places = Places::new(ctx.repo_root, &self.cwd);
+        let programs = plan.found.iter().filter(|it| it.config.rules().is_none());
+        let programs: Vec<&Path> = programs.map(|it| it.config.path.as_path()).collect();
+        let mut loaded = self.programs.load(&programs, ctx)?.into_iter();
+        let mut usable: Vec<(&Found, Arc<LoadedConfig>)> = Vec::new();
+        let mut unreadable = Vec::new();
+        for found in &plan.found {
+            let config = match found.config.rules() {
+                Some(config) => Arc::clone(config),
+                None => match loaded.next().expect("a result for every program") {
+                    Ok(config) => Arc::new(config),
+                    Err(error) if error.is_unreadable() => {
+                        unreadable.push((found, error));
+                        continue;
                     }
-                    broken.push(unneeded.config.path.clone());
-                }
+                    Err(error) => return Err(error),
+                },
+            };
+            usable.push((found, config));
+        }
+        for (found, error) in unreadable {
+            let works = |(other, _): &(&Found, _)| other.config.dir() == found.config.dir();
+            if !found.own.is_empty() && !usable.iter().any(works) {
+                return Err(error);
             }
+            warn_about_broken(&error);
         }
-        let mut usable: Vec<(&Located, PathBuf)> = located
+
+        let is_open = match &usable[..] {
+            [] => true,
+            [(only, _)] => self.can_run_at_start(&only.config, &places),
+            _ => false,
+        };
+        let is_alone = is_open && !plan.has_other && !self.any_works(&plan.others, ctx)?;
+        if usable.is_empty() && is_alone {
+            return Err(ConfigError::NotFound);
+        }
+        if !usable.iter().any(|(_, config)| config.needs_node()) {
+            self.programs.end();
+        }
+        let mut dirs = HashSet::new();
+        usable.retain(|(found, _)| dirs.insert(found.config.dir()));
+        let first_outside = usable.iter().position(|(_, it)| it.reaches_outside());
+        let closest: HashMap<usize, usize> = usable
             .iter()
-            .filter(|found| !broken.contains(&found.config.path))
-            .map(|found| (found, found.dir.clone()))
+            .enumerate()
+            .flat_map(|(at, (found, _))| found.own.iter().map(move |&file| (file, at)))
             .collect();
-        // lint-staged does not count a broken config, so another one can be the only one now.
-        if let ([(found, dir)], false) = (&mut usable[..], broken.is_empty()) {
-            *dir = self.run_dir(&found.config, &places, || {
-                self.finder(&places).is_only(&found.config, &broken)
-            });
-        }
 
         let files = absolute_paths(ctx, &places.root);
         let mut scopes = Vec::with_capacity(usable.len());
-        for (found, dir) in usable {
-            let config = match loaded.remove(&(&found.config.path, dir.clone())) {
-                Some(config) => config,
-                None => found.config.load(&dir, &self.load)?,
+        for (at, (found, config)) in usable.into_iter().enumerate() {
+            let dir = if is_alone {
+                places.start.clone()
+            } else if self.explicit_cwd {
+                places.cwd.clone()
+            } else {
+                found.config.dir().to_path_buf()
             };
             let reaches_outside = config.reaches_outside();
             let files: Vec<ScopedFile> = files
                 .iter()
                 .zip(ctx.staged_files)
                 .enumerate()
-                .map(|(index, pair)| (found.own.contains(&index), pair))
-                .filter(|(is_own, _)| *is_own || reaches_outside)
-                .filter_map(|(is_own, (path, file))| {
+                .filter_map(|(index, (path, file))| {
                     let relative = relative_slash_path(path, &dir);
-                    (is_own || relative.starts_with("../")).then(|| ScopedFile {
+                    // In lint-staged, the first config with such a pattern gets all files that no
+                    // config before it has. That shows when it does not run in its own directory.
+                    let closest = closest.get(&index);
+                    let is_taken =
+                        first_outside == Some(at) && closest.is_none_or(|&closest| closest > at);
+                    let is_outside = reaches_outside && relative.starts_with("../");
+                    (closest == Some(&at) || is_taken || is_outside).then(|| ScopedFile {
                         repo_path: file.repo_path.clone(),
                         relative,
                         absolute: file.abs_path.clone(),
@@ -272,7 +319,7 @@ impl DiscoveredConfigResolver {
             if files.is_empty() {
                 continue;
             }
-            let label = match relative_slash_path(&found.config.dir, &places.root).as_str() {
+            let label = match relative_slash_path(found.config.dir(), &places.root).as_str() {
                 "." => String::new(),
                 directory => format!("{directory}: "),
             };
@@ -288,6 +335,26 @@ impl DiscoveredConfigResolver {
         }
         Ok(scopes)
     }
+
+    /// Whether one of these JavaScript files is a config.
+    fn any_works(
+        &self,
+        programs: &[Arc<ConfigFile>],
+        ctx: &ResolveContext<'_>,
+    ) -> Result<bool, ConfigError> {
+        for program in programs {
+            match self.programs.load(&[&program.path], ctx)?.remove(0) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.is_unreadable() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn warn_about_broken(error: &ConfigError) {
+    say!("⚠ Ignoring a config that does not work: {error}");
 }
 
 /// The directories of a run.
@@ -299,9 +366,9 @@ struct Places {
 }
 
 impl Places {
-    fn new(ctx: &ResolveContext<'_>) -> Self {
-        let root = canonicalize_clean(ctx.repo_root);
-        let cwd = canonicalize_clean(ctx.cwd);
+    fn new(repo_root: &Path, cwd: &Path) -> Self {
+        let root = canonicalize_clean(repo_root);
+        let cwd = canonicalize_clean(cwd);
         let is_inside = cwd.starts_with(&root);
         Self {
             start: if is_inside { &cwd } else { &root }.clone(),
@@ -328,20 +395,23 @@ impl CommandResolver for DiscoveredConfigResolver {
     /// A JavaScript config is a program, also when it exports no functions.
     fn is_pure_for(&self, ctx: &ResolveContext<'_>) -> bool {
         // An error is better reported before anything is hidden.
-        self.located(ctx).map_or(true, |located| {
-            located
-                .iter()
-                .all(|found| !is_js_config_path(&found.config.path))
+        self.plan(ctx).map_or(true, |plan| {
+            plan.others.is_empty() && plan.found.iter().all(|it| it.config.rules().is_some())
         })
     }
 
     fn started(&self, repo_root: &Path) {
-        self.tracked.start(canonicalize_clean(repo_root));
+        let Places { root, start, .. } = Places::new(repo_root, &self.cwd);
+        self.listing.start(root, start, self.load.clone());
+    }
+
+    fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+        self.programs.finished(succeeded)
     }
 
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
         let mut tasks = Vec::new();
-        for scope in self.scopes(ctx)? {
+        for scope in self.scopes(ctx).map_err(ResolveError::Custom)? {
             if !self.load.quiet {
                 for warning in &scope.config.warnings {
                     say!("{warning}");
@@ -385,7 +455,8 @@ impl CommandResolver for DiscoveredConfigResolver {
                             })
                             .collect();
                         let files = repo_paths(&matched);
-                        if let Some(task) = js.task(index, files, &arguments, ctx.repo_root, ctx)? {
+                        let dir = Some(scope.dir.as_path());
+                        if let Some(task) = js.task(index, files, &arguments, dir, ctx)? {
                             push(task);
                         }
                     }
@@ -396,21 +467,94 @@ impl CommandResolver for DiscoveredConfigResolver {
     }
 }
 
-/// Looks for config files, and remembers what it found in each directory.
-struct Finder<'a> {
-    root: &'a Path,
-    /// Where `staged` runs, in the repository. Configs in other directories do not count.
-    start: &'a Path,
-    options: &'a LoadOptions,
-    /// The config that is the closest one for a directory, also when it is above the repository.
-    closest: HashMap<PathBuf, Option<Arc<ConfigFile>>>,
-    /// Files below `start` that Git tracks and that have the name of a config.
-    tracked: Vec<&'a Candidate>,
+/// Sorts paths like `localeCompare` in JavaScript, which lint-staged uses: punctuation before
+/// digits and letters, and the case of letters only decides between equal paths. Letters that are not
+/// ASCII come last here.
+fn locale_key(path: &str) -> (Vec<u32>, Vec<bool>) {
+    const FIRST: &str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789";
+    let place = |char: char| {
+        let char = char.to_ascii_lowercase();
+        let place = FIRST.find(char).and_then(|at| u32::try_from(at).ok());
+        place.unwrap_or(0x100 + u32::from(char))
+    };
+    let is_upper = |char: char| char.is_ascii_uppercase();
+    (
+        path.chars().map(place).collect(),
+        path.chars().map(is_upper).collect(),
+    )
 }
 
-impl Finder<'_> {
-    /// The config in `dir`, or in the first directory above that has one.
-    fn closest(&mut self, dir: &Path) -> Result<Option<Arc<ConfigFile>>, ConfigError> {
+/// The place of a file in [`CANDIDATE_FILES`].
+fn precedence(path: &Path) -> Option<usize> {
+    let name = path.file_name()?;
+    CANDIDATE_FILES
+        .iter()
+        .position(|candidate| name == *candidate)
+}
+
+/// Looks for configs, and remembers what it found.
+struct Finder<'a> {
+    places: &'a Places,
+    options: &'a LoadOptions,
+    /// The files with the name of a config in each directory, with the first name first.
+    dirs: HashMap<PathBuf, Vec<Arc<ConfigFile>>>,
+    /// For a directory, the closest one that has a config, also when it is above the repository.
+    closest: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl<'a> Finder<'a> {
+    /// `listed` are the files in the working directory that Git does not ignore.
+    fn new(places: &'a Places, options: &'a LoadOptions, listed: &[Arc<ConfigFile>]) -> Self {
+        let mut dirs: HashMap<PathBuf, Vec<Arc<ConfigFile>>> = HashMap::new();
+        for file in listed
+            .iter()
+            .filter(|it| it.path.starts_with(&places.start))
+        {
+            let configs = dirs.entry(file.dir().to_path_buf()).or_default();
+            configs.push(Arc::clone(file));
+        }
+        for configs in dirs.values_mut() {
+            configs.sort_by_key(|file| precedence(&file.path));
+        }
+        let mut finder = Self {
+            places,
+            options,
+            dirs,
+            closest: HashMap::new(),
+        };
+        // Like lint-staged, also use a config here that Git ignores.
+        finder.read_dir(&places.start);
+        finder
+    }
+
+    /// Reads the files in a directory that are not known yet.
+    fn read_dir(&mut self, dir: &Path) {
+        let known = self.dirs.remove(dir).unwrap_or_default();
+        let files = CANDIDATE_FILES.iter().filter_map(|name| {
+            let path = dir.join(name);
+            if let Some(file) = known.iter().find(|file| file.path == path) {
+                return Some(Arc::clone(file));
+            }
+            let is_allowed =
+                dir.starts_with(&self.places.root) || is_trusted(&path, &self.places.root);
+            (path.is_file() && is_allowed).then(|| Arc::new(ConfigFile::read(path, self.options)))
+        });
+        let files = files.collect();
+        self.dirs.insert(dir.to_path_buf(), files);
+    }
+
+    fn has_config(&mut self, dir: &Path) -> bool {
+        if !dir.starts_with(&self.places.start) && !self.dirs.contains_key(dir) {
+            self.read_dir(dir);
+        }
+        let files = self.dirs.get(dir).into_iter().flatten();
+        files
+            .into_iter()
+            .any(|file| !matches!(file.content, Content::Nothing))
+    }
+
+    /// `dir`, or the first directory above that has a config.
+    fn closest_dir(&mut self, dir: &Path) -> Option<PathBuf> {
         let mut visited = Vec::new();
         let mut found = None;
         for dir in dir.ancestors() {
@@ -419,224 +563,69 @@ impl Finder<'_> {
                 break;
             }
             visited.push(dir.to_path_buf());
-            found = find_config_in_dir(dir, self.options)?.map(Arc::new);
-            if found.is_some() {
+            if self.has_config(dir) {
+                found = Some(dir.to_path_buf());
                 break;
             }
-            if dir == self.root {
-                found = self.above_repo()?;
+            if dir == self.places.root {
+                found = self.above_repo();
                 break;
             }
         }
         for dir in visited {
             self.closest.insert(dir, found.clone());
         }
-        Ok(found)
+        found
     }
 
     /// A submodule, or a worktree inside its repository, can use the config of that repository.
-    /// Like lint-staged, only look there when no directory from `start` up to the root has a file
-    /// that could be a config.
-    fn above_repo(&self) -> Result<Option<Arc<ConfigFile>>, ConfigError> {
+    /// Like lint-staged, only look there when no directory from the working directory up to the
+    /// root has a file that could be a config.
+    fn above_repo(&mut self) -> Option<PathBuf> {
         let candidate = |dir: &Path| {
             CANDIDATE_FILES
                 .iter()
                 .map(|name| dir.join(name))
                 .find(|file| file.is_file())
         };
-        let above = self.root.components().count();
-        let mut found = None;
-        for dir in self.start.ancestors() {
-            let Some(file) = candidate(dir) else { continue };
-            if dir.components().count() < above {
-                if is_trusted(&file, self.root) {
-                    found = find_config_in_dir(dir, self.options)?.map(Arc::new);
-                } else if !self.options.quiet {
-                    say!(
-                        "⚠ Ignoring {}, because it belongs to another user.",
-                        file.display()
-                    );
-                }
-            }
-            break;
+        let Places { root, start, .. } = self.places;
+        let file = start.ancestors().find_map(candidate)?;
+        let dir = file.parent()?;
+        if dir.starts_with(root) {
+            return None;
         }
-        Ok(found)
+        if self.has_config(dir) {
+            return Some(dir.to_path_buf());
+        }
+        if !is_trusted(&file, root) && !self.options.quiet {
+            say!(
+                "⚠ Ignoring {}, because it belongs to another user.",
+                file.display()
+            );
+        }
+        None
     }
 
-    /// Whether lint-staged would find no config but this one and the ones that are `broken`. In its
-    /// own directory, the answer makes no difference.
-    fn is_only(&mut self, config: &ConfigFile, broken: &[PathBuf]) -> bool {
-        let counts = |path: &PathBuf| *path != config.path && !broken.contains(path);
-        config.dir != self.start
-            && !self.nearest().is_some_and(|nearest| counts(&nearest.path))
-            && !self.any(|file| counts(&file.path))
-    }
-
-    /// The config of the working directory, unless it is broken. When staged files need it, the
-    /// error comes up where they look for it.
-    fn nearest(&mut self) -> Option<Arc<ConfigFile>> {
-        self.closest(self.start).unwrap_or_default()
-    }
-
-    /// Whether there is any config at all.
-    fn has_any(&mut self) -> Result<bool, ConfigError> {
-        Ok(self.closest(self.start)?.is_some() || self.any(|_| true))
-    }
-
-    /// Whether one of these files is a config. To find the ones that are not tracked, Git has to
-    /// read every directory, so they come last.
-    fn any(&self, counts: impl Fn(&Candidate) -> bool) -> bool {
-        let is_config = |file: &Candidate| {
-            counts(file) && file.can_have_rules && is_config(&file.path, self.options)
-        };
-        self.tracked.iter().any(|file| is_config(file))
-            || list(self.start, &["--others", "--exclude-standard"])
-                .iter()
-                .any(is_config)
-    }
-
-    /// Configs that may have a pattern that starts with `..`, so that they can match files that
-    /// they are not the closest config of.
-    fn may_reach_outside(&mut self) -> Vec<Arc<ConfigFile>> {
-        // It can be untracked, or above the repository.
-        let mut found: Vec<_> = self
-            .nearest()
+    /// Every config that can count: the ones in the working directory, and in the first directory
+    /// from there upwards that has one.
+    fn all(mut self) -> Vec<(PathBuf, Vec<Arc<ConfigFile>>)> {
+        let start = &self.places.start;
+        let nearest = self.closest_dir(start);
+        let mut dirs: Vec<_> = self
+            .dirs
             .into_iter()
-            .filter(|config| Candidate::new(config.path.clone()).may_reach_outside)
+            .filter(|(dir, _)| dir.starts_with(start) || Some(dir) == nearest.as_ref())
             .collect();
-        let mut dirs = HashSet::new();
-        for file in &self.tracked {
-            let dir = file.path.parent().unwrap_or(self.root);
-            if file.may_reach_outside && dirs.insert(dir) {
-                // A broken one that files need is reported when it turns out to be their closest.
-                let config = find_config_in_dir(dir, self.options).unwrap_or_default();
-                found.extend(config.map(Arc::new));
-            }
-        }
-        found
+        dirs.sort_by(|(a, _), (b, _)| a.cmp(b));
+        dirs
     }
-}
-
-/// The tracked files with the name of a config. In a repository with 50,000 files and 500 packages,
-/// it takes 10 ms to find and read them, so it starts early, next to other work of the run.
-#[derive(Default)]
-struct Listing {
-    thread: Mutex<Option<JoinHandle<Vec<Candidate>>>>,
-    files: OnceLock<Vec<Candidate>>,
-}
-
-impl Listing {
-    fn start(&self, root: PathBuf) {
-        let thread = thread::spawn(move || list(&root, &["--cached"]));
-        *self.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
-    }
-
-    fn files(&self, root: &Path) -> &[Candidate] {
-        self.files.get_or_init(|| {
-            let thread = self
-                .thread
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            match thread.map(JoinHandle::join) {
-                Some(Ok(files)) => files,
-                _ => list(root, &["--cached"]),
-            }
-        })
-    }
-}
-
-/// Files below `dir` that have the name of a config. Naming all files takes Git a fraction of the
-/// time that matching pathspecs does.
-fn list(dir: &Path, which: &[&str]) -> Vec<Candidate> {
-    let args = [&["ls-files", "-z"], which].concat();
-    Git::new(dir)
-        .run(&args)
-        .unwrap_or_default()
-        .split(|&byte| byte == 0)
-        .filter_map(|path| std::str::from_utf8(path).ok())
-        .filter(|path| CANDIDATE_FILES.contains(&path.rsplit('/').next().unwrap_or(path)))
-        .map(|path| dir.join(path))
-        // The file can be missing in a sparse checkout.
-        .filter(|path| path.is_file())
-        .map(Candidate::new)
-        .collect()
-}
-
-/// A file with the name of a config, and what its text says about it.
-///
-/// To read the rules of a JavaScript config takes a Node.js process, which every commit in a
-/// monorepo with many of them should not cost. So its text has to tell whether it may have a
-/// pattern that starts with `..`, together with the text of the files that it imports by path.
-struct Candidate {
-    path: PathBuf,
-    /// Most packages have a manifest without rules.
-    can_have_rules: bool,
-    /// Whether it may have a pattern that starts with `..`.
-    may_reach_outside: bool,
-}
-
-impl Candidate {
-    fn new(path: PathBuf) -> Self {
-        let text = fs::read_to_string(&path).unwrap_or_default();
-        let can_have_rules = !path.file_name().is_some_and(is_manifest) || text.contains("staged");
-        let may_reach_outside = if is_js_config_path(&path) {
-            module_names_parent(&path, &text, &mut HashSet::new())
-        } else {
-            can_have_rules && text.contains("../")
-        };
-        Self {
-            path,
-            can_have_rules,
-            may_reach_outside,
-        }
-    }
-}
-
-/// Whether a module, or one that it imports by path, has a string that starts with `..` and is not
-/// the path of an import. Also when an import leads to something else than a file, because Node.js
-/// knows more ways to find one.
-fn module_names_parent(path: &Path, text: &str, seen: &mut HashSet<PathBuf>) -> bool {
-    const IMPORTS: [&str; 4] = ["from", "import", "import(", "require("];
-    const ENDINGS: [&str; 5] = ["", ".js", ".json", ".cjs", ".ts"];
-    // Node.js imports relative to the file that a link leads to.
-    let path = canonicalize_clean(path);
-    let dir = path.parent().unwrap_or(&path).to_path_buf();
-    if !seen.insert(path) {
-        return false;
-    }
-    text.match_indices("./")
-        .chain(text.match_indices(".."))
-        .any(|(at, _)| {
-            let Some(before) = text[..at].strip_suffix(['\'', '"', '`']) else {
-                return false;
-            };
-            let quote = &text[before.len()..at];
-            let mut keyword = before.trim_end();
-            while let Some(comment) = keyword.strip_suffix("*/") {
-                keyword = comment
-                    .rsplit_once("/*")
-                    .map_or("", |(code, _)| code)
-                    .trim_end();
-            }
-            if !IMPORTS.iter().any(|import| keyword.ends_with(import)) {
-                return text[at..].starts_with("..");
-            }
-            let Some((specifier, _)) = text[at..].split_once(quote) else {
-                return false;
-            };
-            ENDINGS
-                .iter()
-                .map(|ending| dir.join(format!("{specifier}{ending}")))
-                .find_map(|imported| Some((fs::read_to_string(&imported).ok()?, imported)))
-                .is_none_or(|(text, imported)| module_names_parent(&imported, &text, seen))
-        })
 }
 
 /// Whether a config outside the repository may run commands. In a directory that everyone can
 /// write to, such as `/tmp`, it could be from anyone. Git asks the same about a repository.
 #[cfg(unix)]
 fn is_trusted(file: &Path, repo_root: &Path) -> bool {
+    use std::fs;
     use std::os::unix::fs::MetadataExt;
     // SAFETY: `geteuid` has no preconditions and cannot fail.
     let user = unsafe { libc::geteuid() };
@@ -652,4 +641,43 @@ fn is_trusted(file: &Path, repo_root: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_trusted(_file: &Path, _repo_root: &Path) -> bool {
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_have_the_order_of_lint_staged() {
+        // `paths.sort((a, b) => a.localeCompare(b))` in Node.js.
+        let sorted = [
+            "a b/x",
+            "a_b/x",
+            "a-b/x",
+            "a.b/x",
+            "a(b)/x",
+            "a[b]/x",
+            "a@b/x",
+            "a/x",
+            "A/x",
+            "a/Y",
+            "a#b/x",
+            "a+b/x",
+            "a~b/x",
+            "a$b/x",
+            "a1/x",
+            "a10/x",
+            "a9/x",
+            "aa/x",
+            "Aa/x",
+            "apps_admin/x",
+            "apps/x",
+            "b/x",
+            "Z/x",
+        ];
+        let mut paths = sorted;
+        paths.reverse();
+        paths.sort_by_key(|path| locale_key(path));
+        assert_eq!(paths, sorted);
+    }
 }

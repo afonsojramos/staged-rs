@@ -239,7 +239,7 @@ To run every rule, pass `--no-cache`. When a rule fails there, `staged` forgets 
 
 ### Functions
 
-In a JavaScript or TypeScript config, `fix` and `check` can also be functions. They get the matched files, whatever `passFiles` says, and return a command or a list of commands. Such a function should not change files, because `staged` does not notice it. To run your own code, use a `{ title, task }` object:
+In a JavaScript or TypeScript config, `fix` and `check` can also be functions. They get the matched files, whatever `passFiles` says, and return a command or a list of commands. Such a function should not change files, because `staged` does not add these changes to the commit. When it changes a file that has unstaged changes, the run fails. To run your own code, use a `{ title, task }` object:
 
 ```js
 // staged.config.mjs
@@ -264,7 +264,9 @@ export default {
 
 Every staged file uses the closest config: the one in its directory, or in the first directory above that has one. The commands of a config run in the directory of that config.
 
-`staged` only checks files in the directory where you run it, so `cd packages/app && staged` checks one package. `--cwd packages/app` does the same, and also runs the commands there. A pattern that starts with `../` can match files outside the directory of its config, also when another config is closer to them. When that config is not the closest one of any staged file, `staged` only finds such a pattern if Git tracks the config, and if the pattern does not come from an installed package.
+`staged` only checks files in the directory where you run it, so `cd packages/app && staged` checks one package. `--cwd packages/app` does the same, and also runs the commands there. A pattern that starts with `../` can match files outside the directory of its config, also when another config is closer to them.
+
+A new config counts before you run `git add` on it. A config that Git ignores only counts in the directory where you run `staged` and in the directories above it.
 
 When neither the current directory nor a directory above it in the repository has any of the files below, `staged` looks above the repository. A submodule can use the config of the repository around it that way. On Linux and macOS, that config has to belong to you, to the owner of the repository, or to root.
 
@@ -274,11 +276,13 @@ Within each directory, `staged` checks these files in order:
 2. `.stagedrc.toml`, `staged.toml`
 3. `.stagedrc.yaml`, `.stagedrc.yml`, `staged.yaml`, `staged.yml`, `.stagedrc`
 4. `.stagedrc.{mjs,mts,js,ts,cjs,cts}`, `staged.config.{mjs,mts,js,ts,cjs,cts}`
-5. `.lintstagedrc.json`, `.lintstagedrc.yaml`, `.lintstagedrc.yml`, `.lintstagedrc`
-6. `.lintstagedrc.{mjs,mts,js,ts,cjs,cts}`, `lint-staged.config.{mjs,mts,js,ts,cjs,cts}`
+5. `.lintstagedrc`, `.lintstagedrc.{cjs,cts,js,json,mjs,mts,ts,yaml,yml}`
+6. `lint-staged.config.{cjs,cts,js,mjs,mts,ts}`
 7. `package.json`, `package.yaml`, `package.yml` (`staged` key first, then `lint-staged`)
 
-Static JSON, YAML, TOML, and manifest configs never spawn Node.js. A lightweight Node.js worker starts only when an active config file has a JS or TS extension.
+JSON, YAML, TOML, and manifest configs do not need Node.js. For JavaScript and TypeScript configs, `staged` starts one Node.js process, which loads all the configs that it needs. A config that is not the closest one of any staged file can be one of them. If its text does not show all its patterns, for example because it imports them from a package, one of them could start with `../`. In the code of a config, `process.cwd()` starts as the directory where you run `staged`. The run waits until no code of a config runs any more. An error in that code fails the run, also after the config loaded.
+
+A config with wrong values, such as an empty object, fails the run also when no staged file needs it. `staged` skips a file that it cannot read as a config, prints a warning, and uses the next name in the list. `lint-staged` does the same. When no config in the closest directory works, the run fails.
 
 ### `lint-staged` configs
 
@@ -401,8 +405,8 @@ flowchart LR
 - **No `git stash` pollution**: Backups live in a private ref (`refs/staged-backup/<id>`) built from an isolated `GIT_INDEX_FILE`. Concurrent runs in sibling worktrees never collide with each other or with user stashes.
 - **No `git reset --hard`**: Rollback uses `git read-tree --reset` and targeted `checkout-index` restores, so `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, and untracked files survive intact.
 - **Initial commits and hook indexes**: Works with unborn `HEAD` and honors the temporary `GIT_INDEX_FILE` Git passes during `git commit -a` and `git commit --only`.
-- **Literal pathspecs**: Every internal Git command runs with `GIT_LITERAL_PATHSPECS=1` and `core.quotepath=false`, so filenames with brackets (`src/routes/[id]/page.tsx`), spaces, or non-ASCII characters work reliably.
-- **Process-tree cancellation**: `SIGINT`, `SIGTERM`, and `SIGHUP` terminate the entire child process group (Unix `setpgid`/`killpg`) or Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before rolling back.
+- **Literal pathspecs**: Internal Git commands run with `GIT_LITERAL_PATHSPECS=1` and `core.quotepath=false`. Only `git check-ignore` does not support the first setting, so it gets paths that start with `./`. Therefore filenames with brackets (`src/routes/[id]/page.tsx`), spaces, or non-ASCII characters work reliably.
+- **Process-tree cancellation**: `SIGINT`, `SIGTERM`, and `SIGHUP` terminate the entire process group of each command and of Node.js (Unix `setpgid`/`killpg`) or the Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) before rolling back.
 - **Crash recovery**: If the process is killed with `SIGKILL`, the next run puts the hidden edits back. It leaves files alone that changed since, and prints where the backup is. The backup commit at `refs/staged-backup/<id>` also works with `git stash apply --index`.
 
 </details>

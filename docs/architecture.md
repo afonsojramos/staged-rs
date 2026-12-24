@@ -144,10 +144,23 @@ During `git commit -a` or `git commit --only <files>`, Git passes a temporary in
 - For `git commit --only <files>`, `staged-core` stages only matched files into Git's temporary commit index and also keeps the repository's default `.git/index` in sync so post-commit `git status` shows no stray diff.
 - If Git deletes the temporary index mid-run, `staged-core` aborts without recreating it.
 
-## On-demand JS/TS worker (`staged-cli`)
+## Finding configs (`staged-cli`)
 
-To keep static configs free of Node.js startup overhead while supporting `lint-staged` JS and TS configs:
+`discovery.rs` decides which config applies to which file, and its module comment lists the deliberate differences to `lint-staged`. It has two steps:
 
-- `MultiDirConfigResolver::is_pure_for` walks each staged file's ancestor directories up to `repo_root` using cached `stat` checks without parsing configs or spawning Node.js.
-- Only when an active config has a `.js`, `.mjs`, `.cjs`, `.ts`, `.mts`, or `.cts` extension does `staged-cli` spawn a Node.js bridge (`js_config.rs`).
-- The bridge isolates its JSON-RPC protocol channel from `console.log` and `process.stdout.write`, drains `stderr` on a background thread so large logs cannot deadlock pipe buffers, unwraps transpiled CJS `__esModule` default exports, and multiplexes concurrent `{ title, task }` callbacks by request ID with `CancelToken` polling.
+1. `make_plan` runs before the run hides anything, and runs no code of the user. It lists and reads all files with the name of a config (`listing.rs`), and finds the closest one of each staged file. It adds every config that can have a pattern that starts with `../`.
+2. `load` runs after the backup and after files are hidden, when the plan has a JavaScript config.
+
+To run a JavaScript config takes longer than the rest of the run. So `js_text.rs` reads the text of each one, and looks for a proof that no pattern starts with `../`. It accepts only what it understands completely. A config without that proof runs, also when no staged file is close to it. When hiding changes a config, the proof does not count, because another version of the config runs.
+
+## JavaScript configs (`staged-cli`)
+
+`js_config.rs` starts one Node.js process, which loads all configs that a run needs and calls their functions.
+
+- The process keeps its protocol apart from `console.log`, `process.stdout`, and `process.stdin`. It ignores what other programs write to the same pipe.
+- A thread reads `stderr` all the time, so that large output cannot block Node.js.
+- Requests have IDs, because several `{ title, task }` functions can run at the same time.
+- Node.js and everything that it starts form a process tree (`ProcessTree`). When the run fails or is cancelled, `CommandResolver::finished` ends that tree before the rollback, so that nothing writes to a file that the rollback restored.
+- When all tasks pass, `finished` waits until no code of a config runs any more. Programs that a config left running end then too. An error that nobody caught, for example in a promise that nothing waits for, fails the run. `lint-staged` does the same.
+- Code of a config can change files while it loads. The engine compares every file that has visible unstaged changes before and after. When one is different, the run fails, and the rollback brings the changes back. With `--check`, any other tracked file that the code changed fails the run too.
+- While Node.js works on a request, the pipe does not keep it alive. A config that waits for something that never happens therefore ends the process, and the run fails.

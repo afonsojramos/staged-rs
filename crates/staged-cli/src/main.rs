@@ -10,6 +10,8 @@ macro_rules! say {
 mod config;
 mod discovery;
 mod js_config;
+mod js_text;
+mod listing;
 mod reporter;
 
 /// `ctrlc` installs its handler even for signals the parent process told us to ignore. Honor
@@ -61,8 +63,9 @@ use std::process::ExitCode;
 use clap::{Args, Parser};
 use staged_core::{CacheMode, CancelToken, CommandResolver, RunOptions, RunStatus};
 
-use crate::config::{ExplicitConfigResolver, LoadOptions, load_explicit_config};
+use crate::config::{LoadOptions, load_explicit_config};
 use crate::discovery::DiscoveredConfigResolver;
+use crate::js_config::{ExplicitProgramResolver, is_js_config_path};
 use crate::reporter::TerminalReporter;
 
 #[derive(Debug, Clone)]
@@ -294,15 +297,16 @@ fn main() -> ExitCode {
         quiet: cli.quiet,
         check: cli.check,
     };
-    let explicit_cfg = match cli.config.as_deref() {
-        Some(path) => match load_explicit_config(path, &cwd, &load) {
-            Ok(cfg) => {
+    let program = cli.config.clone().filter(|path| is_js_config_path(path));
+    let explicit_rules = match cli.config.as_deref().filter(|_| program.is_none()) {
+        Some(path) => match load_explicit_config(path, &load) {
+            Ok(config) => {
                 if !cli.quiet {
-                    for warning in &cfg.warnings {
+                    for warning in &config.warnings {
                         say!("{warning}");
                     }
                 }
-                Some(cfg)
+                Some(config.rules)
             }
             Err(err) => {
                 say!("staged: {err}");
@@ -311,6 +315,10 @@ fn main() -> ExitCode {
         },
         None => None,
     };
+    if let Some(path) = program.as_deref().filter(|path| !path.is_file()) {
+        say!("staged: there is no config `{}`", path.display());
+        return ExitCode::from(1);
+    }
 
     let effective_cwd = cwd;
 
@@ -418,15 +426,15 @@ fn main() -> ExitCode {
 
     let reporter = TerminalReporter::new(options.verbose, cli.quiet, cli.debug);
 
-    let resolver: Box<dyn CommandResolver + '_> = if let Some(config) = &explicit_cfg {
-        Box::new(ExplicitConfigResolver {
-            config,
-            relative: options.relative,
-        })
+    let resolver: Box<dyn CommandResolver> = if let Some(rules) = explicit_rules {
+        Box::new(rules)
+    } else if let Some(path) = program {
+        Box::new(ExplicitProgramResolver::new(path, options.relative, load))
     } else {
         Box::new(DiscoveredConfigResolver::new(
             options.relative,
             load,
+            options.cwd.clone(),
             explicit_cwd,
         ))
     };

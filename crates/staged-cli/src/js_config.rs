@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use staged_core::exec::ProcessTree;
 use staged_core::{
     Access, CallbackResult, CancelToken, CommandResolver, CommandSpec, FilePatterns, Inputs,
     ResolveContext, ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
 };
 
-use crate::config::{ConfigError, GIT_ADD_WARNING, LoadOptions};
+use crate::config::{ConfigError, ConfigRules, GIT_ADD_WARNING, LoadOptions, LoadedConfig};
 
 /// File extensions evaluated via the on-demand Node.js bridge.
 pub fn is_js_config_path(path: &Path) -> bool {
@@ -48,23 +50,28 @@ pub(crate) fn canonicalize_clean(path: &Path) -> PathBuf {
     strip_windows_verbatim_prefix(&canonical)
 }
 
-/// Embedded Node.js helper for loading `.lintstagedrc.{js,mjs,cjs,ts,mts,cts}`,
-/// `lint-staged.config.*`, and `staged.config.*` files. Never spawned for JSON/YAML/TOML configs.
+/// Embedded Node.js helper that loads `.lintstagedrc.{js,mjs,cjs,ts,mts,cts}`,
+/// `lint-staged.config.*`, and `staged.config.*` files, and calls their functions. Like
+/// lint-staged, one process loads all configs.
 const JS_BRIDGE_SCRIPT: &str = r"
 import { pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
+import { Readable } from 'node:stream';
 import { format, inspect } from 'node:util';
 
-// Isolate the JSON-RPC protocol channel from user code (`console.log`, `process.stdout.write`).
+// Isolate the JSON-RPC protocol channel from user code (`console.log`, `process.stdout.write`,
+// `process.stdin.pause`).
 const protoWrite = process.stdout.write.bind(process.stdout);
 process.stdout.write = process.stderr.write.bind(process.stderr);
+const protoIn = process.stdin;
+Object.defineProperty(process, 'stdin', { configurable: true, value: Readable.from([]) });
 
+// A program that a config starts can write to the same pipe, and leave a line open.
 function send(msg) {
-  protoWrite(JSON.stringify(msg) + '\n');
+  protoWrite('\n' + JSON.stringify(msg) + '\n');
 }
 
-const configPath = process.argv[1];
-const preferCheck = process.argv[2] === 'check';
+const preferCheck = process.argv[1] === 'check';
 const INCORRECT_BRACES = /(?<![\\$])(\{)(?:(?!(?<!\\),|\.\.|\{|\}).)*?(?<!\\)(\})/g;
 const DOUBLE_BRACES = /(?<![\\$])\{\{[^}{]*\}\}/g;
 
@@ -129,212 +136,227 @@ async function prepare(commands, files, maxArgLength, passFiles, depth = 0) {
   return halves.flat();
 }
 
-let raw;
-try {
-  const mod = await import(pathToFileURL(configPath).href);
-  let exported = Object.prototype.hasOwnProperty.call(mod, 'default') ? mod.default : mod;
-  if (
-    exported &&
-    typeof exported === 'object' &&
-    exported.__esModule &&
-    Object.prototype.hasOwnProperty.call(exported, 'default')
-  ) {
-    exported = exported.default;
-  }
-  raw = await exported;
-} catch (err) {
-  send({ ok: false, error: err instanceof Error ? err.message : String(err) });
-  process.exit(0);
-}
-
-if (!raw || (typeof raw !== 'object' && typeof raw !== 'function')) {
-  send({ ok: false, error: 'configuration should be an object or a function' });
-  process.exit(0);
-}
-
-const entries = typeof raw === 'function' ? [['*', raw]] : Object.entries(raw);
-if (entries.length === 0) {
-  send({ ok: false, empty: true, error: 'configuration is empty' });
-  process.exit(0);
-}
-
-const listsFiles = typeof raw.files === 'string' || Array.isArray(raw.files);
-if (listsFiles && ['fix', 'check', 'task'].some((option) => option in raw)) {
-  send({ ok: false, error: 'a rule with `files` needs a name, for example `lint: { files, fix }`' });
-  process.exit(0);
-}
-
-const rules = [];
-const values = [];
-const tasks = [];
-const warnings = [];
-let usesGitAdd = false;
-
 function fail(error) {
-  send({ ok: false, error });
-  process.exit(0);
+  throw new Error(error);
 }
 
-function checked(pattern) {
-  const fixed = fixBraces(pattern);
-  if (fixed !== pattern) {
-    warnings.push(`⚠ Detected incorrect braces with only single value: \`${pattern}\`. Reformatted as: \`${fixed}\``);
-  }
-  return fixed;
-}
+const messageOf = (err) => (err instanceof Error ? err.message : String(err));
 
-function strings(value) {
-  // `Array.from` turns holes into `undefined`, which `every` would skip.
-  const list = Array.isArray(value) ? Array.from(value) : [value];
-  return list.every((entry) => typeof entry === 'string') ? list : null;
-}
+const configs = new Map();
 
-const NAMED_RULE_OPTIONS = ['files', 'fix', 'check', 'passFiles', 'inputs'];
-
-// `null` when the value is not something to run.
-function kindOf(value) {
-  if (isTaskObject(value)) {
-    return typeof value.title === 'string' && typeof value.task === 'function' ? 'task' : null;
-  }
-  if (!isSequentialTasks(value)) return null;
-  return containsFunction(value) ? 'function' : 'command';
-}
-
-function isEmpty(value) {
-  const isBlank = (entry) =>
-    Array.isArray(entry) ? entry.every(isBlank) : typeof entry === 'string' && !entry.trim();
-  return value === undefined || value === null || isBlank(value);
-}
-
-// `{ files, fix, check, passFiles, inputs }`: the key is a name, and the rule says what it does.
-function namedRule(name, rule) {
-  if ('task' in rule) {
-    fail(`rule \`${name}\` has \`files\`, so its \`task\` belongs in \`fix\` or \`check\``);
-  }
-  const unknown = Object.keys(rule).find((key) => !NAMED_RULE_OPTIONS.includes(key));
-  if (unknown !== undefined) {
-    fail(`unknown option \`${unknown}\` in rule \`${name}\`, expected one of ${NAMED_RULE_OPTIONS.map((key) => `\`${key}\``).join(', ')}`);
-  }
-  const files = strings(rule.files);
-  if (!files || files.length === 0) {
-    fail(`\`files\` in rule \`${name}\` must be a glob or a list of globs`);
-  }
-  const inputs = strings(rule.inputs ?? []);
-  if (!inputs) fail(`\`inputs\` in rule \`${name}\` must be a glob or a list of globs`);
-  if (rule.passFiles !== undefined && typeof rule.passFiles !== 'boolean') {
-    fail(`\`passFiles\` in rule \`${name}\` must be true or false`);
-  }
-  const sides = ['fix', 'check'].filter((side) => !isEmpty(rule[side]));
-  const wrong = sides.find((side) => kindOf(rule[side]) === null);
-  if (wrong) {
-    fail(`\`${wrong}\` in rule \`${name}\` must be a command, a list of commands, a function, or { title, task }`);
-  }
-  if (sides.length === 0) fail(`rule \`${name}\` needs a \`fix\` or a \`check\` command`);
-  if (inputs.length > 0 && !sides.includes('check')) {
-    fail(`rule \`${name}\` has \`inputs\`, but no \`check\` command to skip. A fixer always runs`);
-  }
-  if (preferCheck && !sides.includes('check')) {
-    warnings.push(`⚠ Rule \`${name}\` has no \`check\` command, so \`--check\` runs its \`fix\` command.`);
-  }
-  const access = preferCheck ? sides.at(-1) : sides[0];
-  return {
-    value: rule[access],
-    about: {
-      label: name,
-      files: files.map(checked),
-      access,
-      inputs: inputs.map(checked),
-      pass_files: rule.passFiles ?? true,
-    },
-  };
-}
-
-for (const [key, entry] of entries) {
-  if (key === '$schema') continue;
-  const isNamed = isTaskObject(entry) && 'files' in entry;
-  const { value, about } = isNamed
-    ? namedRule(key, entry)
-    : { value: entry, about: { label: checked(key), files: [], access: null, inputs: [], pass_files: true } };
-  const kind = kindOf(value);
-  if (kind === null) {
-    fail(isTaskObject(value)
-      ? `the value for '${key}' must be a rule with \`files\`, or a function task with string 'title' and function 'task'`
-      : `invalid value for pattern '${key}'`);
-  }
-  values.push(value);
-  if (kind === 'function') {
-    rules.push({ ...about, dynamic: true, steps: [] });
-  } else if (kind === 'task') {
-    const id = tasks.length;
-    tasks.push(value);
-    rules.push({ ...about, dynamic: false, steps: [[{ task_id: id, title: value.title }]] });
-  } else {
-    const list = Array.isArray(value) ? value : [value];
-    const append_files = about.pass_files;
-    const steps = list.map((commands) =>
-      (Array.isArray(commands) ? commands : [commands]).map((cmd) => ({ command: String(cmd), append_files }))
-    );
-    if (steps.some((step) => step.some((a) => a.command?.includes('git add')))) {
-      usesGitAdd = true;
-    }
-    rules.push({ ...about, dynamic: false, steps });
-  }
-}
-if (rules.length === 0) {
-  send({ ok: false, empty: true, error: 'configuration is empty' });
-  process.exit(0);
-}
-
-if (usesGitAdd) {
-  warnings.push('⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index.');
-}
-
-const needsWorker = rules.some((r) => r.dynamic) || tasks.length > 0;
-send({ ok: true, rules, warnings, needs_worker: needsWorker });
-
-if (!needsWorker) {
-  process.exit(0);
-}
-
-async function handleRequest(req) {
-  const req_id = req.req_id;
-  if (req.op === 'resolveRule') {
-    try {
-      const prepared = await prepare(values[req.index], req.files, req.max_arg_length, rules[req.index].pass_files);
-      const steps = prepared.flatMap((e) => (Array.isArray(e) ? e : [e])).map(actionsOf);
-      const hasGitAdd = steps.some((step) => step.some((a) => a.command?.includes('git add')));
-      send({ req_id, ok: true, steps, has_git_add: hasGitAdd });
-    } catch (err) {
-      send({
-        req_id,
-        ok: false,
-        error: `function for '${rules[req.index].label}' failed: ${err instanceof Error ? err.message : inspect(err)}`,
-      });
-    }
-  } else if (req.op === 'runTask') {
-    const output = [];
-    const log = (...args) => output.push(format(...args));
-    try {
-      await tasks[req.id].task([...req.files], { log });
-      send({ req_id, ok: true, success: true, output: output.join('\n').trimEnd() });
-    } catch (err) {
-      log('\n%O', err);
-      send({ req_id, ok: true, success: false, output: output.join('\n').trimEnd() });
-    }
-  }
-}
-
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
-rl.on('line', (line) => {
-  if (!line.trim()) return;
-  let req;
+// lint-staged ignores a config that is `unreadable`, and fails when another one is wrong.
+async function load({ req_id, path }) {
+  let unreadable = true;
   try {
-    req = JSON.parse(line);
+    let { default: exported } = await import(pathToFileURL(path).href);
+    if (
+      exported &&
+      typeof exported === 'object' &&
+      exported.__esModule &&
+      Object.prototype.hasOwnProperty.call(exported, 'default')
+    ) {
+      exported = exported.default;
+    }
+    const raw = await exported;
+    if (!raw) fail('it has no default export');
+    unreadable = false;
+    const config = describe(raw);
+    configs.set(req_id, config);
+    const { rules, tasks, warnings } = config;
+    return { ok: true, rules, warnings, needs_worker: rules.some((r) => r.dynamic) || tasks.length > 0 };
   } catch (err) {
-    send({ req_id: 0, ok: false, error: String(err) });
+    return { ok: false, unreadable, error: messageOf(err) };
+  }
+}
+
+function describe(raw) {
+  if (typeof raw !== 'object' && typeof raw !== 'function') {
+    fail('configuration should be an object or a function');
+  }
+
+  const entries = typeof raw === 'function' ? [['*', raw]] : Object.entries(raw);
+  if (entries.length === 0) {
+    fail('configuration is empty');
+  }
+
+  const listsFiles = typeof raw.files === 'string' || Array.isArray(raw.files);
+  if (listsFiles && ['fix', 'check', 'task'].some((option) => option in raw)) {
+    fail('a rule with `files` needs a name, for example `lint: { files, fix }`');
+  }
+
+  const rules = [];
+  const values = [];
+  const tasks = [];
+  const warnings = [];
+  let usesGitAdd = false;
+
+  function checked(pattern) {
+    const fixed = fixBraces(pattern);
+    if (fixed !== pattern) {
+      warnings.push(`⚠ Detected incorrect braces with only single value: \`${pattern}\`. Reformatted as: \`${fixed}\``);
+    }
+    return fixed;
+  }
+
+  function strings(value) {
+    // `Array.from` turns holes into `undefined`, which `every` would skip.
+    const list = Array.isArray(value) ? Array.from(value) : [value];
+    return list.every((entry) => typeof entry === 'string') ? list : null;
+  }
+
+  const NAMED_RULE_OPTIONS = ['files', 'fix', 'check', 'passFiles', 'inputs'];
+
+  // `null` when the value is not something to run.
+  function kindOf(value) {
+    if (isTaskObject(value)) {
+      return typeof value.title === 'string' && typeof value.task === 'function' ? 'task' : null;
+    }
+    if (!isSequentialTasks(value)) return null;
+    return containsFunction(value) ? 'function' : 'command';
+  }
+
+  function isEmpty(value) {
+    const isBlank = (entry) =>
+      Array.isArray(entry) ? entry.every(isBlank) : typeof entry === 'string' && !entry.trim();
+    return value === undefined || value === null || isBlank(value);
+  }
+
+  // `{ files, fix, check, passFiles, inputs }`: the key is a name, and the rule says what it does.
+  function namedRule(name, rule) {
+    if ('task' in rule) {
+      fail(`rule \`${name}\` has \`files\`, so its \`task\` belongs in \`fix\` or \`check\``);
+    }
+    const unknown = Object.keys(rule).find((key) => !NAMED_RULE_OPTIONS.includes(key));
+    if (unknown !== undefined) {
+      fail(`unknown option \`${unknown}\` in rule \`${name}\`, expected one of ${NAMED_RULE_OPTIONS.map((key) => `\`${key}\``).join(', ')}`);
+    }
+    const files = strings(rule.files);
+    if (!files || files.length === 0) {
+      fail(`\`files\` in rule \`${name}\` must be a glob or a list of globs`);
+    }
+    const inputs = strings(rule.inputs ?? []);
+    if (!inputs) fail(`\`inputs\` in rule \`${name}\` must be a glob or a list of globs`);
+    if (rule.passFiles !== undefined && typeof rule.passFiles !== 'boolean') {
+      fail(`\`passFiles\` in rule \`${name}\` must be true or false`);
+    }
+    const sides = ['fix', 'check'].filter((side) => !isEmpty(rule[side]));
+    const wrong = sides.find((side) => kindOf(rule[side]) === null);
+    if (wrong) {
+      fail(`\`${wrong}\` in rule \`${name}\` must be a command, a list of commands, a function, or { title, task }`);
+    }
+    if (sides.length === 0) fail(`rule \`${name}\` needs a \`fix\` or a \`check\` command`);
+    if (inputs.length > 0 && !sides.includes('check')) {
+      fail(`rule \`${name}\` has \`inputs\`, but no \`check\` command to skip. A fixer always runs`);
+    }
+    if (preferCheck && !sides.includes('check')) {
+      warnings.push(`⚠ Rule \`${name}\` has no \`check\` command, so \`--check\` runs its \`fix\` command.`);
+    }
+    const access = preferCheck ? sides.at(-1) : sides[0];
+    return {
+      value: rule[access],
+      about: {
+        label: name,
+        files: files.map(checked),
+        access,
+        inputs: inputs.map(checked),
+        pass_files: rule.passFiles ?? true,
+      },
+    };
+  }
+
+  for (const [key, entry] of entries) {
+    if (key === '$schema') continue;
+    const isNamed = isTaskObject(entry) && 'files' in entry;
+    const { value, about } = isNamed
+      ? namedRule(key, entry)
+      : { value: entry, about: { label: checked(key), files: [], access: null, inputs: [], pass_files: true } };
+    const kind = kindOf(value);
+    if (kind === null) {
+      fail(isTaskObject(value)
+        ? `the value for '${key}' must be a rule with \`files\`, or a function task with string 'title' and function 'task'`
+        : `invalid value for pattern '${key}'`);
+    }
+    values.push(value);
+    if (kind === 'function') {
+      rules.push({ ...about, dynamic: true, steps: [] });
+    } else if (kind === 'task') {
+      const id = tasks.length;
+      tasks.push(value);
+      rules.push({ ...about, dynamic: false, steps: [[{ task_id: id, title: value.title }]] });
+    } else {
+      const list = Array.isArray(value) ? value : [value];
+      const append_files = about.pass_files;
+      const steps = list.map((commands) =>
+        (Array.isArray(commands) ? commands : [commands]).map((cmd) => ({ command: String(cmd), append_files }))
+      );
+      if (steps.some((step) => step.some((a) => a.command?.includes('git add')))) {
+        usesGitAdd = true;
+      }
+      rules.push({ ...about, dynamic: false, steps });
+    }
+  }
+  if (rules.length === 0) {
+    fail('configuration is empty');
+  }
+
+  if (usesGitAdd) {
+    warnings.push('⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index.');
+  }
+  return { rules, values, tasks, warnings };
+}
+
+async function resolveRule({ config, index, files, max_arg_length }) {
+  const { rules, values } = configs.get(config);
+  try {
+    const prepared = await prepare(values[index], files, max_arg_length, rules[index].pass_files);
+    const steps = prepared.flatMap((e) => (Array.isArray(e) ? e : [e])).map(actionsOf);
+    const has_git_add = steps.some((step) => step.some((a) => a.command?.includes('git add')));
+    return { ok: true, steps, has_git_add };
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : inspect(err);
+    return { ok: false, error: `function for '${rules[index].label}' failed: ${reason}` };
+  }
+}
+
+async function runTask({ config, id, files }) {
+  const { tasks } = configs.get(config);
+  const output = [];
+  const log = (...args) => output.push(format(...args));
+  let success = true;
+  try {
+    await tasks[id].task([...files], { log });
+  } catch (err) {
+    log('\n%O', err);
+    success = false;
+  }
+  return { ok: true, success, output: output.join('\n').trimEnd() };
+}
+
+const operations = { load, resolveRule, runTask };
+
+let running = 0;
+let isDone = false;
+const rl = createInterface({ input: protoIn, crlfDelay: Infinity });
+rl.on('line', async (line) => {
+  const request = JSON.parse(line);
+  if (request.op === 'end') {
+    isDone = true;
+    rl.close();
     return;
   }
-  void handleRequest(req);
+  // Without the pipe, Node.js ends when a config waits for something that never happens.
+  if (running === 0) protoIn.unref();
+  running += 1;
+  const response = await operations[request.op](request);
+  running -= 1;
+  if (running === 0) protoIn.ref();
+  send({ req_id: request.req_id, ...response });
+});
+rl.on('close', () => {
+  // `staged` was killed.
+  if (!isDone) process.exit(1);
+  // As with lint-staged, code that still runs can finish, and decides how the process ends.
+  protoIn.unref();
 });
 ";
 
@@ -376,13 +398,20 @@ impl JsRuleSpec {
     }
 }
 
+#[derive(Serialize)]
+struct LoadRequest<'a> {
+    req_id: u64,
+    op: &'static str,
+    path: &'a Path,
+}
+
 #[derive(Deserialize)]
-struct InitResponse {
+struct LoadResponse {
     ok: bool,
     #[serde(default)]
-    empty: bool,
+    unreadable: bool,
     #[serde(default)]
-    error: Option<String>,
+    error: String,
     #[serde(default)]
     rules: Vec<JsRuleSpec>,
     #[serde(default)]
@@ -395,6 +424,7 @@ struct InitResponse {
 struct ResolveRuleRequest<'a> {
     req_id: u64,
     op: &'static str,
+    config: u64,
     index: usize,
     files: &'a [String],
     max_arg_length: usize,
@@ -415,6 +445,7 @@ struct ResolveRuleResponse {
 struct RunTaskRequest<'a> {
     req_id: u64,
     op: &'static str,
+    config: u64,
     id: usize,
     files: &'a [String],
 }
@@ -436,291 +467,396 @@ struct ResponseEnvelope {
 }
 
 struct PendingState {
-    responses: HashMap<u64, String>,
+    responses: HashMap<u64, Vec<u8>>,
     closed: bool,
 }
 
-struct NodeWorker {
-    child: Mutex<Option<Child>>,
-    stdin: Mutex<ChildStdin>,
+/// What code of configs prints. It explains why Node.js ended, or appears afterwards.
+struct Printed {
+    text: Vec<u8>,
+    /// Whether to keep it, or to print it right away.
+    is_kept: bool,
+}
+
+/// A Node.js process that loads configs and calls their functions.
+struct Node {
+    /// `None` when it was killed.
+    tree: Mutex<Option<ProcessTree>>,
+    /// `None` when it has nothing left to do.
+    stdin: Mutex<Option<ChildStdin>>,
     pending: Arc<(Mutex<PendingState>, Condvar)>,
     next_req_id: AtomicU64,
+    printed: Arc<Mutex<Printed>>,
+    stderr: Mutex<Option<JoinHandle<()>>>,
     cancel: CancelToken,
-}
-
-impl NodeWorker {
-    fn kill_child(&self) {
-        if let Some(mut child) = self
-            .child
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    fn request<Req: Serialize, Res: for<'de> Deserialize<'de>>(
-        &self,
-        req_id: u64,
-        req: &Req,
-    ) -> Result<Res, String> {
-        if self.cancel.is_cancelled() {
-            self.kill_child();
-            return Err("cancelled".to_owned());
-        }
-
-        let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
-        line.push('\n');
-        {
-            let mut stdin = self.stdin.lock().unwrap_or_else(PoisonError::into_inner);
-            stdin
-                .write_all(line.as_bytes())
-                .and_then(|()| stdin.flush())
-                .map_err(|e| format!("failed to talk to Node.js config worker: {e}"))?;
-        }
-
-        let (lock, cv) = &*self.pending;
-        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(raw) = guard.responses.remove(&req_id) {
-                return serde_json::from_str(&raw)
-                    .map_err(|e| format!("invalid response from Node.js config worker: {e}"));
-            }
-            if self.cancel.is_cancelled() {
-                drop(guard);
-                self.kill_child();
-                return Err("cancelled".to_owned());
-            }
-            if guard.closed {
-                return Err("Node.js config worker exited unexpectedly".to_owned());
-            }
-            let (next_guard, _) = cv
-                .wait_timeout(guard, Duration::from_millis(20))
-                .unwrap_or_else(PoisonError::into_inner);
-            guard = next_guard;
-        }
-    }
-}
-
-impl Drop for NodeWorker {
-    fn drop(&mut self) {
-        self.kill_child();
-    }
-}
-
-pub struct LoadedJsConfig {
-    /// Optional working directory override for commands/callbacks (`None` for `--config` so they
-    /// run in `options.cwd`).
-    command_cwd: Option<PathBuf>,
-    pub rules: Vec<JsRuleSpec>,
-    pub warnings: Vec<String>,
-    worker: Option<Arc<NodeWorker>>,
     quiet: bool,
-    warned_git_add: AtomicBool,
 }
 
-impl LoadedJsConfig {
-    /// Functions see `cwd` as the working directory of the process.
-    pub fn load(
-        path: &Path,
-        cwd: &Path,
-        command_cwd: Option<PathBuf>,
-        options: &LoadOptions,
-    ) -> Result<Self, ConfigError> {
-        let quiet = options.quiet;
-        let canonical = canonicalize_clean(path);
-
-        let mut cmd = Command::new("node");
-        cmd.current_dir(strip_windows_verbatim_prefix(cwd))
+impl Node {
+    /// Starts Node.js, which `config` needs.
+    fn start(config: &Path, options: &LoadOptions) -> Result<Arc<Self>, ConfigError> {
+        let mut command = Command::new("node");
+        command
             .args(["--input-type=module", "-e", JS_BRIDGE_SCRIPT, "--"])
-            .arg(&canonical)
             .arg(if options.check { "check" } else { "fix" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                ConfigError::Parse {
-                    path: canonical.clone(),
-                    message: "JS/TS config files require `node` on PATH".to_owned(),
-                }
+        let mut tree = ProcessTree::spawn(&mut command).map_err(|error| {
+            let path = config.to_path_buf();
+            let message = if error.kind() == ErrorKind::NotFound {
+                "JS/TS config files require `node` on PATH".to_owned()
             } else {
-                ConfigError::Io {
-                    path: canonical.clone(),
-                    source: err,
-                }
-            }
+                format!("cannot start Node.js: {error}")
+            };
+            ConfigError::Parse { path, message }
         })?;
 
-        let stdin = child.stdin.take().expect("piped stdin");
-        let mut stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
-        let mut stderr = child.stderr.take().expect("piped stderr");
-
-        // Drain `stderr` continuously on a background thread so Node never deadlocks on a full
-        // pipe buffer (and runtime logs / `console.log` redirected from user code remain visible).
-        let startup_stderr = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let init_done = Arc::new(AtomicBool::new(false));
-        let startup_stderr_ref = Arc::clone(&startup_stderr);
-        let init_done_ref = Arc::clone(&init_done);
-        let stderr_handle = thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = stderr.read(&mut buf) {
-                if n == 0 {
-                    break;
+        let mut stdout = BufReader::new(tree.child().stdout.take().expect("piped stdout"));
+        let pending = Arc::new((
+            Mutex::new(PendingState {
+                responses: HashMap::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let pending_reader = Arc::clone(&pending);
+        thread::spawn(move || {
+            let (state, changed) = &*pending_reader;
+            let mut line = Vec::new();
+            while stdout
+                .read_until(b'\n', &mut line)
+                .is_ok_and(|read| read > 0)
+            {
+                if let Ok(response) = serde_json::from_slice::<ResponseEnvelope>(&line) {
+                    let mut state = lock(state);
+                    state
+                        .responses
+                        .insert(response.req_id, std::mem::take(&mut line));
+                    changed.notify_all();
                 }
-                if !init_done_ref.load(Ordering::Acquire) {
-                    let mut cap = startup_stderr_ref
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if cap.len() < 64 * 1024 {
-                        let take = (64 * 1024 - cap.len()).min(n);
-                        cap.extend_from_slice(&buf[..take]);
-                    }
-                } else if !quiet {
-                    let _ = std::io::stderr().lock().write_all(&buf[..n]);
+                line.clear();
+            }
+            lock(state).closed = true;
+            changed.notify_all();
+        });
+
+        // Drain `stderr` all the time, so that Node.js never waits for a full pipe.
+        let mut stderr = tree.child().stderr.take().expect("piped stderr");
+        let printed = Arc::new(Mutex::new(Printed {
+            text: Vec::new(),
+            is_kept: true,
+        }));
+        let printed_by_node = Arc::clone(&printed);
+        let stderr = thread::spawn(move || {
+            const KEPT: usize = 64 * 1024;
+            let mut buffer = [0u8; 4096];
+            while let Ok(read @ 1..) = stderr.read(&mut buffer) {
+                let mut printed = lock(&printed_by_node);
+                if printed.is_kept {
+                    let rest = KEPT.saturating_sub(printed.text.len()).min(read);
+                    printed.text.extend_from_slice(&buffer[..rest]);
+                } else {
+                    let _ = std::io::stderr().lock().write_all(&buffer[..read]);
                 }
             }
         });
 
-        let mut line = String::new();
-        let read_res = stdout.read_line(&mut line);
-        let n = match read_res {
-            Ok(n) => n,
-            Err(source) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = stderr_handle.join();
-                return Err(ConfigError::Io {
-                    path: canonical,
-                    source,
+        Ok(Arc::new(Self {
+            stdin: Mutex::new(tree.child().stdin.take()),
+            tree: Mutex::new(Some(tree)),
+            pending,
+            next_req_id: AtomicU64::new(1),
+            printed,
+            stderr: Mutex::new(Some(stderr)),
+            cancel: options.cancel.clone(),
+            quiet: options.quiet,
+        }))
+    }
+
+    /// Loads configs, all at the same time.
+    fn load(self: &Arc<Self>, paths: &[&Path]) -> Vec<Result<LoadedJsConfig, ConfigError>> {
+        let sent: Vec<(PathBuf, Result<u64, String>)> = paths
+            .iter()
+            .map(|path| {
+                let target = canonicalize_clean(path);
+                let id = self.send(|req_id| LoadRequest {
+                    req_id,
+                    op: "load",
+                    path: &target,
                 });
-            }
-        };
-
-        if n == 0 {
-            let _ = child.wait();
-            let _ = stderr_handle.join();
-            let err_bytes = startup_stderr
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            let err_text = String::from_utf8_lossy(&err_bytes).trim().to_owned();
-            return Err(ConfigError::Parse {
-                path: canonical,
-                message: if err_text.is_empty() {
-                    "Node.js failed to load configuration".to_owned()
-                } else {
-                    err_text
-                },
-            });
+                // An error names the file that the user knows.
+                (path.to_path_buf(), id)
+            })
+            .collect();
+        let responses: Vec<_> = sent
+            .into_iter()
+            .map(|(path, id)| {
+                let response = id.and_then(|id| Ok((id, self.receive::<LoadResponse>(id)?)));
+                (path, response)
+            })
+            .collect();
+        if !self.quiet {
+            let mut printed = lock(&self.printed);
+            printed.is_kept = false;
+            let text = std::mem::take(&mut printed.text);
+            let _ = std::io::stderr().lock().write_all(&text);
         }
-
-        // Flush any startup `console.log`/`console.error` captured during import once init succeeds.
-        init_done.store(true, Ordering::Release);
-        if !quiet {
-            let captured = std::mem::take(
-                &mut *startup_stderr
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner),
-            );
-            if !captured.is_empty() {
-                let _ = std::io::stderr().lock().write_all(&captured);
-            }
-        }
-
-        let init: InitResponse = serde_json::from_str(&line).map_err(|e| {
-            let _ = child.kill();
-            let _ = child.wait();
-            ConfigError::Parse {
-                path: canonical.clone(),
-                message: format!("invalid output from Node.js config loader: {e}"),
-            }
-        })?;
-
-        if !init.ok {
-            let _ = child.wait();
-            if init.empty {
-                return Err(ConfigError::Empty { path: canonical });
-            }
-            return Err(ConfigError::Parse {
-                path: canonical,
-                message: init
-                    .error
-                    .unwrap_or_else(|| "failed to load JS/TS configuration".to_owned()),
-            });
-        }
-
-        let worker = if init.needs_worker {
-            let pending = Arc::new((
-                Mutex::new(PendingState {
-                    responses: HashMap::new(),
-                    closed: false,
+        responses
+            .into_iter()
+            .map(|(path, response)| match response {
+                Ok((id, loaded)) if loaded.ok => Ok(LoadedJsConfig {
+                    id,
+                    rules: loaded.rules,
+                    warnings: loaded.warnings,
+                    needs_node: loaded.needs_worker,
+                    node: Arc::clone(self),
+                    warned_git_add: AtomicBool::new(false),
                 }),
-                Condvar::new(),
-            ));
-            let pending_reader = Arc::clone(&pending);
-            thread::spawn(move || {
-                let mut resp = String::new();
-                loop {
-                    resp.clear();
-                    match stdout.read_line(&mut resp) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            if let Ok(env) = serde_json::from_str::<ResponseEnvelope>(&resp) {
-                                let (lock, cv) = &*pending_reader;
-                                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                                guard.responses.insert(env.req_id, resp.clone());
-                                cv.notify_all();
-                            }
-                        }
-                    }
-                }
-                let (lock, cv) = &*pending_reader;
-                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.closed = true;
-                cv.notify_all();
-            });
-            Some(Arc::new(NodeWorker {
-                child: Mutex::new(Some(child)),
-                stdin: Mutex::new(stdin),
-                pending,
-                next_req_id: AtomicU64::new(1),
-                cancel: options.cancel.clone(),
-            }))
-        } else {
-            drop(stdin);
-            let _ = child.wait();
-            let _ = stderr_handle.join();
-            None
+                Ok((_, failed)) if failed.unreadable => Err(ConfigError::Unreadable {
+                    path,
+                    message: failed.error,
+                }),
+                Ok((_, failed)) => Err(ConfigError::Parse {
+                    path,
+                    message: failed.error,
+                }),
+                Err(message) => Err(ConfigError::Parse { path, message }),
+            })
+            .collect()
+    }
+
+    /// Tells Node.js that there are no more requests. It ends when no code runs any more.
+    fn end(&self) {
+        if let Some(mut stdin) = lock(&self.stdin).take() {
+            let _ = stdin.write_all(b"{\"op\":\"end\"}\n");
+        }
+    }
+
+    /// Waits until no code of a config runs any more, and says how it ended. An error that nobody
+    /// catches ends Node.js, for example in a promise that nothing waits for. Programs that a config
+    /// left running end too, before the run touches any file.
+    fn finish(&self) -> Result<(), String> {
+        self.end();
+        let started = Instant::now();
+        let mut has_told = false;
+        let status = loop {
+            let status = match &mut *lock(&self.tree) {
+                Some(tree) => tree.try_wait().map_err(|err| err.to_string())?,
+                None => return Err("Node.js was stopped".to_owned()),
+            };
+            if let Some(status) = status {
+                break status;
+            }
+            if self.cancel.is_cancelled() {
+                self.kill();
+                return Err("cancelled".to_owned());
+            }
+            if !has_told && started.elapsed() > Duration::from_secs(2) {
+                say!("Waiting for code of a JavaScript config that still runs...");
+                has_told = true;
+            }
+            thread::sleep(
+                (started.elapsed() / 10)
+                    .clamp(Duration::from_micros(100), Duration::from_millis(10)),
+            );
         };
-
-        Ok(Self {
-            command_cwd,
-            rules: init.rules,
-            warnings: init.warnings,
-            worker,
-            quiet,
-            warned_git_add: AtomicBool::new(false),
-        })
+        let reason = self.last_words();
+        if status.success() {
+            Ok(())
+        } else {
+            let message = format!("code of a JavaScript config failed after it loaded. {reason}");
+            Err(message.trim().to_owned())
+        }
     }
 
-    pub fn has_dynamic_rules(&self) -> bool {
-        self.rules.iter().any(|r| r.dynamic)
+    /// What Node.js printed and nobody saw.
+    fn last_words(&self) -> String {
+        if let Some(stderr) = lock(&self.stderr).take() {
+            // A program that a config left running can keep the pipe open.
+            let deadline = Instant::now() + Duration::from_millis(200);
+            while !stderr.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let text = std::mem::take(&mut lock(&self.printed).text);
+        String::from_utf8_lossy(&text).trim().to_owned()
     }
 
+    /// Ends Node.js and everything that it started.
+    fn kill(&self) {
+        if let Some(mut tree) = lock(&self.tree).take() {
+            let _ = tree.kill();
+        }
+    }
+
+    fn has_ended(&self) -> bool {
+        match &mut *lock(&self.tree) {
+            Some(tree) => !matches!(tree.try_wait(), Ok(None)),
+            None => true,
+        }
+    }
+
+    /// Sends a request, and returns the ID of its response.
+    fn send<Request: Serialize>(&self, request: impl Fn(u64) -> Request) -> Result<u64, String> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let mut line = serde_json::to_string(&request(req_id)).map_err(|err| err.to_string())?;
+        line.push('\n');
+        // When Node.js ended, `receive` knows more about it.
+        if let Some(stdin) = &mut *lock(&self.stdin) {
+            let _ = stdin
+                .write_all(line.as_bytes())
+                .and_then(|()| stdin.flush());
+        }
+        Ok(req_id)
+    }
+
+    fn receive<Response: DeserializeOwned>(&self, req_id: u64) -> Result<Response, String> {
+        const TICK: Duration = Duration::from_millis(20);
+        let (state, changed) = &*self.pending;
+        let mut ticks_after_end = 0;
+        let mut guard = lock(state);
+        loop {
+            if let Some(response) = guard.responses.remove(&req_id) {
+                return serde_json::from_slice(&response)
+                    .map_err(|err| format!("invalid response from Node.js: {err}"));
+            }
+            if self.cancel.is_cancelled() {
+                drop(guard);
+                self.kill();
+                return Err("cancelled".to_owned());
+            }
+            // The last response can still be on the way, and a program that a config left running
+            // can keep the pipe open.
+            if guard.closed || ticks_after_end > 2 {
+                drop(guard);
+                self.kill();
+                let message = format!("Node.js ended early. {}", self.last_words());
+                return Err(message.trim().to_owned());
+            }
+            guard = changed
+                .wait_timeout(guard, TICK)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            if self.has_ended() {
+                ticks_after_end += 1;
+            }
+        }
+    }
+
+    fn request<Request: Serialize, Response: DeserializeOwned>(
+        &self,
+        request: impl Fn(u64) -> Request,
+    ) -> Result<Response, String> {
+        self.receive(self.send(request)?)
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs the JavaScript configs of a run. Like lint-staged, this uses one process, whose working
+/// directory is the one of `staged`.
+pub struct Programs {
+    options: LoadOptions,
+    node: OnceLock<Arc<Node>>,
+}
+
+impl Programs {
+    pub fn new(options: LoadOptions) -> Self {
+        Self {
+            options,
+            node: OnceLock::new(),
+        }
+    }
+
+    /// Loads configs, all at the same time. They are programs that can change files, so this has to
+    /// happen after the backup.
+    pub fn load(
+        &self,
+        paths: &[&Path],
+        ctx: &ResolveContext<'_>,
+    ) -> Result<Vec<Result<LoadedConfig, ConfigError>>, ConfigError> {
+        let Some(first) = paths.first() else {
+            return Ok(Vec::new());
+        };
+        if let Some(hidden) = paths.iter().find(|path| !path.is_file()) {
+            return Err(ConfigError::Hidden(hidden.to_path_buf()));
+        }
+        let node = if let Some(node) = self.node.get() {
+            node
+        } else {
+            let node = Node::start(first, &self.options)?;
+            self.node.get_or_init(|| node)
+        };
+        let loaded = node.load(paths).into_iter().map(|config| match config {
+            Ok(config) => Ok(LoadedConfig::from(config)),
+            // lint-staged loads configs before it hides anything.
+            Err(ConfigError::Unreadable { path, message }) if ctx.hides_untracked => {
+                Err(ConfigError::Parse {
+                    path,
+                    message: format!(
+                        "{message}\n`--hide-all` hides files that Git does not track. If the config \
+                         needs one of them, run `git add` on it first"
+                    ),
+                })
+            }
+            Err(error) => Err(error),
+        });
+        Ok(loaded.collect())
+    }
+
+    /// No config has to load any more, and none of them has functions.
+    pub fn end(&self) {
+        if let Some(node) = self.node.get() {
+            node.end();
+        }
+    }
+
+    /// See [`CommandResolver::finished`].
+    pub fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+        match self.node.get() {
+            Some(node) if succeeded => node.finish().map_err(ResolveError::Custom),
+            Some(node) => {
+                node.kill();
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+pub struct LoadedJsConfig {
+    /// How Node.js knows this config.
+    id: u64,
+    pub rules: Vec<JsRuleSpec>,
+    pub warnings: Vec<String>,
+    /// Whether it has functions, which Node.js calls later.
+    pub needs_node: bool,
+    node: Arc<Node>,
+    warned_git_add: AtomicBool,
+}
+
+impl LoadedJsConfig {
     /// The task of a rule for `files`, or `None` when its function returned no commands.
-    /// `arguments` are the same files as a function gets them.
+    /// `arguments` are the same files as a function gets them. Commands run in `dir`, or in the
+    /// working directory of the run.
     pub fn task(
         &self,
         index: usize,
         files: Vec<String>,
         arguments: &[String],
-        repo_root: &Path,
+        dir: Option<&Path>,
         ctx: &ResolveContext<'_>,
     ) -> Result<Option<ResolvedTask>, ResolveError> {
-        let steps = self.resolve_rule(index, arguments, ctx.max_arg_length)?;
+        let steps = self.resolve_rule(index, arguments, dir, ctx.max_arg_length)?;
         if steps.is_empty() {
             return Ok(None);
         }
@@ -732,8 +868,8 @@ impl LoadedJsConfig {
             None => {}
         }
         if !rule.inputs.is_empty() {
-            let dir = self.command_cwd.as_deref().unwrap_or(ctx.cwd);
-            task.inputs = Some(Inputs::new(repo_root, dir, rule.inputs.clone())?);
+            let dir = dir.unwrap_or(ctx.cwd);
+            task.inputs = Some(Inputs::new(ctx.repo_root, dir, rule.inputs.clone())?);
         }
         Ok(Some(task))
     }
@@ -742,25 +878,20 @@ impl LoadedJsConfig {
         &self,
         index: usize,
         files: &[String],
+        dir: Option<&Path>,
         max_arg_length: usize,
     ) -> Result<Vec<Vec<TaskAction>>, ResolveError> {
         let raw_steps = if self.rules[index].dynamic {
-            let worker = self
-                .worker
-                .as_ref()
-                .ok_or_else(|| ResolveError::Custom("JS config worker not running".to_owned()))?;
-            let req_id = worker.next_req_id.fetch_add(1, Ordering::Relaxed);
-            let resp: ResolveRuleResponse = worker
-                .request(
+            let resp: ResolveRuleResponse = self
+                .node
+                .request(|req_id| ResolveRuleRequest {
                     req_id,
-                    &ResolveRuleRequest {
-                        req_id,
-                        op: "resolveRule",
-                        index,
-                        files,
-                        max_arg_length,
-                    },
-                )
+                    op: "resolveRule",
+                    config: self.id,
+                    index,
+                    files,
+                    max_arg_length,
+                })
                 .map_err(ResolveError::Custom)?;
             if !resp.ok {
                 return Err(ResolveError::Custom(
@@ -768,7 +899,9 @@ impl LoadedJsConfig {
                         .unwrap_or_else(|| "JS command function failed".to_owned()),
                 ));
             }
-            if resp.has_git_add && !self.quiet && !self.warned_git_add.swap(true, Ordering::AcqRel)
+            if resp.has_git_add
+                && !self.node.quiet
+                && !self.warned_git_add.swap(true, Ordering::AcqRel)
             {
                 say!("{GIT_ADD_WARNING}");
             }
@@ -781,35 +914,37 @@ impl LoadedJsConfig {
             .into_iter()
             .map(|step| {
                 step.into_iter()
-                    .filter_map(|action| self.to_action(action))
+                    .filter_map(|action| self.to_action(action, dir))
                     .collect::<Vec<_>>()
             })
             .filter(|step| !step.is_empty())
             .collect())
     }
 
-    fn to_action(&self, action: JsActionSpec) -> Option<TaskAction> {
+    fn to_action(&self, action: JsActionSpec, dir: Option<&Path>) -> Option<TaskAction> {
+        let cwd = dir.map(Path::to_path_buf);
         if let Some(id) = action.task_id {
-            let worker = self.worker.as_ref()?;
             return Some(TaskAction::Callback {
                 title: action.title.unwrap_or_default(),
                 callback: Arc::new(JsTaskCallback {
+                    config: self.id,
                     id,
-                    worker: Arc::clone(worker),
+                    node: Arc::clone(&self.node),
                 }),
-                cwd: self.command_cwd.clone(),
+                cwd,
             });
         }
         let mut spec = CommandSpec::parse_command_string(&action.command?)?;
         spec.append_files = action.append_files.unwrap_or(true);
-        spec.cwd.clone_from(&self.command_cwd);
+        spec.cwd = cwd;
         Some(TaskAction::Command(spec))
     }
 }
 
 struct JsTaskCallback {
+    config: u64,
     id: usize,
-    worker: Arc<NodeWorker>,
+    node: Arc<Node>,
 }
 
 impl TaskCallback for JsTaskCallback {
@@ -824,16 +959,13 @@ impl TaskCallback for JsTaskCallback {
                 }
             })
             .collect();
-        let req_id = self.worker.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let res: Result<RunTaskResponse, String> = self.worker.request(
+        let res: Result<RunTaskResponse, String> = self.node.request(|req_id| RunTaskRequest {
             req_id,
-            &RunTaskRequest {
-                req_id,
-                op: "runTask",
-                id: self.id,
-                files: &normalized,
-            },
-        );
+            op: "runTask",
+            config: self.config,
+            id: self.id,
+            files: &normalized,
+        });
         match res {
             Ok(resp) if resp.ok => CallbackResult {
                 success: resp.success,
@@ -851,20 +983,56 @@ impl TaskCallback for JsTaskCallback {
     }
 }
 
-/// Resolver wrapper for an explicitly passed JS/TS config (`--config lint-staged.config.mjs`).
-pub struct ExplicitJsResolver<'a> {
-    pub config: &'a LoadedJsConfig,
-    pub relative: bool,
+/// Resolver for a JavaScript config that the user names with `--config`.
+pub struct ExplicitProgramResolver {
+    path: PathBuf,
+    relative: bool,
+    programs: Programs,
+    config: OnceLock<LoadedConfig>,
 }
 
-impl CommandResolver for ExplicitJsResolver<'_> {
+impl ExplicitProgramResolver {
+    pub fn new(path: PathBuf, relative: bool, options: LoadOptions) -> Self {
+        Self {
+            path,
+            relative,
+            programs: Programs::new(options),
+            config: OnceLock::new(),
+        }
+    }
+
+    fn load(&self, ctx: &ResolveContext<'_>) -> Result<LoadedConfig, ConfigError> {
+        let config = self.programs.load(&[&self.path], ctx)?.remove(0)?;
+        if !config.needs_node() {
+            self.programs.end();
+        }
+        if !self.programs.options.quiet {
+            for warning in &config.warnings {
+                say!("{warning}");
+            }
+        }
+        Ok(config)
+    }
+}
+
+impl CommandResolver for ExplicitProgramResolver {
     fn is_pure(&self) -> bool {
-        !self.config.has_dynamic_rules()
+        false
     }
 
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+        let config = if let Some(config) = self.config.get() {
+            config
+        } else {
+            let config = self.load(ctx);
+            let config = config.map_err(|error| ResolveError::Custom(error.to_string()))?;
+            self.config.get_or_init(|| config)
+        };
+        let ConfigRules::Js(js) = &config.rules else {
+            return Ok(Vec::new());
+        };
         let mut tasks = Vec::new();
-        for (index, rule) in self.config.rules.iter().enumerate() {
+        for (index, rule) in js.rules.iter().enumerate() {
             let matched = ctx.matching_files(&rule.patterns())?;
             if matched.is_empty() {
                 continue;
@@ -874,12 +1042,13 @@ impl CommandResolver for ExplicitJsResolver<'_> {
                 .map(|file| format_js_file_arg(file, self.relative))
                 .collect();
             let files = matched.iter().map(|f| f.repo_path.clone()).collect();
-            let task = self
-                .config
-                .task(index, files, &arguments, ctx.repo_root, ctx)?;
-            tasks.extend(task);
+            tasks.extend(js.task(index, files, &arguments, None, ctx)?);
         }
         Ok(tasks)
+    }
+
+    fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+        self.programs.finished(succeeded)
     }
 }
 

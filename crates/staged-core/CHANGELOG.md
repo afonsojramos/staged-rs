@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.2...staged-core-v0.2.3) (2026-12-24)
+
+
+### Bug Fixes
+
+* **core:** end code of a resolver before undoing changes ([4b9b7c0](https://github.com/afonsojramos/staged-rs/commit/4b9b7c066312838b67b77bfd5b4b4eb828adca6d))
+
 ## [0.2.2](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.1...staged-core-v0.2.2) (2026-12-23)
 
 

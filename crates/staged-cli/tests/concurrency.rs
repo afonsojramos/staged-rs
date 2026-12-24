@@ -810,10 +810,11 @@ fn a_failed_restore_leaves_the_file_and_is_retried() {
     let fx = Fixture::new("killed-filter");
     prepare_partial(&fx.root, "main");
     run_killed(&fx, "true", &[]);
-    git(&fx.root, &["config", "filter.lfs.smudge", "false"]);
-    git(&fx.root, &["config", "filter.lfs.required", "true"]);
+    // The configuration of the machine can have a filter that works, for example `lfs`.
+    git(&fx.root, &["config", "filter.broken.smudge", "false"]);
+    git(&fx.root, &["config", "filter.broken.required", "true"]);
     let attributes = fx.root.join(".git/info/attributes");
-    fs::write(&attributes, "*.md filter=lfs\n").unwrap();
+    fs::write(&attributes, "*.md filter=broken\n").unwrap();
 
     let noop = fx.config_running("noop", "true");
     let out = run_staged(&fx.root, &noop);

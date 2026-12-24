@@ -514,7 +514,7 @@ fn bin_without_node(repo: &Repo) -> PathBuf {
 #[test]
 fn node_is_only_needed_for_what_the_text_does_not_show() {
     let root = rule("root", "*.ts");
-    let plain = "export default { '*.ts': () => 'x' };";
+    let plain = "export default { '*.ts': () => String('x') };";
     let repo = Repo::with(&[
         ("x.ts", ""),
         (".lintstagedrc.json", &root),
@@ -621,6 +621,46 @@ fn a_javascript_config_that_is_only_data_does_not_need_node() {
         std::os::unix::fs::symlink(format!("../node_modules/shared.{ending}"), &link).unwrap();
         assert_eq!(run(&[]).is_ok(), is_valid, "{ending}");
         fs::remove_file(link).unwrap();
+    }
+}
+
+/// A function that always returns the same commands is data too. They do not get the files.
+#[cfg(unix)]
+#[test]
+fn a_function_that_returns_fixed_commands_does_not_need_node() {
+    let repo = Repo::with(&[("x.ts", ""), ("y.md", "")]);
+    let bin = bin_without_node(&repo);
+    let text = "export default {
+        '*.ts': () => 'echo ran one',
+        '*.{ts,md}': async (files) => { return ['echo ran two', ['echo ran three']]; },
+        'x.*': ['echo ran four', () => 'echo ran five'],
+        six: { files: '*.md', fix: ['echo ran six', () => 'echo ran seven'] },
+        eight: { files: '*.md', fix: ['echo ran eight', () => 'echo ran nine'], passFiles: false },
+        // No file matches.
+        '*.css': () => 'false',
+    };";
+    repo.write("staged.config.mjs", text);
+    let ran = [
+        "eight",
+        "five",
+        "four x.ts",
+        "nine",
+        "one",
+        "seven",
+        "six y.md",
+        "three",
+        "two",
+    ];
+    let expected = Ok(ran.map(str::to_owned).to_vec());
+    for args in [&[][..], &["--config", "staged.config.mjs"], &["--check"]] {
+        let without_node = finish(repo.staged("").args(args).env("PATH", &bin));
+        assert_eq!(without_node, expected, "{args:?}");
+    }
+    if has_node() {
+        // The same as a program.
+        repo.write("staged.config.mjs", &format!("import 'node:fs';\n{text}"));
+        assert_eq!(repo.run("", &[]), expected);
+        assert!(finish(repo.staged("").env("PATH", &bin)).is_err());
     }
 }
 
@@ -864,7 +904,7 @@ fn a_config_loads_after_the_backup_also_when_the_user_names_it() {
     assert!(error.contains("there is no config `none.mjs`"), "{error}");
     repo.write(
         "custom.mjs",
-        "export default { '*.ts': () => 'echo ran a' };",
+        "export default { '*.ts': () => String('echo ran a') };",
     );
     let args = ["--config", "custom.mjs", "--hide-all"];
     let error = repo.run("", &args).unwrap_err();
@@ -1036,7 +1076,7 @@ fn the_version_of_a_config_that_runs_decides() {
     ]);
     repo.change_only("b/x.ts");
     for unstaged in [
-        "export default { '*.ts': () => 'x' };",
+        "export default { '*.ts': () => String('x') };",
         "const rules = Object({ '*.ts': 'x' });\nexport default rules;",
     ] {
         repo.write("a/lint-staged.config.mjs", unstaged);
@@ -1065,7 +1105,7 @@ fn the_version_that_a_link_leads_to_decides() {
     std::os::unix::fs::symlink("../rules.mjs", link).unwrap();
     repo.git(&["add", "a"]);
     repo.change_only("b/x.ts");
-    repo.write("rules.mjs", "export default { '*.ts': () => 'x' };");
+    repo.write("rules.mjs", "export default { '*.ts': () => String('x') };");
     let expected = Ok(vec!["a ../b/x.ts".to_owned()]);
     assert_eq!(repo.run("", &["--hide-unstaged"]), expected);
 }

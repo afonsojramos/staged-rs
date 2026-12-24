@@ -153,7 +153,7 @@ During `git commit -a` or `git commit --only <files>`, Git passes a temporary in
 
 To run a JavaScript config takes longer than the rest of the run. So `js_text.rs` reads the text of each one, and accepts only what it understands completely:
 
-- `data` turns a config that is only data into JSON. The config then takes the way of a JSON config: `make_plan` reads it as it is on disk, and Node.js does not start. `node_accepts` first checks that Node.js would load the file. That depends on the extension and on the `type` of the closest `package.json`.
+- `data` turns a config that is only data into JSON. A function that always returns the same commands is data too, and a mark in front of these commands says that they do not get the names of the files. The config then takes the way of a JSON config: `make_plan` reads it as it is on disk, and Node.js does not start. `node_accepts` first checks that Node.js would load the file. That depends on the extension and on the `type` of the closest `package.json`.
 - `stays_inside` looks for a proof that no pattern of a config with code starts with `../`. A config without that proof runs, also when no staged file is close to it. When hiding changes a config, the proof does not count, because another version of the config runs.
 
 ## JavaScript configs (`staged-cli`)

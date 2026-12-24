@@ -10,9 +10,14 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::string::String as Text;
 
+/// Comes first in each command that a function returns, because JSON has no functions. Such a command
+/// does not get the names of the files. No other command has this character, because no program can
+/// get it.
+pub const RETURNED: char = '\0';
+
 /// A config that is only data.
 pub struct Data {
-    /// The same object as JSON.
+    /// The same object as JSON. See also [`RETURNED`].
     pub json: Text,
     /// Whether the file is a module (`export default`), not `CommonJS` (`module.exports`).
     pub is_module: bool,
@@ -20,12 +25,13 @@ pub struct Data {
     pub has_types: bool,
 }
 
-/// Reads a config without any code. The text has to be valid, because Node.js does not check it.
+/// Reads a config without any code, except functions that always return the same commands, such as
+/// `() => 'tsc'`. The text has to be valid, because Node.js does not check it.
 ///
 /// In a file, nothing except types can be next to the config. So no code can change it, and to load
 /// it has no other effect.
 pub fn data(text: &str) -> Option<Data> {
-    if has_rare_syntax(text) {
+    if has_rare_syntax(text) || text.contains(RETURNED) {
         return None;
     }
     Scanner::new(text, &[]).data()
@@ -172,9 +178,16 @@ impl<'a> Scanner<'a> {
             if is_special || self.next()? != Mark(b':') {
                 return None;
             }
+            // Without a name, `files` can be a wrong option, which Node.js explains. In a named rule,
+            // only two options have commands.
+            let has_commands = match depth {
+                0 => key != "files",
+                1 => matches!(&*key, "fix" | "check"),
+                _ => false,
+            };
             let first = self.next()?;
             let mut value = Text::new();
-            self.value(first, depth + 1, &mut value)?;
+            self.value(first, depth + 1, has_commands.then_some(0), &mut value)?;
             match places.entry(key) {
                 Entry::Occupied(place) => entries[*place.get()].1 = value,
                 Entry::Vacant(place) => {
@@ -201,44 +214,119 @@ impl<'a> Scanner<'a> {
         Some(())
     }
 
-    /// Writes a value without code, which starts with `first`, as JSON.
-    fn value(&mut self, first: Token<'a>, depth: usize, json: &mut Text) -> Option<()> {
+    /// Writes a value that starts with `first` as JSON. For commands, `lists` says how many lists
+    /// they are in.
+    fn value(
+        &mut self,
+        first: Token<'a>,
+        depth: usize,
+        lists: Option<usize>,
+        json: &mut Text,
+    ) -> Option<()> {
         // No config has more, for example in `{ lint: { fix: ['a', ['b']] } }`.
         const MAX_DEPTH: usize = 4;
         if depth > MAX_DEPTH {
             return None;
         }
         match first {
-            String(raw) => push_string(&unescape(raw)?, json),
-            // A line of a template always ends with `\n`.
-            Template(raw) if !raw.contains("${") && !raw.contains('\r') => {
-                push_string(&unescape(raw)?, json);
-            }
+            String(_) | Template(_) => push_string(&text_of(first)?, json),
             Word(word @ ("true" | "false" | "null")) => json.push_str(word),
             Mark(b'{') => self.object(first, depth, json)?,
             Mark(b'[') => {
-                json.push('[');
-                let mut is_first = true;
-                loop {
-                    let first = self.next()?;
-                    if first == Mark(b']') {
-                        break;
-                    }
-                    if !is_first {
-                        json.push(',');
-                    }
-                    is_first = false;
-                    self.value(first, depth + 1, json)?;
-                    match self.next()? {
-                        Mark(b',') => {}
-                        Mark(b']') => break,
-                        _ => return None,
-                    }
-                }
-                json.push(']');
+                let lists = lists.map(|lists| lists + 1);
+                self.list(json, |scanner, first, json| {
+                    scanner.value(first, depth + 1, lists, json)
+                })?;
             }
-            _ => return None,
+            _ => self.constant_function(first, lists?, json)?,
         }
+        Some(())
+    }
+
+    /// Writes a list as JSON, after its opening bracket. Returns how many values it has.
+    fn list(
+        &mut self,
+        json: &mut Text,
+        mut write: impl FnMut(&mut Self, Token<'a>, &mut Text) -> Option<()>,
+    ) -> Option<usize> {
+        let mut count = 0;
+        json.push('[');
+        loop {
+            let first = self.next()?;
+            if first == Mark(b']') {
+                break;
+            }
+            if count > 0 {
+                json.push(',');
+            }
+            count += 1;
+            write(self, first, json)?;
+            match self.next()? {
+                Mark(b',') => {}
+                Mark(b']') => break,
+                _ => return None,
+            }
+        }
+        json.push(']');
+        Some(count)
+    }
+
+    /// Writes the commands of a function that starts with `first`, if it always returns the same
+    /// ones: `() => 'tsc'`, or `() => { return 'tsc'; }`.
+    fn constant_function(&mut self, first: Token<'a>, lists: usize, json: &mut Text) -> Option<()> {
+        let is_parameter = |token| matches!(token, Word(name) if is_name(name));
+        let mut token = first;
+        if token == Word("async") {
+            token = self.next()?;
+            if self.is_on_new_line {
+                return None;
+            }
+        }
+        if token == Mark(b'(') {
+            token = self.next()?;
+            if is_parameter(token) {
+                token = self.next()?;
+            }
+            if token != Mark(b')') {
+                return None;
+            }
+        } else if !is_parameter(token) {
+            return None;
+        }
+        if self.next()? != Arrow || self.is_on_new_line {
+            return None;
+        }
+        token = self.next()?;
+        if token != Mark(b'{') {
+            return self.returned(token, lists, json);
+        }
+        if self.next()? != Word("return") {
+            return None;
+        }
+        token = self.next()?;
+        // Otherwise the statement ends before the value.
+        if self.is_on_new_line {
+            return None;
+        }
+        self.returned(token, lists, json)?;
+        token = self.next()?;
+        if token == Mark(b';') {
+            token = self.next()?;
+        }
+        (token == Mark(b'}')).then_some(())
+    }
+
+    /// Writes commands that a function in this many `lists` returns. It only runs when files match,
+    /// so wrong commands do not matter before. Node.js also decides what it means to return nothing.
+    fn returned(&mut self, first: Token<'a>, lists: usize, json: &mut Text) -> Option<()> {
+        if first == Mark(b'[') && lists < 2 {
+            let count = self.list(json, |scanner, first, json| {
+                scanner.returned(first, lists + 1, json)
+            })?;
+            return (count > 0).then_some(());
+        }
+        let command = text_of(first).filter(|command| !command.trim().is_empty())?;
+        push_string(&format!("{RETURNED}{command}"), json);
         Some(())
     }
 
@@ -744,6 +832,16 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// The value of a string, or of a template without code.
+fn text_of(token: Token) -> Option<Text> {
+    match token {
+        String(raw) => unescape(raw),
+        // A line of a template always ends with `\n`.
+        Template(raw) if !raw.contains("${") && !raw.contains('\r') => unescape(raw),
+        _ => None,
+    }
+}
+
 /// The value of a string or a template from its text. `None` for escapes that no config needs.
 fn unescape(raw: &str) -> Option<Text> {
     let mut value = Text::with_capacity(raw.len());
@@ -887,6 +985,31 @@ mod tests {
             assert_eq!(data.is_module, text.contains("export "), "{text}");
             assert!(!data.has_types, "{text}");
         }
+        // Functions that always return the same commands.
+        for (value, json) in [
+            ("() => 'x'", r#""\u0000x""#),
+            ("(files) => `x y`", r#""\u0000x y""#),
+            ("_ => 'x'", r#""\u0000x""#),
+            ("async () => 'x'", r#""\u0000x""#),
+            ("async files => 'x'", r#""\u0000x""#),
+            ("() => { return 'x' }", r#""\u0000x""#),
+            ("() =>\n{\n return 'x';\n}", r#""\u0000x""#),
+            (
+                "() => ['x', ['y', 'z',]]",
+                r#"["\u0000x",["\u0000y","\u0000z"]]"#,
+            ),
+            ("['x', () => 'y']", r#"["x","\u0000y"]"#),
+            ("['x', () => ['y', 'z']]", r#"["x",["\u0000y","\u0000z"]]"#),
+            ("['x', ['y', () => 'z']]", r#"["x",["y","\u0000z"]]"#),
+            (
+                "{ files: 'x', check: () => 'y', fix: ['z', () => 'z'] }",
+                r#"{"files":"x","check":"\u0000y","fix":["z","\u0000z"]}"#,
+            ),
+        ] {
+            let text = format!("export default {{ '*': {value} }}");
+            let data = data(&text).expect(&text);
+            assert_eq!(data.json, format!(r#"{{"*":{json}}}"#), "{text}");
+        }
         for text in [
             "import type { Configuration } from 'lint-staged'\nexport default { '*': 'x' } satisfies Configuration",
             "import type Config from 'x';\nconst config: Config = { '*': 'x' }\nexport default config",
@@ -915,8 +1038,51 @@ mod tests {
             "export default { '*': 'x' }\n['*']",
             "export default defineConfig({ '*': 'x' })",
             "export default { '*': x }",
-            "export default { '*': () => 'x' }",
             "export default { '*'() { return 'x' } }",
+            "export default { '*': function () { return 'x' } }",
+            "export default { '*': (files) => files }",
+            "export default { '*': (files) => `x ${files}` }",
+            "export default { '*': (files) => ['x', ...files] }",
+            "export default { '*': (files) => ['x', files] }",
+            "export default { '*': () => 'x' + 'y' }",
+            "export default { '*': () => 'x'.y }",
+            "export default { '*': () => ('x') }",
+            "export default { '*': () => x() }",
+            "export default { '*': () => () => 'x' }",
+            "export default { '*': () => 'x' || 'y' }",
+            "export default { '*': () => { 'x' } }",
+            "export default { '*': () => { return\n'x' } }",
+            "export default { '*': () => { return /*\n*/ 'x' } }",
+            "export default { '*': () => { return 'x', 'y' } }",
+            "export default { '*': () => { return 'x' ) }",
+            "export default { '*': () => { return 'x' + y } }",
+            "export default { '*': () => { y(); return 'x' } }",
+            "export default { '*': () => { return 'x'; y() } }",
+            "export default { '*': ()\n=> 'x' }",
+            "export default { '*': async\n() => 'x' }",
+            "export default { '*': ([files]) => 'x' }",
+            "export default { '*': (files = y()) => 'x' }",
+            "export default { '*': (default) => 'x' }",
+            "export default { '*': (files: string[]) => 'x' }",
+            "export default { '*': (() => 'x')() }",
+            // Node.js only calls the function when files match, and decides what the commands mean.
+            "export default { '*': () => '' }",
+            "export default { '*': () => [] }",
+            "export default { '*': () => ['x', ' '] }",
+            "export default { '*': () => ['x', []] }",
+            "export default { '*': () => [['x', ['y']]] }",
+            "export default { '*': [() => ['x', ['y']]] }",
+            "export default { '*': [['x', () => ['y']]] }",
+            "export default { '*': () => true }",
+            "export default { '*': () => ({ files: 'x', fix: 'y' }) }",
+            // These options have no commands.
+            "export default { lint: { files: () => 'x', fix: 'y' } }",
+            "export default { lint: { files: ['x', () => 'x'], fix: 'y' } }",
+            "export default { lint: { files: 'x', check: 'y', inputs: () => 'z' } }",
+            "export default { lint: { files: 'x', check: { fix: () => 'z' } } }",
+            "export default { files: () => 'x', check: 'y' }",
+            "export default { lint: { title: 'x', task: () => 'y' } }",
+            "export default { '*': '\0x' }",
             "export default { '*': 'x' + 'y' }",
             "export default { '*': 'x'.y }",
             "export default { '*': ('x') }",
@@ -1011,6 +1177,7 @@ mod tests {
             "'use strict'; import type { A } from 'a'\n\
              const b: import('b').B = { 'c\\'': [`d`, \"e\"], f: { files: 'g' } } as const satisfies H.I\n\
              export default b as J;",
+            "module.exports = { a: async (b) => { return ['c', [`d`]]; }, e: f => 'g', h: () => 'i' }",
             "const a = /[b/]\\/c/d, e = 1 / 2 // f\n\
              module.exports = { '*': async (g) => { return `${h[`i`]} j` }, k() {}, 'l': m => m }",
         ] {

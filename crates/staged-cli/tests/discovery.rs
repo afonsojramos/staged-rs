@@ -526,6 +526,53 @@ fn node_is_only_needed_for_what_the_text_does_not_show() {
     assert!(error.contains("require `node` on PATH"), "{error}");
 }
 
+/// JSON and JavaScript take the last value. YAML does not allow the same key twice.
+#[test]
+fn equal_keys_count_like_in_lint_staged() {
+    let twice = r#"{ "*.ts": "echo ran first", "*.md": "x", "*.ts": "echo ran last" }"#;
+    let last = Ok(vec!["last x.ts".to_owned()]);
+    let named = "\"files\": \"*.md\", \"files\": \"*.ts\", \"fix\": \"echo ran last\"";
+    for (name, text) in [
+        (".lintstagedrc.json", twice.to_owned()),
+        ("lint-staged.config.mjs", format!("export default {twice};")),
+        (
+            "package.json",
+            format!(r#"{{ "lint-staged": {{ "*.ts": "false" }}, "lint-staged": {twice} }}"#),
+        ),
+        ("staged.json", format!(r#"{{ "lint": {{ {named} }} }}"#)),
+    ] {
+        if name.contains("config") && !has_node() {
+            continue;
+        }
+        let repo = Repo::with(&[("x.ts", "")]);
+        repo.write(name, &text);
+        assert_eq!(repo.run("", &[]), last, "{name}");
+        if matches!(name, ".lintstagedrc.json" | "staged.json") {
+            let mut run = repo.staged("");
+            run.args(["--config", "-"])
+                .stdin(fs::File::open(repo.root.join(name)).unwrap());
+            assert_eq!(finish(&mut run), last, "{name}");
+        }
+    }
+    let repo = Repo::with(&[("x.ts", "")]);
+    let yaml = "'*.ts': echo ran first\n'*.ts': echo ran last\n";
+    // Without an extension, a config is YAML, also when it looks like JSON.
+    for (name, text) in [
+        (".lintstagedrc.yaml", yaml),
+        (".lintstagedrc", yaml),
+        (".lintstagedrc", twice),
+    ] {
+        repo.write(name, text);
+        let error = repo.run("", &[]).unwrap_err();
+        assert!(error.contains("duplicate entry"), "{name}: {error}");
+        // Another config can work.
+        repo.write(".lintstagedrc.json", twice);
+        assert_eq!(repo.run("", &[]), last, "{name}");
+        fs::remove_file(repo.root.join(".lintstagedrc.json")).unwrap();
+        fs::remove_file(repo.root.join(name)).unwrap();
+    }
+}
+
 /// As in lint-staged, except in the directory where the run starts.
 #[test]
 fn a_config_that_git_leaves_out_does_not_count() {

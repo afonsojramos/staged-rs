@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
@@ -233,8 +235,6 @@ impl OneOrMany {
 }
 
 /// A named rule that says what it does to its files.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct NamedRule {
     files: OneOrMany,
     /// May change the files.
@@ -242,14 +242,44 @@ struct NamedRule {
     /// Only reads.
     check: Option<CommandList>,
     /// Whether the commands get the names of the matched files.
-    #[serde(rename = "passFiles", default = "yes")]
     pass_files: bool,
     /// Everything that decides the result.
     inputs: Option<OneOrMany>,
 }
 
-fn yes() -> bool {
-    true
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "camelCase")]
+enum RuleOption {
+    Files,
+    Fix,
+    Check,
+    PassFiles,
+    Inputs,
+}
+
+impl NamedRule {
+    /// The last one of several equal options counts.
+    fn from_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut files = None;
+        let (mut fix, mut check, mut inputs) = (None, None, None);
+        let mut pass_files = true;
+        while let Some(option) = map.next_key()? {
+            match option {
+                RuleOption::Files => files = Some(map.next_value()?),
+                RuleOption::Fix => fix = map.next_value()?,
+                RuleOption::Check => check = map.next_value()?,
+                RuleOption::PassFiles => pass_files = map.next_value()?,
+                RuleOption::Inputs => inputs = map.next_value()?,
+            }
+        }
+        Ok(Self {
+            files: files.ok_or_else(|| serde::de::Error::missing_field("files"))?,
+            fix,
+            check,
+            pass_files,
+            inputs,
+        })
+    }
 }
 
 /// The value of one entry in a config.
@@ -286,7 +316,7 @@ impl<'de> Deserialize<'de> for RuleBody {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RuleBody, A::Error> {
-                NamedRule::deserialize(MapAccessDeserializer::new(map)).map(RuleBody::Named)
+                NamedRule::from_map(map).map(RuleBody::Named)
             }
         }
 
@@ -316,12 +346,22 @@ impl<'de> Deserialize<'de> for OrderedRules {
             where
                 A: MapAccess<'de>,
             {
-                let mut rules = Vec::new();
+                let mut rules: Vec<(String, RuleBody)> = Vec::new();
+                let mut places: HashMap<String, usize> = HashMap::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if key == SCHEMA_KEY {
                         map.next_value::<IgnoredAny>()?;
-                    } else {
-                        rules.push((key, map.next_value()?));
+                        continue;
+                    }
+                    let body = map.next_value()?;
+                    // As in JavaScript, the last one of several equal keys counts, in the place of
+                    // the first.
+                    match places.entry(key) {
+                        Entry::Occupied(place) => rules[*place.get()].1 = body,
+                        Entry::Vacant(place) => {
+                            rules.push((place.key().clone(), body));
+                            place.insert(rules.len() - 1);
+                        }
                     }
                 }
                 Ok(OrderedRules(rules))
@@ -616,16 +656,18 @@ fn parse_file(path: &Path, options: &LoadOptions) -> Result<StaticConfig, Config
             // Extensionless files (`.stagedrc`, `.lintstagedrc`): try JSON first, then YAML, which
             // can also start with a brace. Report the error of the format that it looks like.
             let looks_like_json = contents.trim_start().starts_with('{');
-            from_json(&contents).or_else(|json_error| {
-                from_yaml(&contents).map_err(|yaml_error| Mistake {
+            match from_json(&contents) {
+                // For lint-staged, the file is YAML, also when it looks like JSON.
+                Ok(rules) => equal_yaml_keys(&contents).map_or(Ok(rules), Err),
+                Err(json_error) => from_yaml(&contents).map_err(|yaml_error| Mistake {
                     message: if looks_like_json {
                         json_error.message
                     } else {
                         yaml_error.message
                     },
                     ..yaml_error
-                })
-            })
+                }),
+            }
         }
     };
     let ordered: OrderedRules = parsed.map_err(|mistake| mistake.into_error(path))?;
@@ -686,8 +728,23 @@ fn from_json<T: DeserializeOwned>(text: &str) -> Result<T, Mistake> {
     })
 }
 
+/// YAML does not allow the same key twice in a mapping. This also takes `.nan` twice, two equal
+/// lists, and an alias of a plain key for equal keys, which the library of lint-staged does not.
+fn equal_yaml_keys(text: &str) -> Option<Mistake> {
+    let error = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text).err()?;
+    // `Value` also has other limits, for example for large numbers. They do not matter here.
+    let message = error.to_string();
+    let found = Found::Nothing;
+    message
+        .contains("duplicate entry")
+        .then_some(Mistake { message, found })
+}
+
 fn from_yaml<T: DeserializeOwned>(text: &str) -> Result<T, Mistake> {
     use serde_yaml_ng::Value;
+    if let Some(mistake) = equal_yaml_keys(text) {
+        return Err(mistake);
+    }
     serde_yaml_ng::from_str(text).map_err(|error| {
         let parsed = serde_yaml_ng::from_str(text).map(|value| match value {
             Value::Mapping(_) => Found::Object,
@@ -705,13 +762,47 @@ fn from_toml<T: DeserializeOwned>(text: &str) -> Result<T, Mistake> {
         .map_err(|error| Mistake::new(error, text.parse::<toml::Table>().map(|_| Found::Object)))
 }
 
-#[derive(Deserialize)]
+/// The rules in a manifest.
+#[derive(Default)]
 struct PackageManifest {
-    #[serde(default, deserialize_with = "rules_or_nothing")]
     staged: Option<OrderedRules>,
-    #[serde(rename = "lint-staged", default, deserialize_with = "rules_or_nothing")]
     lint_staged: Option<OrderedRules>,
 }
+
+impl<'de> Deserialize<'de> for PackageManifest {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ManifestVisitor;
+
+        impl<'de> Visitor<'de> for ManifestVisitor {
+            type Value = PackageManifest;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a manifest")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut manifest = PackageManifest::default();
+                // The last one of several equal fields counts.
+                while let Some(field) = map.next_key::<String>()? {
+                    match field.as_str() {
+                        STAGED_KEY => manifest.staged = map.next_value::<Field>()?.0,
+                        LINT_STAGED_KEY => manifest.lint_staged = map.next_value::<Field>()?.0,
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(manifest)
+            }
+        }
+
+        deserializer.deserialize_map(ManifestVisitor)
+    }
+}
+
+/// The value of a field with rules.
+#[derive(Deserialize)]
+struct Field(#[serde(deserialize_with = "rules_or_nothing")] Option<OrderedRules>);
 
 /// For lint-staged, `null`, `false`, `0`, and an empty text mean that there is no config.
 fn rules_or_nothing<'de, D: serde::Deserializer<'de>>(
@@ -766,6 +857,7 @@ fn rules_or_nothing<'de, D: serde::Deserializer<'de>>(
     deserializer.deserialize_any(FieldVisitor)
 }
 
+const STAGED_KEY: &str = "staged";
 const LINT_STAGED_KEY: &str = "lint-staged";
 
 /// The config in a manifest, and the key that it has there.
@@ -794,7 +886,7 @@ fn parse_package_manifest(
     };
 
     let (ordered, key) = match (manifest.staged, manifest.lint_staged) {
-        (Some(staged), _) => (staged, "staged"),
+        (Some(staged), _) => (staged, STAGED_KEY),
         (None, Some(lint_staged)) => (lint_staged, LINT_STAGED_KEY),
         (None, None) => return Ok(None),
     };
@@ -1094,6 +1186,37 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
         assert_eq!(yaml_patterns, vec!["*.ts", "*"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_field_that_no_rule_uses_can_have_any_value() {
+        let json = [r#""\ud800""#, "1e999", "[[{}]]", "123456789012345678901"];
+        for other in json {
+            let text = format!(
+                r#"{{ "other": {other}, "lint-staged": {{ "*": "a" }}, "lint-staged": {{ "*": "b", "*": "c" }} }}"#
+            );
+            let config = describe(&load("package.json", &text, false).unwrap());
+            assert!(
+                config.len() == 1 && config[0].contains("\"c +\""),
+                "{config:?}"
+            );
+        }
+        assert!(load("package.json", r#"{ "lint-staged": { "*": "x" }, }"#, false).is_err());
+
+        let yaml = [
+            "123456789012345678901",
+            "-0x123456789012345678901",
+            "!!int a",
+            ".nan",
+            "!a b",
+        ];
+        for other in yaml {
+            let text = format!("other: {other}\nlint-staged:\n  '*': x\n");
+            let config = load("package.yaml", &text, false);
+            assert_eq!(describe(&config.expect(other)).len(), 1, "{other}");
+            let config = load("staged.yaml", &format!("$schema: {other}\n'*': x\n"), false);
+            assert_eq!(describe(&config.expect(other)).len(), 1, "{other}");
+        }
     }
 
     #[test]

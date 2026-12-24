@@ -300,7 +300,8 @@ fn main() -> ExitCode {
     let program = cli.config.clone().filter(|path| is_js_config_path(path));
     let explicit_rules = match cli.config.as_deref().filter(|_| program.is_none()) {
         Some(path) => match load_explicit_config(path, &load) {
-            Ok(config) => {
+            Ok(mut config) => {
+                config.rules.rules.retain(|rule| !rule.steps.is_empty());
                 if !cli.quiet {
                     for warning in &config.warnings {
                         say!("{warning}");

@@ -1105,6 +1105,12 @@ fn both_loaders_treat_a_named_rule_alike() {
         (r#"{ "files": "*.ts", "fix": "" }"#, false, "", ""),
         (r#"{ "files": "*.ts", "fix": [[]] }"#, false, "", ""),
         (
+            r#"{ "files": "*.ts", "fix": "./tool.sh fix", "check": [[[]]] }"#,
+            false,
+            "",
+            "",
+        ),
+        (
             r#"{ "files": "*.ts", "fix": "./tool.sh fix", "check": 123 }"#,
             false,
             "",
@@ -1195,6 +1201,7 @@ fn mistakes_in_a_javascript_rule_are_explained() {
     for (name, text) in [
         ("staged.toml", "files = '*.ts'\ncheck = 'false'\n"),
         ("staged.json", r#"{ "files": "*.ts", "fix": "false" }"#),
+        ("staged.json", r#"{ "files": "*.ts", "task": "false" }"#),
         (
             "staged.config.mjs",
             "export default { files: '*.ts', check: 'false' };",
@@ -1211,6 +1218,19 @@ fn mistakes_in_a_javascript_rule_are_explained() {
             stderr.contains("a rule with `files` needs a name"),
             "{name}: {stderr}"
         );
+        fs::remove_file(repo.join(name)).unwrap();
+    }
+    // Also in a rule that is turned off.
+    for (name, text) in [
+        ("staged.json", r#"{ "*.{ts}": [] }"#),
+        (
+            "staged.config.mjs",
+            "export default { '*.{ts}': [].concat() };",
+        ),
+    ] {
+        fs::write(repo.join(name), text).unwrap();
+        let (_, stderr) = run_staged(&repo, &[]);
+        assert!(stderr.contains("incorrect braces"), "{name}: {stderr}");
         fs::remove_file(repo.join(name)).unwrap();
     }
     // The options are also valid names.

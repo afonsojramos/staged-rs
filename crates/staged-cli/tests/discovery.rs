@@ -811,6 +811,22 @@ fn the_only_config_can_match_files_that_no_config_is_close_to() {
     let ran = |files: &str| Ok(vec![format!("a {files}")]);
     assert_eq!(repo.run("", &[]), ran("a/x.ts b/x.ts x.ts"));
     assert_eq!(repo.run("a", &[]), ran("x.ts"));
+
+    // Also when the rule with the pattern is turned off.
+    let config = r#"{ "../*.md": [], "*.ts": "echo ran a" }"#;
+    repo.write("a/.lintstagedrc.json", config);
+    assert_eq!(repo.run("", &[]), ran("a/x.ts b/x.ts x.ts"));
+    let args = ["--config", "a/.lintstagedrc.json"];
+    assert_eq!(repo.run("", &args), ran("a/x.ts b/x.ts x.ts"));
+
+    // Nothing says that such a rule ran.
+    repo.write("a/.lintstagedrc.json", r#"{ "*.ts": [] }"#);
+    for args in [&[][..], &args] {
+        let out = repo.staged("").args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(stderr.contains("no staged files match"), "{stderr}");
+    }
 }
 
 /// Hiding unstaged changes brings the committed version back, and that is the one that runs.

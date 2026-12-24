@@ -425,7 +425,7 @@ impl CommandResolver for DiscoveredConfigResolver {
                 ConfigRules::Static(static_rules) => {
                     for rule in &static_rules.rules {
                         let matched = scope.matching(&rule.files)?;
-                        if matched.is_empty() {
+                        if matched.is_empty() || rule.steps.is_empty() {
                             continue;
                         }
                         let mut task =

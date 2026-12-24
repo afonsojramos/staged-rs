@@ -46,6 +46,7 @@ jobs:
         run: |
           cargo build --release -p staged-cli
           cargo build --release -p staged-core --example match_globs
+          cargo build --release -p staged-cli --example read_configs
       - name: Install lint-staged and picomatch
         run: npm ci --ignore-scripts
         working-directory: fuzz
@@ -54,6 +55,9 @@ jobs:
       - name: Match globs like picomatch
         if: ${{ !cancelled() }}
         run: python3 fuzz/globs.py --seed "$SEED" --count "$((20000 * SCALE))"
+      - name: Read JavaScript configs like Node.js
+        if: ${{ !cancelled() }}
+        run: python3 fuzz/configs.py --seed "$SEED" --count "$((100 * SCALE))"
       - name: End like lint-staged
         if: ${{ !cancelled() }}
         run: python3 fuzz/lint_staged.py --seed "$SEED" --count "$((1000 * SCALE))"

@@ -1,6 +1,6 @@
 # Comparisons with lint-staged
 
-These scripts compare `staged` with `lint-staged` and `picomatch`, or with itself. They need Python 3.10, Node.js 22.22.1 or later, and a Unix shell.
+These scripts compare `staged` with `lint-staged`, `picomatch`, and Node.js, or with itself. They need Python 3.10, Node.js 22.22.1 or later, and a Unix shell.
 
 | Script | Compares | Reference |
 | --- | --- | --- |
@@ -8,6 +8,7 @@ These scripts compare `staged` with `lint-staged` and `picomatch`, or with itsel
 | `lint_staged.py` | The exit status, files, modes, index, and commit after a run in a random repository | `lint-staged` 17.7.1 |
 | `discovery.py` | The commands that run in a random monorepo, their directories, and their files | `lint-staged` 17.7.1 |
 | `globs.py` | The paths that a random glob matches | `picomatch` 4.0.7 |
+| `configs.py` | The rules of a random JavaScript config, which `staged` reads from its text | Node.js |
 | `skips.py` | Runs that may skip a `check` with `inputs` | The same run with `--no-cache` |
 
 ## Run them
@@ -15,9 +16,11 @@ These scripts compare `staged` with `lint-staged` and `picomatch`, or with itsel
 ```sh
 cargo build --release -p staged-cli
 cargo build --release -p staged-core --example match_globs
+cargo build --release -p staged-cli --example read_configs
 npm ci --prefix fuzz --ignore-scripts
 python3 fuzz/suite.py
 python3 fuzz/globs.py
+python3 fuzz/configs.py
 python3 fuzz/discovery.py
 python3 fuzz/lint_staged.py
 python3 fuzz/skips.py
@@ -33,7 +36,7 @@ A failure prints the seed of its case:
 python3 fuzz/lint_staged.py --seed 975 --count 1
 ```
 
-`globs.py` prints the globs instead, and `suite.py` prints the name of the test.
+In `configs.py`, a seed stands for 2,000 configs. `globs.py` prints the globs instead, and `suite.py` prints the name of the test.
 
 ## Differences on purpose
 

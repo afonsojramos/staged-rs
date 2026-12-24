@@ -8,7 +8,11 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::string::String as Text;
+
+use serde::Deserialize;
 
 /// Comes first in each command that a function returns, because JSON has no functions. Such a command
 /// does not get the names of the files. No other command has this character, because no program can
@@ -35,6 +39,72 @@ pub fn data(text: &str) -> Option<Data> {
         return None;
     }
     Scanner::new(text, &[]).data()
+}
+
+/// Whether Node.js can load a file with this data: a module does not know `module.exports`, and
+/// `CommonJS` does not know `export`. This does not ask for a version of Node.js that lint-staged
+/// supports. An older one cannot load some of these files.
+pub fn node_accepts(path: &Path, data: &Data) -> bool {
+    // A link can have another extension, and be in another package.
+    let Ok(path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let extension = path.extension().and_then(|it| it.to_str());
+    let is_typescript = matches!(extension, Some("ts" | "mts" | "cts"));
+    if is_typescript && path.iter().any(|name| name == "node_modules") {
+        // Node.js refuses to read types there.
+        return false;
+    }
+    let is_module = match extension {
+        Some("mjs" | "mts") => Some(true),
+        Some("cjs" | "cts") => Some(false),
+        Some("js" | "ts") => match package_type(&path) {
+            Ok(package) => package,
+            Err(()) => return false,
+        },
+        _ => return false,
+    };
+    (is_typescript || !data.has_types) && is_module.is_none_or(|it| it == data.is_module)
+}
+
+/// Whether the package of a file says that it has modules or `CommonJS`. When it says neither,
+/// Node.js looks at the syntax. `Err` when the manifest may not be valid.
+fn package_type(file: &Path) -> Result<Option<bool>, ()> {
+    use serde_json::{Map, Value};
+
+    /// Node.js looks at each of several equal keys. This fails for them.
+    #[derive(Deserialize)]
+    struct Manifest {
+        #[serde(default, rename = "name", deserialize_with = "text")]
+        _name: Option<Text>,
+        #[serde(default, rename = "type", deserialize_with = "text")]
+        kind: Option<Text>,
+    }
+
+    /// Fails for `null`, like Node.js.
+    fn text<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Text>, D::Error> {
+        Text::deserialize(value).map(Some)
+    }
+
+    for dir in file.ancestors().skip(1) {
+        if dir.ends_with("node_modules") {
+            break;
+        }
+        let text = match std::fs::read(dir.join("package.json")) {
+            Ok(text) => text,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return Err(()),
+        };
+        // The other values have to be valid too.
+        serde_json::from_slice::<Map<Text, Value>>(&text).map_err(|_| ())?;
+        let manifest: Manifest = serde_json::from_slice(&text).map_err(|_| ())?;
+        return Ok(match manifest.kind.as_deref() {
+            Some("module") => Some(true),
+            Some("commonjs") => Some(false),
+            _ => None,
+        });
+    }
+    Ok(None)
 }
 
 /// Whether the text proves that no pattern of the config starts with `../`: the config is a

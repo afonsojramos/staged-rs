@@ -13,7 +13,7 @@ use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor};
 use staged_core::{Access, CancelToken, CommandSpec, FilePatterns, StaticRule, StaticRules};
 
-use crate::js_config::{LoadedJsConfig, is_js_config_path, node_accepts};
+use crate::js_config::{LoadedJsConfig, is_js_config_path};
 use crate::js_text;
 
 #[derive(Debug, Clone)]
@@ -715,7 +715,7 @@ fn parse_javascript(
     text: &str,
     options: &LoadOptions,
 ) -> Option<Result<StaticConfig, ConfigError>> {
-    let data = js_text::data(text).filter(|data| node_accepts(path, data))?;
+    let data = js_text::data(text).filter(|data| js_text::node_accepts(path, data))?;
     let ordered = serde_json::from_str(&data.json).map_err(|error| {
         // It is about the JSON, which nobody has seen.
         let position = format!(" at line {} column {}", error.line(), error.column());

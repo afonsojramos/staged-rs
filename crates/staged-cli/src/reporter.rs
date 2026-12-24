@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use staged_core::{Event, EventSink, RecoveryInfo, RollbackReason};
+use staged_core::{Event, EventSink, RecoveryInfo, ResolveError, RollbackReason};
 
 pub struct TerminalReporter {
     verbose: bool,
@@ -228,6 +228,10 @@ impl EventSink for TerminalReporter {
                     }
                 }
             }
+            Event::ResolverFailed { error } => match error {
+                ResolveError::Custom(message) => say!("{pfx}✖ {message}"),
+                error => say!("{pfx}✖ {error}"),
+            },
             Event::ApplyingChanges { targeted_count } => {
                 if show_info && (self.verbose || self.debug) {
                     say!("{pfx}staged: applying modifications across {targeted_count} file(s)");

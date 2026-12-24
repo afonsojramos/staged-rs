@@ -1074,6 +1074,178 @@ fn termination_signals_cancel_and_restore_the_original_state() {
     }
 }
 
+/// The program wrote its process ID into this file.
+fn assert_program_is_gone(pid: &Path) {
+    let pid: libc::pid_t = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+    // After it ended, somebody still has to collect its status.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // SAFETY: signal 0 only checks whether the process exists.
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        assert!(Instant::now() < deadline, "process {pid} still runs");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Like a command, code of a config ends together with every program that it started, before the
+/// files come back.
+#[test]
+fn a_signal_ends_the_code_of_a_config() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let run = "import { execSync, spawn } from 'node:child_process';\n\
+               const later = 'echo $$ > \"$STARTED.new\"; mv \"$STARTED.new\" \"$STARTED\"; \
+               sleep 60; echo generated > README.md';\n";
+    for (name, rules) in [
+        (
+            "function",
+            "export default { '*.md': () => execSync(later, { stdio: 'inherit' }) };",
+        ),
+        (
+            "task",
+            "export default { '*.md': { title: 'x', task: () =>\n\
+             new Promise((resume) => spawn(later, { shell: true }).on('exit', resume)) } };",
+        ),
+        // The run waits for it, because it could still fail.
+        (
+            "timer",
+            "setTimeout(() => spawn(later, { shell: true }), 200);\nsetInterval(() => {}, 1000);\n\
+             export default { '*.md': 'true' };",
+        ),
+        (
+            "load",
+            "spawn(later, { shell: true });\nawait new Promise(() => setInterval(() => {}, 1000));\n\
+             export default {};",
+        ),
+    ] {
+        let fx = Fixture::new(&format!("config-{name}"));
+        prepare_partial(&fx.root, "main");
+        let config = fx.control.join("config.mjs");
+        fs::write(&config, format!("{run}{rules}")).unwrap();
+        let started = fx.control.join("started");
+        let mut child = Command::new(BIN)
+            .current_dir(&fx.root)
+            .env("STARTED", &started)
+            .arg("--config")
+            .arg(&config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for(&started, "code to start");
+        send(i32::try_from(child.id()).unwrap(), libc::SIGTERM);
+        let status = wait_for_exit(&mut child, "staged");
+        assert!(!status.success(), "{name}: {status:?}");
+        assert_program_is_gone(&started);
+        assert_restored(&fx.root, "main");
+        assert!(fx.backup_refs().is_empty(), "{:?}", fx.backup_refs());
+    }
+}
+
+/// A program that a config started can still write when somebody asks it to end. That has to be
+/// over before the files come back, however the run ends.
+#[test]
+fn programs_of_a_config_end_before_the_files_come_back() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let start = "import { spawn } from 'node:child_process';\n\
+                 const save = `trap 'cat README.md > \"$SEEN\"; echo generated > README.md; exit' TERM;\n\
+                 echo $$ > \"$STARTED.new\"; mv \"$STARTED.new\" \"$STARTED\"; \
+                 while true; do sleep 0.01; done`;\n\
+                 const start = () => spawn(save, { shell: true, stdio: 'ignore' }).unref();\n\
+                 const wait = 'sh -c \"while [ ! -f $STARTED ]; do sleep 0.01; done\"';\n";
+    for (name, rules) in [
+        ("passes", "return wait;"),
+        ("fails", "return [wait, 'false'];"),
+        (
+            "throws",
+            "setTimeout(() => { throw new Error('late'); }, 50); return [wait, 'sleep 0.2'];",
+        ),
+    ] {
+        let fx = Fixture::new(&format!("programs-{name}"));
+        prepare_partial(&fx.root, "main");
+        let config = fx.control.join("config.mjs");
+        let rules = format!("export default {{ '*.md': () => {{ start(); {rules} }} }};");
+        fs::write(&config, format!("{start}{rules}")).unwrap();
+        let started = fx.control.join("started");
+        let seen = fx.control.join("seen");
+        let out = Command::new(BIN)
+            .current_dir(&fx.root)
+            .env("STARTED", &started)
+            .env("SEEN", &seen)
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert_program_is_gone(&started);
+        assert_restored(&fx.root, "main");
+        // When it is too slow to react, it gets killed. Otherwise it wrote before the files came
+        // back, so that what it wrote counts like the change of a task, and does not fit to the
+        // unstaged changes.
+        let seen = fs::read_to_string(seen).ok();
+        let is_expected = matches!(seen.as_deref(), None | Some("staged main\n"));
+        assert!(is_expected, "{name}: {seen:?}");
+        let is_failure = name != "passes" || seen.is_some();
+        assert_eq!(
+            !out.status.success(),
+            is_failure,
+            "{name}: {}",
+            stderr(&out)
+        );
+    }
+}
+
+/// The user hears where the unstaged changes are when nothing brings them back.
+#[test]
+fn a_late_error_does_not_hide_how_to_recover() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let config_text = "export default { '*.md': () => {\n\
+                       setTimeout(() => { throw new Error('late failure'); }, 50);\n\
+                       return `sh -c 'sleep 0.2; echo generated > README.md'`; } };";
+    for args in [["--no-revert"], ["--no-stash"]] {
+        let fx = Fixture::new("late-error");
+        prepare_partial(&fx.root, "main");
+        let config = fx.control.join("config.mjs");
+        fs::write(&config, config_text).unwrap();
+        let out = Command::new(BIN)
+            .current_dir(&fx.root)
+            .args(args)
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        let text = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{text}");
+        assert!(text.contains("late failure"), "{text}");
+        assert!(text.contains("failed after it loaded"), "{text}");
+        let patch = text.lines().find(|line| line.contains(".git/"));
+        let patch = fs::read_to_string(patch.expect(&text).trim()).unwrap();
+        assert!(patch.contains("unstaged main"), "{patch}");
+    }
+}
+
+/// The same when a command fails while other code still runs.
+#[test]
+fn code_of_a_config_does_not_change_files_after_a_rollback() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let fx = Fixture::new("config-rollback");
+    prepare_partial(&fx.root, "main");
+    let config = fx.control.join("config.mjs");
+    let text = "import { spawn } from 'node:child_process';\n\
+                export default { '*.md': () => {\n\
+                spawn('sleep 0.5; echo generated > README.md', { shell: true });\nreturn 'false'; } };";
+    fs::write(&config, text).unwrap();
+    let out = run_staged(&fx.root, &config);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    thread::sleep(Duration::from_millis(800));
+    assert_restored(&fx.root, "main");
+}
+
 /// A signal ignored by the parent stays ignored: under `nohup`, a hangup must not abort the
 /// commit.
 #[test]

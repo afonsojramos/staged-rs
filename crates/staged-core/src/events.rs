@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::RunStatus;
 use crate::git::state::RecoveryInfo;
+use crate::resolver::ResolveError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RollbackReason {
@@ -109,6 +110,10 @@ pub enum Event<'a> {
         label: &'a str,
         success: bool,
         duration: Duration,
+    },
+    /// Code of a resolver failed when no task ran any more. The run fails as with a failed task.
+    ResolverFailed {
+        error: &'a ResolveError,
     },
     ApplyingChanges {
         targeted_count: usize,

@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -310,28 +310,9 @@ fn spawn_and_wait_cancellable(
         cmd.env("PATH", path_val);
     }
 
-    configure_process_group(&mut cmd);
-
-    let mut child = cmd.spawn()?;
-    let mut job_guard = match attach_windows_job(&child) {
-        Ok(guard) => Some(guard),
-        Err(err) => {
-            // Never resume a child that could not be placed in the Job Object: cancellation
-            // would otherwise fail to kill grandchildren holding inherited pipes.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(err);
-        }
-    };
-    if let Err(err) = resume_windows_process(&mut child) {
-        let _ = job_guard.take();
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(err);
-    }
-
-    let mut child_stdout = child.stdout.take();
-    let mut child_stderr = child.stderr.take();
+    let mut tree = ProcessTree::spawn(&mut cmd)?;
+    let mut child_stdout = tree.child.stdout.take();
+    let mut child_stderr = tree.child.stderr.take();
 
     thread::scope(|scope| {
         let out_handle = scope.spawn(move || {
@@ -352,7 +333,7 @@ fn spawn_and_wait_cancellable(
         let mut was_cancelled = false;
         let started = Instant::now();
         let status = loop {
-            if let Some(status) = child.try_wait()? {
+            if let Some(status) = tree.child.try_wait()? {
                 break status;
             }
             if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
@@ -360,11 +341,7 @@ fn spawn_and_wait_cancellable(
                 if cfg!(windows) {
                     let_git_write_the_index(index_lock);
                 }
-                // Close Windows job handle first (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) so
-                // grandchildren release inherited stdout/stderr pipes before joining readers.
-                let _ = job_guard.take();
-                terminate_process_tree(&mut child);
-                break child.wait()?;
+                break tree.kill()?;
             }
             thread::sleep(poll_interval(started.elapsed()));
         };
@@ -382,6 +359,75 @@ fn spawn_and_wait_cancellable(
             })
         }
     })
+}
+
+/// A child process, and everything that it starts: a process group on Unix, and a Job Object on
+/// Windows.
+pub struct ProcessTree {
+    child: Child,
+    job: Option<Job>,
+    /// Another process can have the ID of the child after somebody waited for it, so nothing may
+    /// send a signal to its group any more.
+    is_over: bool,
+}
+
+#[cfg(windows)]
+type Job = WindowsJobGuard;
+#[cfg(not(windows))]
+type Job = ();
+
+impl ProcessTree {
+    pub fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
+        configure_process_group(cmd);
+        let mut child = cmd.spawn()?;
+        // Never resume a child that could not be placed in the Job Object: `kill` would otherwise
+        // leave grandchildren behind that hold inherited pipes.
+        let job = attach_windows_job(&child).and_then(|job| {
+            resume_windows_process(&mut child)?;
+            Ok(job)
+        });
+        match job {
+            Ok(job) => Ok(Self {
+                child,
+                job: Some(job),
+                is_over: false,
+            }),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(err)
+            }
+        }
+    }
+
+    /// For its pipes. To wait for it, use [`Self::try_wait`].
+    pub fn child(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    /// How the child ended, if it did. This then also ends everything that it left running.
+    pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.end_all();
+        }
+        Ok(status)
+    }
+
+    /// Ends all processes of the tree. The ones that do not react within 200 ms are killed.
+    pub fn kill(&mut self) -> std::io::Result<ExitStatus> {
+        self.end_all();
+        self.child.wait()
+    }
+
+    fn end_all(&mut self) {
+        if !std::mem::replace(&mut self.is_over, true) {
+            // Close the job handle first (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE), so that
+            // grandchildren release inherited pipes before anyone waits for these.
+            let _ = self.job.take();
+            terminate_process_tree(&mut self.child);
+        }
+    }
 }
 
 /// Windows gives a killed process no chance to clean up, so a `git add` would leave its lock behind

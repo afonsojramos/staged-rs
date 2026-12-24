@@ -222,6 +222,8 @@ pub struct GitSession {
     /// Pre-task disk fingerprints used in `--no-stash` mode so pre-existing unstaged edits on
     /// partially-staged files are not mistaken for task mutations.
     pre_task_fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
+    /// `None` when no code of a resolver ran.
+    resolver: Option<ResolverWatch>,
     /// Tree of the index right before the tasks. `None` when nothing needs the comparison.
     pre_task_index_tree: Option<String>,
     /// Checksum of the index file at the same moment, which usually shows that no comparison is
@@ -257,6 +259,7 @@ impl GitSession {
             include_untracked: false,
             backup: None,
             pre_task_fingerprints: None,
+            resolver: None,
             pre_task_index_tree: None,
             pre_task_index_checksum: None,
             tasks_changed_nothing: None,
@@ -311,6 +314,10 @@ impl GitSession {
             if hidden.contains(path.as_str()) && !self.is_checked_out(&path) {
                 continue;
             }
+            let is_watched = self.resolver.as_ref().is_some_and(|it| it.changes_count);
+            if is_watched && !self.had_edits(&path) {
+                continue;
+            }
             let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(&path));
             map.insert(path, fingerprint);
         }
@@ -319,6 +326,46 @@ impl GitSession {
         self.pre_task_index_checksum = index_checksum(&self.snapshot.index_file);
         self.worktree_touched = true;
         Ok(())
+    }
+
+    /// Whether a tracked file was different from the index when the run started.
+    fn had_edits(&self, path: &str) -> bool {
+        let RepoSnapshot {
+            unstaged_tracked,
+            worktree_deleted,
+            intent_to_add,
+            ..
+        } = &self.snapshot;
+        [unstaged_tracked, worktree_deleted, intent_to_add]
+            .iter()
+            .any(|paths| paths.iter().any(|edited| edited == path))
+    }
+
+    /// Remember the unstaged edits that are not hidden, before code of a resolver runs. With
+    /// `changes_count`, the files that it changes count as changed by the tasks.
+    pub(crate) fn watch_resolver(&mut self, changes_count: bool) {
+        let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
+        let edits = self.snapshot.unstaged_tracked.iter();
+        let edits = edits.filter(|path| !hidden.contains(path.as_str()));
+        let edits = edits.map(|path| {
+            let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(path));
+            (path.clone(), fingerprint)
+        });
+        self.resolver = Some(ResolverWatch {
+            edits: edits.collect(),
+            changes_count,
+        });
+    }
+
+    /// Files with unstaged edits that changed since [`Self::watch_resolver`].
+    pub(crate) fn edits_changed_by_resolver(&self) -> Vec<String> {
+        let edits = self.resolver.iter().flat_map(|it| &it.edits);
+        edits
+            .filter(|(path, before)| {
+                *before != file_fingerprint(&self.snapshot.repo_root.join(path))
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
     }
 
     /// Tracked files that differ from the index. Submodules are left out, as in inspection, and
@@ -2691,6 +2738,14 @@ fn raw_entry_fingerprint(path: &Path) -> Result<Option<RawEntryFingerprint>, Git
         hash_fwd,
         hash_rev,
     }))
+}
+
+/// What to compare with after code of a resolver ran.
+#[derive(Debug)]
+struct ResolverWatch {
+    /// Files with unstaged edits that are not hidden, with their content.
+    edits: Vec<(String, Option<Fingerprint>)>,
+    changes_count: bool,
 }
 
 /// A 3-way merge result to write back: path, merged content, and executable bit.

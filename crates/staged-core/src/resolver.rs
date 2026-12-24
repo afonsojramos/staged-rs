@@ -20,6 +20,12 @@ pub enum ResolveError {
     InvalidInput { pattern: String, reason: String },
     #[error("command resolution failed: {0}")]
     Custom(String),
+    /// Files with unstaged changes, which nobody else has a copy of.
+    #[error(
+        "code of the config changed files that have unstaged changes: {0}. Stage these changes \
+         first, or let the config leave the files alone"
+    )]
+    ChangedEdits(String),
 }
 
 /// Input handed to a [`CommandResolver`] after staged files are discovered.
@@ -32,6 +38,11 @@ pub struct ResolveContext<'a> {
     /// commands with file names already interpolated (lint-staged function tasks) uses it to
     /// split the file list itself.
     pub max_arg_length: usize,
+    /// Tracked files of which the run hides the unstaged changes, relative to `repo_root`. When
+    /// [`CommandResolver::is_pure_for`] sees them, they still have these changes.
+    pub hidden: &'a [String],
+    /// Whether the run also hides files that Git does not track.
+    pub hides_untracked: bool,
 }
 
 impl<'a> ResolveContext<'a> {
@@ -319,6 +330,13 @@ pub trait CommandResolver: Send + Sync {
     fn started(&self, _repo_root: &Path) {}
 
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError>;
+
+    /// Called after [`Self::resolve`], when no task runs any more, and before the run keeps or
+    /// undoes changes. `succeeded` says whether the tasks passed. A resolver that runs code of the
+    /// user has to end it here, because it could still change files. An error fails the run.
+    fn finished(&self, _succeeded: bool) -> Result<(), ResolveError> {
+        Ok(())
+    }
 }
 
 /// A rule whose commands are known up front.

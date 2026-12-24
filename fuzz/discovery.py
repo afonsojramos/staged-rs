@@ -15,9 +15,9 @@ means:
   with `../` when that comes before it. In staged, both match the file, and so do such patterns of
   all other configs.
 - A manifest without rules is always next to another config.
-- When there is a broken config, the closest directory of a staged file also has one that works. The
-  values are never wrong. staged does not notice wrong values in a JavaScript config that it does not
-  have to load.
+- When there is a broken config, the closest directory of a staged file also has one that works.
+- When the values of a config are wrong, no code computes them. staged does not notice wrong values in
+  a program that it does not have to load.
 - A link has the extension of the file that it leads to, and is no manifest. lint-staged looks at the
   name of that file.
 """
@@ -42,6 +42,7 @@ NAMES += [f"lint-staged.config.{ending}" for ending in ["mjs", "cjs", "js", "mts
 SCRIPTS = (".mjs", ".cjs", ".js", ".ts", ".mts")
 BROKEN = ["throw new Error('broken')", "not a program", "export default undefined", "export {}"]
 BROKEN += ["import 'no-such-package'\nexport default {}", "const up = '../*'\nthrow up"]
+WRONG = ["{}", "{ '*.ts': null }", "{ '*': ['a', [['b']]] }", "{ '*.md': true, '*': 'a' }"]
 # The order of `localeCompare`, which only looks at the case of letters in equal paths.
 ORDER = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -68,6 +69,11 @@ class Case:
         for directory in OTHER_DIRECTORIES:
             if directory not in configured and rng.random() < 0.3:
                 self.write_broken(rng, self.repo / directory)
+        if rng.random() < 0.05:
+            directory = rng.choice(OTHER_DIRECTORIES)
+            write(self.repo / directory / rng.choice(["lint-staged.config.mjs", ".lintstagedrc.js"]), [
+                f"export default {rng.choice(WRONG)};"
+            ])
         git(self.repo, "add", "--all")
         git(self.repo, "commit", "-q", "--allow-empty", "-m", "init")
 

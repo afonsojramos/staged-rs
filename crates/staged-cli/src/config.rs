@@ -217,7 +217,13 @@ impl CommandList {
                 };
                 commands
                     .iter()
-                    .filter_map(|command| CommandSpec::parse_command_string(command))
+                    .filter_map(|command| {
+                        let returned = command.strip_prefix(js_text::RETURNED);
+                        let mut spec =
+                            CommandSpec::parse_command_string(returned.unwrap_or(command))?;
+                        spec.append_files = returned.is_none();
+                        Some(spec)
+                    })
                     .collect::<Vec<_>>()
             })
             .filter(|step| !step.is_empty())
@@ -466,7 +472,7 @@ impl NamedRule {
             return Err(format!("rule `{name}` needs a `fix` or a `check` command"));
         };
         for command in steps.iter_mut().flatten() {
-            command.append_files = self.pass_files;
+            command.append_files &= self.pass_files;
         }
         Ok(StaticRule {
             label: name.to_owned(),

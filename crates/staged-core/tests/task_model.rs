@@ -1426,6 +1426,150 @@ fn a_resolver_is_called_at_the_right_moments() {
     assert_eq!(on_disk, format!("{STAGED}unstaged\n"));
 }
 
+/// A resolver that runs code of the user can end it before the run keeps or undoes changes. Whatever
+/// it still writes is not lost on the user.
+#[test]
+fn a_resolver_hears_when_no_task_runs_any_more() {
+    struct Callback(bool);
+    impl TaskCallback for Callback {
+        fn run(&self, _files: &[String]) -> CallbackResult {
+            CallbackResult {
+                success: self.0,
+                output: String::new(),
+            }
+        }
+    }
+    struct Finishing {
+        root: PathBuf,
+        /// Whether the task passes, or `None` without a task.
+        task: Option<Result<bool, &'static str>>,
+        end: Result<(), &'static str>,
+        heard: Mutex<Vec<bool>>,
+    }
+    impl CommandResolver for Finishing {
+        fn is_pure_for(&self, ctx: &ResolveContext<'_>) -> bool {
+            assert_eq!(ctx.hidden, ["a.txt"]);
+            assert!(!ctx.hides_untracked);
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let Some(task) = self.task else {
+                return Ok(Vec::new());
+            };
+            let passes = task.map_err(|error| ResolveError::Custom(error.to_owned()))?;
+            let action = TaskAction::Callback {
+                title: "task".to_owned(),
+                callback: Arc::new(Callback(passes)),
+                cwd: None,
+            };
+            let files = ctx.staged_files.iter().map(|it| it.repo_path.clone());
+            Ok(vec![ResolvedTask::new(
+                "task",
+                vec![vec![action]],
+                files.collect(),
+            )])
+        }
+        fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+            self.heard.lock().unwrap().push(succeeded);
+            fs::write(self.root.join("a.txt"), "late\n").unwrap();
+            self.end
+                .map_err(|error| ResolveError::Custom(error.to_owned()))
+        }
+    }
+
+    for (task, end, heard, expected) in [
+        (Some(Ok(true)), Ok(()), true, Ok(RunStatus::MergeConflict)),
+        (
+            Some(Ok(true)),
+            Err("late error"),
+            true,
+            Ok(RunStatus::TaskFailed),
+        ),
+        (Some(Ok(false)), Ok(()), false, Ok(RunStatus::TaskFailed)),
+        (
+            Some(Ok(false)),
+            Err("late error"),
+            false,
+            Ok(RunStatus::TaskFailed),
+        ),
+        (
+            Some(Err("no task")),
+            Err("late error"),
+            false,
+            Err("no task"),
+        ),
+        (None, Ok(()), true, Ok(RunStatus::NoMatchingTasks)),
+        (None, Err("late error"), true, Err("late error")),
+    ] {
+        let repo = Repo::new("finished");
+        repo.stage_partial();
+        let resolver = Finishing {
+            root: repo.root.clone(),
+            task,
+            end,
+            heard: Mutex::default(),
+        };
+        let sink = Recorder::default();
+        let outcome = staged_core::run(&repo.options(), &resolver, &sink, &CancelToken::new());
+        let context = format!("{task:?} {end:?}");
+        match (outcome, expected) {
+            (Ok(outcome), Ok(status)) => assert_eq!(outcome.status, status, "{context}"),
+            (Err(error), Err(message)) => {
+                assert!(error.to_string().contains(message), "{context}: {error}");
+            }
+            (outcome, _) => panic!("{context}: {outcome:?}"),
+        }
+        assert_eq!(*resolver.heard.lock().unwrap(), [heard], "{context}");
+        let on_disk = fs::read_to_string(repo.root.join("a.txt")).unwrap();
+        assert_eq!(on_disk, format!("{STAGED}unstaged\n"), "{context}");
+        assert_eq!(repo.git(&["show", ":a.txt"]), STAGED, "{context}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_process_tree_ends_with_everything_it_started() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let is_running = |pid: &str| {
+        let status = Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status();
+        status.unwrap().success()
+    };
+    let mut command = Command::new("sh");
+    // The second one does not react to a request to end.
+    let script = "sleep 30 & echo $!; (trap '' TERM; sleep 30) & echo $!; wait";
+    command.args(["-c", script]).stdout(Stdio::piped());
+    let mut tree = staged_core::exec::ProcessTree::spawn(&mut command).unwrap();
+    let stdout = BufReader::new(tree.child().stdout.take().unwrap());
+    let pids: Vec<String> = stdout.lines().take(2).map(Result::unwrap).collect();
+    assert!(pids.iter().all(|pid| is_running(pid)), "{pids:?}");
+    assert!(!tree.kill().unwrap().success());
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!pids.iter().any(|pid| is_running(pid)), "{pids:?}");
+
+    // Also when the first one ends by itself, and then its status stays the same.
+    let mut command = Command::new("sh");
+    let script = "sleep 30 >&2 & echo $!; exit 7";
+    command.args(["-c", script]).stdout(Stdio::piped());
+    let mut tree = staged_core::exec::ProcessTree::spawn(&mut command).unwrap();
+    let stdout = BufReader::new(tree.child().stdout.take().unwrap());
+    let pid = stdout.lines().next().unwrap().unwrap();
+    let status = loop {
+        if let Some(status) = tree.try_wait().unwrap() {
+            break status;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(status.code(), Some(7));
+    assert_eq!(tree.kill().unwrap().code(), Some(7));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert!(!is_running(&pid));
+}
+
 /// After `git rm --cached`, only the disk has the file. A rollback restores its bytes and its
 /// permissions, although Git would change both.
 #[cfg(unix)]

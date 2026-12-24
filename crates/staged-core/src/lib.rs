@@ -262,16 +262,24 @@ pub fn run(
     // so commits with zero matching rules exit in ~5ms with zero repo mutation.
     let mut resolved_tasks: Option<Vec<ResolvedTask>> = None;
     let mut cache_plan: Option<CachePlan> = None;
+    let hidden = if is_merged {
+        hidden_paths(options, &session)
+    } else {
+        Vec::new()
+    };
     let pre_ctx = ResolveContext {
         repo_root: &session.snapshot().repo_root,
         cwd: &options.cwd,
         staged_files: &session.snapshot().staged_files,
         matcher: &matcher,
         max_arg_length,
+        hidden: &hidden,
+        hides_untracked: options.hide_all,
     };
     if resolver.is_pure_for(&pre_ctx) {
         let tasks = resolver.resolve(&pre_ctx)?;
         if tasks.is_empty() {
+            resolver.finished(true)?;
             session.mark_finalized();
             sink.on_event(Event::NoMatchingTasks);
             sink.on_event(Event::Completed {
@@ -288,6 +296,7 @@ pub fn run(
         // Everything passed before: exit without a backup or touching the working tree.
         let plan = CachePlan::new(options, &session, &tasks, max_arg_length, sink);
         if plan.all_cached() && !cancel.is_cancelled() {
+            resolver.finished(true)?;
             let task_results = CachePlan::report_all_cached(&tasks, sink);
             session.mark_finalized();
             sink.on_event(Event::Completed {
@@ -332,14 +341,40 @@ pub fn run(
     let tasks = if let Some(t) = resolved_tasks {
         t
     } else {
+        session.watch_resolver(options.fail_on_changes);
         let ctx = ResolveContext {
             repo_root: &session.snapshot().repo_root,
             cwd: &options.cwd,
             staged_files: &session.snapshot().staged_files,
             matcher: &matcher,
             max_arg_length,
+            hidden: &hidden,
+            hides_untracked: options.hide_all,
         };
-        match resolver.resolve(&ctx) {
+        let tasks = match resolver.resolve(&ctx) {
+            Ok(tasks) => {
+                // Without tasks, a rollback follows, which brings the edits back.
+                let changed = if tasks.is_empty() && options.stash {
+                    Vec::new()
+                } else {
+                    session.edits_changed_by_resolver()
+                };
+                if !changed.is_empty() {
+                    let _ = resolver.finished(false);
+                    Err(ResolveError::ChangedEdits(changed.join(", ")))
+                } else if tasks.is_empty() {
+                    resolver.finished(true).map(|()| tasks)
+                } else {
+                    Ok(tasks)
+                }
+            }
+            Err(err) => {
+                // The first error says more.
+                let _ = resolver.finished(false);
+                Err(err)
+            }
+        };
+        match tasks {
             Ok(tasks) if tasks.is_empty() => {
                 if options.stash || session.is_hidden() {
                     session.rollback(false)?;
@@ -360,17 +395,7 @@ pub fn run(
             }
             Ok(tasks) => tasks,
             Err(err) => {
-                if options.stash && options.revert {
-                    sink.on_event(Event::RollbackStarted {
-                        reason: RollbackReason::ResolveFailed,
-                    });
-                    session.rollback(false)?;
-                    sink.on_event(Event::RollbackFinished {
-                        preserved_recovery: false,
-                    });
-                } else {
-                    session.keep_task_changes()?;
-                }
+                undo_after_resolver_failure(options, &mut session, sink)?;
                 return Err(EngineError::Resolve(err));
             }
         }
@@ -383,7 +408,10 @@ pub fn run(
         Some(plan) => plan,
         None => CachePlan::new(options, &session, &tasks, max_arg_length, sink),
     };
-    session.snapshot_pre_task_worktree(options.fail_on_staged_changes)?;
+    if let Err(err) = session.snapshot_pre_task_worktree(options.fail_on_staged_changes) {
+        let _ = resolver.finished(false);
+        return Err(err.into());
+    }
 
     let repo_to_file: HashMap<&str, &StagedFile> = session
         .snapshot()
@@ -414,7 +442,15 @@ pub fn run(
         cached: &cache_plan.cached,
         inputs: inputs_cache.as_ref(),
     };
-    let sched = scheduler::run_tasks(&tasks, &repo_to_file, &schedule, &exec);
+    let mut sched = scheduler::run_tasks(&tasks, &repo_to_file, &schedule, &exec);
+    if let Err(err) = resolver.finished(!sched.cancelled && !sched.any_failed) {
+        if cancel.is_cancelled() {
+            sched.cancelled = true;
+        } else if !sched.any_failed {
+            sink.on_event(Event::ResolverFailed { error: &err });
+            sched.any_failed = true;
+        }
+    }
     #[cfg(windows)]
     if sched.cancelled || sched.any_failed {
         session.remove_lock_of_killed_task();
@@ -584,6 +620,28 @@ pub fn run(
     });
 
     Ok(outcome)
+}
+
+/// No task ran yet.
+fn undo_after_resolver_failure(
+    options: &RunOptions,
+    session: &mut GitSession,
+    sink: &dyn EventSink,
+) -> Result<(), GitError> {
+    if options.stash {
+        sink.on_event(Event::RollbackStarted {
+            reason: RollbackReason::ResolveFailed,
+        });
+        session.rollback(false)?;
+        sink.on_event(Event::RollbackFinished {
+            preserved_recovery: false,
+        });
+    } else if let Some(recovery) = session.keep_task_changes()? {
+        sink.on_event(Event::MergeConflict {
+            recovery: &recovery,
+        });
+    }
+    Ok(())
 }
 
 /// Which tasks a run can skip, how to remember the ones that pass, and which ones wait for others.

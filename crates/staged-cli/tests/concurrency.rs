@@ -1474,14 +1474,38 @@ fn git_dropping_its_index_mid_run_fails_without_recreating_it() {
     }
 }
 
-/// Runs `staged` with the index that `git commit -a` passes to a hook. `script` can delete it, as Git
-/// does when its commit dies.
+/// How a `script` makes Git's index disappear: right away, or before or after the next time that
+/// `staged` compares the files with it.
+const DROPS: [&str; 3] = [
+    "rm \"$GIT_INDEX_FILE\"",
+    "touch .git/drop-before",
+    "touch .git/drop-after",
+];
+
+/// Runs `staged` with the index that `git commit -i` passes to a hook. Git deletes it when its commit
+/// dies, which `script` does with one of [`DROPS`].
 fn run_with_git_index(fx: &Fixture, script: &str, flags: &[&str]) -> Output {
     let index = fx.root.join(".git/index.lock");
     fs::copy(fx.root.join(".git/index"), &index).unwrap();
+    let bin = fx.control.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let wrapper = "#!/bin/sh
+        PATH=${PATH#*:}
+        drop() {
+            case \"$*\" in *'diff --name-only'*) test ! -e \".git/$when\" || rm -f .git/index.lock ;; esac
+        }
+        when=drop-before; drop \"$@\"
+        git \"$@\"
+        code=$?
+        when=drop-after; drop \"$@\"
+        exit $code";
+    fs::write(bin.join("git"), wrapper).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
     let out = Command::new(BIN)
         .current_dir(&fx.root)
         .env("GIT_INDEX_FILE", &index)
+        .env("PATH", format!("{}:{path}", bin.display()))
         .arg("--config")
         .arg(fx.config_running("task", script))
         .args(flags)
@@ -1489,6 +1513,88 @@ fn run_with_git_index(fx: &Fixture, script: &str, flags: &[&str]) -> Output {
         .unwrap();
     assert!(!index.exists(), "staged re-created Git's index.lock");
     out
+}
+
+/// Without its index, Git finds no changes. What a task changed in a file with hidden edits has to
+/// stay all the same when the run does not revert.
+#[test]
+fn a_dropped_index_does_not_hide_what_the_tasks_changed() {
+    let base = "1\n2\n3\n4\n5\n";
+    let staged = base.replace('1', "staged");
+    let mine = staged.replace('4', "mine");
+    let appends = "echo task >> \"$1\"";
+    let overlaps = "printf 'staged\\n2\\n3\\ntask\\n5\\n' > \"$1\"";
+    let with_task = format!("{mine}task\n");
+    let only_task = staged.replace('4', "task");
+    for drops in DROPS {
+        for (flags, script, expected, is_back) in [
+            (&[][..], appends, &mine, true),
+            (&["--no-revert"], appends, &with_task, true),
+            (&["--no-stash"], appends, &with_task, true),
+            (&["--no-revert"], overlaps, &only_task, false),
+        ] {
+            let fx = Fixture::new("dropped-index");
+            fs::write(fx.root.join("README.md"), base).unwrap();
+            git(&fx.root, &["commit", "-qam", "lines"]);
+            fs::write(fx.root.join("README.md"), &staged).unwrap();
+            git(&fx.root, &["add", "README.md"]);
+            fs::write(fx.root.join("README.md"), &mine).unwrap();
+
+            let out = run_with_git_index(&fx, &format!("{script}\n{drops}"), flags);
+            let stderr = format!("{flags:?}, {drops}: {}", stderr(&out));
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains("its commit was aborted"), "{stderr}");
+            assert_eq!(read(&fx, "README.md"), *expected, "{stderr}");
+            // The user learns where an edit is that cannot come back.
+            assert_eq!(!stderr.contains("Merge conflict"), is_back, "{stderr}");
+            assert_eq!(fx.backup_refs().is_empty(), is_back, "{stderr}");
+        }
+    }
+}
+
+/// Git runs this hook when it writes any index, also the copy in the backup. After the commit is dead,
+/// the hook must not run for that.
+#[test]
+fn a_dropped_index_runs_no_hook_for_its_copy() {
+    let fx = Fixture::new("dropped-hook");
+    prepare_partial(&fx.root, "main");
+    let hook = fx.root.join(".git/hooks/post-index-change");
+    fs::write(
+        &hook,
+        "#!/bin/sh\ntest ! -e .git/dropped || echo ran >> .git/hook.log\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let script = format!("{}; touch .git/dropped", DROPS[0]);
+    let out = run_with_git_index(&fx, &script, &["--no-revert"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert!(!fx.root.join(".git/hook.log").exists());
+    assert_restored(&fx.root, "main");
+}
+
+/// The changes of the task stay, and are not staged into an index that is gone. When they would not be
+/// staged anyway, the run says nothing about the index.
+#[test]
+fn a_failed_task_keeps_its_changes_when_git_drops_its_index() {
+    for drops in DROPS {
+        for (flag, says_so) in [("--no-revert", true), ("--fail-on-changes", false)] {
+            let fx = Fixture::new("dropped-and-failed");
+            fs::write(fx.root.join("README.md"), "1\n2\n3\n4\n").unwrap();
+            git(&fx.root, &["add", "README.md"]);
+            fs::write(fx.root.join("README.md"), "mine\n2\n3\n4\n").unwrap();
+            let script = format!("echo task >> \"$1\"\n{drops}\nexit 1");
+            let out = run_with_git_index(&fx, &script, &[flag]);
+            let stderr = format!("{flag}, {drops}: {}", stderr(&out));
+            assert_eq!(out.status.code(), Some(1), "{stderr}");
+            assert_eq!(read(&fx, "README.md"), "mine\n2\n3\n4\ntask\n", "{stderr}");
+            assert_eq!(
+                stderr.contains("its commit was aborted"),
+                says_so,
+                "{stderr}"
+            );
+            assert!(fx.backup_refs().is_empty(), "{stderr}");
+        }
+    }
 }
 
 /// The commit is dead, and a file is not back. The user has to learn about both.

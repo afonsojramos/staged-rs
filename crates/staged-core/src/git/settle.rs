@@ -2,9 +2,11 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
+use std::iter;
 use std::path::PathBuf;
 use std::thread;
 
+use super::changes::TaskChanges;
 use super::merge::{MergeFileResult, PartialMergeBatch, merge_partial_files, write_conflict_patch};
 use super::session::GitSession;
 use super::vault::{
@@ -32,8 +34,10 @@ pub struct RecoveryInfo {
     /// `git stash apply --index <backup>` restores the pre-run index and working tree onto a
     /// clean checkout of the same `HEAD`. False for initial commits, which have no `HEAD`.
     pub stash_compatible: bool,
-    /// The run already restored the original index and working tree; the backup is only a
-    /// safety copy. False when `revert` is off and conflicted files keep the task's version.
+    /// The run restores the original index and working tree, so nothing but the patch is left.
+    /// [`Event::MergeConflict`](crate::Event::MergeConflict) comes before that, and the run ends with
+    /// an error if it does not work. False when the run does not revert, and conflicted files keep the
+    /// task's version.
     pub restored: bool,
     /// Run directory kept with the backup (backup index and scratch files). Delete it together
     /// with `backup_ref` after recovering.
@@ -41,31 +45,36 @@ pub struct RecoveryInfo {
     pub conflicted_files: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ApplyOptions {
-    pub fail_on_changes: bool,
-    /// See [`RunOptions::fail_on_staged_changes`](crate::RunOptions::fail_on_staged_changes).
-    pub fail_on_staged_changes: bool,
-    pub allow_empty: bool,
-    pub revert_on_error: bool,
-    pub stage_changes: bool,
+/// What a run stages at its end.
+pub(crate) struct Staging<'a> {
+    /// The files that rules matched.
+    pub targeted: &'a BTreeSet<String>,
+    /// Look whether anything is still staged afterwards.
+    pub refuses_empty: bool,
 }
 
-#[derive(Debug)]
-pub enum ApplyOutcome {
-    Clean {
-        modified_files: Vec<String>,
-    },
-    FailedOnChanges {
-        modified_files: Vec<String>,
-        /// Set when the task changes stay in the working tree and some of them overlap hidden
-        /// unstaged edits, which then live only in the kept backup.
-        recovery: Option<RecoveryInfo>,
-    },
-    EmptyCommit {
-        modified_files: Vec<String>,
-    },
+/// What to do about hidden edits that cannot come back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnConflict {
+    /// Stop as soon as the patch is written. The caller has to undo the run.
+    Stop,
+    /// Leave the version of the tasks on disk, and keep the backup with the edit.
+    Keep,
+}
+
+pub(crate) enum Settled {
+    Done,
+    /// The tasks undid everything that was staged. As in lint-staged, it stays that way, so that the
+    /// user is not stuck with the same formatting-only commit.
+    Empty,
+    /// Some hidden edits overlap what is on disk now.
     Conflict(RecoveryInfo),
+}
+
+/// Files whose hidden edits cannot come back.
+struct Conflicts {
+    tracked: Vec<String>,
+    untracked: Vec<String>,
 }
 
 /// How the hidden edits of the files that tasks changed come back.
@@ -86,482 +95,125 @@ const RUN_PATCH_FILE_NAME: &str = "unstaged-conflict.patch";
 type MergedFile = (String, Vec<u8>, bool);
 
 impl GitSession {
-    /// Phase 5: Stage the tasks' changes, 3-way merge the hidden files they changed, and restore
-    /// untouched hidden edits. When `opts.stage_changes` is `false`, checks `--fail-on-changes`
-    /// without mutating the Git index.
-    pub fn apply_and_merge(
+    /// Keep what the tasks changed: stage it, and merge the hidden edits back into the files.
+    ///
+    /// A conflict is a hidden edit that overlaps a change of a task. The edit is then in a patch.
+    pub fn settle(
         &mut self,
-        targeted_files: &BTreeSet<String>,
-        opts: ApplyOptions,
-    ) -> Result<ApplyOutcome, GitError> {
-        let ApplyOptions {
-            fail_on_changes,
-            fail_on_staged_changes,
-            allow_empty,
-            revert_on_error,
-            stage_changes,
-        } = opts;
-        // lint-staged stages every tracked file a task changes, not only the matched ones, so
-        // generated files and lockfiles join the commit. For `git commit <paths>` it stages
-        // only matched files, because the other paths are not part of that commit.
-        let by_tasks = self.task_changes()?;
-        self.tasks_changed_nothing = Some(by_tasks.is_empty());
-        let changed = by_tasks.files();
-        let modified = self.part_of_commit(&changed, targeted_files);
-
-        if fail_on_changes {
-            let failed_on = if fail_on_staged_changes {
-                merge_unique_paths(&by_tasks.unstaged, &by_tasks.index)
-            } else {
-                self.part_of_commit(&by_tasks.unstaged, targeted_files)
-            };
-            if !failed_on.is_empty() {
-                let recovery = if revert_on_error && self.stash_enabled {
-                    self.rollback(false)?;
-                    None
-                } else {
-                    self.keep_changes(&changed)?
-                };
-                return Ok(ApplyOutcome::FailedOnChanges {
-                    modified_files: failed_on,
-                    recovery,
-                });
-            }
-        }
-
-        // Never mutate the index. If a direct caller hid changes before passing
-        // `stage_changes = false`, still restore hidden edits instead of discarding the vault.
-        if !stage_changes {
-            if self.hidden {
-                if let Some(recovery) = self.keep_changes(&changed)? {
-                    return Ok(ApplyOutcome::Conflict(recovery));
-                }
-            } else {
-                self.cleanup_artifacts(false);
-            }
-            return Ok(ApplyOutcome::Clean {
-                modified_files: modified,
-            });
-        }
-
-        // No hidden files to merge: stage the changed files directly.
-        if !self.hidden {
-            self.stage(&by_tasks, targeted_files)?;
-            if !allow_empty && self.is_staged_diff_empty()? {
-                // Like lint-staged, keep the formatter's revert staged so the user is not stuck
-                // re-committing the same formatting-only diff, and clean up the backup.
-                self.cleanup_artifacts(false);
-                return Ok(ApplyOutcome::EmptyCommit {
-                    modified_files: modified,
-                });
-            }
-            self.cleanup_artifacts(false);
-            return Ok(ApplyOutcome::Clean {
-                modified_files: modified,
-            });
-        }
-
+        changes: &TaskChanges,
+        staging: Option<&Staging<'_>>,
+        on_conflict: OnConflict,
+    ) -> Result<Settled, GitError> {
         // Also the files that are not part of the commit: a task can change them too.
-        let HiddenMerge {
-            files: merged_outputs,
-            conflicted: conflicted_tracked,
-            settled,
-        } = self.merge_hidden_changes(&changed)?;
-        let pre_collided_untracked = self.collided_hidden_untracked();
-        let can_rollback = revert_on_error && self.stash_enabled;
-        let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
-        let deleted_set: HashSet<&str> = self
-            .snapshot
-            .status
-            .worktree_deleted
-            .iter()
-            .map(String::as_str)
-            .collect();
-
-        if !conflicted_tracked.is_empty() || !pre_collided_untracked.is_empty() {
-            let (backup_ref, backup_commit, backup_dir, stash_compatible, orig_index, orig_wt) = {
-                let backup = self
-                    .backup
-                    .as_ref()
-                    .expect("backup must exist when hidden is true");
-                (
-                    backup.backup_ref.clone(),
-                    backup.backup_commit.clone(),
-                    backup.run_dir.clone(),
-                    backup.stash_compatible,
-                    backup.orig_index_tree.clone(),
-                    backup.orig_worktree_tree.clone(),
-                )
-            };
-            let orig_untracked_tree = self
-                .backup
-                .as_ref()
-                .and_then(|b| b.orig_untracked_tree.clone());
-
-            if can_rollback {
-                let mut conflicted_files = conflicted_tracked.clone();
-                conflicted_files.extend(pre_collided_untracked.iter().cloned());
-                // The patch must still exist when the caller reports it (vite-plus#3356). After a
-                // full rollback it is the only artifact left, so it goes to one fixed path per
-                // worktree that the next conflict overwrites; the run lock serializes writers.
-                let patch_destination = self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME);
-                let untracked_diff = orig_untracked_tree.as_deref().and_then(|utree| {
-                    (!pre_collided_untracked.is_empty()).then_some((
-                        empty_tree_for(utree),
-                        utree,
-                        pre_collided_untracked.as_slice(),
-                    ))
-                });
-                let patch_path = write_conflict_patch(
-                    &self.git,
-                    &patch_destination,
-                    &orig_index,
-                    &orig_wt,
-                    &conflicted_tracked,
-                    untracked_diff,
-                )?;
-                self.rollback(false)?;
-                return Ok(ApplyOutcome::Conflict(RecoveryInfo {
-                    patch_path: Some(patch_path),
-                    backup_ref: None,
-                    backup_commit: None,
-                    stash_compatible,
-                    restored: true,
-                    backup_dir: None,
-                    conflicted_files,
-                }));
-            }
-
-            // Cannot/will not roll back (`--no-revert` or `--no-stash`): always write the recovery
-            // patch to a unique per-run destination inside `backup_dir` and keep `backup_dir`
-            // (including `untracked-vault/`) so repeated `--no-stash` conflicts never overwrite
-            // earlier recovery data. Write the initial patch BEFORE mutating disk so a patch write
-            // error still triggers Drop recovery.
-            let patch_destination = backup_dir.join(RUN_PATCH_FILE_NAME);
-            let initial_untracked_diff = orig_untracked_tree.as_deref().and_then(|utree| {
-                (!pre_collided_untracked.is_empty()).then_some((
-                    empty_tree_for(utree),
-                    utree,
-                    pre_collided_untracked.as_slice(),
-                ))
-            });
-            let mut patch_path = write_conflict_patch(
-                &self.git,
-                &patch_destination,
-                &orig_index,
-                &orig_wt,
-                &conflicted_tracked,
-                initial_untracked_diff,
-            )?;
-
-            self.stage(&by_tasks, targeted_files)?;
-            self.write_merged(merged_outputs)?;
-            self.restore_untouched_unstaged(&settled)?;
-            let actual_collided_untracked = self.restore_hidden_untracked_no_overwrite()?;
-
-            let all_collided_untracked =
-                merge_unique_paths(&pre_collided_untracked, &actual_collided_untracked);
-            if all_collided_untracked != pre_collided_untracked {
-                let updated_untracked_diff = orig_untracked_tree.as_deref().and_then(|utree| {
-                    (!all_collided_untracked.is_empty()).then_some((
-                        empty_tree_for(utree),
-                        utree,
-                        all_collided_untracked.as_slice(),
-                    ))
-                });
-                patch_path = write_conflict_patch(
-                    &self.git,
-                    &patch_destination,
-                    &orig_index,
-                    &orig_wt,
-                    &conflicted_tracked,
-                    updated_untracked_diff,
-                )?;
-            }
-
-            let mut conflicted_files = conflicted_tracked;
-            conflicted_files.extend(all_collided_untracked);
-            self.hidden = false;
-
-            let recovery = RecoveryInfo {
-                patch_path: Some(patch_path),
-                backup_ref,
-                backup_commit,
-                stash_compatible,
-                restored: false,
-                backup_dir: Some(backup_dir),
-                conflicted_files,
-            };
-            self.cleanup_artifacts(true);
-            return Ok(ApplyOutcome::Conflict(recovery));
+        let files = changes.files();
+        let merge = self.merge_hidden_changes(&files)?;
+        let mut conflicts = Conflicts {
+            tracked: merge.conflicted,
+            untracked: self.collided_hidden_untracked(),
+        };
+        // An error before this point, or while writing the patch, leaves everything to the rollback.
+        let mut patch = self.write_patch(&conflicts, on_conflict)?;
+        if on_conflict == OnConflict::Stop
+            && let Some(patch) = patch
+        {
+            let recovery = self.recovery(patch, conflicts, on_conflict);
+            return Ok(Settled::Conflict(recovery));
         }
 
-        // 1. Stage `ours` (staged content + task changes) for every changed file.
-        self.stage(&by_tasks, targeted_files)?;
-
-        // 2. Write 3-way merged bytes back to working tree so unstaged edits return cleanly,
-        // preserving any unstaged executable-bit change from Theirs (B).
-        self.write_merged(merged_outputs)?;
-
-        // 3. Restore all hidden unstaged tracked files that needed no merge from backup.index (B).
-        let untouched_restore: Vec<&str> = self
-            .hidden_paths
-            .iter()
-            .map(String::as_str)
-            .filter(|p| !settled.contains(p) && !deleted_set.contains(p))
-            .collect();
-
-        // The index is final after step 1, so check for an empty commit (step 5) while the
-        // working tree is restored from the separate backup index.
-        let (restored, staged_diff_empty) = thread::scope(|scope| {
-            let empty = (!allow_empty).then(|| scope.spawn(|| self.is_staged_diff_empty()));
-            let restored = if untouched_restore.is_empty() {
-                Ok(())
-            } else {
-                let backup_index = &self
-                    .backup
-                    .as_ref()
-                    .expect("backup must exist when hidden is true")
-                    .backup_index;
-                let backup_git = self.git.with_index(backup_index);
-                let stdin = encode_nul_paths(untouched_restore);
-                backup_git.run_locked(CHECK_OUT, &stdin, &self.lock)
-            };
-            (restored, empty.map(join_scoped))
+        if let Some(staging) = staging {
+            self.stage(changes, staging.targeted)?;
+        }
+        self.write_merged(merge.files)?;
+        // The index is final now, so look at it while the other files are restored.
+        let looks = staging.is_some_and(|staging| staging.refuses_empty) && patch.is_none();
+        let (restored, is_empty) = thread::scope(|scope| {
+            let is_empty = looks.then(|| scope.spawn(|| self.is_staged_diff_empty()));
+            let restored = self.restore_untouched_unstaged(&merge.settled);
+            (restored, is_empty.map(join_scoped))
         });
         restored?;
 
-        for del in &self.snapshot.status.worktree_deleted {
-            if hidden_set.contains(del.as_str()) && !settled.contains(del.as_str()) {
-                remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
-            }
+        // Something can appear in the place of a file since the first look, for example because of a
+        // `post-index-change` hook.
+        let late = self.restore_hidden_untracked_no_overwrite()?;
+        let is_new = |path: &String| !conflicts.untracked.contains(path);
+        let late: Vec<String> = late.into_iter().filter(is_new).collect();
+        if !late.is_empty() {
+            conflicts.untracked.extend(late);
+            patch = self.write_patch(&conflicts, on_conflict)?;
         }
-
-        // 4. Restore vaulted untracked files without overwriting existing entries. A file created
-        //    during `stage_paths` (e.g. via a `post-index-change` hook) surfaces here as a late
-        //    collision instead of silently discarding the original.
-        let late_collided = self.restore_hidden_untracked_no_overwrite()?;
-        if !late_collided.is_empty() {
-            let (
-                backup_ref,
-                backup_commit,
-                backup_dir,
-                stash_compatible,
-                orig_index,
-                orig_wt,
-                orig_untracked_tree,
-            ) = {
-                let backup = self
-                    .backup
-                    .as_ref()
-                    .expect("backup must exist when hidden is true");
-                (
-                    backup.backup_ref.clone(),
-                    backup.backup_commit.clone(),
-                    backup.run_dir.clone(),
-                    backup.stash_compatible,
-                    backup.orig_index_tree.clone(),
-                    backup.orig_worktree_tree.clone(),
-                    backup.orig_untracked_tree.clone(),
-                )
-            };
-            let untracked_diff = orig_untracked_tree
-                .as_deref()
-                .map(|utree| (empty_tree_for(utree), utree, late_collided.as_slice()));
-
-            if can_rollback {
-                let patch_destination = self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME);
-                let patch_path = write_conflict_patch(
-                    &self.git,
-                    &patch_destination,
-                    &orig_index,
-                    &orig_wt,
-                    &[],
-                    untracked_diff,
-                )?;
-                self.rollback(false)?;
-                return Ok(ApplyOutcome::Conflict(RecoveryInfo {
-                    patch_path: Some(patch_path),
-                    backup_ref: None,
-                    backup_commit: None,
-                    stash_compatible,
-                    restored: true,
-                    backup_dir: None,
-                    conflicted_files: late_collided,
-                }));
+        if let Some(patch) = patch {
+            let recovery = self.recovery(patch, conflicts, on_conflict);
+            if on_conflict == OnConflict::Keep {
+                self.hidden = false;
+                self.keep_backup();
             }
-
-            let patch_destination = backup_dir.join(RUN_PATCH_FILE_NAME);
-            let patch_path = write_conflict_patch(
-                &self.git,
-                &patch_destination,
-                &orig_index,
-                &orig_wt,
-                &[],
-                untracked_diff,
-            )?;
-            self.hidden = false;
-            let recovery = RecoveryInfo {
-                patch_path: Some(patch_path),
-                backup_ref,
-                backup_commit,
-                stash_compatible,
-                restored: false,
-                backup_dir: Some(backup_dir),
-                conflicted_files: late_collided,
-            };
-            self.cleanup_artifacts(true);
-            return Ok(ApplyOutcome::Conflict(recovery));
+            return Ok(Settled::Conflict(recovery));
         }
 
         self.hidden = false;
-
-        // 5. Reject empty commits unless `allow_empty` is enabled. Like lint-staged, do not roll
-        // back: the staged diff is already empty and unstaged edits are back in the working tree.
-        if staged_diff_empty.transpose()?.unwrap_or(false) {
-            self.cleanup_artifacts(false);
-            return Ok(ApplyOutcome::EmptyCommit {
-                modified_files: modified,
-            });
-        }
-
-        self.cleanup_artifacts(false);
-        Ok(ApplyOutcome::Clean {
-            modified_files: modified,
+        // After an error here, the backup is still needed.
+        let is_empty = is_empty.transpose()?.unwrap_or(false);
+        self.discard_backup();
+        Ok(if is_empty {
+            Settled::Empty
+        } else {
+            Settled::Done
         })
     }
 
-    /// Stage changes made by tasks that ran before a failure when rollback is disabled
-    /// (`--no-stash` or `--no-revert`), then merge back any hidden unstaged edits (matching
-    /// `lint-staged`'s `updateIndex` + `restoreUnstagedChanges`).
-    pub fn apply_after_task_failure(
-        &mut self,
-        targeted_files: &BTreeSet<String>,
-    ) -> Result<(Vec<String>, Option<RecoveryInfo>), GitError> {
-        let by_tasks = self.task_changes()?;
-        let changed = by_tasks.files();
-        let modified = self.part_of_commit(&changed, targeted_files);
-        self.stage(&by_tasks, targeted_files)?;
-        let recovery = self.keep_changes(&changed)?;
-        Ok((modified, recovery))
-    }
-
-    /// End a run without reverting (`--no-revert`, or `--fail-on-changes` without `--revert`):
-    /// leave the task changes in the working tree, unstaged, and give back the hidden unstaged
-    /// edits, merged into the files that tasks changed. Where an edit overlaps a task change,
-    /// the task's version stays and the returned recovery info names the kept backup.
-    pub fn keep_task_changes(&mut self) -> Result<Option<RecoveryInfo>, GitError> {
-        let changed = if self.hidden {
-            self.task_changes()?.files()
-        } else {
-            Vec::new()
+    /// Write the hidden edits that cannot come back to a patch. `None` without conflicts.
+    fn write_patch(
+        &self,
+        conflicts: &Conflicts,
+        on_conflict: OnConflict,
+    ) -> Result<Option<PathBuf>, GitError> {
+        let Conflicts { tracked, untracked } = conflicts;
+        let Some(backup) = &self.backup else {
+            return Ok(None);
         };
-        self.keep_changes(&changed)
-    }
-
-    fn keep_changes(&mut self, changed: &[String]) -> Result<Option<RecoveryInfo>, GitError> {
-        if !self.hidden || self.backup.is_none() {
-            self.hidden = false;
-            self.cleanup_artifacts(false);
+        if tracked.is_empty() && untracked.is_empty() {
             return Ok(None);
         }
-        let HiddenMerge {
-            files: merged,
-            conflicted: conflicted_tracked,
-            settled,
-        } = self.merge_hidden_changes(changed)?;
-        let pre_collided_untracked = self.collided_hidden_untracked();
-
-        let (
-            backup_ref,
-            backup_commit,
-            backup_dir,
-            stash_compatible,
-            orig_index,
-            orig_wt,
-            orig_untracked_tree,
-        ) = {
-            let backup = self.backup.as_ref().expect("checked above");
-            (
-                backup.backup_ref.clone(),
-                backup.backup_commit.clone(),
-                backup.run_dir.clone(),
-                backup.stash_compatible,
-                backup.orig_index_tree.clone(),
-                backup.orig_worktree_tree.clone(),
-                backup.orig_untracked_tree.clone(),
-            )
+        // The patch has to exist when the caller reports it (vite-plus#3356). After a rollback, it is
+        // all that is left, so it goes to one fixed path per worktree that the next conflict
+        // overwrites. The run lock serializes writers. Otherwise it stays next to the backup, where
+        // no later run overwrites it.
+        let patch = match on_conflict {
+            OnConflict::Stop => self.snapshot.git_dir.join(CONFLICT_PATCH_FILE_NAME),
+            OnConflict::Keep => backup.run_dir.join(RUN_PATCH_FILE_NAME),
         };
-        let patch_destination = backup_dir.join(RUN_PATCH_FILE_NAME);
+        let edits = (
+            backup.orig_index_tree.as_str(),
+            backup.orig_worktree_tree.as_str(),
+            tracked.as_slice(),
+        );
+        let hidden_files = backup
+            .orig_untracked_tree
+            .as_deref()
+            .map(|tree| (empty_tree_for(tree), tree, untracked.as_slice()));
+        let diffs: Vec<_> = iter::once(edits).chain(hidden_files).collect();
+        write_conflict_patch(&self.git, &patch, &diffs)?;
+        Ok(Some(patch))
+    }
 
-        // Write the initial conflict patch BEFORE writing merged files or clearing `self.hidden`:
-        // if writing the patch fails, `Drop` still sees `self.hidden == true` and recovers.
-        let mut patch_path = if !conflicted_tracked.is_empty() || !pre_collided_untracked.is_empty()
-        {
-            let untracked_diff = orig_untracked_tree.as_deref().and_then(|utree| {
-                (!pre_collided_untracked.is_empty()).then_some((
-                    empty_tree_for(utree),
-                    utree,
-                    pre_collided_untracked.as_slice(),
-                ))
-            });
-            Some(write_conflict_patch(
-                &self.git,
-                &patch_destination,
-                &orig_index,
-                &orig_wt,
-                &conflicted_tracked,
-                untracked_diff,
-            )?)
-        } else {
-            None
-        };
-
-        self.write_merged(merged)?;
-        self.restore_untouched_unstaged(&settled)?;
-        let actual_collided_untracked = self.restore_hidden_untracked_no_overwrite()?;
-
-        let all_collided_untracked =
-            merge_unique_paths(&pre_collided_untracked, &actual_collided_untracked);
-        if !all_collided_untracked.is_empty()
-            && (patch_path.is_none() || all_collided_untracked != pre_collided_untracked)
-        {
-            let untracked_diff = orig_untracked_tree.as_deref().map(|utree| {
-                (
-                    empty_tree_for(utree),
-                    utree,
-                    all_collided_untracked.as_slice(),
-                )
-            });
-            patch_path = Some(write_conflict_patch(
-                &self.git,
-                &patch_destination,
-                &orig_index,
-                &orig_wt,
-                &conflicted_tracked,
-                untracked_diff,
-            )?);
-        }
-
-        self.hidden = false;
-
-        let mut conflicted = conflicted_tracked;
-        conflicted.extend(all_collided_untracked);
-        if conflicted.is_empty() {
-            self.cleanup_artifacts(false);
-            Ok(None)
-        } else {
-            let info = RecoveryInfo {
-                patch_path,
-                backup_ref,
-                backup_commit,
-                stash_compatible,
-                restored: false,
-                backup_dir: Some(backup_dir),
-                conflicted_files: conflicted,
-            };
-            self.cleanup_artifacts(true);
-            Ok(Some(info))
+    /// What the user needs after a conflict. Nothing is left of the backup when the run is undone.
+    fn recovery(
+        &self,
+        patch: PathBuf,
+        conflicts: Conflicts,
+        on_conflict: OnConflict,
+    ) -> RecoveryInfo {
+        let backup = self.backup.as_ref();
+        let kept = backup.filter(|_| on_conflict == OnConflict::Keep);
+        RecoveryInfo {
+            patch_path: Some(patch),
+            backup_ref: kept.and_then(|backup| backup.backup_ref.clone()),
+            backup_commit: kept.and_then(|backup| backup.backup_commit.clone()),
+            stash_compatible: backup.is_some_and(|backup| backup.stash_compatible),
+            restored: on_conflict == OnConflict::Stop,
+            backup_dir: kept.map(|backup| backup.run_dir.clone()),
+            conflicted_files: [conflicts.tracked, conflicts.untracked].concat(),
         }
     }
 
@@ -713,16 +365,6 @@ fn empty_tree_for(oid: &str) -> &'static str {
     }
 }
 
-fn merge_unique_paths(first: &[String], second: &[String]) -> Vec<String> {
-    let mut out = first.to_vec();
-    for path in second {
-        if !out.contains(path) {
-            out.push(path.clone());
-        }
-    }
-    out
-}
-
 #[cfg(unix)]
 fn apply_executable_bit(path: &std::path::Path, executable: bool) {
     use std::os::unix::fs::PermissionsExt;
@@ -747,6 +389,7 @@ fn apply_executable_bit(_path: &std::path::Path, _executable: bool) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RunOptions;
     use crate::git::Git;
     use crate::git::inspect::{RepoLock, inspect_staged, resolve_repo_paths};
 
@@ -773,7 +416,11 @@ mod tests {
         let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
         let snap = inspect_staged(repo_root, git_dir, &dir, None, true).unwrap();
         let lock = RepoLock::acquire(&snap.git_dir).unwrap();
-        let mut session = GitSession::begin(snap, lock, true).with_hide_untracked(true);
+        let options = RunOptions {
+            hide_all: true,
+            ..RunOptions::default()
+        };
+        let mut session = GitSession::begin(snap, lock, &options);
         session.create_backup().unwrap();
         session.hide_unstaged(false, true).unwrap();
         assert_eq!(session.hidden_untracked.len(), 3);
@@ -789,7 +436,7 @@ mod tests {
         // preserved in `session.hidden_untracked` so rollback restores every single one.
         assert_eq!(session.hidden_untracked.len(), 3);
         session.hidden_untracked[0].vault_path = saved_vault_path;
-        session.rollback(false).unwrap();
+        session.undo().unwrap();
         drop(session);
 
         assert_eq!(

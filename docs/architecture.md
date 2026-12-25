@@ -17,7 +17,7 @@ Every run executes six phases inside a per-worktree lock:
 
 ### 1. Per-worktree locking
 
-Before inspecting Git state, `GitSession` acquires an exclusive OS file lock (`flock` on Unix, `LockFileEx` on Windows) on `<git-dir>/staged.lock` plus an in-process registry keyed by canonical `<git-dir>`. It waits up to 500 ms for another run that is about to end, and then fails.
+Before inspecting Git state, a run acquires an exclusive OS file lock (`flock` on Unix, `LockFileEx` on Windows) on `<git-dir>/staged.lock` plus an in-process registry keyed by canonical `<git-dir>`. It waits up to 500 ms for another run that is about to end, and then fails.
 
 - Because the lock lives in `<git-dir>` (which is unique per linked worktree), two worktrees of the same repository run concurrently without blocking each other.
 - Because the kernel releases the file lock automatically on process exit or `SIGKILL`, a hard crash never leaves a stale lock behind.
@@ -52,7 +52,7 @@ When `hide_partially_staged` or `hide_unstaged` is active, `staged-core` sets `s
 git checkout-index -f -z --stdin
 ```
 
-If `checkout-index` fails partway through, `Drop` still observes `self.hidden == true` and restores the pre-run state instead of deleting the backup.
+If `checkout-index` fails partway through, `abandon` still observes `self.hidden == true` and restores the pre-run state instead of deleting the backup.
 
 ### 5. Scheduling and execution
 
@@ -77,9 +77,40 @@ After tasks finish, `staged-core` detects tracked files modified during the run 
 
 If any file conflicts:
 
-1. `staged-core` writes a neutral binary-safe diff (`git diff --no-ext-diff --no-color --binary`) from `O` to `B` for the conflicted paths before modifying the index or clearing `self.hidden`.
-2. When rollback is enabled (`stash && revert`), `staged-core` rolls back atomically and leaves the conflict patch at `<git-dir>/staged-unstaged.patch`.
-3. When rollback is disabled (`--no-revert` or `--no-stash`), `staged-core` stages task fixes, writes all clean merges back, restores untouched unstaged files, and reports the saved conflict patch path.
+1. `staged-core` writes a neutral binary-safe diff (`git diff --no-ext-diff --no-color --binary`) from `O` to `B` for the conflicted paths before it changes the index or a file.
+2. When the run reverts, `staged-core` rolls back and leaves the conflict patch at `<git-dir>/staged-unstaged.patch`.
+3. Otherwise, `staged-core` stages the changes of the tasks, writes all clean merges back, restores the untouched hidden files, and reports the patch, which is next to the backup.
+
+### How a run ends
+
+`run.rs` has two parts. `Run::work` does everything up to the last task, and returns why it stopped. `Run::end` is the only place that ends a run. It decides what happens to the changes of the tasks, does it, and reports it. The Git session has one operation for each decision, and decides nothing itself:
+
+- `settle` (`git/settle.rs`) keeps the changes. It stages them if it is told to, and merges the hidden edits back.
+- `undo` (`git/rollback.rs`) restores everything from before the run.
+- `abandon` (`git/session.rs`) is for errors and panics. It restores what is not restored yet.
+
+A run reverts by default. It does not with `--no-revert` or `--no-stash`, which `--all` and `--diff` imply. It also does not with `--fail-on-changes`, unless `--revert` or `--check` is set.
+
+| Why the run is over | When it reverts | When it does not |
+| --- | --- | --- |
+| No task had to run | Nothing changed | Nothing changed |
+| All tasks passed | Changes are staged | Changes are staged |
+| All tasks passed, but a hidden edit overlaps a change | Undone, and the edit is also in a patch | Changes are staged |
+| All tasks passed, but they undid everything that was staged | The run fails, and nothing is staged | The run fails, and nothing is staged |
+| All tasks passed, but `--fail-on-changes` refuses what they changed | Undone | Changes stay on disk |
+| A task failed | Undone | Changes are staged. With `--fail-on-changes`, they stay on disk |
+| The run was cancelled | Undone | Changes stay on disk |
+| Code of the config failed before the tasks | Undone | Undone. With `--no-stash`, its changes stay on disk, except in files with hidden edits |
+| Git dropped its index | Undone | Changes stay on disk |
+| Any other error | Undone | Changes stay on disk, except in files with hidden edits |
+
+"Staged" has three exceptions:
+
+- In `git commit <paths>`, only changes to files that a rule matched are staged.
+- With `--all` or `--diff`, a file with only unstaged changes that the tasks could see is not staged.
+- With `--diff`, nothing is staged while the index has conflicts.
+
+Hidden edits come back in every row. The exception is an edit that overlaps a change which stays on disk. The file then keeps the version of the task, and the edit is in a patch and in the backup. The run says where they are.
 
 ### Atomic rollback without `git reset --hard`
 

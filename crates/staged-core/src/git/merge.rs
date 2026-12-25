@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -394,40 +394,18 @@ fn merge_single_flat(
     run_merge_file(git, &base_tmp, &theirs_tmp, repo_path, worktree_executable)
 }
 
-/// Write a unified diff of the pre-run unstaged edits (`O -> B`) for conflicted tracked paths,
-/// plus any collided hidden untracked files (`empty_tree -> U`), into `patch_path`.
-pub(crate) fn write_conflict_patch(
+/// Write one patch with several differences. Each is from one tree to another, for some paths.
+pub(super) fn write_conflict_patch(
     git: &Git,
     patch_path: &Path,
-    orig_index_tree: &str,
-    orig_worktree_tree: &str,
-    conflicted_tracked: &[String],
-    untracked_diff: Option<(&str, &str, &[String])>,
-) -> Result<PathBuf, GitError> {
+    diffs: &[(&str, &str, &[String])],
+) -> Result<(), GitError> {
     let mut patch_bytes = Vec::new();
-    // Chunk path arguments so even large conflict sets stay under Windows' 32KB command-line limit.
-    // Force neutral plumbing-like diff flags so user `.gitconfig` (external diff, textconv, color,
-    // noprefix) and binary files never corrupt the recovery patch.
-    for chunk in conflicted_tracked.chunks(64) {
-        let mut args = vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--binary",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            orig_index_tree,
-            orig_worktree_tree,
-            "--",
-        ];
-        args.extend(chunk.iter().map(String::as_str));
-        let bytes = git.run(&args)?;
-        patch_bytes.extend_from_slice(&bytes);
-    }
-
-    if let Some((empty_tree, untracked_tree, collided_untracked)) = untracked_diff {
-        for chunk in collided_untracked.chunks(64) {
+    for (from, to, paths) in diffs {
+        // Chunk path arguments so even large conflict sets stay under Windows' 32KB command-line
+        // limit. Force neutral plumbing-like diff flags so user `.gitconfig` (external diff,
+        // textconv, color, noprefix) and binary files never corrupt the recovery patch.
+        for chunk in paths.chunks(64) {
             let mut args = vec![
                 "diff",
                 "--no-ext-diff",
@@ -436,18 +414,16 @@ pub(crate) fn write_conflict_patch(
                 "--binary",
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
-                empty_tree,
-                untracked_tree,
+                from,
+                to,
                 "--",
             ];
             args.extend(chunk.iter().map(String::as_str));
-            let bytes = git.run(&args)?;
-            patch_bytes.extend_from_slice(&bytes);
+            patch_bytes.extend(git.run(&args)?);
         }
     }
-
     fs::write(patch_path, patch_bytes)?;
-    Ok(patch_path.to_path_buf())
+    Ok(())
 }
 
 #[cfg(test)]
@@ -456,7 +432,7 @@ mod tests {
 
     #[test]
     fn prefixed_path_limit_selects_flat_fallback_when_exceeded() {
-        let short = PathBuf::from("/tmp/r/.git/staged-run-0123456789abcdef/merge/b");
+        let short = std::path::PathBuf::from("/tmp/r/.git/staged-run-0123456789abcdef/merge/b");
         assert!(!exceeds_prefixed_path_limit(&short, 20));
         assert!(exceeds_prefixed_path_limit(&short, MAX_PREFIXED_PATH));
 

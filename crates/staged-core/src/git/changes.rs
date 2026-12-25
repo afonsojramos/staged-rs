@@ -12,9 +12,9 @@ use super::{GitError, join_scoped};
 
 /// What the tasks of a run changed.
 #[derive(Debug, Default)]
-pub(super) struct TaskChanges {
+pub(crate) struct TaskChanges {
     /// Tracked files whose content or executable bit changed on disk, and that are not staged.
-    pub(super) unstaged: Vec<String>,
+    pub unstaged: Vec<String>,
     /// Files that a task changed and staged completely, so they equal the index.
     pub(super) self_staged: Vec<String>,
     /// Paths whose index entry changed. A task can also stage a deletion, or a part of a file.
@@ -26,8 +26,15 @@ impl TaskChanges {
         self.unstaged.is_empty() && self.index.is_empty()
     }
 
+    /// Every path that is not as it was, on disk or in the index.
+    pub fn paths(&self) -> Vec<String> {
+        let unstaged: HashSet<&String> = self.unstaged.iter().collect();
+        let staged = self.index.iter().filter(|path| !unstaged.contains(path));
+        self.unstaged.iter().chain(staged).cloned().collect()
+    }
+
     /// Every tracked file that is not as it was.
-    pub(super) fn files(&self) -> Vec<String> {
+    pub fn files(&self) -> Vec<String> {
         [self.unstaged.as_slice(), &self.self_staged].concat()
     }
 }
@@ -158,7 +165,13 @@ impl GitSession {
     }
 
     /// What the tasks changed, anywhere in the repository. Empty when no tasks ran.
-    pub(super) fn task_changes(&self) -> Result<TaskChanges, GitError> {
+    pub fn task_changes(&mut self) -> Result<TaskChanges, GitError> {
+        let changes = self.compare()?;
+        self.tasks_changed_nothing = Some(changes.is_empty());
+        Ok(changes)
+    }
+
+    fn compare(&self) -> Result<TaskChanges, GitError> {
         let Some(before) = self.pre_task_fingerprints.as_ref() else {
             return Ok(TaskChanges::default());
         };
@@ -229,11 +242,11 @@ impl GitSession {
         Ok(changes)
     }
 
-    /// Whether the tasks left every tracked file and the index as they were. Compares now unless
-    /// [`Self::apply_and_merge`] already did.
+    /// Whether the tasks left every tracked file and the index as they were. After staging, only
+    /// [`Self::task_changes`] from before knows that.
     pub(crate) fn tasks_changed_nothing(&self) -> bool {
         self.tasks_changed_nothing
-            .unwrap_or_else(|| self.task_changes().is_ok_and(|changes| changes.is_empty()))
+            .unwrap_or_else(|| self.compare().is_ok_and(|changes| changes.is_empty()))
     }
 }
 

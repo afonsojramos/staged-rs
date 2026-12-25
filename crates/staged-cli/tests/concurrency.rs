@@ -9,7 +9,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1472,6 +1472,40 @@ fn git_dropping_its_index_mid_run_fails_without_recreating_it() {
         git(&fx.root, &["add", "README.md"]);
         assert!(fx.backup_refs().is_empty(), "{:?}", fx.backup_refs());
     }
+}
+
+/// Runs `staged` with the index that `git commit -a` passes to a hook. `script` can delete it, as Git
+/// does when its commit dies.
+fn run_with_git_index(fx: &Fixture, script: &str, flags: &[&str]) -> Output {
+    let index = fx.root.join(".git/index.lock");
+    fs::copy(fx.root.join(".git/index"), &index).unwrap();
+    let out = Command::new(BIN)
+        .current_dir(&fx.root)
+        .env("GIT_INDEX_FILE", &index)
+        .arg("--config")
+        .arg(fx.config_running("task", script))
+        .args(flags)
+        .output()
+        .unwrap();
+    assert!(!index.exists(), "staged re-created Git's index.lock");
+    out
+}
+
+/// The commit is dead, and a file is not back. The user has to learn about both.
+#[test]
+fn a_dropped_index_and_a_failed_rollback_are_both_reported() {
+    let fx = Fixture::new("dropped-and-broken");
+    prepare_partial(&fx.root, "main");
+    let script = "git config filter.broken.smudge false
+        git config filter.broken.required true
+        echo '*.md filter=broken' > .git/info/attributes
+        echo changed >> \"$1\"
+        rm \"$GIT_INDEX_FILE\"";
+    let out = run_with_git_index(&fx, script, &[]);
+    let stderr = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("its commit was aborted"), "{stderr}");
+    assert!(stderr.contains("could not restore README.md"), "{stderr}");
 }
 
 /// A plain `git commit` passes `GIT_INDEX_FILE=.git/index`, relative to the top of the worktree.

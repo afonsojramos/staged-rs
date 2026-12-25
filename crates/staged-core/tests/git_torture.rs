@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -3002,6 +3002,189 @@ fn an_executable_bit_from_a_task_is_merged_with_unstaged_edits() {
             }
             repo.assert_no_leftover_artifacts();
         }
+    }
+}
+
+/// What a run reports about its end, with the last line of `a.ts` at that moment.
+struct EndReport {
+    path: PathBuf,
+    seen: Mutex<Vec<String>>,
+    /// Cancelled when the first command is done.
+    cancel: Option<CancelToken>,
+}
+
+impl EventSink for EndReport {
+    fn on_event(&self, event: Event<'_>) {
+        let moment = match event {
+            Event::CommandFinished { .. } => {
+                self.cancel.iter().for_each(CancelToken::cancel);
+                return;
+            }
+            Event::RollbackStarted { reason } => format!("{reason:?} started"),
+            Event::RollbackFinished { preserved_recovery } => {
+                format!("finished, patch: {preserved_recovery}")
+            }
+            Event::MergeConflict { .. } => "conflict".to_owned(),
+            Event::Completed { status, .. } => format!("{status:?}"),
+            _ => return,
+        };
+        let content = fs::read_to_string(&self.path).unwrap();
+        let last = content.lines().last().unwrap();
+        self.seen.lock().unwrap().push(format!("{moment}: {last}"));
+    }
+}
+
+/// A repository with a staged change in the third line of `a.ts`, and an unstaged one in the first. A
+/// new last line can be merged with both.
+fn repo_with_edits(label: &str) -> TempRepo {
+    let repo = TempRepo::new(label);
+    repo.write("a.ts", "one\ntwo\nthree\nend\n");
+    repo.commit_all("init");
+    repo.write("a.ts", "one\ntwo\nstaged\nend\n");
+    repo.git(&["add", "a.ts"]);
+    repo.write("a.ts", "mine\ntwo\nstaged\nend\n");
+    repo
+}
+
+/// How a run ends when its tasks are over, for each reason, with and without `revert`. A rollback is
+/// reported before it starts, and as finished when the files are back.
+#[test]
+fn a_run_ends_in_the_way_that_it_reports() {
+    const PASSES: &str = "echo task >> a.ts";
+    const FAILS: &str = "echo task >> a.ts; exit 1";
+    const OVERLAPS: &str = "echo task > a.ts";
+    const FAILS_AND_OVERLAPS: &str = "echo task > a.ts; exit 1";
+    const RESETS: &str = "git show HEAD:a.ts > a.ts";
+    const FAILS_AND_RESETS: &str = "git show HEAD:a.ts > a.ts; exit 1";
+    let undone = |reason: &str, patch: bool| {
+        let conflict = patch.then(|| "conflict: task".to_owned());
+        let rest = [
+            format!("{reason} started: task"),
+            format!("finished, patch: {patch}: end"),
+            format!("{reason}: end"),
+        ];
+        conflict.into_iter().chain(rest).collect::<Vec<_>>()
+    };
+    let kept = |events: &[&str]| events.iter().map(|&event| event.to_owned()).collect();
+    let (revert, no_revert) = (true, false);
+    let (refuse, allow) = (true, false);
+    // The last column says whether the change of the task is staged.
+    #[rustfmt::skip]
+    let cases = [
+        (PASSES, revert, allow, false, kept(&["Success: task"]), true),
+        (PASSES, no_revert, allow, false, kept(&["Success: task"]), true),
+        (OVERLAPS, revert, allow, false, undone("MergeConflict", true), false),
+        (OVERLAPS, no_revert, allow, false, kept(&["conflict: task", "MergeConflict: task"]), true),
+        (RESETS, revert, allow, false, kept(&["EmptyCommit: end"]), false),
+        (RESETS, no_revert, allow, false, kept(&["EmptyCommit: end"]), false),
+        (PASSES, revert, refuse, false, undone("FailedOnChanges", false), false),
+        (PASSES, no_revert, refuse, false, kept(&["FailedOnChanges: task"]), false),
+        (OVERLAPS, no_revert, refuse, false, kept(&["FailedOnChanges: task"]), false),
+        (FAILS, revert, allow, false, undone("TaskFailed", false), false),
+        (FAILS, no_revert, allow, false, kept(&["TaskFailed: task"]), true),
+        (FAILS, no_revert, refuse, false, kept(&["TaskFailed: task"]), false),
+        (FAILS_AND_OVERLAPS, no_revert, allow, false, kept(&["TaskFailed: task"]), true),
+        (FAILS_AND_RESETS, no_revert, allow, false, kept(&["TaskFailed: end"]), false),
+        (PASSES, revert, allow, true, undone("Cancelled", false), false),
+        (PASSES, no_revert, allow, true, kept(&["Cancelled: task"]), false),
+    ];
+    for (script, reverts, fail_on_changes, cancels, expected, stages) in cases {
+        let case = format!(
+            "{script}, revert: {reverts}, fail on changes: {fail_on_changes}, cancel: {cancels}"
+        );
+        let repo = repo_with_edits("ends");
+        let mut options = repo.options();
+        options.revert = reverts;
+        options.fail_on_changes = fail_on_changes;
+        // The second command never starts when the run is cancelled.
+        let mut rule = writer("*.ts", script);
+        rule.steps.push(vec![sh_cmd("true")]);
+        let cancel = CancelToken::new();
+        let sink = EndReport {
+            path: repo.path().join("a.ts"),
+            seen: Mutex::default(),
+            cancel: cancels.then(|| cancel.clone()),
+        };
+        let outcome =
+            staged_core::run(&options, &StaticRules::new(vec![rule]), &sink, &cancel).unwrap();
+        assert_eq!(*sink.seen.lock().unwrap(), expected, "{case}");
+        let is_staged = repo.git_index_content("a.ts").contains("task");
+        assert_eq!(is_staged, stages, "{case}");
+        // The files that a run changed, or that made it fail.
+        let is_named = match outcome.status {
+            RunStatus::MergeConflict | RunStatus::Cancelled => false,
+            RunStatus::TaskFailed => !reverts && !fail_on_changes,
+            _ => true,
+        };
+        assert_eq!(!outcome.modified_files.is_empty(), is_named, "{case}");
+
+        // The unstaged change is back, or the outcome says where it is.
+        let is_back = repo.read("a.ts").starts_with("mine\n");
+        match outcome.recovery {
+            None => assert!(is_back, "{case}"),
+            Some(recovery) => {
+                assert_eq!(recovery.restored, is_back, "{case}");
+                assert_eq!(recovery.conflicted_files, ["a.ts"], "{case}");
+                let patch = fs::read_to_string(recovery.patch_path.unwrap()).unwrap();
+                assert!(patch.contains("+mine"), "{case}: {patch}");
+            }
+        }
+        if is_back {
+            repo.assert_no_leftover_artifacts();
+        }
+    }
+}
+
+/// No task ran, so a run with a backup undoes what the code of the config changed, also with
+/// `--no-revert`. Without one, only the files with hidden edits are as before.
+#[test]
+fn a_run_whose_config_fails_ends_in_the_way_that_it_reports() {
+    struct BreaksWhileResolving(PathBuf);
+    impl CommandResolver for BreaksWhileResolving {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, _ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            for file in ["a.ts", "b.ts"] {
+                fs::write(self.0.join(file), "task\n").unwrap();
+            }
+            Err(ResolveError::Custom("broken".to_owned()))
+        }
+    }
+    for (stash, reverts) in [(true, true), (true, false), (false, false)] {
+        let repo = repo_with_edits("config-fails");
+        repo.write("b.ts", "b\n");
+        repo.git(&["add", "b.ts"]);
+        repo.git(&["commit", "-q", "-m", "b", "b.ts"]);
+        let mut options = repo.options();
+        options.stash = stash;
+        options.revert = reverts;
+        let sink = EndReport {
+            path: repo.path().join("a.ts"),
+            seen: Mutex::default(),
+            cancel: None,
+        };
+        let resolver = BreaksWhileResolving(repo.path().to_path_buf());
+        let error = staged_core::run(&options, &resolver, &sink, &CancelToken::new()).unwrap_err();
+        assert!(
+            matches!(error, EngineError::Resolve(ResolveError::Custom(_))),
+            "{error}"
+        );
+        let (expected, other): (&[&str], _) = if stash {
+            let events = &["ResolveFailed started: task", "finished, patch: false: end"];
+            (events, "b\n")
+        } else {
+            (&[], "task\n")
+        };
+        assert_eq!(*sink.seen.lock().unwrap(), expected, "stash: {stash}");
+        assert_eq!(
+            repo.read("a.ts"),
+            "mine\ntwo\nstaged\nend\n",
+            "stash: {stash}"
+        );
+        assert_eq!(repo.read("b.ts"), other, "stash: {stash}");
+        assert_eq!(repo.git_index_content("a.ts"), "one\ntwo\nstaged\nend\n");
+        repo.assert_no_leftover_artifacts();
     }
 }
 

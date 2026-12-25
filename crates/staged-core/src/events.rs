@@ -118,6 +118,8 @@ pub enum Event<'a> {
     ApplyingChanges {
         targeted_count: usize,
     },
+    /// Hidden edits overlap what the tasks changed. When the run reverts, the rollback follows. When
+    /// `run` returns an error, only this event says where the edits are.
     MergeConflict {
         recovery: &'a RecoveryInfo,
     },

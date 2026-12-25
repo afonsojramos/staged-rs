@@ -13,7 +13,7 @@ const PATHSPEC_ADD_LIMIT: usize = 100;
 
 impl GitSession {
     /// The changed files that count. `git commit <paths>` only takes the files that rules matched.
-    pub(super) fn part_of_commit(
+    pub fn part_of_commit(
         &self,
         changed: &[String],
         targeted_files: &BTreeSet<String>,

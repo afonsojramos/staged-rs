@@ -401,7 +401,6 @@ fn main() -> ExitCode {
         diff: cli.diff,
         diff_filter: cli.diff_filter,
         max_arg_length: cli.max_arg_length,
-        verbose: cli.verbose,
         // Remove the conflicting color env var so inherited `FORCE_COLOR=1` / `NO_COLOR=1` cannot
         // override the chosen setting or trigger Node's `NO_COLOR ignored` warning.
         task_env: if colors {
@@ -429,7 +428,7 @@ fn main() -> ExitCode {
         }
     }
 
-    let reporter = TerminalReporter::new(options.verbose, cli.quiet, cli.debug);
+    let reporter = TerminalReporter::new(cli.verbose, cli.quiet, cli.debug);
 
     let resolver: Box<dyn CommandResolver> = if let Some(rules) = explicit_rules {
         Box::new(rules)

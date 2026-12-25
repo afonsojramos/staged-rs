@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::access::Access;
 use crate::git::inspect::StagedFile;
-use crate::glob::{GlobError, GlobMatcher, GlobPattern};
+use crate::glob::{GlobError, GlobPattern};
 use crate::inputs::Inputs;
 
 #[derive(Debug, Error)]
@@ -33,7 +33,6 @@ pub struct ResolveContext<'a> {
     pub repo_root: &'a Path,
     pub cwd: &'a Path,
     pub staged_files: &'a [StagedFile],
-    pub matcher: &'a GlobMatcher,
     /// Command-line budget the engine chunks appended file arguments to. A host that generates
     /// commands with file names already interpolated (lint-staged function tasks) uses it to
     /// split the file list itself.

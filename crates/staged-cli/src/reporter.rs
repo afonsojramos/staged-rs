@@ -249,7 +249,6 @@ impl EventSink for TerminalReporter {
                     let why = match reason {
                         RollbackReason::TaskFailed => "task failure",
                         RollbackReason::FailedOnChanges => "--fail-on-changes",
-                        RollbackReason::EmptyCommit => "empty staged diff",
                         RollbackReason::MergeConflict => "merge conflict",
                         RollbackReason::Cancelled => "interrupted",
                         RollbackReason::ResolveFailed => "resolver failure",

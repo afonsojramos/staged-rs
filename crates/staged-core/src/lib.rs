@@ -38,7 +38,7 @@ pub use crate::git::inspect::{StagedFile, StagedState};
 use crate::git::interrupted::Interrupted;
 pub use crate::git::state::RecoveryInfo;
 use crate::git::state::{ApplyOptions, ApplyOutcome, GitSession};
-pub use crate::glob::{GlobError, GlobMatcher, GlobPattern};
+pub use crate::glob::GlobError;
 pub use crate::inputs::Inputs;
 pub use crate::resolver::{
     CallbackResult, CommandResolver, CommandSpec, CompiledPatterns, FilePatterns, ResolveContext,
@@ -114,8 +114,6 @@ pub struct RunOptions {
     pub cache: CacheMode,
     /// Max command-line length before chunking file arguments (24KB Win / 128KB Unix).
     pub max_arg_length: Option<usize>,
-    /// Emit full task stdout/stderr even on success (`--verbose`).
-    pub verbose: bool,
     /// Extra environment variables for every spawned task command, such as `FORCE_COLOR` or
     /// `NO_COLOR` to match the host's color support.
     pub task_env: Vec<(OsString, OsString)>,
@@ -144,7 +142,6 @@ impl Default for RunOptions {
             concurrency,
             cache: CacheMode::default(),
             max_arg_length: None,
-            verbose: false,
             task_env: Vec::new(),
         }
     }
@@ -302,7 +299,6 @@ fn run_in_session(
         });
     }
 
-    let matcher = GlobMatcher;
     let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
 
     // Fast path for pure resolvers: match rules BEFORE creating backups or touching disk,
@@ -318,7 +314,6 @@ fn run_in_session(
         repo_root: &session.snapshot().repo_root,
         cwd: &options.cwd,
         staged_files: &session.snapshot().staged_files,
-        matcher: &matcher,
         max_arg_length,
         hidden: &hidden,
         hides_untracked: options.hide_all,
@@ -393,7 +388,6 @@ fn run_in_session(
             repo_root: &session.snapshot().repo_root,
             cwd: &options.cwd,
             staged_files: &session.snapshot().staged_files,
-            matcher: &matcher,
             max_arg_length,
             hidden: &hidden,
             hides_untracked: options.hide_all,

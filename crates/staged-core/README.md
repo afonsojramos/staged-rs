@@ -55,13 +55,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Type | Purpose |
 | --- | --- |
 | `run` | Entry point that locks the worktree, backs up and hides unstaged edits, runs tasks, stages fixes, and merges unstaged edits back. |
-| `RunOptions` | Configures `cwd`, `repo_root`, `all`, `stash`, `hide_partially_staged`, `hide_unstaged`, `hide_all`, `revert`, `fail_on_changes`, `fail_on_staged_changes`, `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `cache`, `diff`, `diff_filter`, `max_arg_length`, `verbose`, and `task_env`. |
+| `RunOptions` | Configures `cwd`, `repo_root`, `all`, `stash`, `hide_partially_staged`, `hide_unstaged`, `hide_all`, `revert`, `fail_on_changes`, `fail_on_staged_changes`, `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `cache`, `diff`, `diff_filter`, `max_arg_length`, and `task_env`. |
 | `CommandResolver` | Extension point that maps staged files to `ResolvedTask` values. Override `is_pure()` or `is_pure_for()` to return `false` for side-effecting resolvers so they run only after unstaged edits are hidden. `started()` is for resolvers that begin to read files early, and `finished()` for resolvers that run code of the user. |
 | `StaticRules` / `StaticRule` | Built-in pure resolver for rules with sequential steps and nested parallel steps. `StaticRule::new` makes a `lint-staged` rule. Set `access` and `inputs` for a rule that says what it does. |
 | `ResolvedTask` / `Access` / `Inputs` | A task, whether it reads or writes its files (which decides what waits for what), and the files that decide the result of one that reads. |
 | `CacheMode` | Which tasks to skip because they already passed: none, those with inputs (the default), or all. |
 | `TaskAction` | Either `TaskAction::Command(CommandSpec)` (spawned process) or `TaskAction::Callback { title, callback, cwd }` (in-process host callback). |
-| `GlobMatcher` | Zero-dependency `picomatch`-compatible matcher with `!pattern`, extglobs, brace expansion, and dotfiles. |
+| `FilePatterns` | Globs that select files, matched like `picomatch` does in `lint-staged`: `!pattern`, extglobs, brace expansion, and dotfiles. |
 | `Event` / `EventSink` | Non-exhaustive structured lifecycle events (`RepoInspected`, `BackupCreated`, `TaskQueued`, `CommandStarted`, `CommandFinished`, `CommandSkipped`, `TaskFinished`, `MergeConflict`, `Completed`, and others). |
 | `CancelToken` | Thread-safe cancellation flag wired to process-group / Windows Job Object teardown. |
 | `RunOutcome` / `RecoveryInfo` | Final `RunStatus`, modified file list, per-task outputs, and recovery patch/backup ref paths if a merge conflict or non-reverted error occurred. |

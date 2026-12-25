@@ -6,14 +6,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::time::Instant;
+use std::time::{Duration, SystemTime};
 
 use staged_core::git::inspect::RepoLock;
 use staged_core::{
     Access, ApplyOptions, ApplyOutcome, CallbackResult, CancelToken, CommandResolver, CommandSpec,
     EngineError, Event, EventSink, FilePatterns, GitError, GitSession, NoopEventSink,
-    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules,
-    TaskAction, TaskCallback, inspect_repo,
+    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunOutcome, RunStatus, StaticRule,
+    StaticRules, TaskAction, TaskCallback, inspect_repo,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -3039,4 +3040,341 @@ fn git_says_which_paths_it_ignores() {
     for none in [&["a/x.js", "-z"][..], &[]] {
         assert_eq!(ignored(none), Vec::<String>::new());
     }
+}
+
+/// Git stores uppercase, and lowercase is on disk.
+const FILTER: &str = "case $1 in clean) exec tr a-z A-Z;; *) exec tr A-Z a-z;; esac\n";
+
+/// A repository whose `*.bin` files need `tool.sh`, which Git does not track, like Git LFS.
+fn repo_with_filter(label: &str) -> TempRepo {
+    let repo = TempRepo::new(label);
+    repo.write("tool.sh", FILTER);
+    for command in ["clean", "smudge"] {
+        repo.git(&[
+            "config",
+            &format!("filter.demo.{command}"),
+            &format!("sh ./tool.sh {command}"),
+        ]);
+    }
+    repo.git(&["config", "filter.demo.required", "true"]);
+    repo.write(".gitignore", "tool.sh\n");
+    repo.write(".gitattributes", "*.bin filter=demo\n");
+    for file in ["a.ts", "b.ts", "c.bin", "d.bin", "z.ts"] {
+        repo.write(file, "base\n");
+        // Git reads a file again that is as new as the index.
+        let file = fs::File::options()
+            .write(true)
+            .open(repo.path().join(file))
+            .unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+    }
+    repo.commit_all("init");
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    repo
+}
+
+fn run_on_a(repo: &TempRepo, script: &str, options: RunOptions) -> Result<RunOutcome, EngineError> {
+    let rules = StaticRules::new(vec![StaticRule::new("a.ts", vec![sh_cmd(script)])]);
+    let options = RunOptions {
+        cwd: repo.path().to_path_buf(),
+        ..options
+    };
+    staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
+}
+
+const CHANGE_ALL: &str = "for f in a.ts b.ts c.bin z.ts; do echo task >> $f; done";
+
+fn unknown_files(error: &GitError) -> &[String] {
+    match error {
+        GitError::ChangesUnknown { paths, .. } => paths,
+        _ => panic!("{error}"),
+    }
+}
+
+/// Without its filter, Git cannot tell whether a file changed. The others still come back, the error
+/// names that file, and the backup stays.
+#[test]
+fn a_rollback_restores_what_does_not_need_the_broken_filter() {
+    let repo = repo_with_filter("broken-filter");
+    repo.write("z.ts", "staged\n");
+    repo.git(&["add", "z.ts"]);
+    repo.write("z.ts", "staged\nunstaged\n");
+
+    let script = format!("{CHANGE_ALL}; git add b.ts; touch d.bin; rm tool.sh; exit 1");
+    let error = run_on_a(&repo, &script, RunOptions::default()).expect_err("no filter");
+    let message = error.to_string();
+    let EngineError::Git(error) = error else {
+        panic!("{message}");
+    };
+    assert_eq!(unknown_files(&error), ["c.bin", "d.bin"]);
+    assert_eq!(
+        repo.git(&["diff", "--cached", "--name-only"]),
+        "a.ts\nz.ts\n"
+    );
+    for (file, content) in [
+        ("a.ts", "staged\n"),
+        ("b.ts", "base\n"),
+        ("c.bin", "base\ntask\n"),
+        ("d.bin", "base\n"),
+        ("z.ts", "staged\nunstaged\n"),
+    ] {
+        assert_eq!(repo.read(file), content, "{file}");
+    }
+    let backups = repo.git(&["for-each-ref", "refs/staged-backup"]);
+    assert_eq!(backups.lines().count(), 1);
+
+    // The advice works once the filter does.
+    let GitError::ChangesUnknown { tree, .. } = &error else {
+        unreachable!();
+    };
+    repo.write("tool.sh", FILTER);
+    for (advice, output) in [
+        (["diff", "--name-only", tree], "c.bin\n"),
+        (["restore", "--source", tree], ""),
+    ] {
+        let args = [&advice[..], &["--", "c.bin"]].concat();
+        assert_eq!(repo.git(&args), output);
+    }
+    assert!(
+        message.contains(&format!("git diff {tree} -- <file>")),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("git restore --source={tree} -- <file>")),
+        "{message}"
+    );
+    assert_eq!(repo.read("c.bin"), "base\n");
+}
+
+/// The clean filter of a notebook can remove its output, which then only exists on disk.
+#[test]
+fn a_file_that_may_be_unchanged_is_not_written_again() {
+    let repo = repo_with_filter("only-on-disk");
+    repo.git(&["config", "filter.demo.smudge", "cat"]);
+    repo.write("tool.sh", "grep -v OUTPUT\n");
+    repo.write("d.bin", "code\nOUTPUT\n");
+    repo.git(&["add", "c.bin", "d.bin", "a.ts"]);
+    let script = "echo task >> b.ts; touch d.bin; rm tool.sh; exit 1";
+    let error = run_on_a(&repo, script, RunOptions::default()).expect_err("no filter");
+    let EngineError::Git(error) = error else {
+        panic!("{error}");
+    };
+    assert!(
+        unknown_files(&error).contains(&"d.bin".to_owned()),
+        "{error}"
+    );
+    assert_eq!(repo.read("d.bin"), "code\nOUTPUT\n");
+    assert_eq!(repo.read("b.ts"), "base\n");
+}
+
+/// A file can have exactly the content that is in Git, although its filter would change it.
+#[test]
+fn a_file_with_the_content_from_git_is_not_taken_for_unchanged() {
+    let repo = repo_with_filter("stored-content");
+    let script = "git cat-file blob :c.bin > c.bin; rm tool.sh; exit 1";
+    let error = run_on_a(&repo, script, RunOptions::default()).expect_err("no filter");
+    let EngineError::Git(error) = error else {
+        panic!("{error}");
+    };
+    assert_eq!(unknown_files(&error), ["c.bin"]);
+    assert_eq!(repo.read("c.bin"), "BASE\n");
+}
+
+/// A task can change the program of a filter, when Git tracks it.
+#[test]
+fn a_rollback_restores_the_filter_before_the_files_that_need_it() {
+    let repo = repo_with_filter("tracked-filter");
+    repo.write(".gitignore", "\n");
+    repo.git(&["add", "-f", ".gitignore", "tool.sh"]);
+    let script = "echo 'cat > /dev/null; echo garbage' > tool.sh; echo task >> c.bin; exit 1";
+    let outcome = run_on_a(&repo, script, RunOptions::default()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert_eq!(repo.read("c.bin"), "base\n");
+    assert_eq!(repo.read("tool.sh"), FILTER);
+    repo.assert_no_leftover_artifacts();
+
+    // With the changed program, `d.bin` looks changed too. Writing it again would lose the output.
+    let strip = "case $1 in clean) grep -v OUTPUT;; *) cat;; esac\n";
+    repo.write("tool.sh", strip);
+    repo.write("d.bin", "code\nOUTPUT\n");
+    repo.git(&["add", "tool.sh", "c.bin", "d.bin"]);
+    let script = "echo 'echo garbage' > tool.sh; touch d.bin; exit 1";
+    let outcome = run_on_a(&repo, script, RunOptions::default()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert_eq!(repo.read("d.bin"), "code\nOUTPUT\n");
+    assert_eq!(repo.read("tool.sh"), strip);
+}
+
+/// The rollback can bring back the program of a filter itself.
+#[test]
+fn a_rollback_tries_again_when_the_filter_is_back() {
+    for hide_all in [false, true] {
+        let repo = repo_with_filter("filter-is-back");
+        // Either Git tracks the program, or `--hide-all` hides it.
+        repo.write(".gitignore", "\n");
+        repo.git(&["add", ".gitignore"]);
+        if !hide_all {
+            repo.git(&["add", "tool.sh"]);
+        }
+        let script = format!("rm -f tool.sh; {CHANGE_ALL}; exit 1");
+        let options = RunOptions {
+            hide_all,
+            ..RunOptions::default()
+        };
+        let outcome = run_on_a(&repo, &script, options).unwrap();
+        assert_eq!(outcome.status, RunStatus::TaskFailed);
+        for file in ["b.ts", "c.bin", "z.ts"] {
+            assert_eq!(repo.read(file), "base\n", "{file}");
+        }
+        assert_eq!(repo.read("tool.sh"), FILTER);
+        repo.assert_no_leftover_artifacts();
+    }
+}
+
+/// A signal can end Git in the middle of the rollback, here a filter that fails once.
+#[test]
+fn a_rollback_tries_a_failed_file_again() {
+    let repo = repo_with_filter("fails-once");
+    repo.write(
+        ".git/smudge.sh",
+        "if test -e .git/fail; then rm .git/fail; exit 1; fi; exec tr A-Z a-z\n",
+    );
+    repo.git(&["config", "filter.demo.smudge", "sh .git/smudge.sh"]);
+    let script = format!("{CHANGE_ALL}; touch .git/fail; exit 1");
+    let outcome = run_on_a(&repo, &script, RunOptions::default()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert!(!repo.path().join(".git/fail").exists());
+    assert_eq!(repo.read("c.bin"), "base\n");
+    repo.assert_no_leftover_artifacts();
+}
+
+/// `--no-revert` keeps what the tasks did, also when the run ends with an error.
+#[test]
+fn an_error_undoes_nothing_without_revert() {
+    let repo = repo_with_filter("no-revert-error");
+    repo.write("z.ts", "staged\n");
+    repo.git(&["add", "z.ts"]);
+    repo.write("z.ts", "staged\nunstaged\n");
+    let script = "rm tool.sh; for f in a.ts b.ts c.bin; do echo task >> $f; done; exit 1";
+    let options = RunOptions {
+        revert: false,
+        ..RunOptions::default()
+    };
+    run_on_a(&repo, script, options).expect_err("Git cannot compare `c.bin`");
+    for (file, content) in [
+        ("a.ts", "staged\ntask\n"),
+        ("b.ts", "base\ntask\n"),
+        ("c.bin", "base\ntask\n"),
+        ("z.ts", "staged\nunstaged\n"),
+    ] {
+        assert_eq!(repo.read(file), content, "{file}");
+    }
+}
+
+/// Git deletes a file before it runs the filter for the new version. When Git cannot hide a file,
+/// only the backup has the edit then, and the user must learn that.
+#[test]
+fn a_file_that_git_lost_while_hiding_is_named() {
+    let repo = repo_with_filter("cannot-hide");
+    for file in ["b.ts", "c.bin", "z.ts"] {
+        repo.write(file, "staged\n");
+        repo.git(&["add", file]);
+        repo.write(file, "staged\nunstaged\n");
+    }
+    repo.git(&["config", "filter.demo.smudge", "false"]);
+    let error = run_on_a(&repo, "true", RunOptions::default()).expect_err("Git cannot hide it");
+    let message = error.to_string();
+    let EngineError::RollbackFailed { rollback, .. } = error else {
+        panic!("{message}");
+    };
+    let GitError::FilesNotRestored { tree, paths, .. } = rollback else {
+        panic!("{message}");
+    };
+    assert_eq!(paths, ["c.bin"]);
+    for file in ["b.ts", "z.ts"] {
+        assert_eq!(repo.read(file), "staged\nunstaged\n", "{file}");
+    }
+    repo.git(&["config", "filter.demo.smudge", "sh ./tool.sh smudge"]);
+    repo.git(&["restore", &format!("--source={tree}"), "--", "c.bin"]);
+    assert_eq!(repo.read("c.bin"), "staged\nunstaged\n");
+}
+
+/// The user has to know about both, because the next commit takes the index.
+#[test]
+fn a_rollback_reports_every_part_that_failed() {
+    let repo = repo_with_filter("two-errors");
+    let script = "echo task >> b.ts; git add b.ts; echo task >> c.bin; rm tool.sh; \
+                  echo other > .git/index.lock; exit 1";
+    let error = run_on_a(&repo, script, RunOptions::default()).expect_err("two parts failed");
+    let message = error.to_string();
+    let EngineError::Git(GitError::Several(errors)) = error else {
+        panic!("{message}");
+    };
+    let [files, GitError::IndexNotRestored { paths: staged, .. }] = errors.as_slice() else {
+        panic!("{message}");
+    };
+    assert_eq!(unknown_files(files), ["c.bin"]);
+    assert_eq!(staged, &["b.ts"]);
+    assert_eq!(repo.read("b.ts"), "base\n");
+}
+
+/// The first error says why the run failed, and the second one what is left to do.
+#[test]
+fn a_failed_rollback_does_not_replace_the_first_error() {
+    let repo = repo_with_filter("staging-fails");
+    let script = "echo task >> b.ts; git add b.ts; echo more >> b.ts; echo other > .git/index.lock";
+    let error = run_on_a(&repo, script, RunOptions::default()).expect_err("the index is locked");
+    let message = error.to_string();
+    let EngineError::RollbackFailed { error, rollback } = error else {
+        panic!("{message}");
+    };
+    assert!(
+        matches!(*error, EngineError::Git(GitError::CommandFailed { .. })),
+        "{message}"
+    );
+    assert!(
+        matches!(rollback, GitError::IndexNotRestored { .. }),
+        "{message}"
+    );
+    assert_eq!(repo.read("b.ts"), "base\n");
+}
+
+/// Git takes the attributes of the other files from the `.gitattributes` on disk.
+#[test]
+fn a_rollback_restores_attributes_first() {
+    let repo = TempRepo::new("attributes-first");
+    // This name comes before `.gitattributes`.
+    repo.write("+.txt", "base\n");
+    repo.write(".gitattributes", "*.txt eol=crlf\n");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    repo.write("+.txt", "base\r\n");
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    let script = "echo > .gitattributes; echo task > +.txt; exit 1";
+    let outcome = run_on_a(&repo, script, RunOptions::default()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert_eq!(repo.read("+.txt"), "base\r\n");
+    assert_eq!(repo.read(".gitattributes"), "*.txt eol=crlf\n");
+}
+
+/// Without the backup index, nothing tells what the task changed. That is not a restored state.
+#[test]
+fn a_rollback_that_cannot_find_the_changes_says_so() {
+    let repo = repo_with_filter("unknown-changes");
+    let script = "echo task >> b.ts; for index in .git/staged-run-*/backup.index; \
+                  do echo broken > $index; done; exit 1";
+    let error = run_on_a(&repo, script, RunOptions::default()).expect_err("`b.ts` is not restored");
+    let message = error.to_string();
+    let EngineError::Git(GitError::Several(errors)) = error else {
+        panic!("{message}");
+    };
+    let [any, edited] = errors.as_slice() else {
+        panic!("{message}");
+    };
+    assert_eq!(unknown_files(any), [""; 0]);
+    assert_eq!(unknown_files(edited), ["a.ts"]);
+    assert!(message.contains("some files"), "{message}");
 }

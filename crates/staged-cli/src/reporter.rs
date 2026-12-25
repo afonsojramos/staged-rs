@@ -67,7 +67,7 @@ impl EventSink for TerminalReporter {
             }
             Event::InterruptedRunRestored { files } => {
                 say!(
-                    "{pfx}↩ An earlier run was killed. Restored the unstaged changes it had hidden: {}",
+                    "{pfx}↩ An earlier run did not finish. Restored the unstaged changes it had hidden: {}",
                     shorten(files)
                 );
             }
@@ -80,11 +80,11 @@ impl EventSink for TerminalReporter {
             } => {
                 if files.is_empty() && untracked_files.is_empty() {
                     say!(
-                        "{pfx}⚠ An earlier run was killed. Its backup may have unstaged changes that your files lack."
+                        "{pfx}⚠ An earlier run did not finish. Its backup may have changes that your files lack."
                     );
                 } else {
                     say!(
-                        "{pfx}⚠ An earlier run was killed. Its backup has unstaged changes that differ from your files."
+                        "{pfx}⚠ An earlier run did not finish. Its backup has changes that differ from your files."
                     );
                 }
                 if !files.is_empty() {

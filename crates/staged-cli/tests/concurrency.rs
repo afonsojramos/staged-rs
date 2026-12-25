@@ -738,6 +738,69 @@ fn the_lock_outlives_a_killed_run_until_git_is_done() {
     assert_restored(&fx.root, "main");
 }
 
+/// In `git commit -a`, every edit counts as staged, and Git throws its index away when the hook
+/// fails. Then the file on disk and the backup have the only copies.
+#[test]
+fn git_commit_a_keeps_the_only_copy_of_an_edit() {
+    for (what, end) in [("filter", "exit 1"), ("killed", "kill -9 $PPID")] {
+        let fx = Fixture::new(&format!("commit-a-{what}"));
+        let tool = fx.control.join("tool.sh");
+        fs::write(&tool, "exec cat\n").unwrap();
+        let command = format!("sh '{}'", tool.display());
+        git(&fx.root, &["config", "filter.demo.clean", &command]);
+        git(&fx.root, &["config", "filter.demo.smudge", &command]);
+        git(&fx.root, &["config", "filter.demo.required", "true"]);
+        fs::write(fx.root.join(".gitattributes"), "*.bin filter=demo\n").unwrap();
+        fs::write(fx.root.join("c.bin"), "base\n").unwrap();
+        git(&fx.root, &["add", ".gitattributes", "c.bin"]);
+        git(&fx.root, &["commit", "-q", "-m", "filter"]);
+
+        let script = format!("rm '{}'; echo task > c.bin; {end}", tool.display());
+        let config = fx.config_running("break", &script);
+        let hook = fx.root.join(".git/hooks/pre-commit");
+        let run = format!("#!/bin/sh\nexec '{BIN}' --config '{}'\n", config.display());
+        fs::write(&hook, run).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(fx.root.join("README.md"), "edited\n").unwrap();
+        fs::write(fx.root.join("c.bin"), "only copy\n").unwrap();
+        let commit = Command::new("git")
+            .current_dir(&fx.root)
+            .args(["commit", "-a", "-m", "fails"])
+            .output()
+            .unwrap();
+        assert!(!commit.status.success(), "{what}");
+        let message = stderr(&commit);
+        assert_eq!(
+            message.contains("left c.bin as"),
+            what == "filter",
+            "{message}"
+        );
+        assert_eq!(read(&fx, "c.bin"), "task\n", "{what}");
+
+        // The next run tells the user, and its command shows the edit.
+        fs::remove_file(&hook).unwrap();
+        fs::write(&tool, "exec cat\n").unwrap();
+        let noop = fx.config_running("noop", "true");
+        let message = stderr(&run_staged(&fx.root, &noop));
+        assert!(message.contains("Changed files:     c.bin\n"), "{message}");
+        let see = message
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("See the changes:   git "))
+            .unwrap_or_else(|| panic!("{message}"));
+        let diff = git(&fx.root, &see.split(' ').collect::<Vec<_>>());
+        assert!(diff.contains("+only copy"), "{what}: {diff}");
+
+        // Later runs keep the backup.
+        for _ in 0..2 {
+            run_staged(&fx.root, &noop);
+        }
+        let refs = fx.backup_refs();
+        assert_eq!(refs.len(), 1, "{what}");
+        let kept = git(&fx.root, &["show", &format!("{}:c.bin", refs[0])]);
+        assert_eq!(kept, "only copy\n", "{what}");
+    }
+}
+
 /// When two killed runs hid an edit to the same file, the newer edit is the one that was on disk.
 #[test]
 fn the_newest_of_several_killed_runs_is_restored() {

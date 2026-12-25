@@ -7,6 +7,7 @@ macro_rules! say {
     }};
 }
 
+mod braces;
 mod config;
 mod discovery;
 mod git;

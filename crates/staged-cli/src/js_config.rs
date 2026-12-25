@@ -9,10 +9,9 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use staged_core::exec::ProcessTree;
 use staged_core::{
     Access, CallbackResult, CancelToken, CommandResolver, CommandSpec, FilePatterns, Inputs,
-    ResolveContext, ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
+    ProcessTree, ResolveContext, ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
 };
 
 use crate::config::{ConfigError, ConfigRules, GIT_ADD_WARNING, LoadOptions, LoadedConfig};

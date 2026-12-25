@@ -25,7 +25,7 @@ Before inspecting Git state, `GitSession` acquires an exclusive OS file lock (`f
 
 ### 2. Inspection and pure-resolver fast path
 
-`inspect_repo_locked` reads the Git index and working tree via `git status --porcelain=v1 -z`. `--diff` and `--diff-filter` take the list of files from `git diff --raw -z`, and `--all` takes it from `git ls-files -z`. Everything after that is the same: `staged` hides unstaged changes, stages fixes, and makes a backup when `stash` is on. The one exception is a file that has no staged change, and whose unstaged changes are not hidden. With `--diff` or `--all`, tasks can fix it, but `staged` does not stage it, and takes it out of the index again when a task ran `git add` on it.
+`git/inspect.rs` reads the Git index and working tree via `git status --porcelain=v1 -z`. `--diff` and `--diff-filter` take the list of files from `git diff --raw -z`, and `--all` takes it from `git ls-files -z`. Everything after that is the same: `staged` hides unstaged changes, stages fixes, and makes a backup when `stash` is on. The one exception is a file that has no staged change, and whose unstaged changes are not hidden. With `--diff` or `--all`, tasks can fix it, but `staged` does not stage it, and takes it out of the index again when a task ran `git add` on it.
 
 - `git status`, the staged modes (`git diff --cached --raw`), and `HEAD` are read in parallel. `git status` lists untracked files only for `--hide-all`, because finding them walks every directory.
 - Authoritative Git index modes filter out submodules (`160000`) and symlinks (`120000`), even when `core.symlinks=false` on Windows or when a symlink is deleted in the working tree (`AD`/`MD`).

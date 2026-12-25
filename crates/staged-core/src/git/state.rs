@@ -105,14 +105,11 @@ struct IndexChange {
 }
 
 struct BackupState {
-    run_id: String,
     run_dir: PathBuf,
     /// Copy of the original index (Base O). Only exists when tracked files have unstaged edits.
     base_index: PathBuf,
     /// Index of the tracked working tree (Theirs B).
     backup_index: PathBuf,
-    /// Isolated index containing hidden untracked files when `--hide-all` is enabled.
-    untracked_index: Option<PathBuf>,
     /// Tree OID of hidden untracked files (`U`), pinned as the 3rd parent of the stash-compatible
     /// backup commit when `HEAD` exists.
     orig_untracked_tree: Option<String>,
@@ -485,10 +482,6 @@ impl GitSession {
         &self.snapshot
     }
 
-    pub fn backup_ref(&self) -> Option<&str> {
-        self.backup.as_ref().and_then(|b| b.backup_ref.as_deref())
-    }
-
     pub fn is_hidden(&self) -> bool {
         self.hidden
     }
@@ -606,7 +599,6 @@ impl GitSession {
         };
 
         let UntrackedBackupSnapshot {
-            index_path: untracked_index,
             tree_oid: orig_untracked_tree,
             fingerprints: untracked_fingerprints,
         } = if self.include_untracked && !self.snapshot.untracked_files.is_empty() {
@@ -639,11 +631,9 @@ impl GitSession {
         };
 
         let backup = BackupState {
-            run_id: run_id.to_owned(),
             run_dir: run_dir.to_path_buf(),
             backup_index,
             base_index,
-            untracked_index,
             orig_untracked_tree,
             untracked_fingerprints,
             backup_ref,
@@ -737,13 +727,12 @@ impl GitSession {
         }
         if present.is_empty() {
             return Ok(UntrackedBackupSnapshot {
-                index_path: None,
                 tree_oid: None,
                 fingerprints,
             });
         }
         let idx = run_dir.join("untracked.index");
-        let untracked_git = self.git.with_index(&idx);
+        let untracked_git = self.git.with_index(idx);
         let stdin = encode_nul_paths(present);
         untracked_git.run_with_stdin(
             &["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"],
@@ -751,7 +740,6 @@ impl GitSession {
         )?;
         let tree = untracked_git.run_string(&["write-tree"])?;
         Ok(UntrackedBackupSnapshot {
-            index_path: Some(idx),
             tree_oid: Some(tree),
             fingerprints,
         })
@@ -811,57 +799,6 @@ impl GitSession {
         }
     }
 
-    /// Populate `untracked.index` and (if pinned) upgrade `backup_ref` to include the 3rd parent
-    /// commit when a caller enabled `with_hide_untracked(true)` after `create_backup()`.
-    fn ensure_untracked_backup(&mut self) -> Result<(), GitError> {
-        let needs_untracked = self
-            .backup
-            .as_ref()
-            .is_some_and(|b| b.untracked_index.is_none());
-        if !needs_untracked || self.snapshot.untracked_files.is_empty() {
-            return Ok(());
-        }
-        let (run_id, run_dir, orig_index_tree, orig_worktree_tree, backup_ref, old_commit) = {
-            let b = self.backup.as_ref().expect("checked above");
-            (
-                b.run_id.clone(),
-                b.run_dir.clone(),
-                b.orig_index_tree.clone(),
-                b.orig_worktree_tree.clone(),
-                b.backup_ref.clone(),
-                b.backup_commit.clone(),
-            )
-        };
-        let UntrackedBackupSnapshot {
-            index_path: untracked_index,
-            tree_oid: orig_untracked_tree,
-            fingerprints: untracked_fingerprints,
-        } = self.snapshot_untracked_backup(&run_dir)?;
-        let mut new_commit = old_commit.clone();
-        if let (Some(utree), Some(ref_name), Some(prev_oid)) = (
-            orig_untracked_tree.as_deref(),
-            backup_ref.as_deref(),
-            old_commit.as_deref(),
-        ) {
-            let upgraded = self.create_backup_commit(
-                &run_id,
-                &orig_index_tree,
-                None,
-                &orig_worktree_tree,
-                Some(utree),
-            )?;
-            self.git
-                .run(&["update-ref", "--no-deref", ref_name, &upgraded, prev_oid])?;
-            new_commit = Some(upgraded);
-        }
-        let b = self.backup.as_mut().expect("checked above");
-        b.untracked_index = untracked_index;
-        b.orig_untracked_tree = orig_untracked_tree;
-        b.untracked_fingerprints = untracked_fingerprints;
-        b.backup_commit = new_commit;
-        Ok(())
-    }
-
     fn commit_tree(&self, tree: &str, parents: &[&str], message: &str) -> Result<String, GitError> {
         // An explicit identity lets backups succeed in CI containers and fresh repos without one.
         let mut args = vec![
@@ -918,9 +855,6 @@ impl GitSession {
             } else {
                 self.create_unpinned_backup()?;
             }
-        }
-        if self.include_untracked && !untracked_to_hide.is_empty() {
-            self.ensure_untracked_backup()?;
         }
 
         // Verify every untracked file still matches its backup fingerprint BEFORE mutating any
@@ -2749,7 +2683,6 @@ type Fingerprint = (u64, u64, bool);
 /// Snapshot of untracked files captured for `--hide-all`.
 #[derive(Default)]
 struct UntrackedBackupSnapshot {
-    index_path: Option<PathBuf>,
     tree_oid: Option<String>,
     fingerprints: HashMap<String, RawEntryFingerprint>,
 }
@@ -2876,7 +2809,7 @@ fn is_executable(_meta: &fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::inspect::{RepoLock, inspect_repo};
+    use crate::git::inspect::{RepoLock, inspect_staged, resolve_repo_paths};
 
     #[test]
     fn no_overwrite_restore_error_preserves_all_subsequent_vaulted_entries() {
@@ -2898,7 +2831,8 @@ mod tests {
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/third.txt"), "third\n").unwrap();
 
-        let snap = inspect_repo(&dir, &dir).unwrap();
+        let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
+        let (snap, _) = inspect_staged(repo_root, git_dir, &dir, None, true).unwrap();
         let lock = RepoLock::acquire(&snap.git_dir).unwrap();
         let mut session = GitSession::begin(snap, lock, true).with_hide_untracked(true);
         session.create_backup().unwrap();

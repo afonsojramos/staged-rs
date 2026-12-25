@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use staged_core::git::inspect::RepoLock;
 use staged_core::{
     CancelToken, CommandSpec, EngineError, GitError, NoopEventSink, RunOptions, RunStatus,
     StaticRule, StaticRules,
@@ -313,7 +312,7 @@ fn run_lock_is_per_worktree_and_never_goes_stale() {
     };
 
     {
-        let _held = RepoLock::acquire(&git_dir(&repo.root)).unwrap();
+        let _held = hold_run_lock(&git_dir(&repo.root));
         let err = staged_core::run(
             &options(&repo.root),
             &rules,
@@ -360,8 +359,29 @@ fn run_lock_is_per_worktree_and_never_goes_stale() {
     assert_eq!(outcome.status, RunStatus::Success);
     assert_restored(&repo.root, "main");
 
-    // Released after the run: acquiring again succeeds immediately.
-    drop(RepoLock::acquire(&git_dir(&repo.root)).unwrap());
+    // Released after the run.
+    hold_run_lock(&git_dir(&repo.root));
+}
+
+/// Hold the lock that a run takes, like another process. It has to be free, apart from the moment in
+/// which a process that another test starts has a copy of the handle.
+fn hold_run_lock(git_dir: &Path) -> fs::File {
+    // Windows does not lock a file that is only open for appending.
+    let file = fs::File::options()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(git_dir.join("staged.lock"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while let Err(error) = file.try_lock() {
+        assert!(
+            matches!(error, fs::TryLockError::WouldBlock) && Instant::now() < deadline,
+            "cannot take the lock: {error}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    file
 }
 
 /// The lock file outlives every run, so it may belong to another user (for example after
@@ -370,6 +390,25 @@ fn run_lock_is_per_worktree_and_never_goes_stale() {
 #[test]
 fn lock_file_without_write_access_still_locks() {
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::AtomicBool;
+
+    use staged_core::{Event, EventSink};
+
+    /// Tries to lock the file while a task of the run waits.
+    struct LocksDuringRun {
+        lock_path: PathBuf,
+        refused: AtomicBool,
+    }
+
+    impl EventSink for LocksDuringRun {
+        fn on_event(&self, event: Event<'_>) {
+            if matches!(event, Event::TaskStarted { .. }) {
+                let locked = fs::File::open(&self.lock_path).unwrap().try_lock();
+                let refused = matches!(locked, Err(fs::TryLockError::WouldBlock));
+                self.refused.store(refused, Ordering::Relaxed);
+            }
+        }
+    }
 
     let repo = Repo::new("readonly-lock");
     prepare_partial(&repo.root, "main");
@@ -392,16 +431,14 @@ fn lock_file_without_write_access_still_locks() {
         return;
     }
 
-    // The read-only handle takes a real OS lock: an independent handle cannot lock the file.
-    // A second `RepoLock::acquire` would be refused by the in-process registry first.
-    let held = RepoLock::acquire(&git_dir(&repo.root)).unwrap();
-    let other = fs::File::open(&lock_path).unwrap();
-    assert!(matches!(
-        other.try_lock(),
-        Err(fs::TryLockError::WouldBlock)
-    ));
-    drop(held);
-    other.try_lock().unwrap();
+    // The run takes a real lock through its read-only handle, so no other process can lock the file.
+    // The run before has released it, or this one would fail.
+    let sink = LocksDuringRun {
+        lock_path,
+        refused: AtomicBool::new(false),
+    };
+    staged_core::run(&options, &rules, &sink, &CancelToken::new()).unwrap();
+    assert!(sink.refused.into_inner());
 }
 
 /// Runs `script` as a task for `README.md`, and a second task that fails when `.git/ready` exists.

@@ -6,7 +6,7 @@ pub mod state;
 
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use thiserror::Error;
@@ -169,10 +169,6 @@ impl Git {
             cwd: self.cwd.clone(),
             index_file: Some(index_file.into()),
         }
-    }
-
-    pub fn cwd(&self) -> &Path {
-        &self.cwd
     }
 
     fn build_cmd(&self, args: &[&str]) -> Command {

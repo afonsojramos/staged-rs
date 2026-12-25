@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.5](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.4...staged-core-v0.2.5) (2026-12-25)
+
+
+### Bug Fixes
+
+* **core:** lose no file when a task breaks a Git filter ([9e6cd02](https://github.com/afonsojramos/staged-rs/commit/9e6cd023d390de7c105372d48dc24f493c4c7962))
+* **core:** print the exit code of a failed Git command as a number ([82c5828](https://github.com/afonsojramos/staged-rs/commit/82c582844d5a9d497879f24d49f05feaa8f6d718))
+
 ## [0.2.4](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.3...staged-core-v0.2.4) (2026-12-25)
 
 

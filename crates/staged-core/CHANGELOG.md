@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.3...staged-core-v0.2.4) (2026-12-25)
+
+
+### Miscellaneous Chores
+
+* **staged-core:** Synchronize staged-rs versions
+
 ## [0.2.3](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.2...staged-core-v0.2.3) (2026-12-24)
 
 

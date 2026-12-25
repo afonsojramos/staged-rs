@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.2.4](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.2.3...staged-cli-v0.2.4) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cli:** read equal keys in a config like lint-staged ([14b41c5](https://github.com/afonsojramos/staged-rs/commit/14b41c57b6ddab8030b5da15344e9d1648a202f2))
+* **cli:** treat a rule the same in JSON and JavaScript configs ([8cbdb30](https://github.com/afonsojramos/staged-rs/commit/8cbdb30d6d2747126aa4d059ef733b004aa3e497))
+
+
+### Performance Improvements
+
+* **cli:** read functions that return fixed commands without Node.js ([1c117b2](https://github.com/afonsojramos/staged-rs/commit/1c117b234016d3daa3197f9d85f71979fa657925))
+* **cli:** read JavaScript configs that are only data without Node.js ([02dee56](https://github.com/afonsojramos/staged-rs/commit/02dee56cffa538a2d5b5e2be9fc871da04cac145))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.2.3 to 0.2.4
+
 ## [0.2.3](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.2.2...staged-cli-v0.2.3) (2026-12-24)
 
 

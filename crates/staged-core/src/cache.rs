@@ -25,6 +25,7 @@
 //! unreadable, or unwritable store only costs a skip.
 
 pub(crate) mod inputs;
+pub(crate) mod plan;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};

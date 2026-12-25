@@ -20,12 +20,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::backup::{BACKUP_REF_PREFIX, RUN_DIR_PREFIX};
+use super::hide::check_tracked_hide_safe;
 use super::inspect::RepoLock;
 use super::merge::{checkout_prefix_arg, exceeds_prefixed_path_limit};
-use super::state::{
-    BACKUP_REF_PREFIX, RUN_DIR_PREFIX, VaultedFile, check_tracked_hide_safe,
-    is_cross_device_or_unsupported, remove_worktree_deleted_safe,
-};
+use super::vault::{VaultedFile, is_cross_device_or_unsupported, remove_worktree_deleted_safe};
 use super::{Git, GitError, encode_nul_paths};
 
 const STATE_FILE_NAME: &str = "state";

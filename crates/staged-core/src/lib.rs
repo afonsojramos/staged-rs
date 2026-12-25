@@ -36,8 +36,9 @@ pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH, ProcessTree};
 pub use crate::git::GitError;
 pub use crate::git::inspect::{StagedFile, StagedState};
 use crate::git::interrupted::Interrupted;
-pub use crate::git::state::RecoveryInfo;
-use crate::git::state::{ApplyOptions, ApplyOutcome, GitSession};
+use crate::git::session::GitSession;
+pub use crate::git::settle::RecoveryInfo;
+use crate::git::settle::{ApplyOptions, ApplyOutcome};
 pub use crate::glob::GlobError;
 pub use crate::inputs::Inputs;
 pub use crate::resolver::{

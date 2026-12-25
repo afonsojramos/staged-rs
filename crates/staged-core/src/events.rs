@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::RunStatus;
-use crate::git::state::RecoveryInfo;
+use crate::git::settle::RecoveryInfo;
 use crate::resolver::ResolveError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

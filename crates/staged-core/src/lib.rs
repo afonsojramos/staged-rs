@@ -11,13 +11,13 @@
 
 mod access;
 mod cache;
-pub mod events;
-pub mod exec;
-pub mod git;
-pub mod glob;
+mod events;
+mod exec;
+mod git;
+mod glob;
 mod inputs;
-pub mod resolver;
-pub mod scheduler;
+mod resolver;
+mod scheduler;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
@@ -32,11 +32,12 @@ pub use crate::access::Access;
 pub use crate::cache::CacheMode;
 pub use crate::events::{Event, EventSink, NoopEventSink, RollbackReason};
 use crate::exec::ExecContext;
-pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH};
+pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH, ProcessTree};
 pub use crate::git::GitError;
-pub use crate::git::inspect::{RepoSnapshot, StagedFile, StagedState, inspect_repo};
+pub use crate::git::inspect::{StagedFile, StagedState};
 use crate::git::interrupted::Interrupted;
-pub use crate::git::state::{ApplyOptions, ApplyOutcome, GitSession, RecoveryInfo};
+pub use crate::git::state::RecoveryInfo;
+use crate::git::state::{ApplyOptions, ApplyOutcome, GitSession};
 pub use crate::glob::{GlobError, GlobMatcher, GlobPattern};
 pub use crate::inputs::Inputs;
 pub use crate::resolver::{

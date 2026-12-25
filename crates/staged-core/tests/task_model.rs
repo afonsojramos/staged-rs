@@ -1389,9 +1389,8 @@ fn a_resolver_is_called_at_the_right_moments() {
             false
         }
         fn started(&self, repo_root: &Path) {
-            let git_dir = repo_root.join(".git");
-            let lock = staged_core::git::inspect::RepoLock::acquire(&git_dir);
-            assert!(lock.is_err(), "the run has the lock");
+            let lock = fs::File::open(repo_root.join(".git/staged.lock")).unwrap();
+            assert!(lock.try_lock().is_err(), "the run has the lock");
             self.note("started");
         }
         fn resolve(&self, _ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
@@ -1543,7 +1542,7 @@ fn a_process_tree_ends_with_everything_it_started() {
     // The second one does not react to a request to end.
     let script = "sleep 30 & echo $!; (trap '' TERM; sleep 30) & echo $!; wait";
     command.args(["-c", script]).stdout(Stdio::piped());
-    let mut tree = staged_core::exec::ProcessTree::spawn(&mut command).unwrap();
+    let mut tree = staged_core::ProcessTree::spawn(&mut command).unwrap();
     let stdout = BufReader::new(tree.child().stdout.take().unwrap());
     let pids: Vec<String> = stdout.lines().take(2).map(Result::unwrap).collect();
     assert!(pids.iter().all(|pid| is_running(pid)), "{pids:?}");
@@ -1555,7 +1554,7 @@ fn a_process_tree_ends_with_everything_it_started() {
     let mut command = Command::new("sh");
     let script = "sleep 30 >&2 & echo $!; exit 7";
     command.args(["-c", script]).stdout(Stdio::piped());
-    let mut tree = staged_core::exec::ProcessTree::spawn(&mut command).unwrap();
+    let mut tree = staged_core::ProcessTree::spawn(&mut command).unwrap();
     let stdout = BufReader::new(tree.child().stdout.take().unwrap());
     let pid = stdout.lines().next().unwrap().unwrap();
     let status = loop {

@@ -3,21 +3,37 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(unix)]
 use std::thread;
-#[cfg(unix)]
-use std::time::Instant;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
-use staged_core::git::inspect::RepoLock;
 use staged_core::{
-    Access, ApplyOptions, ApplyOutcome, CallbackResult, CancelToken, CommandResolver, CommandSpec,
-    EngineError, Event, EventSink, FilePatterns, GitError, GitSession, NoopEventSink,
-    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunOutcome, RunStatus, StaticRule,
-    StaticRules, TaskAction, TaskCallback, inspect_repo,
+    Access, CallbackResult, CancelToken, CommandResolver, CommandSpec, EngineError, Event,
+    EventSink, FilePatterns, GitError, NoopEventSink, ResolveContext, ResolveError, ResolvedTask,
+    RunOptions, RunOutcome, RunStatus, StaticRule, StaticRules, TaskAction, TaskCallback,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Hold the lock that a run takes, like another process. It has to be free, apart from the moment in
+/// which a process that another test starts has a copy of the handle.
+fn hold_run_lock(git_dir: &Path) -> fs::File {
+    // Windows does not lock a file that is only open for appending.
+    let file = fs::File::options()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(git_dir.join("staged.lock"))
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while let Err(error) = file.try_lock() {
+        assert!(
+            matches!(error, fs::TryLockError::WouldBlock) && Instant::now() < deadline,
+            "cannot take the lock: {error}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    file
+}
 
 struct TempRepo {
     dir: PathBuf,
@@ -125,7 +141,7 @@ impl TempRepo {
     fn assert_no_leftover_artifacts(&self) {
         let git_dir = self.git_dir();
         // The lock file persists by design; what matters is that nothing still holds it.
-        drop(RepoLock::acquire(&git_dir).expect("run lock released after run"));
+        hold_run_lock(&git_dir);
         let refs = self.git(&["for-each-ref", "refs/staged-backup/"]);
         assert!(
             refs.trim().is_empty(),
@@ -1024,7 +1040,7 @@ fn impure_resolver_and_stale_lock_recovery() {
 
     // 1. Live lock blocks concurrent run with AlreadyLocked.
     {
-        let _live_lock = RepoLock::acquire(&repo.git_dir()).unwrap();
+        let _live_lock = hold_run_lock(&repo.git_dir());
         let err = staged_core::run(
             &repo.options(),
             &ImpureCallbackResolver,
@@ -1824,16 +1840,19 @@ fn hide_all_preserves_untracked_save_between_backup_and_hide_and_partial_hide_fa
         if can_unlink_in_readonly {
             fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
         } else {
-            let snap = inspect_repo(repo2.path(), repo2.path()).unwrap();
-            let lock = RepoLock::acquire(&snap.git_dir).unwrap();
-            let mut session = GitSession::begin(snap, lock, true).with_hide_untracked(true);
-            session.create_backup().unwrap();
-            let hide_err = session.hide_unstaged(false, true);
-            assert!(
-                hide_err.is_err(),
-                "hiding inside 0555 directory should fail"
-            );
-            drop(session);
+            let mut opts = repo2.options();
+            opts.hide_all = true;
+            opts.hide_partially_staged = false;
+            staged_core::run(
+                &opts,
+                &CallbackResolver {
+                    pattern: "*.ts",
+                    callback: Arc::new(ShouldNotRunCb),
+                },
+                &NoopEventSink,
+                &CancelToken::new(),
+            )
+            .expect_err("hiding inside 0555 directory should fail");
             fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(repo2.read("a_first.txt"), "first-precious\n");
             assert_eq!(repo2.read("locked_dir/z_second.txt"), "second-precious\n");
@@ -2070,51 +2089,35 @@ fn repeated_no_stash_collisions_preserve_each_unique_recovery_patch() {
     assert_eq!(v2.read("draft"), "task1\n");
 }
 
+/// A panic in code of the host goes through `run`, and only the drop of the session can restore the
+/// files then.
 #[test]
-fn public_session_api_handles_late_hide_untracked_and_no_stage_when_hidden() {
-    // Part A: Calling `create_backup()` BEFORE `with_hide_untracked(true)` and `hide_unstaged()`
-    // must still back up, vault, and restore untracked files on Drop.
-    let repo = TempRepo::new("p1-7-late-opt");
+fn a_panic_in_the_event_sink_brings_hidden_edits_back() {
+    struct PanicWhenHidden;
+    impl EventSink for PanicWhenHidden {
+        fn on_event(&self, event: Event<'_>) {
+            if let Event::UnstagedHidden { file_count } = event {
+                panic!("{file_count} hidden");
+            }
+        }
+    }
+
+    let repo = TempRepo::new("panic");
     repo.write("a.ts", "base\n");
     repo.commit_all("init");
     repo.write("a.ts", "staged\n");
     repo.git(&["add", "a.ts"]);
+    repo.write("a.ts", "staged\nunstaged\n");
     repo.write("draft", "precious\n");
+    let mut options = repo.options();
+    options.hide_all = true;
+    let rules = StaticRules::new(vec![writer("*.ts", "true")]);
 
-    let snap = inspect_repo(repo.path(), repo.path()).unwrap();
-    let lock = RepoLock::acquire(&snap.git_dir).unwrap();
-    let mut session = GitSession::begin(snap, lock, true);
-    session.create_backup().unwrap();
-    let mut session = session.with_hide_untracked(true);
-    session.hide_unstaged(false, true).unwrap();
-    assert!(!repo.path().join("draft").exists());
-    drop(session);
-
-    assert_eq!(repo.read("draft"), "precious\n");
-    repo.assert_no_leftover_artifacts();
-
-    // Part B: Calling `apply_and_merge(..., stage_changes: false)` on an already-hidden session
-    // must restore hidden edits instead of discarding the vault/backup.
-    let snap2 = inspect_repo(repo.path(), repo.path()).unwrap();
-    let lock2 = RepoLock::acquire(&snap2.git_dir).unwrap();
-    let mut session2 = GitSession::begin(snap2, lock2, true).with_hide_untracked(true);
-    session2.create_backup().unwrap();
-    session2.hide_unstaged(false, true).unwrap();
-    assert!(!repo.path().join("draft").exists());
-    let outcome = session2
-        .apply_and_merge(
-            &std::collections::BTreeSet::new(),
-            ApplyOptions {
-                fail_on_changes: false,
-                fail_on_staged_changes: false,
-                allow_empty: true,
-                revert_on_error: true,
-                stage_changes: false,
-            },
-        )
-        .unwrap();
-    assert!(matches!(outcome, ApplyOutcome::Clean { .. }));
-    drop(session2);
+    let run = || staged_core::run(&options, &rules, &PanicWhenHidden, &CancelToken::new());
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_err();
+    assert_eq!(panic.downcast_ref::<String>().unwrap(), "2 hidden");
+    assert_eq!(repo.read("a.ts"), "staged\nunstaged\n");
+    assert_eq!(repo.git_index_content("a.ts"), "staged\n");
     assert_eq!(repo.read("draft"), "precious\n");
     repo.assert_no_leftover_artifacts();
 }

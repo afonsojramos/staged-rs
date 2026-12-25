@@ -328,21 +328,9 @@ fn read_status(git: &Git, include_untracked: bool) -> Result<Vec<u8>, GitError> 
     ])
 }
 
-/// Inspect repository layout and staged/unstaged status without mutating anything.
-/// Callers should hold a [`RepoLock`] for `git_dir` before invoking this so concurrent
-/// runs cannot observe a transiently hidden worktree. `include_untracked` also collects
+/// Read what is staged and what is not, without changing anything. The caller holds the [`RepoLock`]
+/// of `git_dir`, so that no other run hides files in the meantime. `include_untracked` also collects
 /// [`RepoSnapshot::untracked_files`].
-pub fn inspect_repo_locked(
-    repo_root: PathBuf,
-    git_dir: PathBuf,
-    cwd: &Path,
-    diff_filter: Option<&str>,
-    include_untracked: bool,
-) -> Result<RepoSnapshot, GitError> {
-    inspect_staged(repo_root, git_dir, cwd, diff_filter, include_untracked)
-        .map(|(snapshot, _)| snapshot)
-}
-
 pub(crate) fn inspect_staged(
     repo_root: PathBuf,
     git_dir: PathBuf,
@@ -435,16 +423,8 @@ pub(crate) fn inspect_staged(
     Ok((snapshot, parsed.details))
 }
 
-/// Like [`inspect_repo_locked`], but for all files tracked in the Git index (`--all` mode,
-/// matching `lint-staged --all`). Leaves out submodules (`160000`) and symlinks (`120000`).
-pub fn inspect_all_locked(
-    repo_root: PathBuf,
-    git_dir: PathBuf,
-    cwd: &Path,
-) -> Result<RepoSnapshot, GitError> {
-    inspect_all(repo_root, git_dir, cwd).map(|(snapshot, _)| snapshot)
-}
-
+/// Like [`inspect_staged`], but the files to check are all that Git tracks (`--all`), without
+/// submodules (`160000`) and symlinks (`120000`).
 pub(crate) fn inspect_all(
     repo_root: PathBuf,
     git_dir: PathBuf,
@@ -468,18 +448,8 @@ pub(crate) fn inspect_all(
     Ok((snapshot, details))
 }
 
-/// Like [`inspect_repo_locked`], but for the files changed in a `--diff <spec>` range (for example
-/// `origin/main...HEAD`). Matches `lint-staged --diff` and `--diff-filter` (default `ACMR`).
-pub fn inspect_diff_locked(
-    repo_root: PathBuf,
-    git_dir: PathBuf,
-    cwd: &Path,
-    diff_args: &[String],
-    diff_filter: &str,
-) -> Result<RepoSnapshot, GitError> {
-    inspect_diff(repo_root, git_dir, cwd, diff_args, diff_filter).map(|(snapshot, _)| snapshot)
-}
-
+/// Like [`inspect_staged`], but the files to check are those that changed in a range, for example
+/// `origin/main...HEAD` (`--diff`).
 pub(crate) fn inspect_diff(
     repo_root: PathBuf,
     git_dir: PathBuf,
@@ -607,13 +577,6 @@ fn parse_ls_files_regular_stage_z(raw: &[u8]) -> Result<Vec<String>, GitError> {
         paths.push(String::from_utf8(entry[tab + 1..].to_vec())?);
     }
     Ok(paths)
-}
-
-/// Convenience helper that resolves repo paths and inspects without acquiring a lock
-/// (useful for read-only inspection or unit tests).
-pub fn inspect_repo(search_dir: &Path, cwd: &Path) -> Result<RepoSnapshot, GitError> {
-    let (repo_root, git_dir) = resolve_repo_paths(search_dir)?;
-    inspect_repo_locked(repo_root, git_dir, cwd, None, true)
 }
 
 fn resolve_head(git: &Git) -> Result<Option<String>, GitError> {

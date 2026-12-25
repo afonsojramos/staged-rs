@@ -14,8 +14,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use staged_core::git::inspect::RepoLock;
-
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 const BIN: &str = env!("CARGO_BIN_EXE_staged");
@@ -1387,18 +1385,10 @@ fn signals_during_a_commit_hook_leave_no_stale_index_lock() {
         assert!(!status.success(), "SIG{name}: the commit must not complete");
 
         // `staged` outlives Git; it holds the run lock until its rollback is done.
-        let git_dir = fx.root.join(".git");
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while RepoLock::acquire(&git_dir).is_err() {
-            assert!(
-                Instant::now() < deadline,
-                "SIG{name}: staged never finished"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        wait_for_run_lock(&fx.root, &format!("SIG{name}"));
 
         assert!(
-            !git_dir.join("index.lock").exists(),
+            !fx.root.join(".git/index.lock").exists(),
             "SIG{name}: rollback re-created Git's index.lock"
         );
         assert_eq!(
@@ -1420,10 +1410,18 @@ fn write_hook(root: &Path, body: &str) {
 }
 
 fn wait_for_run_lock(root: &Path, what: &str) {
-    let git_dir = root.join(".git");
+    let lock = fs::File::options()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(root.join(".git/staged.lock"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(15);
-    while RepoLock::acquire(&git_dir).is_err() {
-        assert!(Instant::now() < deadline, "{what}: staged never finished");
+    while let Err(error) = lock.try_lock() {
+        assert!(
+            matches!(error, fs::TryLockError::WouldBlock) && Instant::now() < deadline,
+            "{what}: staged never finished: {error}"
+        );
         thread::sleep(Duration::from_millis(20));
     }
 }

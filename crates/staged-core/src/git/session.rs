@@ -13,10 +13,14 @@ use super::changes::{Fingerprint, ResolverWatch};
 use super::inspect::{RepoLock, RepoSnapshot, Status};
 use super::vault::VaultedFile;
 use super::{Git, GitError};
+use crate::RunOptions;
 
-/// Manages the lifecycle of a single staged-file run.
-/// Dropping before `apply_and_merge()` or `rollback()` triggers a best-effort rollback automatically.
-pub struct GitSession {
+/// What one run does to the repository.
+///
+/// It ends with [`Self::settle`], which keeps what the tasks changed, or with [`Self::undo`]. The
+/// caller decides which one, see `run.rs`. After an error or a panic, [`Self::abandon`] restores what
+/// is not restored yet.
+pub(crate) struct GitSession {
     pub(super) git: Git,
     pub(super) snapshot: RepoSnapshot,
     /// Whether `--all` or `--diff` chose the files, so that tasks also change files that are not
@@ -24,7 +28,7 @@ pub struct GitSession {
     pub(super) chooses_files: bool,
     pub(super) lock: RepoLock,
     pub(super) stash_enabled: bool,
-    /// Whether an error undoes what the tasks changed. Hidden edits always come back.
+    /// Whether [`Self::abandon`] undoes what the tasks changed. Hidden edits always come back.
     reverts: bool,
     pub(super) include_untracked: bool,
     pub(super) backup: Option<BackupState>,
@@ -53,7 +57,7 @@ pub struct GitSession {
 }
 
 impl GitSession {
-    pub fn begin(snapshot: RepoSnapshot, lock: RepoLock, stash_enabled: bool) -> Self {
+    pub fn begin(snapshot: RepoSnapshot, lock: RepoLock, options: &RunOptions) -> Self {
         let mut git = Git::new(&snapshot.repo_root);
         if let Some(ref idx) = snapshot.explicit_index_env {
             git = git.with_index(idx);
@@ -61,11 +65,11 @@ impl GitSession {
         Self {
             git,
             snapshot,
-            chooses_files: false,
+            chooses_files: options.all || options.diff.is_some(),
             lock,
-            stash_enabled,
-            reverts: stash_enabled,
-            include_untracked: false,
+            stash_enabled: options.stash,
+            reverts: options.reverts(),
+            include_untracked: options.hide_all,
             backup: None,
             pre_task_fingerprints: None,
             resolver: None,
@@ -78,25 +82,6 @@ impl GitSession {
             hidden: false,
             finalized: false,
         }
-    }
-
-    #[must_use]
-    pub(crate) fn with_chosen_files(mut self, chooses_files: bool) -> Self {
-        self.chooses_files = chooses_files;
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn with_revert(mut self, reverts: bool) -> Self {
-        self.reverts = reverts;
-        self
-    }
-
-    /// Enable backing up, hiding, and restoring untracked non-ignored files (`--hide-all`).
-    #[must_use]
-    pub fn with_hide_untracked(mut self, include_untracked: bool) -> Self {
-        self.include_untracked = include_untracked;
-        self
     }
 
     pub fn snapshot(&self) -> &RepoSnapshot {
@@ -118,10 +103,6 @@ impl GitSession {
             .explicit_index_env
             .as_deref()
             .filter(|index| !index.exists())
-    }
-
-    pub fn mark_finalized(&mut self) {
-        self.finalized = true;
     }
 
     /// Whether Git made the index only for this commit.
@@ -212,9 +193,9 @@ impl GitSession {
             return Ok(());
         }
         if self.hidden || (self.worktree_touched && self.stash_enabled && self.backup.is_some()) {
-            return self.restore_backup(self.reverts, false);
+            return self.restore_backup(self.reverts);
         }
-        self.cleanup_artifacts(false);
+        self.discard_backup();
         Ok(())
     }
 }

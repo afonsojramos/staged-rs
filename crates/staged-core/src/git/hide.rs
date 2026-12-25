@@ -46,13 +46,7 @@ impl GitSession {
             check_tracked_hide_safe(&self.snapshot.repo_root, rel)?;
         }
 
-        if self.backup.is_none() {
-            if self.stash_enabled {
-                self.create_backup()?;
-            } else {
-                self.create_unpinned_backup()?;
-            }
-        }
+        self.create_backup()?;
 
         // Verify every untracked file still matches its backup fingerprint BEFORE mutating any
         // tracked or untracked file, so a save made between `create_backup` and `hide_unstaged`

@@ -1,5 +1,5 @@
 pub(crate) mod backup;
-mod changes;
+pub(crate) mod changes;
 mod hide;
 pub(crate) mod inspect;
 pub(crate) mod interrupted;

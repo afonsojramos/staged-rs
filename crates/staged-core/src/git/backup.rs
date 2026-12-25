@@ -40,7 +40,7 @@ pub(super) struct BackupState {
     /// Exact pre-run tracked working tree (Theirs B).
     pub(super) orig_worktree_tree: String,
     pub(super) stash_compatible: bool,
-    /// Copies of the files that the user took out of Git and kept on disk ([`Status::kept`]).
+    /// Copies of the files that the user took out of Git and kept on disk ([`Status::kept`](super::inspect::Status::kept)).
     /// They come first in the vault, before the files that `--hide-all` moves there.
     pub(super) kept_copies: Vec<VaultedFile>,
 }
@@ -61,18 +61,17 @@ struct UntrackedBackupSnapshot {
 }
 
 impl GitSession {
-    /// Phase 2: Snapshot Base (O) and Theirs (B) into the Git object DB without touching
-    /// `refs/stash`, which every worktree of the repository shares.
+    /// Snapshot Base (O) and Theirs (B) into the Git object DB, and return the ref that pins them.
+    /// This does not touch `refs/stash`, which every worktree of the repository shares.
+    ///
+    /// With `--no-stash` there is no ref. Then the backup only serves to hide unstaged edits before
+    /// the tasks, and to merge them back afterwards, as in `lint-staged` 17.
     pub fn create_backup(&mut self) -> Result<Option<String>, GitError> {
-        if !self.stash_enabled {
-            return Ok(None);
+        if let Some(backup) = &self.backup {
+            return Ok(backup.backup_ref.clone());
         }
-        if let Some(ref b) = self.backup {
-            return Ok(b.backup_ref.clone());
-        }
-
         let (run_id, run_dir) = create_run_dir(&self.snapshot.git_dir)?;
-        match self.write_backup(&run_id, &run_dir, true) {
+        match self.write_backup(&run_id, &run_dir) {
             Ok(backup) => {
                 let backup_ref = backup.backup_ref.clone();
                 self.backup = Some(backup);
@@ -87,32 +86,7 @@ impl GitSession {
         }
     }
 
-    /// Create an unpinned scratch snapshot (`backup.index`, Base O, Theirs B) without writing any
-    /// Git ref. Used under `--no-stash` so partially-staged unstaged edits can still be hidden
-    /// before tasks run and 3-way merged back afterward, matching `lint-staged` 17.
-    pub(super) fn create_unpinned_backup(&mut self) -> Result<(), GitError> {
-        if self.backup.is_some() {
-            return Ok(());
-        }
-        let (run_id, run_dir) = create_run_dir(&self.snapshot.git_dir)?;
-        match self.write_backup(&run_id, &run_dir, false) {
-            Ok(backup) => {
-                self.backup = Some(backup);
-                Ok(())
-            }
-            Err(err) => {
-                delete_run_dir(&run_dir);
-                Err(err)
-            }
-        }
-    }
-
-    fn write_backup(
-        &self,
-        run_id: &str,
-        run_dir: &Path,
-        pin_ref: bool,
-    ) -> Result<BackupState, GitError> {
+    fn write_backup(&self, run_id: &str, run_dir: &Path) -> Result<BackupState, GitError> {
         // Copy the real index into an isolated index file first: `write-tree` below may replace
         // the real one to store its cache.
         let backup_index = run_dir.join("backup.index");
@@ -141,7 +115,7 @@ impl GitSession {
             // backup commit needs nothing else, so create it here too.
             let index_tree = self.git.run_string(&["write-tree"]).and_then(|tree| {
                 let commit = match self.snapshot.head_oid.as_deref() {
-                    Some(head) if pin_ref => {
+                    Some(head) if self.stash_enabled => {
                         Some(self.commit_tree(&tree, &[head], &index_commit_message(run_id))?)
                     }
                     _ => None,
@@ -166,7 +140,7 @@ impl GitSession {
         };
         let kept_copies = self.copy_kept(run_dir)?;
 
-        let (backup_ref, backup_commit, stash_compatible) = if pin_ref {
+        let (backup_ref, backup_commit, stash_compatible) = if self.stash_enabled {
             let backup_commit = self.create_backup_commit(
                 run_id,
                 &orig_index_tree,
@@ -422,20 +396,21 @@ impl GitSession {
         Ok(())
     }
 
-    pub fn cleanup_artifacts(&mut self, preserve_recovery: bool) {
+    /// End the session, and keep the backup because the user needs it.
+    pub(super) fn keep_backup(&mut self) {
         if let Some(backup) = self.backup.take() {
-            let progress = if preserve_recovery {
-                Progress::Reported {
-                    backup_ref: backup.backup_ref.clone(),
-                }
-            } else {
-                Progress::NothingAtRisk
+            let progress = Progress::Reported {
+                backup_ref: backup.backup_ref,
             };
             let _ = progress.write(&backup.run_dir);
-            if preserve_recovery {
-                self.finalized = true;
-                return;
-            }
+        }
+        self.finalized = true;
+    }
+
+    /// End the session, and delete the backup because everything is where it belongs.
+    pub(super) fn discard_backup(&mut self) {
+        if let Some(backup) = self.backup.take() {
+            let _ = Progress::NothingAtRisk.write(&backup.run_dir);
             // Compare-and-delete: once something else repoints the ref, it no longer holds this
             // run's backup, so leave it to whoever owns it now.
             if let (Some(backup_ref), Some(backup_commit)) =

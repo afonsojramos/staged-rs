@@ -31,26 +31,20 @@ impl GitSession {
         result
     }
 
-    /// Phase 6: Atomically restore exact pre-run index (O) and tracked worktree (B).
-    /// Never calls `git reset --hard`, preserving `MERGE_HEAD`, `REBASE_HEAD`, and untracked files.
-    /// Only checks out tracked paths that were hidden or actually differ from `B`, leaving
-    /// unrelated mtimes and `--assume-unchanged` files untouched.
+    /// Restore the exact index (O) and working tree (B) from before the run, and end the session.
     ///
-    /// Returns whether the backup ref and run directory were kept, which is `preserve_recovery`.
+    /// This never calls `git reset --hard`, so `MERGE_HEAD`, `REBASE_HEAD`, and the untracked files of
+    /// the tasks stay. It only checks out tracked files that were hidden or that differ from B, so the
+    /// times of all others, and `--assume-unchanged` files, stay as they are.
     ///
     /// Restores as much as it can. An error says what is not back. Then the backup stays, unless only
     /// the index is not back.
-    pub fn rollback(&mut self, preserve_recovery: bool) -> Result<bool, GitError> {
-        self.restore_backup(true, preserve_recovery)?;
-        Ok(preserve_recovery)
+    pub fn undo(&mut self) -> Result<(), GitError> {
+        self.restore_backup(true)
     }
 
     /// Without `undo_tasks`, only the hidden files and the index come back.
-    pub(super) fn restore_backup(
-        &mut self,
-        undo_tasks: bool,
-        preserve_recovery: bool,
-    ) -> Result<(), GitError> {
+    pub(super) fn restore_backup(&mut self, undo_tasks: bool) -> Result<(), GitError> {
         let mut errors = Vec::new();
         let mut index_error = None;
         let mut left = Left::default();
@@ -111,7 +105,7 @@ impl GitSession {
         }
 
         // Until all files are back, keep the vault complete.
-        let keep_vault_copy = preserve_recovery || !errors.is_empty() || !left.is_empty();
+        let keep_vault_copy = !errors.is_empty() || !left.is_empty();
         if let Err(source) = self
             .restore_vault(undo_tasks, keep_vault_copy)
             .or_else(|_| self.restore_vault(undo_tasks, true))
@@ -145,7 +139,7 @@ impl GitSession {
         self.hidden = false;
         self.hidden_paths.clear();
         if errors.is_empty() {
-            self.cleanup_artifacts(preserve_recovery);
+            self.discard_backup();
         } else {
             // Leave the record as it is. The next run compares the backup with the files, and then
             // restores, deletes, or reports it.

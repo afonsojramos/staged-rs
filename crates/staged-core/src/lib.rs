@@ -1,6 +1,6 @@
 //! Embeddable, zero-C Rust engine for running tasks on Git staged files.
 //!
-//! Call [`run`] with [`RunOptions`], a [`CommandResolver`] (such as [`StaticRules`] or a host
+//! Call [`run()`] with [`RunOptions`], a [`CommandResolver`] (such as [`StaticRules`] or a host
 //! callback bridge), an [`EventSink`] for structured progress events, and a [`CancelToken`] wired
 //! to signal handling.
 //!
@@ -141,6 +141,13 @@ impl Default for RunOptions {
             max_arg_length: None,
             task_env: Vec::new(),
         }
+    }
+}
+
+impl RunOptions {
+    /// Whether a failed run undoes what its tasks changed, which needs the backup.
+    pub(crate) fn reverts(&self) -> bool {
+        self.stash && self.revert
     }
 }
 

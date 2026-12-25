@@ -17,6 +17,7 @@ pub enum StagedState {
 
 /// A single staged entry discovered from `git status --porcelain=v1 -z`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StagedFile {
     /// Forward-slash normalized path relative to `repo_root`.
     pub repo_path: String,

@@ -10,6 +10,7 @@ use crate::glob::{GlobError, GlobPattern};
 use crate::inputs::Inputs;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ResolveError {
     #[error("invalid glob pattern `{pattern}`: {source}")]
     InvalidGlob {
@@ -30,6 +31,7 @@ pub enum ResolveError {
 }
 
 /// Input handed to a [`CommandResolver`] after staged files are discovered.
+#[non_exhaustive]
 pub struct ResolveContext<'a> {
     pub repo_root: &'a Path,
     pub cwd: &'a Path,

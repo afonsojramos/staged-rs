@@ -1,6 +1,7 @@
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GlobError {
     #[error("empty glob pattern")]
     EmptyPattern,

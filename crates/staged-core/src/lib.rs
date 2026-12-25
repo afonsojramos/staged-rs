@@ -169,6 +169,7 @@ impl RunStatus {
 }
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RunOutcome {
     pub status: RunStatus,
     pub modified_files: Vec<String>,

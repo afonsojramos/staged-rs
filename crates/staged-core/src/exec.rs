@@ -18,6 +18,7 @@ pub const DEFAULT_MAX_ARG_LENGTH: usize = 24 * 1024;
 pub const DEFAULT_MAX_ARG_LENGTH: usize = 128 * 1024;
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CommandOutput {
     pub command: String,
     pub exit_code: Option<i32>,

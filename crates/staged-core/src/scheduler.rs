@@ -13,6 +13,7 @@ use crate::git::inspect::{StagedFile, relative_slash_path};
 use crate::resolver::{CallbackResult, ResolvedTask, TaskAction};
 
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct TaskResult {
     pub task_index: usize,
     pub label: String,

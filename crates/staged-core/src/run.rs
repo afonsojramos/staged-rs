@@ -377,7 +377,7 @@ impl Run<'_> {
     }
 
     /// What `stop` means for the changes of the tasks. A look at them can still change that.
-    fn fate(&self, stop: &Stop, session: &GitSession) -> Fate {
+    fn fate(&self, stop: &Stop) -> Fate {
         let options = self.options;
         let reverts = options.reverts();
         match stop {
@@ -393,13 +393,7 @@ impl Run<'_> {
             Stop::IndexDiscarded(_) if reverts => Fate::Undone(None),
             // Like lint-staged (`updateIndexSkipped`), still stage the fixes of the tasks that ran
             // before the failure.
-            Stop::TaskFailed
-                if self.is_merged
-                    && !options.fail_on_changes
-                    && session.discarded_index().is_none() =>
-            {
-                Fate::Staged
-            }
+            Stop::TaskFailed if self.is_merged && !options.fail_on_changes => Fate::Staged,
             Stop::Unresolved(_) | Stop::Cancelled | Stop::TaskFailed | Stop::IndexDiscarded(_) => {
                 Fate::Kept
             }
@@ -414,9 +408,15 @@ impl Run<'_> {
         targeted: &BTreeSet<String>,
         task_results: Vec<TaskResult>,
     ) -> Result<RunOutcome, EngineError> {
-        let fate = self.fate(&stop, session);
+        let fate = self.fate(&stop);
         let passed = matches!(stop, Stop::Passed);
-        let ended = self.end_with(session, fate, passed, targeted);
+        let ended = match self.end_with(session, fate, passed, targeted) {
+            // Git dropped its index since the last look. Nothing is staged yet, so end like that.
+            Err(GitError::IndexDiscarded(index)) => {
+                return self.end(session, Stop::IndexDiscarded(index), targeted, task_results);
+            }
+            ended => ended,
+        };
         let status = match stop {
             Stop::Idle(status) => Ok(status),
             Stop::Passed => Ok(RunStatus::Success),

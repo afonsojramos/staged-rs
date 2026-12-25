@@ -8,7 +8,7 @@ use std::thread;
 
 use super::inspect::Status;
 use super::session::GitSession;
-use super::{GitError, join_scoped};
+use super::{Git, GitError, join_scoped};
 
 /// What the tasks of a run changed.
 #[derive(Debug, Default)]
@@ -142,18 +142,33 @@ impl GitSession {
     /// Tracked files that differ from the index. Submodules are left out, as in inspection, and
     /// renames are not paired, so a deleted file is reported under its own name.
     fn worktree_changes(&self) -> Result<Vec<String>, GitError> {
-        let raw = self.git.run(&[
-            "diff",
-            "--name-only",
-            "-z",
-            "--no-renames",
-            "--ignore-submodules=all",
-        ])?;
-        Ok(raw
-            .split(|&b| b == 0)
-            .filter(|s| !s.is_empty())
-            .filter_map(|s| String::from_utf8(s.to_vec()).ok())
-            .collect())
+        let compare = |git: &Git, options: &[&str]| -> Result<Vec<String>, GitError> {
+            let diff = [
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=all",
+            ];
+            let raw = git.run(&[options, &diff].concat())?;
+            Ok(raw
+                .split(|&b| b == 0)
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| String::from_utf8(s.to_vec()).ok())
+                .collect())
+        };
+        let changes = compare(&self.git, &[]);
+        // Git deletes its index when its commit dies, at any moment, and finds no changes without one.
+        // The backup has a copy from before the tasks when tracked files are hidden, and only those
+        // matter then.
+        match &self.backup {
+            Some(backup) if self.discarded_index().is_some() && backup.base_index.exists() => {
+                // Git would write what it found to the copy, and then run a hook of the user.
+                let no_refresh = ["-c", "diff.autoRefreshIndex=false"];
+                compare(&self.git.with_index(&backup.base_index), &no_refresh)
+            }
+            _ => changes,
+        }
     }
 
     /// Whether a hidden file has the content that hiding gave it. Git can report such a file as

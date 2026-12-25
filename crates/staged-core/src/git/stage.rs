@@ -28,11 +28,17 @@ impl GitSession {
 
     /// Stage what the tasks changed into the index Git gave this run, and into the one that Git
     /// installs after `git commit <paths>`.
+    ///
+    /// Fails with [`GitError::IndexDiscarded`] before it stages anything when Git dropped its index.
     pub(super) fn stage(
         &self,
         by_tasks: &TaskChanges,
         targeted_files: &BTreeSet<String>,
     ) -> Result<(), GitError> {
+        // This can happen at any moment. `git add` would create Git's lock file again.
+        if let Some(index) = self.discarded_index() {
+            return Err(GitError::IndexDiscarded(index.to_path_buf()));
+        }
         let default_index = self.pending_default_index();
         let drafts = self.drafts();
         self.unstage(

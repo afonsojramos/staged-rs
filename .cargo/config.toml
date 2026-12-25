@@ -1,0 +1,4 @@
+# Git sets these variables for hooks and for `git rebase --exec`. With them, the tests would run their
+# Git commands in this repository instead of in their own.
+[target.'cfg(unix)']
+runner = ["env", "-u", "GIT_DIR", "-u", "GIT_INDEX_FILE", "-u", "GIT_WORK_TREE"]

@@ -14,21 +14,6 @@ pub enum GlobError {
     TooManyAlternatives(String),
 }
 
-/// Stateless helper passed to [`crate::CommandResolver`] implementations so dynamic
-/// resolvers can reuse the exact same picomatch-compatible matcher as [`crate::StaticRules`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct GlobMatcher;
-
-impl GlobMatcher {
-    pub fn compile(&self, pattern: &str) -> Result<GlobPattern, GlobError> {
-        GlobPattern::compile(pattern)
-    }
-
-    pub fn is_match(&self, pattern: &str, path: &str) -> Result<bool, GlobError> {
-        Ok(GlobPattern::compile(pattern)?.is_match(path))
-    }
-}
-
 /// A compiled picomatch-compatible glob pattern supporting:
 /// - `*`, `**`, `?`, `[abc]`, `[a-z]`, `[!a-z]`, backslash escapes
 /// - brace expansion `{a,b,c}` (including nested braces and `{1..5}` / `{a..z}` ranges)

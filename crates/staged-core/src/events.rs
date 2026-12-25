@@ -9,7 +9,6 @@ use crate::resolver::ResolveError;
 pub enum RollbackReason {
     TaskFailed,
     FailedOnChanges,
-    EmptyCommit,
     MergeConflict,
     Cancelled,
     ResolveFailed,

@@ -998,6 +998,7 @@ impl CommandResolver for ImpureCallbackResolver {
 
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
         let mut tasks = Vec::new();
+        let not_markdown = FilePatterns::glob("!(*.md)").compile()?;
         for file in ctx.staged_files {
             // Unstaged hunks MUST already be hidden before impure resolvers execute!
             let on_disk = fs::read_to_string(&file.abs_path)
@@ -1007,7 +1008,7 @@ impl CommandResolver for ImpureCallbackResolver {
                     "impure resolver saw unhidden unstaged changes!".into(),
                 ));
             }
-            if ctx.matcher.is_match("!(*.md)", &file.cwd_rel_path).unwrap() {
+            if not_markdown.matches(&file.cwd_rel_path) {
                 // Dynamic JS functions typically interpolate filenames and set append_files = false.
                 let mut cmd = sh_cmd(&format!(
                     r#"sed 's/line 02: staged/line 02: DYNAMIC/' "{}" > "{}.tmp" && mv "{}.tmp" "{}""#,

@@ -12,11 +12,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use staged_core::git::{Git, GitError};
-
 use crate::config::{
     CANDIDATE_FILES, ConfigError, ConfigFile, Content, LoadOptions, relative_slash_path,
 };
+use crate::git;
 
 type Listed = Result<Vec<Arc<ConfigFile>>, String>;
 
@@ -31,7 +30,7 @@ pub struct Listing {
 impl Listing {
     /// `dir` has to be in the working tree with this `root`.
     pub fn start(&self, root: PathBuf, dir: PathBuf, options: LoadOptions) {
-        let thread = thread::spawn(move || Self::list(&root, &dir, &options));
+        let thread = thread::spawn(move || list(&root, &dir, &options));
         *self.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
     }
 
@@ -50,28 +49,24 @@ impl Listing {
                     .take();
                 match thread.map(JoinHandle::join) {
                     Some(Ok(files)) => files,
-                    _ => Self::list(root, dir, options),
+                    _ => list(root, dir, options),
                 }
             })
             .as_deref()
             .map_err(Clone::clone)
     }
-
-    fn list(root: &Path, dir: &Path, options: &LoadOptions) -> Listed {
-        list(root, dir, options).map_err(|error| error.to_string())
-    }
 }
 
 /// Git runs in `root`, because a hook can get paths in its environment that are relative to it.
-fn list(root: &Path, dir: &Path, options: &LoadOptions) -> Result<Vec<Arc<ConfigFile>>, GitError> {
-    let git = Git::new(root);
+fn list(root: &Path, dir: &Path, options: &LoadOptions) -> Listed {
     // Without a name in UTF-8, look everywhere.
     let within = match dir.strip_prefix(root).ok().and_then(Path::to_str) {
         None | Some("") => String::new(),
         Some(_) => relative_slash_path(dir, root),
     };
     let only_within: &[&str] = if within.is_empty() { &[] } else { &[&within] };
-    let output = git.run(&[&["ls-files", "-z", "-t", "--cached", "--"], only_within].concat())?;
+    let args = [&["ls-files", "-z", "-t", "--cached", "--"], only_within].concat();
+    let output = git::run(root, &args)?;
     let output = String::from_utf8_lossy(&output);
     let tracked = Tracked::new(&output, &within);
     let Found {
@@ -80,7 +75,7 @@ fn list(root: &Path, dir: &Path, options: &LoadOptions) -> Result<Vec<Arc<Config
         mut is_complete,
     } = tracked.read(root, options);
     // Most of them, such as `node_modules`.
-    match git.ignored(&unknown) {
+    match git::ignored(root, &unknown) {
         Ok(ignored) => unknown.retain(|path| !ignored.contains(path)),
         // For example when a link replaced a directory.
         Err(_) => is_complete = false,
@@ -96,7 +91,7 @@ fn list(root: &Path, dir: &Path, options: &LoadOptions) -> Result<Vec<Arc<Config
     } else {
         args.extend(only_within);
     }
-    let output = git.run(&args)?;
+    let output = git::run(root, &args)?;
     let output = String::from_utf8_lossy(&output);
     let untracked = entries(&output).filter(|path| is_candidate(split(path).1));
     files.extend(untracked.filter_map(|path| read_file(root, path, options)));
@@ -313,9 +308,7 @@ mod tests {
                 self.0.join(dir)
             };
             let all = ["-z", "-t", "--cached", "--others", "--exclude-standard"];
-            let output = Git::new(&dir)
-                .run(&[&["ls-files"], &all[..]].concat())
-                .unwrap();
+            let output = git::run(&dir, &[&["ls-files"], &all[..]].concat()).unwrap();
             let theirs = entries(&String::from_utf8_lossy(&output))
                 .filter(|entry| !entry.starts_with('S'))
                 .map(|entry| entry[2..].to_owned())

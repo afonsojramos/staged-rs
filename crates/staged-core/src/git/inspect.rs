@@ -27,6 +27,13 @@ pub struct StagedFile {
     pub state: StagedState,
 }
 
+impl StagedFile {
+    /// A fully staged file. `repo_path` is relative to `repo_root`, with forward slashes.
+    pub fn new(repo_root: &Path, cwd: &Path, repo_path: impl Into<String>) -> Self {
+        Paths::new(repo_root, cwd).file(repo_path.into(), StagedState::FullyStaged)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RepoSnapshot {
     pub repo_root: PathBuf,
@@ -297,10 +304,15 @@ struct Paths<'a> {
 
 impl<'a> Paths<'a> {
     fn new(repo_root: &'a Path, cwd: &Path) -> Self {
+        // With only one of them resolved, a link in the other would make them unrelated.
+        let resolved =
+            fs::canonicalize(repo_root).and_then(|root| Ok((root, fs::canonicalize(cwd)?)));
+        let (canonical_root, canonical_cwd) =
+            resolved.unwrap_or_else(|_| (repo_root.to_path_buf(), cwd.to_path_buf()));
         Self {
             repo_root,
-            canonical_root: fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()),
-            canonical_cwd: fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()),
+            canonical_root,
+            canonical_cwd,
         }
     }
 
@@ -784,6 +796,24 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_in_a_missing_directory_has_the_right_path() {
+        let dir = scratch_dir("staged-file");
+        fs::create_dir(dir.join("real")).unwrap();
+        let root = dir.join("link");
+        std::os::unix::fs::symlink("real", &root).unwrap();
+        let file = StagedFile::new(&root, &root.join("web"), "web/app.ts");
+        assert_eq!(file.cwd_rel_path, "app.ts");
+        assert_eq!(file.abs_path, root.join("web/app.ts"));
+        fs::create_dir(root.join("web")).unwrap();
+        assert_eq!(
+            StagedFile::new(&root, &root.join("web"), "web/app.ts"),
+            file
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

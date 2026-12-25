@@ -176,6 +176,18 @@ pub struct RunOutcome {
     pub task_results: Vec<TaskResult>,
 }
 
+impl RunOutcome {
+    /// An outcome without files and tasks.
+    pub fn new(status: RunStatus) -> Self {
+        Self {
+            status,
+            modified_files: Vec::new(),
+            recovery: None,
+            task_results: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum EngineError {
@@ -291,12 +303,7 @@ fn run_in_session(
             status: RunStatus::NoStagedFiles,
             duration: run_started.elapsed(),
         });
-        return Ok(RunOutcome {
-            status: RunStatus::NoStagedFiles,
-            modified_files: Vec::new(),
-            recovery: None,
-            task_results: Vec::new(),
-        });
+        return Ok(RunOutcome::new(RunStatus::NoStagedFiles));
     }
 
     let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
@@ -328,12 +335,7 @@ fn run_in_session(
                 status: RunStatus::NoMatchingTasks,
                 duration: run_started.elapsed(),
             });
-            return Ok(RunOutcome {
-                status: RunStatus::NoMatchingTasks,
-                modified_files: Vec::new(),
-                recovery: None,
-                task_results: Vec::new(),
-            });
+            return Ok(RunOutcome::new(RunStatus::NoMatchingTasks));
         }
         // Everything passed before: exit without a backup or touching the working tree.
         let plan = CachePlan::new(options, session, &tasks, max_arg_length, sink);
@@ -427,12 +429,7 @@ fn run_in_session(
                     status: RunStatus::NoMatchingTasks,
                     duration: run_started.elapsed(),
                 });
-                return Ok(RunOutcome {
-                    status: RunStatus::NoMatchingTasks,
-                    modified_files: Vec::new(),
-                    recovery: None,
-                    task_results: Vec::new(),
-                });
+                return Ok(RunOutcome::new(RunStatus::NoMatchingTasks));
             }
             Ok(tasks) => tasks,
             Err(err) => {

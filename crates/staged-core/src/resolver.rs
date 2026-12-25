@@ -4,6 +4,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::access::Access;
+use crate::exec::DEFAULT_MAX_ARG_LENGTH;
 use crate::git::inspect::StagedFile;
 use crate::glob::{GlobError, GlobPattern};
 use crate::inputs::Inputs;
@@ -45,6 +46,37 @@ pub struct ResolveContext<'a> {
 }
 
 impl<'a> ResolveContext<'a> {
+    /// The context of a run that hides nothing. A host can use it to test its [`CommandResolver`]:
+    ///
+    /// ```
+    /// use std::path::Path;
+    ///
+    /// use staged_core::{
+    ///     CommandResolver, CommandSpec, ResolveContext, StagedFile, StaticRule, StaticRules,
+    /// };
+    ///
+    /// let (root, package) = (Path::new("/repo"), Path::new("/repo/web"));
+    /// let files = ["web/app.ts", "web/app.css", "api.ts"].map(|path| StagedFile::new(root, package, path));
+    /// let rules = StaticRules::new(vec![StaticRule::new(
+    ///     "*.ts",
+    ///     vec![CommandSpec::parse_command_string("eslint").unwrap()],
+    /// )]);
+    ///
+    /// let tasks = rules.resolve(&ResolveContext::new(root, package, &files))?;
+    /// assert_eq!(tasks[0].files, ["web/app.ts"]);
+    /// # Ok::<(), staged_core::ResolveError>(())
+    /// ```
+    pub fn new(repo_root: &'a Path, cwd: &'a Path, staged_files: &'a [StagedFile]) -> Self {
+        Self {
+            repo_root,
+            cwd,
+            staged_files,
+            max_arg_length: DEFAULT_MAX_ARG_LENGTH,
+            hidden: &[],
+            hides_untracked: false,
+        }
+    }
+
     /// Staged files that `patterns` match, relative to `cwd`.
     pub fn matching_files(
         &self,

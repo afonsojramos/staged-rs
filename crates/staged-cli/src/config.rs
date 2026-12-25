@@ -14,7 +14,7 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor};
 use staged_core::{Access, CancelToken, CommandSpec, FilePatterns, StaticRule, StaticRules};
 
 use crate::js_config::{LoadedJsConfig, is_js_config_path};
-use crate::js_text;
+use crate::{braces, js_text};
 
 #[derive(Debug, Clone)]
 pub enum ConfigError {
@@ -423,7 +423,7 @@ fn no_check_warning(name: &str) -> String {
 
 /// Repair globs such as `*.{ts}`, like lint-staged, and say so.
 fn fix_braces(pattern: &str, warnings: &mut Vec<String>) -> String {
-    let fixed = staged_core::glob::fix_incorrect_braces(pattern);
+    let fixed = braces::fix(pattern);
     if fixed != pattern {
         warnings.push(format!(
             "⚠ Detected incorrect braces with only single value: `{pattern}`. Reformatted as: `{fixed}`"

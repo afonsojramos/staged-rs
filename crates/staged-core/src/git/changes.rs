@@ -1,0 +1,283 @@
+//! Finds out what the tasks changed.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::Path;
+use std::thread;
+
+use super::inspect::Status;
+use super::session::GitSession;
+use super::{GitError, join_scoped};
+
+/// What the tasks of a run changed.
+#[derive(Debug, Default)]
+pub(super) struct TaskChanges {
+    /// Tracked files whose content or executable bit changed on disk, and that are not staged.
+    pub(super) unstaged: Vec<String>,
+    /// Files that a task changed and staged completely, so they equal the index.
+    pub(super) self_staged: Vec<String>,
+    /// Paths whose index entry changed. A task can also stage a deletion, or a part of a file.
+    pub(super) index: Vec<String>,
+}
+
+impl TaskChanges {
+    pub(super) fn is_empty(&self) -> bool {
+        self.unstaged.is_empty() && self.index.is_empty()
+    }
+
+    /// Every tracked file that is not as it was.
+    pub(super) fn files(&self) -> Vec<String> {
+        [self.unstaged.as_slice(), &self.self_staged].concat()
+    }
+}
+
+struct IndexChange {
+    path: String,
+    deleted: bool,
+}
+
+/// `(length, FNV-1a hash, executable)` of a file's content.
+pub(super) type Fingerprint = (u64, u64, bool);
+
+/// What to compare with after code of a resolver ran.
+#[derive(Debug)]
+pub(super) struct ResolverWatch {
+    /// Files with unstaged edits that are not hidden, with their content.
+    pub(super) edits: Vec<(String, Option<Fingerprint>)>,
+    changes_count: bool,
+}
+
+impl GitSession {
+    /// Record which tracked files differ from the index right before the tasks run, and their
+    /// content. Comparing the same `git diff` after the tasks then shows exactly what the tasks
+    /// changed, like lint-staged's before and after diffs, whatever the mode: hidden or visible
+    /// unstaged edits, `--diff`, intent-to-add files, or submodules.
+    ///
+    /// `git diff` does not show what a task stages itself. The backup has the index to compare
+    /// with. Without a backup, `record_index` stores it. `git commit <paths>` always needs it.
+    pub fn snapshot_pre_task_worktree(&mut self, record_index: bool) -> Result<(), GitError> {
+        self.pre_task_index_tree = match &self.backup {
+            Some(backup) => Some(backup.orig_index_tree.clone()),
+            // Fails for an index with conflicts, which only `--diff` accepts.
+            None if record_index
+                || self.pending_default_index().is_some()
+                || !self.drafts().is_empty() =>
+            {
+                self.git.run_string(&["write-tree"]).ok()
+            }
+            None => None,
+        };
+        let before = self.worktree_changes()?;
+        let mut map = HashMap::with_capacity(before.len());
+        let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
+        for path in before {
+            // A hidden file normally equals the index now. When the user saved it since, leave it
+            // out: then it counts as changed by the tasks, and is merged with the hidden edits
+            // instead of being overwritten by them.
+            if hidden.contains(path.as_str()) && !self.is_checked_out(&path) {
+                continue;
+            }
+            let is_watched = self.resolver.as_ref().is_some_and(|it| it.changes_count);
+            if is_watched && !self.had_edits(&path) {
+                continue;
+            }
+            let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(&path));
+            map.insert(path, fingerprint);
+        }
+        self.pre_task_fingerprints = Some(map);
+        // Last, because `git diff` can write the index to remember what it found on disk.
+        self.pre_task_index_checksum = index_checksum(&self.snapshot.index_file);
+        self.worktree_touched = true;
+        Ok(())
+    }
+
+    /// Whether a tracked file was different from the index when the run started.
+    fn had_edits(&self, path: &str) -> bool {
+        let Status {
+            unstaged_tracked,
+            worktree_deleted,
+            intent_to_add,
+            ..
+        } = &self.snapshot.status;
+        [unstaged_tracked, worktree_deleted, intent_to_add]
+            .iter()
+            .any(|paths| paths.iter().any(|edited| edited == path))
+    }
+
+    /// Remember the unstaged edits that are not hidden, before code of a resolver runs. With
+    /// `changes_count`, the files that it changes count as changed by the tasks.
+    pub(crate) fn watch_resolver(&mut self, changes_count: bool) {
+        let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
+        let edits = self.snapshot.status.unstaged_tracked.iter();
+        let edits = edits.filter(|path| !hidden.contains(path.as_str()));
+        let edits = edits.map(|path| {
+            let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(path));
+            (path.clone(), fingerprint)
+        });
+        self.resolver = Some(ResolverWatch {
+            edits: edits.collect(),
+            changes_count,
+        });
+    }
+
+    /// Files with unstaged edits that changed since [`Self::watch_resolver`].
+    pub(crate) fn edits_changed_by_resolver(&self) -> Vec<String> {
+        let edits = self.resolver.iter().flat_map(|it| &it.edits);
+        edits
+            .filter(|(path, before)| {
+                *before != file_fingerprint(&self.snapshot.repo_root.join(path))
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// Tracked files that differ from the index. Submodules are left out, as in inspection, and
+    /// renames are not paired, so a deleted file is reported under its own name.
+    fn worktree_changes(&self) -> Result<Vec<String>, GitError> {
+        let raw = self.git.run(&[
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=all",
+        ])?;
+        Ok(raw
+            .split(|&b| b == 0)
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| String::from_utf8(s.to_vec()).ok())
+            .collect())
+    }
+
+    /// Whether a hidden file has the content that hiding gave it. Git can report such a file as
+    /// modified, because a filter does not have to turn it back into what is in the index.
+    fn is_checked_out(&self, path: &str) -> bool {
+        self.backup
+            .as_ref()
+            .is_none_or(|backup| self.is_version_of(&backup.orig_index_tree, path))
+    }
+
+    /// What the tasks changed, anywhere in the repository. Empty when no tasks ran.
+    pub(super) fn task_changes(&self) -> Result<TaskChanges, GitError> {
+        let Some(before) = self.pre_task_fingerprints.as_ref() else {
+            return Ok(TaskChanges::default());
+        };
+        let (differ_from_index, index_changes) = thread::scope(|scope| {
+            let index_changes = scope.spawn(|| self.index_changes());
+            (self.worktree_changes(), join_scoped(index_changes))
+        });
+        let (differ_from_index, index_changes) = (differ_from_index?, index_changes?);
+
+        let self_staged: Vec<String> = {
+            let differ: HashSet<&String> = differ_from_index.iter().collect();
+            index_changes
+                .iter()
+                .filter(|change| !change.deleted && !differ.contains(&change.path))
+                .map(|change| change.path.clone())
+                .collect()
+        };
+        let unstaged = differ_from_index
+            .into_iter()
+            .filter(|path| match before.get(path) {
+                None => true,
+                Some(fingerprint) => {
+                    *fingerprint != file_fingerprint(&self.snapshot.repo_root.join(path))
+                }
+            })
+            .collect();
+        Ok(TaskChanges {
+            unstaged,
+            self_staged,
+            index: index_changes
+                .into_iter()
+                .map(|change| change.path)
+                .collect(),
+        })
+    }
+
+    /// Entries of the index that changed since [`Self::snapshot_pre_task_worktree`].
+    fn index_changes(&self) -> Result<Vec<IndexChange>, GitError> {
+        let Some(tree) = &self.pre_task_index_tree else {
+            return Ok(Vec::new());
+        };
+        // When Git dropped the file with its commit, nothing counts.
+        let checksum = index_checksum(&self.snapshot.index_file);
+        let is_unchanged = checksum.is_some() && checksum == self.pre_task_index_checksum;
+        if is_unchanged || self.discarded_index().is_some() {
+            return Ok(Vec::new());
+        }
+        let raw = self.git.run(&[
+            "diff",
+            "--cached",
+            "--name-status",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=all",
+            tree,
+            "--",
+        ])?;
+        let mut fields = raw.split(|&b| b == 0).filter(|field| !field.is_empty());
+        let mut changes = Vec::new();
+        while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+            if let Ok(path) = String::from_utf8(path.to_vec()) {
+                changes.push(IndexChange {
+                    path,
+                    deleted: status == b"D",
+                });
+            }
+        }
+        Ok(changes)
+    }
+
+    /// Whether the tasks left every tracked file and the index as they were. Compares now unless
+    /// [`Self::apply_and_merge`] already did.
+    pub(crate) fn tasks_changed_nothing(&self) -> bool {
+        self.tasks_changed_nothing
+            .unwrap_or_else(|| self.task_changes().is_ok_and(|changes| changes.is_empty()))
+    }
+}
+
+/// Lightweight deterministic fingerprint (`(len, fnv1a_64, executable)`) of a file or symlink
+/// on disk. Returns `None` if the path does not exist.
+fn file_fingerprint(path: &std::path::Path) -> Option<Fingerprint> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    let bytes = if meta.file_type().is_symlink() {
+        fs::read_link(path)
+            .ok()?
+            .to_string_lossy()
+            .into_owned()
+            .into_bytes()
+    } else if meta.file_type().is_file() {
+        fs::read(path).ok()?
+    } else {
+        return None;
+    };
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in &bytes {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some((bytes.len() as u64, hash, is_executable(&meta)))
+}
+
+/// The checksum at the end of an index file, with SHA-1 or SHA-256. File times are not enough: on
+/// Windows, two versions of the same size can have the same ones. `None` when Git left the checksum
+/// out (`index.skipHash`), or there is no file.
+fn index_checksum(path: &Path) -> Option<Vec<u8>> {
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::End(-32)).ok()?;
+    let mut end = vec![0; 32];
+    file.read_exact(&mut end).ok()?;
+    end[12..].iter().any(|&byte| byte != 0).then_some(end)
+}
+
+#[cfg(unix)]
+pub(super) fn is_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.file_type().is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+pub(super) fn is_executable(_meta: &fs::Metadata) -> bool {
+    false
+}

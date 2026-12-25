@@ -16,8 +16,8 @@ use std::path::Path;
 use std::sync::OnceLock;
 use std::thread;
 
+use super::CHECK_OUT;
 use super::inspect::RepoLock;
-use super::state::CHECK_OUT;
 use super::{Git, GitError, encode_nul_paths, join_scoped};
 
 const DIFF: &[&str] = &["diff", "--name-only", "-z"];

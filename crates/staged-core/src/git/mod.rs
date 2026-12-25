@@ -1,8 +1,15 @@
-pub mod inspect;
+pub(crate) mod backup;
+mod changes;
+mod hide;
+pub(crate) mod inspect;
 pub(crate) mod interrupted;
-pub mod merge;
-pub(crate) mod restore;
-pub mod state;
+mod merge;
+mod restore;
+mod rollback;
+pub(crate) mod session;
+pub(crate) mod settle;
+mod stage;
+mod vault;
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -10,6 +17,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
 use thiserror::Error;
+
+/// Overwrite the listed files with their content in the index.
+const CHECK_OUT: &[&str] = &["checkout-index", "-f", "-z", "--stdin"];
 
 #[derive(Debug, Error)]
 #[non_exhaustive]

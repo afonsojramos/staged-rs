@@ -37,8 +37,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::exec::{command_cwd, program_file};
+use crate::git::backup::BACKUP_REF_PREFIX;
 use crate::git::inspect::RepoSnapshot;
-use crate::git::state::BACKUP_REF_PREFIX;
 use crate::git::{Git, join_scoped};
 use crate::resolver::{CommandSpec, ResolvedTask, TaskAction};
 

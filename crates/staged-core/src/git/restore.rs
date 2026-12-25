@@ -1,0 +1,300 @@
+//! Restores tracked files during a rollback, also when a task broke a Git filter.
+//!
+//! Git needs the clean filter of a file to see whether it changed, and the smudge filter to write
+//! it. `git checkout-index -f` deletes the old version before it runs the smudge filter, so when the
+//! filter fails, no version is left. Therefore:
+//!
+//! - Files without a filter come first. They never fail because of one, and a filter can need them.
+//! - Only then does Git compare the others. A filter that a task changed can give a wrong answer.
+//! - Git writes a file with a filter only after that filter has worked.
+//! - A file stays as it is when Git cannot tell whether it changed. It can have content that only
+//!   exists on disk, because its filter removes that on the way into Git.
+
+use std::collections::{BTreeSet, HashSet};
+use std::fs::{self, File};
+use std::path::Path;
+use std::sync::OnceLock;
+use std::thread;
+
+use super::inspect::RepoLock;
+use super::state::CHECK_OUT;
+use super::{Git, GitError, encode_nul_paths, join_scoped};
+
+const DIFF: &[&str] = &["diff", "--name-only", "-z"];
+
+pub(crate) struct Restore<'a> {
+    /// Targets the index that holds the working tree from before the run.
+    pub git: Git,
+    pub index: &'a Path,
+    /// The same as a tree.
+    pub tree: &'a str,
+    pub lock: &'a RepoLock,
+    pub repo_root: &'a Path,
+    pub filters: OnceLock<Vec<String>>,
+}
+
+/// What a first try could not restore.
+#[derive(Debug, Default)]
+pub(crate) struct Left {
+    files: Vec<String>,
+    /// Files that may have changed.
+    unsure: Vec<String>,
+}
+
+impl Left {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.unsure.is_empty()
+    }
+}
+
+impl Restore<'_> {
+    /// Files that differ from before the run, and files with a filter that may differ.
+    pub(crate) fn changed(&self) -> Result<(BTreeSet<String>, Vec<String>), GitError> {
+        let (mut changed, all) = if let Ok(changed) = list(&self.git, &[], DIFF) {
+            let changed: BTreeSet<String> = changed.collect();
+            (changed.clone(), changed)
+        } else {
+            // Without filters, the answer is right for every file that has none.
+            let copy = self.copy_index()?;
+            let off = self.filters_off();
+            let changed: BTreeSet<String> = list(&copy, off, DIFF)?.collect();
+            // Unlike `git diff`, this also lists a file that has exactly the content in Git.
+            let touched = list(&self.git, off, &["diff-files", "--name-only", "-z"])?;
+            let all = touched.chain(changed.iter().cloned()).collect();
+            (changed, all)
+        };
+        // They decide which files have a filter.
+        let attributes: Vec<String> = changed
+            .iter()
+            .filter(|path| is_attributes(path))
+            .cloned()
+            .collect();
+        let _ = self.write_in_place(&attributes);
+        let unsure = self.filtered(&all);
+        changed.retain(|path| !unsure.contains(path));
+        Ok((changed, unsure.into_iter().collect()))
+    }
+
+    pub(crate) fn first_try(&self, files: BTreeSet<String>, mut unsure: Vec<String>) -> Left {
+        unsure.retain(|path| !files.contains(path));
+        let (files, _) = self.write(files);
+        Left { files, unsure }
+    }
+
+    /// Something can have ended Git, such as a second Ctrl+C, or the program of a filter is back only
+    /// now. Returns an error for each kind of file that is still not restored.
+    pub(crate) fn second_try(&self, left: Left) -> Vec<GitError> {
+        let Left {
+            mut files,
+            mut unsure,
+        } = left;
+        let mut errors = Vec::new();
+        unsure.sort();
+        let mut unknown = Vec::new();
+        let mut first_error = None;
+        let differs = |path: &str| self.differs(path).or_else(|_| self.differs(path));
+        for (path, differs) in in_parallel(unsure, differs) {
+            match differs {
+                Ok(true) => files.push(path),
+                Ok(false) => {}
+                Err(error) => {
+                    unknown.push(path);
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Some(source) = first_error {
+            errors.push(GitError::ChangesUnknown {
+                tree: self.tree.to_owned(),
+                paths: unknown,
+                source: Box::new(source),
+            });
+        }
+        let (left, error) = self.write(files);
+        let (left, error) = error.map_or((Vec::new(), None), |_| self.write(left));
+        if let Some(source) = error {
+            // Git can have written some of them.
+            let is_restored =
+                |path: &str| is_version_of(&self.git, self.repo_root, self.tree, path);
+            let mut paths: Vec<String> = in_parallel(left, is_restored)
+                .into_iter()
+                .filter_map(|(path, is_restored)| (!is_restored).then_some(path))
+                .collect();
+            paths.sort();
+            if !paths.is_empty() {
+                errors.push(GitError::FilesNotRestored {
+                    tree: self.tree.to_owned(),
+                    paths,
+                    source: Box::new(source),
+                });
+            }
+        }
+        errors
+    }
+
+    /// Returns the files that may not be restored, and the first error.
+    fn write(&self, files: impl IntoIterator<Item = String>) -> (Vec<String>, Option<GitError>) {
+        let mut left = Vec::new();
+        let mut first_error = None;
+        let mut write = |files: Vec<String>| {
+            if let Err(error) = self.write_in_place(&files) {
+                left.extend(files);
+                first_error.get_or_insert(error);
+            }
+        };
+        // Git takes the attributes of the other files from disk.
+        let (attributes, files): (Vec<String>, BTreeSet<String>) = {
+            let mut files: BTreeSet<String> = files.into_iter().collect();
+            let attributes: Vec<String> = files
+                .iter()
+                .filter(|path| is_attributes(path))
+                .cloned()
+                .collect();
+            files.retain(|path| !is_attributes(path));
+            (attributes, files)
+        };
+        write(attributes);
+        let filtered = self.filtered(&files);
+        write(files.difference(&filtered).cloned().collect());
+
+        let mut ready = Vec::new();
+        let mut broken = Vec::new();
+        for (path, works) in in_parallel(filtered, |path| self.try_filter(path)) {
+            match works {
+                Ok(()) => ready.push(path),
+                Err(error) => broken.push((path, error)),
+            }
+        }
+        write(ready);
+        for (path, error) in broken {
+            left.push(path);
+            first_error.get_or_insert(error);
+        }
+        (left, first_error)
+    }
+
+    fn write_in_place(&self, files: &[String]) -> Result<(), GitError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let stdin = encode_nul_paths(files.iter().map(String::as_str));
+        self.git.run_locked(CHECK_OUT, &stdin, self.lock)
+    }
+
+    /// Those of `files` that need a filter which is configured. For others, Git uses none.
+    fn filtered(&self, files: &BTreeSet<String>) -> BTreeSet<String> {
+        let names: HashSet<&str> = self
+            .filters_off()
+            .iter()
+            .filter_map(|option| option.strip_prefix("filter."))
+            .filter_map(|option| option.rsplit_once('.'))
+            .map(|(name, _)| name)
+            .collect();
+        if names.is_empty() || files.is_empty() {
+            return BTreeSet::new();
+        }
+        let stdin = encode_nul_paths(files.iter().map(String::as_str));
+        let args = ["check-attr", "-z", "--stdin", "filter"];
+        let Ok(raw) = self.git.run_with_stdin(&args, Some(&stdin)) else {
+            return files.clone();
+        };
+        // The path, the name of the attribute, and its value.
+        let fields: Vec<&[u8]> = raw.split(|&byte| byte == 0).collect();
+        fields
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|[_, _, value]| std::str::from_utf8(value).is_ok_and(|it| names.contains(it)))
+            .filter_map(|[path, _, _]| String::from_utf8(path.to_vec()).ok())
+            .collect()
+    }
+
+    /// Make the content of a file without writing it.
+    fn try_filter(&self, path: &str) -> Result<(), GitError> {
+        let blob = format!("{}:{path}", self.tree);
+        self.git.run_unread(&["cat-file", "--filters", &blob])
+    }
+
+    fn differs(&self, path: &str) -> Result<bool, GitError> {
+        let args = ["diff", "--quiet", "--", path];
+        let output = self.git.raw(&args, None)?;
+        match output.status.code() {
+            Some(1) => Ok(true),
+            _ => super::checked(&args, output).map(|_| false),
+        }
+    }
+
+    /// Options that turn every filter off for one command.
+    fn filters_off(&self) -> &[String] {
+        self.filters.get_or_init(|| self.git.filters_off())
+    }
+
+    /// `git diff` remembers in the index which files did not change. Without filters, it can be wrong
+    /// about that, so it must not write to the index of the backup.
+    fn copy_index(&self) -> Result<Git, GitError> {
+        let copy = self.index.with_extension("unfiltered");
+        fs::copy(self.index, &copy)?;
+        // Git looks closer at files that are as new as the index.
+        let time = fs::metadata(self.index)?.modified()?;
+        File::options()
+            .write(true)
+            .open(&copy)?
+            .set_modified(time)?;
+        Ok(self.git.with_index(copy))
+    }
+}
+
+fn list(
+    git: &Git,
+    options: &[String],
+    args: &[&str],
+) -> Result<impl Iterator<Item = String> + use<>, GitError> {
+    let raw = git.run(&with_options(options, args))?;
+    let paths: Vec<String> = raw
+        .split(|&byte| byte == 0)
+        .filter(|path| !path.is_empty())
+        .filter_map(|path| String::from_utf8(path.to_vec()).ok())
+        .collect();
+    Ok(paths.into_iter())
+}
+
+pub(super) fn with_options<'a>(options: &'a [String], args: &[&'a str]) -> Vec<&'a str> {
+    let options = options.iter().map(String::as_str);
+    options.chain(args.iter().copied()).collect()
+}
+
+/// Whether a file on disk is what Git would check out from `tree`.
+pub(super) fn is_version_of(git: &Git, repo_root: &Path, tree: &str, path: &str) -> bool {
+    let on_disk = repo_root.join(path);
+    // Filters do not apply to symlinks, so Git reports one only when it changed.
+    if !fs::symlink_metadata(&on_disk).is_ok_and(|meta| meta.is_file()) {
+        return false;
+    }
+    let blob = format!("{tree}:{path}");
+    git.run(&["cat-file", "--filters", &blob])
+        .is_ok_and(|version| fs::read(&on_disk).is_ok_and(|bytes| bytes == version))
+}
+
+fn is_attributes(path: &str) -> bool {
+    path.rsplit('/').next() == Some(".gitattributes")
+}
+
+/// Run `check`, which starts a Git command, for every path, a few at a time.
+fn in_parallel<T: Send>(
+    paths: impl IntoIterator<Item = String>,
+    check: impl Fn(&str) -> T + Sync,
+) -> Vec<(String, T)> {
+    const AT_ONCE: usize = 8;
+    let paths: Vec<String> = paths.into_iter().collect();
+    let mut results = Vec::with_capacity(paths.len());
+    for group in paths.chunks(AT_ONCE) {
+        thread::scope(|scope| {
+            let running: Vec<_> = group
+                .iter()
+                .map(|path| scope.spawn(|| check(path)))
+                .collect();
+            results.extend(running.into_iter().map(join_scoped));
+        });
+    }
+    paths.into_iter().zip(results).collect()
+}

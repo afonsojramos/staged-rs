@@ -89,16 +89,26 @@ Rollback never invokes `git reset --hard`:
 2. Finds the tracked files that differ from `B` with `GIT_INDEX_FILE=backup.index git diff --name-only`, restores only those with `git checkout-index -f -z --stdin`, and replays pre-run worktree deletions (`AD`/`MD`) and `git add -N` entries. Untracked files that tasks created stay.
 3. Leaves `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, and untracked files untouched.
 
+`restore.rs` finds and restores the files, also when a task broke a Git filter, for example because it deleted the program of the filter:
+
+- `checkout-index -f` deletes the old version of a file before it runs the filter for the new one. So files without a filter are restored first, because a filter can need them. For the others, Git first makes the content with `git cat-file --filters`, and writes the file only when that works.
+- `git diff` needs the filter of a file to see whether the file changed. When it fails, Git compares the files without a filter with all filters turned off. Each file with a filter is compared by itself, after all others are back.
+- A file stays as the tasks left it when Git still cannot tell whether it changed. Its filter can remove content on the way into Git, as `nbstripout` does with the output of a notebook. The backup does not have that content.
+- What fails gets a second try at the end, because the rollback can bring back the filter itself.
+- The error names everything that is not back, and the backup stays.
+
+With `--no-revert` or `--no-stash`, an error only brings back the hidden edits. Other changes of the tasks stay.
+
 ### Recovery after a killed run
 
-`SIGKILL` leaves the run directory and the backup ref behind. The hidden edits then exist only in the backup, and a task may have been writing to a file with visible unstaged edits. Before a run touches a file, it records the original index tree, the hidden paths, and the visible unstaged paths in `<run-dir>/state`.
+`SIGKILL` leaves the run directory and the backup ref behind. The hidden edits then exist only in the backup, and a task may have been writing to a file with visible unstaged edits. Before a run touches a file, it records the original index tree, the hidden paths, and the visible unstaged paths in `<run-dir>/state`. In `git commit -a` and `git commit <paths>`, it also records the staged paths, because Git throws the index of such a commit away when the run fails.
 
 The next run holds the same worktree lock, so `staged` no longer runs for a leftover run directory. Its Git commands may still run. On Unix, each Git command that changes files or the index inherits the lock and keeps it held until it exits. The next run follows two rules (`interrupted.rs`):
 
 - It restores a hidden edit only when the file still has exactly the staged content of the killed run. The index and `HEAD` may have moved on. It copies untracked files back from the vault without overwriting anything, and keeps the vault as long as the backup.
 - It deletes a backup only when two runs in a row find every recorded edit on disk. Tasks can outlive the killed run and overwrite an edit after the first look.
 
-Otherwise a task or the user changed the file, and only the user can decide which version counts. The run reports the backup (`Event::InterruptedRunFound`) and continues. It repeats the report on every run while a hidden edit is missing. When only edits that were on disk before have changed, it reports them once. The user dismisses a backup by deleting its ref.
+Otherwise a task or the user changed the file, and only the user can decide which version counts. The run reports the backup (`Event::InterruptedRunFound`) and continues. A run whose rollback failed is handled the same way. It repeats the report on every run while a hidden edit is missing. When only edits that were on disk before have changed, it reports them once. The user dismisses a backup by deleting its ref.
 
 One gap remains: a task that still writes after two more runs can overwrite an edit whose backup is gone.
 

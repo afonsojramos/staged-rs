@@ -1,6 +1,7 @@
 pub mod inspect;
 pub(crate) mod interrupted;
 pub mod merge;
+pub(crate) mod restore;
 pub mod state;
 
 use std::collections::HashSet;
@@ -38,9 +39,10 @@ pub enum GitError {
     IndexDiscarded(PathBuf),
     /// A task changed the index, and something kept it locked during the rollback.
     #[error(
-        "your files are back as they were, but the index still has what a task staged for {}: \
+        "the index is not back as it was, because it still has what a task staged for {}: \
          {source}\nWhen no other Git command is running, delete {lock} if it still exists, and \
-         run for each of these files: git reset -q {index_tree} -- <file>",
+         run for each of these files in the root of the repository: git reset -q {index_tree} -- \
+         <file>",
         shorten(.paths)
     )]
     IndexNotRestored {
@@ -52,6 +54,49 @@ pub enum GitError {
         paths: Vec<String>,
         source: Box<Self>,
     },
+    /// Git could not write these files during the rollback, for example because of a broken filter.
+    #[error(
+        "the rollback could not restore {}: {source}\nGit still has the content from before the \
+         run. When Git can write these files again, run for each of them in the root of the \
+         repository: git restore --source={tree} -- <file>",
+        shorten(.paths)
+    )]
+    FilesNotRestored {
+        /// Tree of the working tree before the run.
+        tree: String,
+        paths: Vec<String>,
+        source: Box<Self>,
+    },
+    /// Git could not tell during the rollback whether the tasks changed these files, for example
+    /// because of a broken filter. They are as the tasks left them.
+    #[error(
+        "the rollback left {} as the tasks did, because Git cannot tell what changed: \
+         {source}\nWhen Git can read these files again, run for each of them in the root of the \
+         repository:\n  to see the changes: git diff {tree} -- <file>\n  to undo them: \
+         git restore --source={tree} -- <file>",
+        some_files(.paths)
+    )]
+    ChangesUnknown {
+        /// Tree of the working tree before the run.
+        tree: String,
+        /// Empty when it can be any file that the user had not changed.
+        paths: Vec<String>,
+        source: Box<Self>,
+    },
+    /// The next run tries again.
+    #[error(
+        "the rollback could not bring back the untracked files {}: {source}\nThey are in {vault} \
+         (names in manifest.txt)",
+        shorten(.paths)
+    )]
+    UntrackedNotRestored {
+        vault: PathBuf,
+        paths: Vec<String>,
+        source: std::io::Error,
+    },
+    /// More than one part of a rollback failed.
+    #[error("{}", lines(.0))]
+    Several(Vec<Self>),
     #[error("repository has unmerged index entries; resolve conflicts before running: {0:?}")]
     UnmergedEntries(Vec<String>),
     #[error(
@@ -81,6 +126,19 @@ fn shorten(paths: &[String]) -> String {
         let _ = write!(text, ", and {} more", paths.len() - SHOWN);
     }
     text
+}
+
+fn some_files(paths: &[String]) -> String {
+    if paths.is_empty() {
+        "some files".to_owned()
+    } else {
+        shorten(paths)
+    }
+}
+
+fn lines(errors: &[GitError]) -> String {
+    let lines: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    lines.join("\n")
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +272,33 @@ impl Git {
             Self::output(self.build_cmd(args), Some(stdin_bytes), stdout)?,
         )
         .map(drop)
+    }
+
+    /// Run a git command only to see whether it works. Its output can be a large file.
+    pub(crate) fn run_unread(&self, args: &[&str]) -> Result<(), GitError> {
+        let output = Self::output(self.build_cmd(args), None, Stdio::null())?;
+        checked(args, output).map(drop)
+    }
+
+    /// Options that turn every filter off for one command. Git needs the clean filter of a file to
+    /// compare it, and a task can have broken that. A file can then count as changed when it is not.
+    pub(crate) fn filters_off(&self) -> Vec<String> {
+        let names = self.run_string(&[
+            "config",
+            "--name-only",
+            "-z",
+            "--get-regexp",
+            r"^filter\..*\.(clean|process|required)$",
+        ]);
+        names
+            .unwrap_or_default()
+            .split_terminator('\0')
+            .flat_map(|name| {
+                let is_required = name.ends_with(".required");
+                let value = if is_required { "false" } else { "" };
+                ["-c".to_owned(), format!("{name}={value}")]
+            })
+            .collect()
     }
 
     pub fn run_string(&self, args: &[&str]) -> Result<String, GitError> {

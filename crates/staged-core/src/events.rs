@@ -26,21 +26,22 @@ pub enum Event<'a> {
     },
     NoStagedFiles,
     NoMatchingTasks,
-    /// An earlier run was killed before it could restore the working tree. The unstaged edits it
-    /// had hidden are now back.
+    /// An earlier run was killed before it could restore the working tree, or its rollback failed.
+    /// The unstaged edits it had hidden are now back.
     InterruptedRunRestored {
         files: &'a [String],
     },
-    /// An earlier run was killed, and its backup has unstaged edits that are not on disk: the
-    /// files changed since, so only the user can tell which version counts.
+    /// An earlier run was killed, or its rollback failed, and its backup has edits that are not on
+    /// disk. The files changed since, so only the user can tell which version counts.
     InterruptedRunFound {
         /// Holds `backup.index` with the working tree as it was, and hidden untracked files in
         /// `untracked-vault`.
         run_dir: &'a Path,
-        /// `git diff <index_tree> <backup_ref>` shows the unstaged edits. Delete the ref to stop
+        /// `git diff <index_tree> <backup_ref>` shows the edits. Delete the ref to stop
         /// this event. `None` for `--no-stash` runs: delete `run_dir` instead.
         backup_ref: Option<&'a str>,
-        /// Tree of the index before that run.
+        /// Tree of the index before that run. In `git commit -a`, every edit was staged, so this is
+        /// the commit before.
         index_tree: Option<&'a str>,
         /// Tracked files that differ from the backup. Empty when that is unknown.
         files: &'a [String],

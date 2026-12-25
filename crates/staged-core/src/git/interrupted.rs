@@ -35,7 +35,7 @@ const STATE_DRAFT_NAME: &str = "state.tmp";
 /// How far a run got, as recorded in its run directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Progress {
-    /// Every unstaged edit is on disk: before the first task or hidden file, and at the end.
+    /// Every edit is on disk: before the first task or hidden file, and at the end.
     NothingAtRisk,
     Running(AtRisk),
     /// The user knows about this backup, so it stays until they delete it.
@@ -44,7 +44,8 @@ pub(crate) enum Progress {
     },
 }
 
-/// Unstaged edits that a killed run can leave damaged or missing.
+/// Edits that a killed run can leave damaged or missing. In `git commit -a`, that includes the
+/// staged ones.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AtRisk {
     /// Nanoseconds since the Unix epoch.
@@ -290,7 +291,7 @@ impl Recovery<'_> {
             Interrupted::Kept(Kept {
                 run_dir: self.run_dir.to_path_buf(),
                 backup_ref: matches!(backup_ref, BackupRef::At(_)).then(|| name.clone()),
-                index_tree: (!index_tree.is_empty()).then(|| index_tree.to_owned()),
+                index_tree: self.base_of_edits(&name, index_tree),
                 files,
                 untracked,
             })
@@ -363,6 +364,21 @@ impl Recovery<'_> {
         }
         run.seen = true;
         let _ = Progress::Running(run).write(self.run_dir);
+    }
+
+    /// What to compare the backup with to see its edits. That is the index, or in `git commit -a`,
+    /// where every edit was staged, the commit before.
+    fn base_of_edits(&self, backup_ref: &str, index_tree: &str) -> Option<String> {
+        if index_tree.is_empty() {
+            return None;
+        }
+        let resolve = |what: String| self.git.run_string(&["rev-parse", "-q", "--verify", &what]);
+        let tree = resolve(format!("{backup_ref}^{{tree}}"));
+        if tree.is_ok_and(|tree| tree == index_tree) {
+            resolve(format!("{backup_ref}^1")).ok()
+        } else {
+            Some(index_tree.to_owned())
+        }
     }
 
     fn backup_ref(&self) -> (String, BackupRef) {

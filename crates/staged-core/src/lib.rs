@@ -185,6 +185,12 @@ pub enum EngineError {
     Git(#[from] GitError),
     #[error(transparent)]
     Resolve(#[from] ResolveError),
+    /// The run failed, and then its rollback did too.
+    #[error("{error}\n{rollback}")]
+    RollbackFailed {
+        error: Box<Self>,
+        rollback: GitError,
+    },
 }
 
 /// Execute the full staged-file task pipeline.
@@ -238,7 +244,47 @@ pub fn run(
 
     let mut session = GitSession::begin(snapshot, lock, options.stash)
         .with_details(details, chooses_files)
+        .with_revert(options.stash && options.revert)
         .with_hide_untracked(options.hide_all);
+    let start = Start {
+        run_started,
+        is_merged,
+        nothing_staged,
+    };
+    run_in_session(options, resolver, sink, cancel, &mut session, &start).map_err(|error| {
+        // Nothing else reports what this cannot bring back.
+        match session.abandon() {
+            Ok(()) => error,
+            Err(rollback) => EngineError::RollbackFailed {
+                error: Box::new(error),
+                rollback,
+            },
+        }
+    })
+}
+
+/// What is known about a run before its session begins.
+struct Start {
+    run_started: Instant,
+    /// Whether the index is free of conflicts.
+    is_merged: bool,
+    nothing_staged: bool,
+}
+
+/// After an error, the caller restores what is not restored yet.
+fn run_in_session(
+    options: &RunOptions,
+    resolver: &dyn CommandResolver,
+    sink: &dyn EventSink,
+    cancel: &CancelToken,
+    session: &mut GitSession,
+    start: &Start,
+) -> Result<RunOutcome, EngineError> {
+    let &Start {
+        run_started,
+        is_merged,
+        nothing_staged,
+    } = start;
 
     if session.snapshot().staged_files.is_empty() {
         session.mark_finalized();
@@ -263,7 +309,7 @@ pub fn run(
     let mut resolved_tasks: Option<Vec<ResolvedTask>> = None;
     let mut cache_plan: Option<CachePlan> = None;
     let hidden = if is_merged {
-        hidden_paths(options, &session)
+        hidden_paths(options, session)
     } else {
         Vec::new()
     };
@@ -294,7 +340,7 @@ pub fn run(
             });
         }
         // Everything passed before: exit without a backup or touching the working tree.
-        let plan = CachePlan::new(options, &session, &tasks, max_arg_length, sink);
+        let plan = CachePlan::new(options, session, &tasks, max_arg_length, sink);
         if plan.all_cached() && !cancel.is_cancelled() {
             resolver.finished(true)?;
             let task_results = CachePlan::report_all_cached(&tasks, sink);
@@ -395,8 +441,14 @@ pub fn run(
             }
             Ok(tasks) => tasks,
             Err(err) => {
-                undo_after_resolver_failure(options, &mut session, sink)?;
-                return Err(EngineError::Resolve(err));
+                let error = EngineError::Resolve(err);
+                return Err(match undo_after_resolver_failure(options, session, sink) {
+                    Ok(()) => error,
+                    Err(rollback) => EngineError::RollbackFailed {
+                        error: Box::new(error),
+                        rollback,
+                    },
+                });
             }
         }
     };
@@ -406,7 +458,7 @@ pub fn run(
         tasks.iter().flat_map(|t| t.files.iter().cloned()).collect();
     let mut cache_plan = match cache_plan {
         Some(plan) => plan,
-        None => CachePlan::new(options, &session, &tasks, max_arg_length, sink),
+        None => CachePlan::new(options, session, &tasks, max_arg_length, sink),
     };
     if let Err(err) = session.snapshot_pre_task_worktree(options.fail_on_staged_changes) {
         let _ = resolver.finished(false);
@@ -433,7 +485,7 @@ pub fn run(
         index_lock: &index_lock,
         sink,
     };
-    let inputs_cache = cache_plan.inputs_cache(options, &session, max_arg_length);
+    let inputs_cache = cache_plan.inputs_cache(options, session, max_arg_length);
     let schedule = scheduler::Schedule {
         relative_paths: options.relative,
         continue_on_error: options.continue_on_error,
@@ -457,7 +509,7 @@ pub fn run(
     }
     if let Some(results) = inputs_cache.map(|cache| cache.results) {
         let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-        cache_plan.record_inputs(options, &session, results);
+        cache_plan.record_inputs(options, session, results);
     }
 
     if sched.cancelled {
@@ -488,7 +540,7 @@ pub fn run(
     if sched.any_failed {
         // Fixing one rule's failure usually changes files, but a retry of the same state (the
         // failure came from outside, or was a hook that runs after this one) can skip the rest.
-        cache_plan.record(options, &session, &sched.results);
+        cache_plan.record(options, session, &sched.results);
         let (modified_files, recovery) = if options.stash && options.revert {
             sink.on_event(Event::RollbackStarted {
                 reason: RollbackReason::TaskFailed,
@@ -551,14 +603,10 @@ pub fn run(
             stage_changes: is_merged,
         },
     );
-    let apply_outcome = match apply_outcome {
-        Ok(outcome) => outcome,
-        // When the rollback fails too, its error is the one that says what is left to do.
-        Err(error) => return Err(session.abandon().err().unwrap_or(error).into()),
-    };
+    let apply_outcome = apply_outcome?;
 
     if let ApplyOutcome::Clean { .. } = &apply_outcome {
-        cache_plan.record(options, &session, &sched.results);
+        cache_plan.record(options, session, &sched.results);
     }
 
     let outcome = match apply_outcome {

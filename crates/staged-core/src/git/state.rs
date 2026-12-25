@@ -4,6 +4,7 @@ use std::fs::{self, OpenOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::inspect::{Details, RepoLock, RepoSnapshot};
 use super::interrupted::{AtRisk, Progress, Vaulted, delete_run_dir, now_nanos};
 use super::merge::{MergeFileResult, PartialMergeBatch, merge_partial_files, write_conflict_patch};
+use super::restore::{Left, Restore, is_version_of, with_options};
 use super::{Git, GitError, encode_nul_paths, join_scoped};
 
 /// Well-known SHA-1 OID of Git's empty tree object (`git hash-object -t tree /dev/null`).
@@ -217,6 +219,8 @@ pub struct GitSession {
     chooses_files: bool,
     lock: RepoLock,
     stash_enabled: bool,
+    /// Whether an error undoes what the tasks changed. Hidden edits always come back.
+    reverts: bool,
     include_untracked: bool,
     backup: Option<BackupState>,
     /// Pre-task disk fingerprints used in `--no-stash` mode so pre-existing unstaged edits on
@@ -256,6 +260,7 @@ impl GitSession {
             chooses_files: false,
             lock,
             stash_enabled,
+            reverts: stash_enabled,
             include_untracked: false,
             backup: None,
             pre_task_fingerprints: None,
@@ -275,6 +280,12 @@ impl GitSession {
     pub(crate) fn with_details(mut self, details: Details, chooses_files: bool) -> Self {
         self.details = details;
         self.chooses_files = chooses_files;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_revert(mut self, reverts: bool) -> Self {
+        self.reverts = reverts;
         self
     }
 
@@ -395,15 +406,7 @@ impl GitSession {
 
     /// Whether a file on disk is what Git would check out from `tree`.
     fn is_version_of(&self, tree: &str, path: &str) -> bool {
-        let on_disk = self.snapshot.repo_root.join(path);
-        // Filters do not apply to symlinks, so Git reports one only when it changed.
-        if !fs::symlink_metadata(&on_disk).is_ok_and(|meta| meta.is_file()) {
-            return false;
-        }
-        let blob = format!("{tree}:{path}");
-        self.git
-            .run(&["cat-file", "--filters", &blob])
-            .is_ok_and(|version| fs::read(&on_disk).is_ok_and(|bytes| bytes == version))
+        is_version_of(&self.git, &self.snapshot.repo_root, tree, path)
     }
 
     /// What the tasks changed, anywhere in the repository. Empty when no tasks ran.
@@ -1026,7 +1029,8 @@ impl GitSession {
         Ok(self.hidden_paths.len() + self.hidden_untracked.len())
     }
 
-    /// Record which unstaged edits exist only in the backup if this run is killed from here on.
+    /// Record which edits exist only in the backup if this run is killed from here on, or if its
+    /// rollback fails. There may be no space for that later.
     fn record_edits_at_risk(
         &self,
         hidden: Vec<String>,
@@ -1035,16 +1039,19 @@ impl GitSession {
         let Some(backup) = &self.backup else {
             return Ok(());
         };
-        let visible: Vec<String> = {
-            let hidden: HashSet<&String> = hidden.iter().collect();
-            self.snapshot
-                .unstaged_tracked
-                .iter()
-                .chain(&self.snapshot.intent_to_add)
-                .filter(|path| !hidden.contains(path))
-                .cloned()
-                .collect()
-        };
+        // Git throws the index of `git commit -a` or `git commit <paths>` away when the run fails.
+        // Then what is staged in it is not staged anywhere.
+        let staged = self.has_temporary_index().then(|| self.staged_on_disk());
+        let visible: BTreeSet<String> = self
+            .snapshot
+            .unstaged_tracked
+            .iter()
+            .chain(&self.snapshot.intent_to_add)
+            .chain(staged.into_iter().flatten())
+            .filter(|path| !hidden.contains(path))
+            .cloned()
+            .collect();
+        let visible: Vec<String> = visible.into_iter().collect();
         let kept = backup.kept_copies.iter().map(|copy| copy.repo_path.clone());
         let untracked: Vec<(Vaulted, String)> = kept
             .map(|path| (Vaulted::Back, path))
@@ -1065,6 +1072,22 @@ impl GitSession {
         })
         .write(&backup.run_dir)?;
         Ok(())
+    }
+
+    /// Whether Git made the index only for this commit.
+    fn has_temporary_index(&self) -> bool {
+        let index = self.snapshot.explicit_index_env.as_deref();
+        index.is_some_and(|index| index.extension().is_some_and(|ext| ext == "lock"))
+    }
+
+    /// Files with a staged change, except deletions.
+    fn staged_on_disk(&self) -> impl Iterator<Item = &String> {
+        let Details {
+            staged, gone, kept, ..
+        } = &self.details;
+        staged
+            .iter()
+            .filter(|path| !gone.contains(path) && !kept.contains(path))
     }
 
     /// Tracked files whose unstaged edits [`Self::hide_unstaged`] hides for the same arguments.
@@ -1230,14 +1253,14 @@ impl GitSession {
                     &conflicted_tracked,
                     untracked_diff,
                 )?;
-                let backup_kept = self.rollback(false)?;
+                self.rollback(false)?;
                 return Ok(ApplyOutcome::Conflict(RecoveryInfo {
                     patch_path: Some(patch_path),
-                    backup_ref: backup_kept.then_some(backup_ref).flatten(),
-                    backup_commit: backup_kept.then_some(backup_commit).flatten(),
+                    backup_ref: None,
+                    backup_commit: None,
                     stash_compatible,
                     restored: true,
-                    backup_dir: backup_kept.then_some(backup_dir),
+                    backup_dir: None,
                     conflicted_files,
                 }));
             }
@@ -1389,14 +1412,14 @@ impl GitSession {
                     &[],
                     untracked_diff,
                 )?;
-                let backup_kept = self.rollback(false)?;
+                self.rollback(false)?;
                 return Ok(ApplyOutcome::Conflict(RecoveryInfo {
                     patch_path: Some(patch_path),
-                    backup_ref: backup_kept.then_some(backup_ref).flatten(),
-                    backup_commit: backup_kept.then_some(backup_commit).flatten(),
+                    backup_ref: None,
+                    backup_commit: None,
                     stash_compatible,
                     restored: true,
-                    backup_dir: backup_kept.then_some(backup_dir),
+                    backup_dir: None,
                     conflicted_files: late_collided,
                 }));
             }
@@ -1724,23 +1747,16 @@ impl GitSession {
 
     /// Force-restore all vaulted untracked files during rollback, clearing any task-created files
     /// or obstructing non-directory ancestors along the way.
-    fn restore_hidden_untracked_force(&mut self, keep_vault_copy: bool) -> Result<(), GitError> {
-        if self.hidden_untracked.is_empty() {
-            return Ok(());
-        }
-        let entries = std::mem::take(&mut self.hidden_untracked);
-        let mut iter = entries.into_iter();
-        while let Some(entry) = iter.next() {
-            if let Err(err) =
-                restore_vaulted_force(&self.snapshot.repo_root, &entry, keep_vault_copy)
-            {
-                let mut remaining = vec![entry];
-                remaining.extend(iter);
-                self.hidden_untracked = remaining;
-                return Err(err.into());
+    fn restore_hidden_untracked_force(&mut self, keep_vault_copy: bool) -> std::io::Result<()> {
+        let mut result = Ok(());
+        for entry in std::mem::take(&mut self.hidden_untracked) {
+            let restored = restore_vaulted_force(&self.snapshot.repo_root, &entry, keep_vault_copy);
+            if restored.is_err() {
+                self.hidden_untracked.push(entry);
             }
+            result = result.and(restored);
         }
-        Ok(())
+        result
     }
 
     /// Stage what the tasks changed into the index Git gave this run, and into the one that Git
@@ -1914,66 +1930,94 @@ impl GitSession {
     /// Only checks out tracked paths that were hidden or actually differ from `B`, leaving
     /// unrelated mtimes and `--assume-unchanged` files untouched.
     ///
-    /// Returns whether the backup ref and run directory were kept: always when
-    /// `preserve_recovery` is set, and also when the restore set could not be computed, because
-    /// then edits outside the hidden paths may not have been restored.
+    /// Returns whether the backup ref and run directory were kept, which is `preserve_recovery`.
     ///
-    /// Also when the index cannot be restored, the files are.
+    /// Restores as much as it can. An error says what is not back. Then the backup stays, unless only
+    /// the index is not back.
     pub fn rollback(&mut self, preserve_recovery: bool) -> Result<bool, GitError> {
-        let mut restore_set_complete = true;
+        self.restore_backup(true, preserve_recovery)?;
+        Ok(preserve_recovery)
+    }
+
+    /// Without `undo_tasks`, only the hidden files and the index come back.
+    fn restore_backup(
+        &mut self,
+        undo_tasks: bool,
+        preserve_recovery: bool,
+    ) -> Result<(), GitError> {
+        let mut errors = Vec::new();
         let mut index_error = None;
+        let mut left = Left::default();
         if let Some(ref backup) = self.backup {
             // Compute the exact set of tracked paths currently diverging from Theirs (B)
-            // before resetting the index.
-            let deleted_set: HashSet<&str> = self
-                .snapshot
-                .worktree_deleted
-                .iter()
-                .map(String::as_str)
-                .collect();
-
-            let mut to_restore: BTreeSet<String> = self
-                .hidden_paths
-                .iter()
-                .filter(|p| !deleted_set.contains(p.as_str()))
-                .cloned()
-                .collect();
-
-            // The backup index holds B, so diffing the working tree against it finds every path
-            // that diverges from B without reading the real index, which may be gone (below).
-            let backup_git = self.git.with_index(&backup.backup_index);
-            let diff = backup_git.run(&["diff", "--name-only", "-z"]);
-            restore_set_complete = diff.is_ok();
-            if let Ok(raw_diff) = diff {
-                for path in raw_diff
-                    .split(|&b| b == 0)
-                    .filter(|s| !s.is_empty())
-                    .filter_map(|s| String::from_utf8(s.to_vec()).ok())
-                {
-                    if !deleted_set.contains(path.as_str()) {
-                        to_restore.insert(path);
+            // before resetting the index. The backup index holds B, so this needs no real index,
+            // which may be gone (below).
+            let restore = self.restore(backup);
+            let mut to_restore: BTreeSet<String> = self.hidden_paths.iter().cloned().collect();
+            let mut unsure = Vec::new();
+            if undo_tasks {
+                match restore.changed() {
+                    Ok((changed, unknown)) => {
+                        to_restore.extend(changed);
+                        unsure = unknown;
+                    }
+                    Err(source) => {
+                        // At least every file with an edit of the user.
+                        let edited = self.staged_on_disk().chain(&self.snapshot.unstaged_tracked);
+                        unsure.extend(edited.cloned());
+                        errors.push(GitError::ChangesUnknown {
+                            tree: backup.orig_worktree_tree.clone(),
+                            paths: Vec::new(),
+                            source: Box::new(source),
+                        });
                     }
                 }
             }
+            let deleted: HashSet<&String> = self.snapshot.worktree_deleted.iter().collect();
+            to_restore.retain(|path| !deleted.contains(path));
+            unsure.retain(|path| !deleted.contains(path));
 
             // Under `git commit -a`, `-i`, or `--only`, Git passes its own lock file (for example
             // `.git/index.lock`) as `GIT_INDEX_FILE`. When a signal hits the whole process group,
             // Git deletes that file and exits before this rollback runs. Writing the index then
             // would re-create the lock file and block every later `git add`, and there is no
             // commit left for it to serve, so restore only the working tree.
-            let index_discarded = self.discarded_index().is_some();
-
-            if !index_discarded {
+            if self.discarded_index().is_none() {
                 index_error = self.restore_index(&backup.orig_index_tree).err();
             }
 
-            if !to_restore.is_empty() {
-                let stdin = encode_nul_paths(to_restore.iter().map(String::as_str));
-                backup_git.run_locked(CHECK_OUT, &stdin, &self.lock)?;
+            left = restore.first_try(to_restore, unsure);
+
+            for del in &self.snapshot.worktree_deleted {
+                remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
             }
+            // A task brought these back, which no index shows now. Something else than the version
+            // in `HEAD` exists nowhere else, so leave it.
+            if let Some(head) = self.snapshot.head_oid.as_ref().filter(|_| undo_tasks) {
+                for path in &self.details.gone {
+                    if self.is_version_of(head, path) {
+                        remove_worktree_deleted_safe(&self.snapshot.repo_root, path);
+                    }
+                }
+            }
+        }
+
+        // Until all files are back, keep the vault complete.
+        let keep_vault_copy = preserve_recovery || !errors.is_empty() || !left.is_empty();
+        if let Err(source) = self
+            .restore_vault(undo_tasks, keep_vault_copy)
+            .or_else(|_| self.restore_vault(undo_tasks, true))
+        {
+            errors.push(self.untracked_not_restored(source));
+        }
+
+        if let Some(ref backup) = self.backup {
+            errors.extend(self.restore(backup).second_try(left));
 
             // After the checkout, because Git refuses all of them when one is not on disk.
-            if !index_discarded && index_error.is_none() && !self.snapshot.intent_to_add.is_empty()
+            if self.discarded_index().is_none()
+                && index_error.is_none()
+                && !self.snapshot.intent_to_add.is_empty()
             {
                 let stdin =
                     encode_nul_paths(self.snapshot.intent_to_add.iter().map(String::as_str));
@@ -1983,40 +2027,68 @@ impl GitSession {
                     &self.lock,
                 );
             }
-
-            for del in &self.snapshot.worktree_deleted {
-                remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
-            }
-            // A task brought these back, which no index shows now. Something else than the version
-            // in `HEAD` exists nowhere else, so leave it.
-            if let Some(head) = &self.snapshot.head_oid {
-                for path in &self.details.gone {
-                    if self.is_version_of(head, path) {
-                        remove_worktree_deleted_safe(&self.snapshot.repo_root, path);
-                    }
-                }
-            }
-        }
-
-        let keep = preserve_recovery || !restore_set_complete;
-        self.restore_hidden_untracked_force(keep)?;
-        for copy in self.backup.iter().flat_map(|backup| &backup.kept_copies) {
-            if !copy.is_in_place(&self.snapshot.repo_root) {
-                restore_vaulted_force(&self.snapshot.repo_root, copy, true)?;
-            }
         }
 
         self.hidden = false;
         self.hidden_paths.clear();
-        if keep && !preserve_recovery {
-            // Not every caller reports this, so leave the record as it is. The next run compares
-            // the backup with the files, and then deletes or reports it.
+        if errors.is_empty() {
+            self.cleanup_artifacts(preserve_recovery);
+        } else {
+            // Leave the record as it is. The next run compares the backup with the files, and then
+            // restores, deletes, or reports it.
             self.backup = None;
             self.finalized = true;
-        } else {
-            self.cleanup_artifacts(keep);
         }
-        index_error.map_or(Ok(keep), Err)
+        errors.extend(index_error);
+        match errors.pop() {
+            None => Ok(()),
+            Some(error) if errors.is_empty() => Err(error),
+            Some(last) => {
+                errors.push(last);
+                Err(GitError::Several(errors))
+            }
+        }
+    }
+
+    fn restore<'a>(&'a self, backup: &'a BackupState) -> Restore<'a> {
+        Restore {
+            git: self.git.with_index(&backup.backup_index),
+            index: &backup.backup_index,
+            tree: &backup.orig_worktree_tree,
+            lock: &self.lock,
+            repo_root: &self.snapshot.repo_root,
+            filters: OnceLock::new(),
+        }
+    }
+
+    /// Bring back the untracked files that the run hid. With `undo_tasks`, also undo changes to the
+    /// files that the user took out of Git.
+    fn restore_vault(&mut self, undo_tasks: bool, keep_vault_copy: bool) -> std::io::Result<()> {
+        let hidden = self.restore_hidden_untracked_force(keep_vault_copy);
+        let copies = self.backup.iter().flat_map(|backup| &backup.kept_copies);
+        let changed = copies
+            .filter(|copy| undo_tasks && !copy.is_in_place(&self.snapshot.repo_root))
+            .map(|copy| restore_vaulted_force(&self.snapshot.repo_root, copy, true));
+        // Try all of them before the first error counts.
+        let copies = changed.fold(Ok(()), Result::and);
+        hidden.and(copies)
+    }
+
+    fn untracked_not_restored(&self, source: std::io::Error) -> GitError {
+        let hidden = self.hidden_untracked.iter();
+        let copies = self.backup.iter().flat_map(|backup| &backup.kept_copies);
+        let copies = copies.filter(|copy| !copy.is_in_place(&self.snapshot.repo_root));
+        let run_dir = self.backup.as_ref().map(|backup| &backup.run_dir);
+        GitError::UntrackedNotRestored {
+            vault: run_dir
+                .map(|dir| dir.join(UNTRACKED_VAULT_DIR_NAME))
+                .unwrap_or_default(),
+            paths: hidden
+                .chain(copies)
+                .map(|file| file.repo_path.clone())
+                .collect(),
+            source,
+        }
     }
 
     /// Put `tree` back into the index. Another Git command can hold the lock of the index, so try
@@ -2030,8 +2102,13 @@ impl GitSession {
                 return Ok(());
             };
             // Under `git commit -a`, `-i`, or `<paths>`, Git throws its index away after the failure.
-            let index = self.snapshot.explicit_index_env.as_deref();
-            if index.is_some_and(|index| index.extension().is_some_and(|ext| ext == "lock")) {
+            if self.has_temporary_index() {
+                return Ok(());
+            }
+            // Git also compares files on disk here, although nothing in the index depends on them.
+            let off = self.git.filters_off();
+            let args = with_options(&off, &args);
+            if !off.is_empty() && self.git.run_locked(&args, &[], &self.lock).is_ok() {
                 return Ok(());
             }
             // Usually no task changed the index. Reading it needs no lock.
@@ -2139,7 +2216,7 @@ impl GitSession {
 }
 
 /// Overwrite the listed files with their content in the index.
-const CHECK_OUT: &[&str] = &["checkout-index", "-f", "-z", "--stdin"];
+pub(super) const CHECK_OUT: &[&str] = &["checkout-index", "-f", "-z", "--stdin"];
 
 /// Most changed files that are staged with `git add`; see `GitSession::stage_paths`.
 const PATHSPEC_ADD_LIMIT: usize = 100;
@@ -2632,7 +2709,7 @@ impl GitSession {
             return Ok(());
         }
         if self.hidden || (self.worktree_touched && self.stash_enabled && self.backup.is_some()) {
-            return self.rollback(false).map(drop);
+            return self.restore_backup(self.reverts, false);
         }
         self.cleanup_artifacts(false);
         Ok(())

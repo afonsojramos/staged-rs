@@ -108,7 +108,7 @@ pub enum GitError {
         "untracked file `{path}` changed between backup and hiding; aborting to preserve the newer version"
     )]
     ConcurrentModification { path: String },
-    #[error("git command failed (`git {cmd}` exited with {code:?}): {stderr}")]
+    #[error("git command failed (`git {cmd}` {}): {stderr}", ending(*.code))]
     CommandFailed {
         cmd: String,
         code: Option<i32>,
@@ -134,6 +134,14 @@ fn some_files(paths: &[String]) -> String {
     } else {
         shorten(paths)
     }
+}
+
+/// How a command ended. Without a code, a signal ended it.
+fn ending(code: Option<i32>) -> String {
+    code.map_or_else(
+        || "was killed".to_owned(),
+        |code| format!("exited with {code}"),
+    )
 }
 
 fn lines(errors: &[GitError]) -> String {

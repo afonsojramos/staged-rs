@@ -35,8 +35,9 @@ impl StagedFile {
     }
 }
 
+/// The repository before the run.
 #[derive(Debug, Clone)]
-pub struct RepoSnapshot {
+pub(crate) struct RepoSnapshot {
     pub repo_root: PathBuf,
     pub git_dir: PathBuf,
     /// Effective index file path (honors `GIT_INDEX_FILE` during `git commit -a` / `--only`).
@@ -44,16 +45,20 @@ pub struct RepoSnapshot {
     /// Set when `GIT_INDEX_FILE` was inherited from the environment so child `git`
     /// commands launched with `current_dir(repo_root)` keep targeting the exact same index.
     pub explicit_index_env: Option<PathBuf>,
-    pub has_head: bool,
-    /// Partially staged files, including any that the `MERGE_HEAD` filter removed from
-    /// `staged_files`: their unstaged edits are hidden from tasks either way.
-    pub partially_staged: Vec<String>,
     /// Commit `HEAD` resolved to during inspection. Backups use this OID rather than the name
     /// `HEAD`, so every backup commit shares one base even if `HEAD` moves mid-run.
     pub head_oid: Option<String>,
     pub in_merge_or_rebase: bool,
+    pub status: Status,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Status {
     /// The files to check. Staged deletions are only among them when `--diff-filter` asks for them.
     pub staged_files: Vec<StagedFile>,
+    /// Partially staged files, including any that the `MERGE_HEAD` filter removed from
+    /// `staged_files`: their unstaged edits are hidden from tasks either way.
+    pub partially_staged: Vec<String>,
     /// All tracked files with unstaged working-tree edits or deletions (includes partially staged).
     pub unstaged_tracked: Vec<String>,
     /// Tracked files currently deleted in the working tree (`AD`, `MD`, ` D`).
@@ -63,11 +68,6 @@ pub struct RepoSnapshot {
     /// Untracked non-ignored files (`??`) present before the run. Only collected for `--hide-all`:
     /// finding them walks every directory, the slowest part of inspecting a large repository.
     pub untracked_files: Vec<String>,
-}
-
-/// What a run also has to know, next to the public [`RepoSnapshot`].
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Details {
     /// Files with conflicts that nobody resolved. Only `--diff` accepts them, because it can check
     /// other files. Git can neither back up nor hide anything next to such a file.
     pub unmerged: Vec<String>,
@@ -78,6 +78,17 @@ pub(crate) struct Details {
     /// Files whose deletion is staged, and that the user kept on disk (`git rm --cached`). Git
     /// has their content nowhere.
     pub kept: Vec<String>,
+}
+
+impl Status {
+    /// Fails cleanly when `git write-tree` would fail, before anything changes.
+    pub fn merged(self) -> Result<Self, GitError> {
+        if self.unmerged.is_empty() {
+            Ok(self)
+        } else {
+            Err(GitError::UnmergedEntries(self.unmerged))
+        }
+    }
 }
 
 /// Exclusive per-worktree run lock on `<git_dir>/staged.lock`.
@@ -343,14 +354,14 @@ fn read_status(git: &Git, include_untracked: bool) -> Result<Vec<u8>, GitError> 
 
 /// Read what is staged and what is not, without changing anything. The caller holds the [`RepoLock`]
 /// of `git_dir`, so that no other run hides files in the meantime. `include_untracked` also collects
-/// [`RepoSnapshot::untracked_files`].
+/// [`Status::untracked_files`].
 pub(crate) fn inspect_staged(
     repo_root: PathBuf,
     git_dir: PathBuf,
     cwd: &Path,
     diff_filter: Option<&str>,
     include_untracked: bool,
-) -> Result<(RepoSnapshot, Details), GitError> {
+) -> Result<RepoSnapshot, GitError> {
     let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
 
     let mut git = Git::new(&repo_root);
@@ -377,28 +388,27 @@ pub(crate) fn inspect_staged(
 
     // Without a filter, a staged deletion leaves nothing to check.
     let with_deleted = diff_filter.is_some();
-    let mut parsed =
+    let mut status =
         parse_porcelain_z(&raw_status?, &Paths::new(&repo_root, cwd), with_deleted)?.merged()?;
-    let partially_staged = parsed.partially_staged;
 
     // Authoritatively filter staged files by their Git index mode (excluding `120000` symlinks
     // and `160000` submodules, even for `AD`/`MD`/`AT`/`MT`/`TT` or Windows `core.symlinks=false`),
     // and apply `--diff-filter` when supplied.
-    if !parsed.staged_files.is_empty() {
+    if !status.staged_files.is_empty() {
         let allowed: HashSet<String> = if diff_filter.is_some() || head_oid.is_some() {
             parse_git_diff_raw_z(&raw_modes?)?.into_iter().collect()
         } else {
             let raw = git.run(&["ls-files", "--full-name", "--stage", "-z"])?;
             parse_ls_files_regular_stage_z(&raw)?.into_iter().collect()
         };
-        parsed
+        status
             .staged_files
             .retain(|file| allowed.contains(&file.repo_path));
     }
 
     // While a merge is in progress, run tasks only on files that also differ from MERGE_HEAD,
     // like lint-staged: a file taken unchanged from the merged branch was checked there.
-    if !parsed.staged_files.is_empty() && git_dir.join("MERGE_HEAD").is_file() {
+    if !status.staged_files.is_empty() && git_dir.join("MERGE_HEAD").is_file() {
         // `--` keeps a file named MERGE_HEAD from making the revision ambiguous.
         let raw = git.run(&[
             "diff",
@@ -413,27 +423,20 @@ pub(crate) fn inspect_staged(
             .split(|&b| b == 0)
             .filter(|path| !path.is_empty())
             .collect();
-        parsed
+        status
             .staged_files
             .retain(|file| changed.contains(file.repo_path.as_bytes()));
     }
 
-    let snapshot = RepoSnapshot {
+    Ok(RepoSnapshot {
         in_merge_or_rebase: is_in_merge_or_rebase(&git_dir),
         repo_root,
         git_dir,
         index_file,
         explicit_index_env,
-        has_head: head_oid.is_some(),
-        partially_staged,
         head_oid,
-        staged_files: parsed.staged_files,
-        unstaged_tracked: parsed.unstaged_tracked,
-        worktree_deleted: parsed.worktree_deleted,
-        intent_to_add: parsed.intent_to_add,
-        untracked_files: parsed.untracked_files,
-    };
-    Ok((snapshot, parsed.details))
+        status,
+    })
 }
 
 /// Like [`inspect_staged`], but the files to check are all that Git tracks (`--all`), without
@@ -442,23 +445,21 @@ pub(crate) fn inspect_all(
     repo_root: PathBuf,
     git_dir: PathBuf,
     cwd: &Path,
-) -> Result<(RepoSnapshot, Details), GitError> {
+) -> Result<RepoSnapshot, GitError> {
     let list = ["ls-files", "--full-name", "--stage", "-z"];
-    let (mut snapshot, details) = inspect_listed(
+    let mut snapshot = inspect_listed(
         repo_root,
         git_dir,
         cwd,
         &list,
         parse_ls_files_regular_stage_z,
     )?;
-    if !details.unmerged.is_empty() {
-        return Err(GitError::UnmergedEntries(details.unmerged));
-    }
+    snapshot.status = snapshot.status.merged()?;
     // Tasks would fail on a file that is not there. Hiding brings back one that is partially staged.
-    snapshot.staged_files.retain(|file| {
+    snapshot.status.staged_files.retain(|file| {
         file.state == StagedState::PartiallyStaged || fs::symlink_metadata(&file.abs_path).is_ok()
     });
-    Ok((snapshot, details))
+    Ok(snapshot)
 }
 
 /// Like [`inspect_staged`], but the files to check are those that changed in a range, for example
@@ -469,7 +470,7 @@ pub(crate) fn inspect_diff(
     cwd: &Path,
     diff_args: &[String],
     diff_filter: &str,
-) -> Result<(RepoSnapshot, Details), GitError> {
+) -> Result<RepoSnapshot, GitError> {
     let filter_flag = format!("--diff-filter={}", diff_filter.trim());
     let mut args: Vec<&str> = vec!["diff", "--raw", "-z", &filter_flag];
     args.extend(diff_args.iter().map(String::as_str));
@@ -483,7 +484,7 @@ fn inspect_listed(
     cwd: &Path,
     list: &[&str],
     parse: impl Fn(&[u8]) -> Result<Vec<String>, GitError>,
-) -> Result<(RepoSnapshot, Details), GitError> {
+) -> Result<RepoSnapshot, GitError> {
     let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
     let mut git = Git::new(&repo_root);
     if let Some(ref idx) = explicit_index_env {
@@ -498,10 +499,10 @@ fn inspect_listed(
     });
     let head_oid = head_oid?;
     let paths = Paths::new(&repo_root, cwd);
-    let status = parse_porcelain_z(&raw_status?, &paths, false)?;
+    let mut status = parse_porcelain_z(&raw_status?, &paths, false)?;
 
     let partial: HashSet<&str> = status.partially_staged.iter().map(String::as_str).collect();
-    let staged_files = parse(&raw_files?)?
+    let files = parse(&raw_files?)?
         .into_iter()
         .map(|repo_path| {
             let state = if partial.contains(repo_path.as_str()) {
@@ -514,23 +515,17 @@ fn inspect_listed(
         // A task that gets a directory would work on files that nobody meant.
         .filter(|file| file.state == StagedState::PartiallyStaged || !file.abs_path.is_dir())
         .collect();
+    status.staged_files = files;
 
-    let snapshot = RepoSnapshot {
+    Ok(RepoSnapshot {
         in_merge_or_rebase: is_in_merge_or_rebase(&git_dir),
         repo_root,
         git_dir,
         index_file,
         explicit_index_env,
-        has_head: head_oid.is_some(),
-        partially_staged: status.partially_staged,
         head_oid,
-        staged_files,
-        unstaged_tracked: status.unstaged_tracked,
-        worktree_deleted: status.worktree_deleted,
-        intent_to_add: status.intent_to_add,
-        untracked_files: Vec::new(),
-    };
-    Ok((snapshot, status.details))
+        status,
+    })
 }
 
 /// Parse `git diff --raw -z` output, returning destination repo-relative paths while
@@ -619,41 +614,13 @@ pub(crate) fn resolve_index_file(git_dir: &Path, repo_root: &Path) -> (PathBuf, 
     }
 }
 
-struct ParsedStatus {
-    staged_files: Vec<StagedFile>,
-    partially_staged: Vec<String>,
-    unstaged_tracked: Vec<String>,
-    worktree_deleted: Vec<String>,
-    intent_to_add: Vec<String>,
-    untracked_files: Vec<String>,
-    details: Details,
-}
-
-impl ParsedStatus {
-    /// Fails cleanly when `git write-tree` would fail, before anything changes.
-    fn merged(self) -> Result<Self, GitError> {
-        if self.details.unmerged.is_empty() {
-            Ok(self)
-        } else {
-            Err(GitError::UnmergedEntries(self.details.unmerged))
-        }
-    }
-}
-
 /// `with_deleted` counts a staged deletion as a staged file.
 fn parse_porcelain_z(
     raw: &[u8],
     paths: &Paths<'_>,
     with_deleted: bool,
-) -> Result<ParsedStatus, GitError> {
-    let mut staged_files = Vec::new();
-    let mut partially_staged = Vec::new();
-    let mut unstaged_tracked = Vec::new();
-    let mut worktree_deleted = Vec::new();
-    let mut intent_to_add = Vec::new();
-    let mut untracked_files = Vec::new();
-    let mut details = Details::default();
-
+) -> Result<Status, GitError> {
+    let mut status = Status::default();
     let mut iter = raw.split(|&b| b == 0).filter(|entry| !entry.is_empty());
 
     while let Some(entry) = iter.next() {
@@ -673,7 +640,7 @@ fn parse_porcelain_z(
         // `/` and directory entries); skip ignored files.
         if (x, y) == (b'?', b'?') {
             if !repo_path.ends_with('/') {
-                untracked_files.push(repo_path);
+                status.untracked_files.push(repo_path);
             }
             continue;
         }
@@ -682,13 +649,13 @@ fn parse_porcelain_z(
         }
 
         if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D') {
-            details.unmerged.push(repo_path);
+            status.unmerged.push(repo_path);
             continue;
         }
 
         // Intent-to-add (`git add -N`): empty index placeholder with untracked worktree content.
         if x == b' ' && y == b'A' {
-            intent_to_add.push(repo_path);
+            status.intent_to_add.push(repo_path);
             continue;
         }
 
@@ -696,16 +663,16 @@ fn parse_porcelain_z(
         let mut is_directory = false;
         if is_deleted {
             match fs::symlink_metadata(paths.repo_root.join(&repo_path)) {
-                Err(_) => details.gone.push(repo_path.clone()),
+                Err(_) => status.gone.push(repo_path.clone()),
                 Ok(meta) if meta.is_file() || meta.is_symlink() => {
-                    details.kept.push(repo_path.clone());
+                    status.kept.push(repo_path.clone());
                 }
                 Ok(meta) => is_directory = meta.is_dir(),
             }
         }
         let is_changed = matches!(x, b'M' | b'A' | b'R' | b'C' | b'T');
         if is_changed || is_deleted {
-            details.staged.insert(repo_path.clone());
+            status.staged.insert(repo_path.clone());
         }
 
         // A task that gets a directory would work on files that nobody meant.
@@ -715,31 +682,25 @@ fn parse_porcelain_z(
 
         if staged {
             let state = if unstaged_modified || unstaged_deleted {
-                partially_staged.push(repo_path.clone());
+                status.partially_staged.push(repo_path.clone());
                 StagedState::PartiallyStaged
             } else {
                 StagedState::FullyStaged
             };
-            staged_files.push(paths.file(repo_path.clone(), state));
+            status
+                .staged_files
+                .push(paths.file(repo_path.clone(), state));
         }
 
         if unstaged_modified || unstaged_deleted {
-            unstaged_tracked.push(repo_path.clone());
+            status.unstaged_tracked.push(repo_path.clone());
         }
         if unstaged_deleted {
-            worktree_deleted.push(repo_path);
+            status.worktree_deleted.push(repo_path);
         }
     }
 
-    Ok(ParsedStatus {
-        staged_files,
-        partially_staged,
-        unstaged_tracked,
-        worktree_deleted,
-        intent_to_add,
-        untracked_files,
-        details,
-    })
+    Ok(status)
 }
 
 /// Untracked files that Git does not ignore, for a snapshot that has none yet.

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::inspect::{Details, RepoLock, RepoSnapshot};
+use super::inspect::{RepoLock, RepoSnapshot, Status};
 use super::interrupted::{AtRisk, Progress, Vaulted, delete_run_dir, now_nanos};
 use super::merge::{MergeFileResult, PartialMergeBatch, merge_partial_files, write_conflict_patch};
 use super::restore::{Left, Restore, is_version_of, with_options};
@@ -126,7 +126,7 @@ struct BackupState {
     /// Exact pre-run tracked working tree (Theirs B).
     orig_worktree_tree: String,
     stash_compatible: bool,
-    /// Copies of the files that the user took out of Git and kept on disk ([`Details::kept`]).
+    /// Copies of the files that the user took out of Git and kept on disk ([`Status::kept`]).
     /// They come first in the vault, before the files that `--hide-all` moves there.
     kept_copies: Vec<VaultedFile>,
 }
@@ -210,7 +210,6 @@ impl VaultedFile {
 pub struct GitSession {
     git: Git,
     snapshot: RepoSnapshot,
-    details: Details,
     /// Whether `--all` or `--diff` chose the files, so that tasks also change files that are not
     /// staged.
     chooses_files: bool,
@@ -253,7 +252,6 @@ impl GitSession {
         Self {
             git,
             snapshot,
-            details: Details::default(),
             chooses_files: false,
             lock,
             stash_enabled,
@@ -274,8 +272,7 @@ impl GitSession {
     }
 
     #[must_use]
-    pub(crate) fn with_details(mut self, details: Details, chooses_files: bool) -> Self {
-        self.details = details;
+    pub(crate) fn with_chosen_files(mut self, chooses_files: bool) -> Self {
         self.chooses_files = chooses_files;
         self
     }
@@ -338,12 +335,12 @@ impl GitSession {
 
     /// Whether a tracked file was different from the index when the run started.
     fn had_edits(&self, path: &str) -> bool {
-        let RepoSnapshot {
+        let Status {
             unstaged_tracked,
             worktree_deleted,
             intent_to_add,
             ..
-        } = &self.snapshot;
+        } = &self.snapshot.status;
         [unstaged_tracked, worktree_deleted, intent_to_add]
             .iter()
             .any(|paths| paths.iter().any(|edited| edited == path))
@@ -353,7 +350,7 @@ impl GitSession {
     /// `changes_count`, the files that it changes count as changed by the tasks.
     pub(crate) fn watch_resolver(&mut self, changes_count: bool) {
         let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
-        let edits = self.snapshot.unstaged_tracked.iter();
+        let edits = self.snapshot.status.unstaged_tracked.iter();
         let edits = edits.filter(|path| !hidden.contains(path.as_str()));
         let edits = edits.map(|path| {
             let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(path));
@@ -560,12 +557,12 @@ impl GitSession {
         let backup_index = run_dir.join("backup.index");
         fs::copy(&self.snapshot.index_file, &backup_index)?;
         let base_index = run_dir.join("base.index");
-        if !self.snapshot.unstaged_tracked.is_empty() {
+        if !self.snapshot.status.unstaged_tracked.is_empty() {
             fs::copy(&backup_index, &base_index)?;
         }
         // The content of a file after `git add -N` is only on disk.
-        let has_unstaged_edits =
-            !self.snapshot.unstaged_tracked.is_empty() || !self.snapshot.intent_to_add.is_empty();
+        let has_unstaged_edits = !self.snapshot.status.unstaged_tracked.is_empty()
+            || !self.snapshot.status.intent_to_add.is_empty();
         let backup_git = self.git.with_index(&backup_index);
 
         // The two trees use separate index files, so they are built at once. Nothing in the working
@@ -601,7 +598,7 @@ impl GitSession {
         let UntrackedBackupSnapshot {
             tree_oid: orig_untracked_tree,
             fingerprints: untracked_fingerprints,
-        } = if self.include_untracked && !self.snapshot.untracked_files.is_empty() {
+        } = if self.include_untracked && !self.snapshot.status.untracked_files.is_empty() {
             self.snapshot_untracked_backup(run_dir)?
         } else {
             UntrackedBackupSnapshot::default()
@@ -652,7 +649,7 @@ impl GitSession {
     fn copy_kept(&self, run_dir: &Path) -> Result<Vec<VaultedFile>, GitError> {
         // `--hide-all` moves them into the vault itself.
         let moved: HashSet<&String> = if self.include_untracked {
-            self.snapshot.untracked_files.iter().collect()
+            self.snapshot.status.untracked_files.iter().collect()
         } else {
             HashSet::new()
         };
@@ -660,7 +657,8 @@ impl GitSession {
         let mut manifest = String::new();
         let vault_dir = run_dir.join(UNTRACKED_VAULT_DIR_NAME);
         for path in self
-            .details
+            .snapshot
+            .status
             .kept
             .iter()
             .filter(|path| !moved.contains(path))
@@ -684,6 +682,7 @@ impl GitSession {
                 // Nobody asked to check it, so it must not stop the commit.
                 if !self
                     .snapshot
+                    .status
                     .staged_files
                     .iter()
                     .any(|f| f.repo_path == *path)
@@ -717,9 +716,9 @@ impl GitSession {
         &self,
         run_dir: &Path,
     ) -> Result<UntrackedBackupSnapshot, GitError> {
-        let mut fingerprints = HashMap::with_capacity(self.snapshot.untracked_files.len());
-        let mut present = Vec::with_capacity(self.snapshot.untracked_files.len());
-        for rel in &self.snapshot.untracked_files {
+        let mut fingerprints = HashMap::with_capacity(self.snapshot.status.untracked_files.len());
+        let mut present = Vec::with_capacity(self.snapshot.status.untracked_files.len());
+        for rel in &self.snapshot.status.untracked_files {
             if let Some(fp) = raw_entry_fingerprint(&self.snapshot.repo_root.join(rel))? {
                 fingerprints.insert(rel.clone(), fp);
                 present.push(rel.as_str());
@@ -833,7 +832,7 @@ impl GitSession {
 
         let paths_to_hide = self.tracked_paths_to_hide(hide_partially_staged, hide_all_unstaged);
         let untracked_to_hide: Vec<String> = if self.include_untracked {
-            self.snapshot.untracked_files.clone()
+            self.snapshot.status.untracked_files.clone()
         } else {
             Vec::new()
         };
@@ -978,9 +977,10 @@ impl GitSession {
         let staged = self.has_temporary_index().then(|| self.staged_on_disk());
         let visible: BTreeSet<String> = self
             .snapshot
+            .status
             .unstaged_tracked
             .iter()
-            .chain(&self.snapshot.intent_to_add)
+            .chain(&self.snapshot.status.intent_to_add)
             .chain(staged.into_iter().flatten())
             .filter(|path| !hidden.contains(path))
             .cloned()
@@ -1016,9 +1016,9 @@ impl GitSession {
 
     /// Files with a staged change, except deletions.
     fn staged_on_disk(&self) -> impl Iterator<Item = &String> {
-        let Details {
+        let Status {
             staged, gone, kept, ..
-        } = &self.details;
+        } = &self.snapshot.status;
         staged
             .iter()
             .filter(|path| !gone.contains(path) && !kept.contains(path))
@@ -1031,9 +1031,9 @@ impl GitSession {
         hide_all_unstaged: bool,
     ) -> Vec<String> {
         if hide_all_unstaged || self.include_untracked {
-            self.snapshot.unstaged_tracked.clone()
+            self.snapshot.status.unstaged_tracked.clone()
         } else if hide_partially_staged {
-            self.snapshot.partially_staged.clone()
+            self.snapshot.status.partially_staged.clone()
         } else {
             Vec::new()
         }
@@ -1140,6 +1140,7 @@ impl GitSession {
         let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         let deleted_set: HashSet<&str> = self
             .snapshot
+            .status
             .worktree_deleted
             .iter()
             .map(String::as_str)
@@ -1298,7 +1299,7 @@ impl GitSession {
         });
         restored?;
 
-        for del in &self.snapshot.worktree_deleted {
+        for del in &self.snapshot.status.worktree_deleted {
             if hidden_set.contains(del.as_str()) && !settled.contains(del.as_str()) {
                 remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
             }
@@ -1556,6 +1557,7 @@ impl GitSession {
         let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
         let deleted: HashSet<&str> = self
             .snapshot
+            .status
             .worktree_deleted
             .iter()
             .map(String::as_str)
@@ -1613,6 +1615,7 @@ impl GitSession {
         };
         let deleted_set: HashSet<&str> = self
             .snapshot
+            .status
             .worktree_deleted
             .iter()
             .map(String::as_str)
@@ -1631,7 +1634,7 @@ impl GitSession {
         }
 
         let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
-        for del in &self.snapshot.worktree_deleted {
+        for del in &self.snapshot.status.worktree_deleted {
             if hidden_set.contains(del.as_str()) && !skip.contains(del.as_str()) {
                 remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
             }
@@ -1716,7 +1719,7 @@ impl GitSession {
                 // which can have something else staged for a later commit.
                 let is_outside = self.chooses_files
                     && default_index.is_some()
-                    && !self.details.staged.contains(path);
+                    && !self.snapshot.status.staged.contains(path);
                 !is_outside && !drafts.contains(path.as_str())
             });
             paths
@@ -1755,6 +1758,7 @@ impl GitSession {
         // A tree cannot have these entries.
         let intended: Vec<&str> = self
             .snapshot
+            .status
             .intent_to_add
             .iter()
             .map(String::as_str)
@@ -1778,10 +1782,11 @@ impl GitSession {
         }
         let hidden: HashSet<&String> = self.hidden_paths.iter().collect();
         self.snapshot
+            .status
             .unstaged_tracked
             .iter()
-            .chain(&self.snapshot.intent_to_add)
-            .filter(|path| !hidden.contains(path) && !self.details.staged.contains(*path))
+            .chain(&self.snapshot.status.intent_to_add)
+            .filter(|path| !hidden.contains(path) && !self.snapshot.status.staged.contains(*path))
             .map(String::as_str)
             .collect()
     }
@@ -1850,7 +1855,7 @@ impl GitSession {
         if self.snapshot.git_dir.join("MERGE_HEAD").is_file() {
             return Ok(false);
         }
-        if self.snapshot.has_head {
+        if self.snapshot.head_oid.is_some() {
             let diff_cached = self.git.raw(&["diff", "--cached", "--quiet"], None)?;
             Ok(diff_cached.status.success())
         } else {
@@ -1897,7 +1902,9 @@ impl GitSession {
                     }
                     Err(source) => {
                         // At least every file with an edit of the user.
-                        let edited = self.staged_on_disk().chain(&self.snapshot.unstaged_tracked);
+                        let edited = self
+                            .staged_on_disk()
+                            .chain(&self.snapshot.status.unstaged_tracked);
                         unsure.extend(edited.cloned());
                         errors.push(GitError::ChangesUnknown {
                             tree: backup.orig_worktree_tree.clone(),
@@ -1907,7 +1914,7 @@ impl GitSession {
                     }
                 }
             }
-            let deleted: HashSet<&String> = self.snapshot.worktree_deleted.iter().collect();
+            let deleted: HashSet<&String> = self.snapshot.status.worktree_deleted.iter().collect();
             to_restore.retain(|path| !deleted.contains(path));
             unsure.retain(|path| !deleted.contains(path));
 
@@ -1922,13 +1929,13 @@ impl GitSession {
 
             left = restore.first_try(to_restore, unsure);
 
-            for del in &self.snapshot.worktree_deleted {
+            for del in &self.snapshot.status.worktree_deleted {
                 remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
             }
             // A task brought these back, which no index shows now. Something else than the version
             // in `HEAD` exists nowhere else, so leave it.
             if let Some(head) = self.snapshot.head_oid.as_ref().filter(|_| undo_tasks) {
-                for path in &self.details.gone {
+                for path in &self.snapshot.status.gone {
                     if self.is_version_of(head, path) {
                         remove_worktree_deleted_safe(&self.snapshot.repo_root, path);
                     }
@@ -1951,10 +1958,15 @@ impl GitSession {
             // After the checkout, because Git refuses all of them when one is not on disk.
             if self.discarded_index().is_none()
                 && index_error.is_none()
-                && !self.snapshot.intent_to_add.is_empty()
+                && !self.snapshot.status.intent_to_add.is_empty()
             {
-                let stdin =
-                    encode_nul_paths(self.snapshot.intent_to_add.iter().map(String::as_str));
+                let stdin = encode_nul_paths(
+                    self.snapshot
+                        .status
+                        .intent_to_add
+                        .iter()
+                        .map(String::as_str),
+                );
                 let _ = self.git.run_locked(
                     &["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"],
                     &stdin,
@@ -2832,7 +2844,7 @@ mod tests {
         fs::write(dir.join("sub/third.txt"), "third\n").unwrap();
 
         let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
-        let (snap, _) = inspect_staged(repo_root, git_dir, &dir, None, true).unwrap();
+        let snap = inspect_staged(repo_root, git_dir, &dir, None, true).unwrap();
         let lock = RepoLock::acquire(&snap.git_dir).unwrap();
         let mut session = GitSession::begin(snap, lock, true).with_hide_untracked(true);
         session.create_backup().unwrap();

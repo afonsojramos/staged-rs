@@ -1,6 +1,6 @@
 [package]
 name = "staged-cli"
-version = "0.2.3"
+version = "0.2.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,7 +15,7 @@ name = "staged"
 path = "src/main.rs"
 
 [dependencies]
-staged-core = { version = "0.2.3", path = "../staged-core" }
+staged-core = { version = "0.2.4", path = "../staged-core" }
 clap.workspace = true
 ctrlc.workspace = true
 serde.workspace = true

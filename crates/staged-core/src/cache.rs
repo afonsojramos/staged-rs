@@ -376,7 +376,7 @@ impl RunState {
             newest: UNIX_EPOCH,
         };
         // An intent-to-add entry looks like a staged empty file.
-        for path in &snapshot.intent_to_add {
+        for path in &snapshot.status.intent_to_add {
             state.base.field(path);
         }
         state.base.installation(&snapshot.repo_root);

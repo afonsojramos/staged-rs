@@ -220,7 +220,7 @@ pub fn run(
     report_interrupted_runs(&lock, &repo_root, &git_dir, sink);
     resolver.started(&repo_root);
 
-    let (mut snapshot, details) = if options.all {
+    let mut snapshot = if options.all {
         git::inspect::inspect_all(repo_root, git_dir, &options.cwd)?
     } else if let Some(ref diff_spec) = options.diff {
         let diff_args = resolver::split_shell_words(diff_spec);
@@ -236,25 +236,25 @@ pub fn run(
         )?
     };
     if options.hide_all && (options.all || options.diff.is_some()) {
-        snapshot.untracked_files = git::inspect::list_untracked(&snapshot)?;
+        snapshot.status.untracked_files = git::inspect::list_untracked(&snapshot)?;
     }
     // Git can neither back up, hide, nor stage anything next to a file with conflicts.
-    let is_merged = details.unmerged.is_empty();
-    if !is_merged && (options.stash || options.hide_unstaged || options.hide_all) {
-        return Err(GitError::UnmergedEntries(details.unmerged).into());
+    if options.stash || options.hide_unstaged || options.hide_all {
+        snapshot.status = snapshot.status.merged()?;
     }
-    let nothing_staged = details.staged.is_empty();
+    let is_merged = snapshot.status.unmerged.is_empty();
+    let nothing_staged = snapshot.status.staged.is_empty();
     let chooses_files = options.all || options.diff.is_some();
 
-    let partial_count = snapshot.partially_staged.len();
+    let partial_count = snapshot.status.partially_staged.len();
 
     sink.on_event(Event::RepoInspected {
-        staged_count: snapshot.staged_files.len(),
+        staged_count: snapshot.status.staged_files.len(),
         partial_count,
     });
 
     let mut session = GitSession::begin(snapshot, lock, options.stash)
-        .with_details(details, chooses_files)
+        .with_chosen_files(chooses_files)
         .with_revert(options.stash && options.revert)
         .with_hide_untracked(options.hide_all);
     let start = Start {
@@ -297,7 +297,7 @@ fn run_in_session(
         nothing_staged,
     } = start;
 
-    if session.snapshot().staged_files.is_empty() {
+    if session.snapshot().status.staged_files.is_empty() {
         session.mark_finalized();
         sink.on_event(Event::NoStagedFiles);
         sink.on_event(Event::Completed {
@@ -321,7 +321,7 @@ fn run_in_session(
     let pre_ctx = ResolveContext {
         repo_root: &session.snapshot().repo_root,
         cwd: &options.cwd,
-        staged_files: &session.snapshot().staged_files,
+        staged_files: &session.snapshot().status.staged_files,
         max_arg_length,
         hidden: &hidden,
         hides_untracked: options.hide_all,
@@ -390,7 +390,7 @@ fn run_in_session(
         let ctx = ResolveContext {
             repo_root: &session.snapshot().repo_root,
             cwd: &options.cwd,
-            staged_files: &session.snapshot().staged_files,
+            staged_files: &session.snapshot().status.staged_files,
             max_arg_length,
             hidden: &hidden,
             hides_untracked: options.hide_all,
@@ -460,6 +460,7 @@ fn run_in_session(
 
     let repo_to_file: HashMap<&str, &StagedFile> = session
         .snapshot()
+        .status
         .staged_files
         .iter()
         .map(|f| (f.repo_path.as_str(), f))
@@ -886,7 +887,7 @@ fn visibility<'a>(
         hidden,
         // While they are hidden, Git lists only what the tasks can see.
         hidden_untracked: if options.hide_all && !session.has_hidden_untracked() {
-            &session.snapshot().untracked_files
+            &session.snapshot().status.untracked_files
         } else {
             &[]
         },

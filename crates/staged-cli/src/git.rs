@@ -1,0 +1,150 @@
+//! The Git commands that find configs. `staged-core` runs all others.
+
+use std::collections::HashSet;
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+
+/// Runs Git in `root`. A path in `args` is never a pattern.
+pub fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = command(root, args).stdin(Stdio::null()).output();
+    checked(args, output)
+}
+
+/// The paths that Git ignores. This does not look at the index, so Git must not track them.
+pub fn ignored(root: &Path, paths: &[String]) -> Result<HashSet<String>, String> {
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    // With the index, Git compares each path with every tracked file.
+    let args = ["check-ignore", "-z", "--stdin", "--no-index"];
+    // This command fails with literal pathspecs. A path that starts with `./` is always literal.
+    let input = format!("./{}", paths.join("\0./"));
+    let child = command(root, &args)
+        .env("GIT_LITERAL_PATHSPECS", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn();
+    let output = child.and_then(|mut child| {
+        let mut stdin = child.stdin.take().expect("piped");
+        // Git answers while it still reads, so writing everything first could wait forever.
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = stdin.write_all(input.as_bytes());
+            });
+            child.wait_with_output()
+        })
+    });
+    // It ignores none of them.
+    if matches!(&output, Ok(output) if output.status.code() == Some(1)) {
+        return Ok(HashSet::new());
+    }
+    let ignored = String::from_utf8(checked(&args, output)?).map_err(|error| error.to_string())?;
+    let ignored = ignored
+        .split('\0')
+        .filter_map(|path| path.strip_prefix("./"));
+    Ok(ignored.map(str::to_owned).collect())
+}
+
+fn command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .current_dir(root)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(args);
+    command
+}
+
+/// What a command printed, when it succeeded.
+fn checked(args: &[&str], output: std::io::Result<Output>) -> Result<Vec<u8>, String> {
+    let output = output.map_err(|error| format!("cannot start Git: {error}"))?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    Err(format!(
+        "`git {}` failed ({}): {}",
+        args.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    /// Paths can look like options, patterns, or pathspecs.
+    #[test]
+    fn git_says_which_paths_it_ignores() {
+        let root = std::env::temp_dir().join(format!("staged-ignored-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("a/node_modules")).unwrap();
+        run(&root, &["init", "-q"]).unwrap();
+        fs::write(
+            root.join(".gitignore"),
+            "node_modules\nignored*\n!ignored-not\n[[]id]\n:odd\n",
+        )
+        .unwrap();
+        fs::write(root.join("a/node_modules/x.js"), "").unwrap();
+        let paths = [
+            "a/node_modules",
+            "a/node_modules/x.js",
+            "a/x.js",
+            "ignored file",
+            "ignored-not",
+            "[id]",
+            "i",
+            ":odd",
+            ":(top)x",
+            "-z",
+        ];
+        let ignored = |paths: &[&str]| {
+            let paths: Vec<String> = paths.iter().map(|&path| path.to_owned()).collect();
+            let mut ignored: Vec<String> = ignored(&root, &paths).unwrap().into_iter().collect();
+            ignored.sort();
+            ignored
+        };
+        let expected = [
+            ":odd",
+            "[id]",
+            "a/node_modules",
+            "a/node_modules/x.js",
+            "ignored file",
+        ];
+        assert_eq!(ignored(&paths), expected);
+        for none in [&["a/x.js", "-z"][..], &[]] {
+            assert_eq!(ignored(none), Vec::<String>::new());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// More than fits into the pipes, in both directions.
+    #[test]
+    fn git_answers_about_many_paths() {
+        let root = std::env::temp_dir().join(format!("staged-many-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        run(&root, &["init", "-q"]).unwrap();
+        fs::write(root.join(".gitignore"), "odd*\n").unwrap();
+        let paths: Vec<String> = (0..20_000)
+            .map(|at| format!("{}-{at}", if at % 2 == 1 { "odd" } else { "even" }))
+            .collect();
+        let ignored = ignored(&root, &paths).unwrap();
+        assert_eq!(ignored.len(), 10_000);
+        assert!(ignored.iter().all(|path| path.starts_with("odd-")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_error_says_what_failed() {
+        let root = std::env::temp_dir();
+        let error = run(&root, &["no-such-command"]).unwrap_err();
+        assert!(error.starts_with("`git no-such-command` failed"), "{error}");
+        // The rest is from Git, in the language of the user.
+        assert_eq!(error.matches("no-such-command").count(), 2, "{error}");
+    }
+}

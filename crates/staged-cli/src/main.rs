@@ -9,6 +9,7 @@ macro_rules! say {
 
 mod config;
 mod discovery;
+mod git;
 mod js_config;
 mod js_text;
 mod listing;

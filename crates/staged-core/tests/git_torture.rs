@@ -3001,47 +3001,6 @@ fn an_executable_bit_from_a_task_is_merged_with_unstaged_edits() {
     }
 }
 
-/// Paths can look like options, patterns, or pathspecs.
-#[test]
-fn git_says_which_paths_it_ignores() {
-    let repo = TempRepo::new("ignored");
-    repo.write(
-        ".gitignore",
-        "node_modules\nignored*\n!ignored-not\n[[]id]\n:odd\n",
-    );
-    repo.write("a/node_modules/x.js", "");
-    let git = staged_core::git::Git::new(repo.path());
-    let paths = [
-        "a/node_modules",
-        "a/node_modules/x.js",
-        "a/x.js",
-        "ignored file",
-        "ignored-not",
-        "[id]",
-        "i",
-        ":odd",
-        ":(top)x",
-        "-z",
-    ];
-    let ignored = |paths: &[&str]| {
-        let paths: Vec<String> = paths.iter().map(|&path| path.to_owned()).collect();
-        let mut ignored: Vec<String> = git.ignored(&paths).unwrap().into_iter().collect();
-        ignored.sort();
-        ignored
-    };
-    let expected = [
-        ":odd",
-        "[id]",
-        "a/node_modules",
-        "a/node_modules/x.js",
-        "ignored file",
-    ];
-    assert_eq!(ignored(&paths), expected);
-    for none in [&["a/x.js", "-z"][..], &[]] {
-        assert_eq!(ignored(none), Vec::<String>::new());
-    }
-}
-
 /// Git stores uppercase, and lowercase is on disk.
 const FILTER: &str = "case $1 in clean) exec tr a-z A-Z;; *) exec tr A-Z a-z;; esac\n";
 

@@ -29,7 +29,7 @@ Before inspecting Git state, `GitSession` acquires an exclusive OS file lock (`f
 
 - `git status`, the staged modes (`git diff --cached --raw`), and `HEAD` are read in parallel. `git status` lists untracked files only for `--hide-all`, because finding them walks every directory.
 - Authoritative Git index modes filter out submodules (`160000`) and symlinks (`120000`), even when `core.symlinks=false` on Windows or when a symlink is deleted in the working tree (`AD`/`MD`).
-- Every internal Git command sets `GIT_LITERAL_PATHSPECS=1` and `-c core.quotepath=false` so route paths such as `src/routes/[id]/page.tsx`, spaces, and non-ASCII filenames never trigger pathspec globbing or octal quoting.
+- Every Git command of the engine sets `GIT_LITERAL_PATHSPECS=1` and `-c core.quotepath=false` so route paths such as `src/routes/[id]/page.tsx`, spaces, and non-ASCII filenames never trigger pathspec globbing or octal quoting.
 - If `resolver.is_pure_for(&ctx)` returns `true` and zero tasks match the staged files, the session exits immediately before creating any backup or touching disk.
 - If `resolver.is_pure_for(&ctx)` returns `false` (for example, when any staged file's closest config is a JS/TS file with dynamic functions), resolution waits until Phase 4 so unstaged edits are backed up and hidden first.
 

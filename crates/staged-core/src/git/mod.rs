@@ -4,7 +4,6 @@ pub mod merge;
 pub(crate) mod restore;
 pub mod state;
 
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -192,29 +191,6 @@ impl Git {
     /// Run a git command and return raw output without failing on non-zero exit.
     pub fn raw(&self, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output, GitError> {
         Self::output(self.build_cmd(args), stdin_bytes, Stdio::piped())
-    }
-
-    /// The paths that Git ignores. This does not look at the index, so Git must not track them.
-    pub fn ignored(&self, paths: &[String]) -> Result<HashSet<String>, GitError> {
-        if paths.is_empty() {
-            return Ok(HashSet::new());
-        }
-        // With the index, Git compares each path with every tracked file.
-        let args = ["check-ignore", "-z", "--stdin", "--no-index"];
-        let mut cmd = self.build_cmd(&args);
-        // This command fails with literal pathspecs. A path that starts with `./` is always literal.
-        cmd.env("GIT_LITERAL_PATHSPECS", "0");
-        let input = format!("./{}", paths.join("\0./"));
-        let output = Self::output(cmd, Some(input.as_bytes()), Stdio::piped())?;
-        // It ignores none of them.
-        if output.status.code() == Some(1) {
-            return Ok(HashSet::new());
-        }
-        let ignored = String::from_utf8(checked(&args, output)?)?;
-        let ignored = ignored
-            .split('\0')
-            .filter_map(|path| path.strip_prefix("./"));
-        Ok(ignored.map(str::to_owned).collect())
     }
 
     fn output(

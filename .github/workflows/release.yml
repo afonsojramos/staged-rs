@@ -22,6 +22,7 @@ jobs:
       cli_released: ${{ steps.release.outputs['crates/staged-cli--release_created'] }}
       core_version: ${{ steps.release.outputs['crates/staged-core--version'] }}
       cli_version: ${{ steps.release.outputs['crates/staged-cli--version'] }}
+      cli_tag: ${{ steps.release.outputs['crates/staged-cli--tag_name'] }}
     steps:
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
@@ -80,3 +81,58 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish --locked -p staged-cli
+
+  npm-build:
+    name: npm packages
+    needs: release-please
+    if: needs.release-please.outputs.cli_released == 'true'
+    uses: ./.github/workflows/npm.yml
+
+  github-binaries:
+    name: Attach the binaries to the GitHub release
+    needs: [release-please, publish, npm-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: staged-*
+          merge-multiple: true
+          path: archives
+      - name: Upload the archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.cli_tag }}
+        # A second attempt replaces the files of the first one.
+        run: |
+          set -- archives/*
+          if [ $# != 8 ]; then
+            echo "Expected the archives of 8 systems, but found: $*" >&2
+            exit 1
+          fi
+          gh release upload "$TAG" "$@" --clobber
+
+  npm-publish:
+    name: Publish to npm
+    needs: [publish, npm-build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # npm knows this workflow as a trusted publisher, so there is no token.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: npm/binaries
+      - name: Build the packages
+        run: node npm/build.mjs npm/binaries
+      - name: Publish the packages
+        run: npm/publish.sh

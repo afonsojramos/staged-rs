@@ -39,7 +39,7 @@ import stat
 import subprocess
 from pathlib import Path
 
-from common import NODE, NODE_MODULES, arguments, git, report, run_all, write
+from common import NODE, NODE_MODULES, arguments, git, report, run_all, write, write_hook
 
 NAMES = [
     "a.ts",
@@ -195,13 +195,8 @@ class Case:
         if self.mode == "direct":
             return subprocess.run(command, cwd=self.repo, capture_output=True, text=True)
         # Through a hook, where Git passes its own temporary index.
-        hook = self.config.with_name("pre-commit")
-        hook.write_text("#!/bin/sh\nexec " + " ".join(f"'{word}'" for word in command) + "\n")
-        hook.chmod(0o755)
-        # Not written in place: a process that another thread starts meanwhile inherits the open
-        # file for a moment, and Linux does not run a file that is open for writing.
-        (self.repo / ".git/hooks").mkdir(exist_ok=True)
-        subprocess.run(["cp", hook, self.repo / ".git/hooks/pre-commit"], check=True)
+        words = " ".join(f"'{word}'" for word in command)
+        write_hook(self.repo, "pre-commit", [f"exec {words}"])
         paths = ["--", *self.paths] if self.mode in ("commit -i", "commit --only") else []
         commit = ["git", *self.mode.split(), "-q", "-m", "fuzz", *paths]
         return subprocess.run(commit, cwd=self.repo, capture_output=True, text=True)

@@ -19,7 +19,7 @@ import threading
 import time
 from collections import Counter
 
-from common import arguments, git, report, run_all, write
+from common import arguments, git, report, run_all, write, write_hook
 
 # When this script runs in the background of a shell, it ignores the signal, and so would Git.
 signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -59,10 +59,8 @@ def commit(seed, repo, staged, presses, counts):
         write(repo / name, lines("staged", "mine"))
     task = ["sleep 0.03", 'for f; do echo task >> "$f"; done', "touch .git/done"]
     write(repo / ".git/task.sh", [*task, f"exit {int(fails)}"])
-    hook = repo / ".git/hooks/pre-commit"
     flag = "" if reverts else "--no-revert"
-    write(hook, ["#!/bin/sh", f"exec '{staged}' {flag} 2> .git/said"])
-    hook.chmod(0o755)
+    write_hook(repo, "pre-commit", [f"exec '{staged}' {flag} 2> .git/said"])
 
     process = subprocess.Popen(
         ["git", "commit", "-qm", "next", *paths],

@@ -45,10 +45,26 @@ Runs your `lint-staged` 17 config as it is, and adds a config format that knows 
 ### Requirements
 
 - Git `2.32.0` or later on `PATH`
-- Rust toolchain (managed via [`mise`](https://mise.jdx.dev/) and [`mr-boxington`](https://github.com/afonsojramos/mr-boxington) in this repository)
-- Node.js only if you have a JavaScript or TypeScript config with [code](#config-files), such as an import or a function that uses the names of the files
+- Node.js only if you install `staged` with npm, or if you have a JavaScript or TypeScript config with [code](#config-files), such as an import or a function that uses the names of the files
+- A Rust toolchain only if you install `staged` with Cargo or from source
 
 ### Install the standalone CLI
+
+With npm, pnpm, Yarn, or Bun, add the package [`staged-rs`](https://www.npmjs.com/package/staged-rs) to your project. It has binaries for Linux, macOS, and Windows, on x64 and arm64, and no install script:
+
+```sh
+npm install --save-dev staged-rs
+```
+
+This guide writes `staged`. In your project, that is `node_modules/.bin/staged`, or `yarn staged` with Yarn Plug'n'Play. You can also run `npx staged-rs`, but do not write `npx staged`. Without an installed `staged-rs`, that downloads a package of somebody else.
+
+With [mise](https://mise.jdx.dev), `staged` comes from the [GitHub releases](https://github.com/afonsojramos/staged-rs/releases), which have the same binaries:
+
+```sh
+mise use 'github:afonsojramos/staged-rs[version_prefix=staged-cli-v]'
+```
+
+With Cargo, `staged` is on your `PATH`:
 
 ```sh
 cargo install staged-cli
@@ -88,7 +104,7 @@ To run before every commit, invoke `staged` from your `pre-commit` hook:
 
 ```sh
 #!/usr/bin/env sh
-staged
+staged # with npm: node_modules/.bin/staged
 ```
 
 To run the `check` side of the same rules in CI:
@@ -121,6 +137,8 @@ In a large repository, Git takes most of the time, because it reads or writes it
 With [`--cache`](#skip-rules-that-already-passed), a retried commit takes **7 ms** in the 1,000-file repository and **51 ms** in the 50,000-file repository, however long the rules take. `lint-staged` runs every rule again.
 
 The numbers are medians of 30 runs (1,000 files) or 20 runs (50,000 files, 7 in the last row). Runs alternate between the two tools, start from freshly staged files, and use an explicit `--config`. The machine runs Linux x86_64 with Git `2.56.1` and Node.js `v24.24.0`.
+
+The numbers are for the binary. The npm package starts it from Node.js, which added about 20 ms to each run on this machine, whatever the size of the repository.
 
 ### Proposed for Vite+: `vp staged` with `staged-core`
 
@@ -436,6 +454,7 @@ staged-rs/
 │   └── staged-cli/      # Standalone `staged` CLI binary
 ├── docs/
 │   └── architecture.md  # State machine, merge, and concurrency design
+├── npm/                 # Packages for npm: a launcher, and a binary for each system
 ├── mise.toml            # Pinned Rust + mr-boxington (mbx 2.x) tasks
 └── Cargo.toml           # Workspace manifest (Rust Edition 2024, resolver 3)
 ```

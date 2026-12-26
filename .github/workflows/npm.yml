@@ -1,0 +1,129 @@
+name: npm packages
+
+on:
+  pull_request:
+    paths:
+      - npm/**
+      - .github/workflows/npm.yml
+      # The pull request of a release.
+      - .release-please-manifest.json
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  # Otherwise Windows needs the Visual C++ runtime.
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+  CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x64
+            rust: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            # A binary needs the glibc of the system that it was built on, or a newer one.
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a # 2026.12.26-1
+            # The first version that can replace its process.
+            node: 22.15.0
+          - target: linux-x64-musl
+            rust: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: linux-arm64
+            rust: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671 # 2026.12.26-1
+          - target: linux-arm64-musl
+            rust: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: darwin-x64
+            rust: x86_64-apple-darwin
+            os: macos-26-intel
+          - target: darwin-arm64
+            rust: aarch64-apple-darwin
+            os: macos-latest
+          - target: win32-x64
+            rust: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: win32-arm64
+            rust: aarch64-pc-windows-msvc
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_TARGET: ${{ matrix.rust }}
+      BINARY: target/${{ matrix.rust }}/release/staged${{ startsWith(matrix.target, 'win32') && '.exe' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: 1.100.0
+          targets: ${{ matrix.rust }}
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node || '24' }}
+      - name: Build
+        if: ${{ !matrix.image }}
+        run: cargo build --release --locked -p staged-cli --target "$RUST_TARGET"
+      - name: Build for older versions of Linux
+        if: matrix.image
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" --env HOME --env CARGO_PROFILE_RELEASE_STRIP \
+            --volume "$HOME:$HOME" --workdir "$PWD" "$IMAGE" \
+            "$HOME/.cargo/bin/cargo" build --release --locked -p staged-cli --target "$RUST_TARGET"
+      # Before the tests, so that nothing they run can change it.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.BINARY }}
+          if-no-files-found: error
+          # A second attempt has the same name.
+          overwrite: true
+          # As long as GitHub lets somebody run a failed job again.
+          retention-days: 30
+      # For the GitHub release.
+      - name: Pack the binary
+        env:
+          # Otherwise tar on macOS can add files with attributes.
+          COPYFILE_DISABLE: 1
+        run: |
+          mkdir "$RUNNER_TEMP/pack"
+          cp "$BINARY" LICENSE "$RUNNER_TEMP/pack"
+          archive="$PWD/staged-$RUST_TARGET"
+          cd "$RUNNER_TEMP/pack"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "$archive.zip" ./*
+          else
+            tar -czf "$archive.tar.gz" ./*
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staged-${{ matrix.rust }}
+          path: staged-${{ matrix.rust }}.*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - name: Install the packages and make commits
+        if: ${{ !endsWith(matrix.target, 'musl') }}
+        run: node npm/test.mjs "$BINARY"
+      - name: Install the packages and make commits on Alpine Linux
+        if: endsWith(matrix.target, 'musl')
+        env:
+          IMAGE: node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f
+        run: |
+          docker run --rm --volume "$PWD:/repo" --workdir /repo "$IMAGE" \
+            sh -c 'apk add --quiet git && node npm/test.mjs "$0"' "$BINARY"

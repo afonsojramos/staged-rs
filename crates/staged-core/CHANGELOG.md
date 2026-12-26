@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.3.0](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.5...staged-core-v0.3.0) (2026-12-26)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** `RunOutcome`, `TaskResult`, `CommandOutput`, `StagedFile`, `ResolveContext`, `ResolveError`, and `GlobError` are `#[non_exhaustive]`. A pattern for them needs `..` or a wildcard arm. To build a `ResolveContext`, `StagedFile`, or `RunOutcome`, call `new`.
+* **core:** `RunOptions::verbose`, `RollbackReason::EmptyCommit`, `ResolveContext::matcher`, `GlobMatcher`, and `GlobPattern` are gone. Match files with `FilePatterns`, as the rules do. A pattern only reaches files outside the directory when it starts with `../`.
+* **core:** the modules of `staged-core` are private. Import `ProcessTree` and all other types from the root of the crate. `GitSession`, `ApplyOptions`, `ApplyOutcome`, `RepoSnapshot`, `RepoLock`, `Git`, `ExecOutcome`, the functions that inspect or resolve a repository, and the constants for file and ref names are gone. Call `run` instead.
+* **cli:** `staged_core::glob::fix_incorrect_braces` is gone. Only the CLI repairs globs such as `*.{ts}`.
+
+### Features
+
+* **core:** let embedders test their resolver without a repository ([8d30d9a](https://github.com/afonsojramos/staged-rs/commit/8d30d9a0da9479feeb98de6b6f0bc546bf2eb10d))
+
+
+### Bug Fixes
+
+* **core:** keep what tasks changed when Git drops its index ([1ff3bec](https://github.com/afonsojramos/staged-rs/commit/1ff3bec3089a630e3f789d81e7f7ae10305c8645))
+
+
+### Code Refactoring
+
+* **cli:** repair the braces of lint-staged globs in the CLI ([6e6641e](https://github.com/afonsojramos/staged-rs/commit/6e6641edd8b11d59b93ede7f7d7f45b4c332d505))
+* **core:** keep the internals of the library private ([300471a](https://github.com/afonsojramos/staged-rs/commit/300471a1bbbc9f4692d7aeca02f51d2e1cb9f6b1))
+* **core:** let types that only the library creates grow ([605ba8b](https://github.com/afonsojramos/staged-rs/commit/605ba8b69808f0739bf097e9365d2cd9efbde7bd))
+* **core:** remove API that has no effect ([6f44e43](https://github.com/afonsojramos/staged-rs/commit/6f44e433f63bcc5152cd3d5ed863886fdad4f656))
+
 ## [0.2.5](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.4...staged-core-v0.2.5) (2026-12-25)
 
 

@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.3.2](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.3.1...staged-cli-v0.3.2) (2026-12-26)
+
+
+### Features
+
+* **cli:** attach the binaries to the GitHub releases ([8aa6f57](https://github.com/afonsojramos/staged-rs/commit/8aa6f57d2c096a999022f0b5d00f539f5eccd9d2))
+* **cli:** install staged with npm ([866289c](https://github.com/afonsojramos/staged-rs/commit/866289cc4b48dffdced4327ea0704a92c15db62b))
+
+
+### Bug Fixes
+
+* add the license to the crates ([07d9efa](https://github.com/afonsojramos/staged-rs/commit/07d9efa43c86ee47696217cdd3d4a8d0f5babbd4))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.3.1 to 0.3.2
+
 ## [0.3.1](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.3.0...staged-cli-v0.3.1) (2026-12-26)
 
 

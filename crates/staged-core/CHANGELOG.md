@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.3.1...staged-core-v0.3.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* add the license to the crates ([07d9efa](https://github.com/afonsojramos/staged-rs/commit/07d9efa43c86ee47696217cdd3d4a8d0f5babbd4))
+
 ## [0.3.1](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.3.0...staged-core-v0.3.1) (2026-12-26)
 
 

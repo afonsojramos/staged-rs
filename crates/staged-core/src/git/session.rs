@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 use std::fs;
+#[cfg(unix)]
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 #[cfg(windows)]
 use std::thread;
 #[cfg(windows)]
@@ -23,6 +26,14 @@ use crate::RunOptions;
 pub(crate) struct GitSession {
     pub(super) git: Git,
     pub(super) snapshot: RepoSnapshot,
+    /// The second index of `git commit <paths>`; see [`find_default_index`]. Known from the start,
+    /// because Git can delete it at any moment, and the commit is then still one for these paths.
+    pub(super) default_index: Option<PathBuf>,
+    /// The indexes of the commit, once no task can replace them any more.
+    #[cfg(unix)]
+    open_indexes: Vec<(PathBuf, fs::File)>,
+    /// Set for good once an index of the commit is gone.
+    lost_index: OnceLock<PathBuf>,
     /// Whether `--all` or `--diff` chose the files, so that tasks also change files that are not
     /// staged.
     pub(super) chooses_files: bool,
@@ -63,6 +74,10 @@ impl GitSession {
             git = git.with_index(idx);
         }
         Self {
+            default_index: find_default_index(&git, &snapshot.git_dir),
+            #[cfg(unix)]
+            open_indexes: Vec::new(),
+            lost_index: OnceLock::new(),
             git,
             snapshot,
             chooses_files: options.all || options.diff.is_some(),
@@ -92,23 +107,67 @@ impl GitSession {
         self.hidden
     }
 
-    /// The index file Git passed as `GIT_INDEX_FILE`, if Git has since deleted it.
+    /// An index file that Git made for its commit, usually the one in `GIT_INDEX_FILE`, if Git has
+    /// since deleted it.
     ///
     /// Under `git commit -a`, `-i`, or `--only`, that file is Git's own lock file (for example
     /// `.git/index.lock`). Git deletes it when its commit dies, for example on a signal or an
     /// IDE's cancel. Writing to the path afterwards re-creates the lock file and blocks every
     /// later `git add`.
     pub fn discarded_index(&self) -> Option<&Path> {
-        self.snapshot
-            .explicit_index_env
-            .as_deref()
-            .filter(|index| !index.exists())
+        if self.lost_index.get().is_none()
+            && let Some(lost) = self.commit_indexes().find(|index| !self.is_there(index))
+        {
+            self.lose_index(lost);
+        }
+        self.lost_index.get().map(PathBuf::as_path)
     }
 
-    /// Whether Git made the index only for this commit.
-    pub(super) fn has_temporary_index(&self) -> bool {
-        let index = self.snapshot.explicit_index_env.as_deref();
-        index.is_some_and(|index| index.extension().is_some_and(|ext| ext == "lock"))
+    /// The files that Git made for its commit.
+    fn commit_indexes(&self) -> impl Iterator<Item = &Path> {
+        let active = self.snapshot.explicit_index_env.as_ref();
+        let both = active.into_iter().chain(&self.default_index);
+        both.map(PathBuf::as_path)
+    }
+
+    /// Whether Git still has this index. After it has deleted the file, another Git process can create
+    /// one with the same name.
+    fn is_there(&self, index: &Path) -> bool {
+        #[cfg(unix)]
+        if let Some((path, file)) = self.open_indexes.iter().find(|(path, _)| path == index) {
+            return is_at(file, path);
+        }
+        index.exists()
+    }
+
+    /// Remember that Git dropped this index of its commit.
+    pub(super) fn lose_index(&self, index: &Path) -> GitError {
+        let lost = self.lost_index.get_or_init(|| index.to_path_buf());
+        GitError::IndexDiscarded(lost.clone())
+    }
+
+    /// Fails when Git dropped an index of its commit. Then nothing that this run stages counts.
+    pub(super) fn check_index(&self) -> Result<(), GitError> {
+        match self.discarded_index() {
+            None => Ok(()),
+            Some(index) => Err(self.lose_index(index)),
+        }
+    }
+
+    /// Call this when no task runs any more. From here on, nobody but Git replaces the index of its
+    /// commit.
+    pub fn start_to_end(&mut self) {
+        #[cfg(unix)]
+        if self.open_indexes.is_empty() && self.git.temporary_index().is_some() {
+            let mut open_indexes = Vec::new();
+            for path in self.commit_indexes() {
+                match fs::File::open(path) {
+                    Ok(file) => open_indexes.push((path.to_path_buf(), file)),
+                    Err(_) => drop(self.lose_index(path)),
+                }
+            }
+            self.open_indexes = open_indexes;
+        }
     }
 
     /// Files with a staged change, except deletions.
@@ -127,27 +186,6 @@ impl GitSession {
 
     pub(crate) fn git(&self) -> &Git {
         &self.git
-    }
-
-    /// The index Git installs after a `git commit <paths>` (`--only`) commit.
-    ///
-    /// For `--only`, Git runs the hook against a temporary index (`next-index-<pid>.lock`) that
-    /// becomes the commit, while it holds `.git/index.lock` with the paths added for the real
-    /// index it writes afterwards. Fixes staged only into the temporary index would leave the
-    /// real index with the unfixed content, a diff that reverts them right after the commit.
-    /// lint-staged stages them into both for the same reason.
-    pub(super) fn pending_default_index(&self) -> Option<PathBuf> {
-        let active = self.snapshot.explicit_index_env.as_deref()?;
-        let default_lock = self.snapshot.git_dir.join("index.lock");
-        let is_lock = active.extension().is_some_and(|ext| ext == "lock");
-        let same = |a: &Path, b: &Path| {
-            a == b
-                || fs::canonicalize(a)
-                    .ok()
-                    .zip(fs::canonicalize(b).ok())
-                    .is_some_and(|(a, b)| a == b)
-        };
-        (is_lock && default_lock.exists() && !same(active, &default_lock)).then_some(default_lock)
     }
 
     /// The file that exists while a Git command writes the index of this run.
@@ -192,6 +230,7 @@ impl GitSession {
         if self.finalized {
             return Ok(());
         }
+        self.start_to_end();
         if self.hidden || (self.worktree_touched && self.stash_enabled && self.backup.is_some()) {
             return self.restore_backup(self.reverts);
         }
@@ -200,8 +239,42 @@ impl GitSession {
     }
 }
 
+/// The index Git installs after a `git commit <paths>` (`--only`) commit.
+///
+/// For `--only`, Git runs the hook against a temporary index (`next-index-<pid>.lock`) that
+/// becomes the commit, while it holds `.git/index.lock` with the paths added for the real
+/// index it writes afterwards. Fixes staged only into the temporary index would leave the
+/// real index with the unfixed content, a diff that reverts them right after the commit.
+/// lint-staged stages them into both for the same reason.
+fn find_default_index(git: &Git, git_dir: &Path) -> Option<PathBuf> {
+    let active = git.temporary_index()?;
+    let default_lock = git_dir.join("index.lock");
+    let same = |a: &Path, b: &Path| {
+        a == b
+            || fs::canonicalize(a)
+                .ok()
+                .zip(fs::canonicalize(b).ok())
+                .is_some_and(|(a, b)| a == b)
+    };
+    (default_lock.exists() && !same(active, &default_lock)).then_some(default_lock)
+}
+
 impl Drop for GitSession {
     fn drop(&mut self) {
         let _ = self.abandon();
     }
+}
+
+/// Whether `path` still leads to this open file. Another process can have a file there by now.
+#[cfg(unix)]
+pub(super) fn is_at(file: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let id = |meta: io::Result<fs::Metadata>| meta.ok().map(|it| (it.dev(), it.ino()));
+    let there = id(fs::metadata(path));
+    there.is_some() && there == id(file.metadata())
+}
+
+#[cfg(not(unix))]
+pub(super) fn is_at(_file: &fs::File, path: &Path) -> bool {
+    path.exists()
 }

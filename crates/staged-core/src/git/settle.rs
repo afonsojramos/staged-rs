@@ -151,6 +151,17 @@ impl GitSession {
             return Ok(Settled::Conflict(recovery));
         }
 
+        // Git would commit an empty index now.
+        if staging.is_some()
+            && let Err(error) = self.check_index()
+        {
+            if on_conflict == OnConflict::Keep {
+                // All edits are back. A second merge would find them in the files, and fail.
+                self.hidden = false;
+                self.discard_backup();
+            }
+            return Err(error);
+        }
         self.hidden = false;
         // After an error here, the backup is still needed.
         let is_empty = is_empty.transpose()?.unwrap_or(false);

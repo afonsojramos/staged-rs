@@ -12,8 +12,9 @@ mod stage;
 mod vault;
 
 use std::fmt::Write as _;
+use std::fs::File;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use thiserror::Error;
@@ -46,6 +47,12 @@ pub enum GitError {
          changes were not staged"
     )]
     IndexDiscarded(PathBuf),
+    #[error("cannot change the index {path} that Git made for this commit: {source}")]
+    IndexNotWritten {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     /// A task changed the index, and something kept it locked during the rollback.
     #[error(
         "the index is not back as it was, because it still has what a task staged for {}: \
@@ -176,9 +183,18 @@ impl Git {
     #[must_use]
     pub fn with_index(&self, index_file: impl Into<PathBuf>) -> Self {
         Self {
-            cwd: self.cwd.clone(),
             index_file: Some(index_file.into()),
+            ..self.clone()
         }
+    }
+
+    /// The index, when Git made it only for one commit. Git deletes it when that commit ends.
+    pub(crate) fn temporary_index(&self) -> Option<&Path> {
+        let index = self.index_file.as_deref()?;
+        index
+            .extension()
+            .is_some_and(|ext| ext == "lock")
+            .then_some(index)
     }
 
     fn build_cmd(&self, args: &[&str]) -> Command {
@@ -186,8 +202,13 @@ impl Git {
         cmd.current_dir(&self.cwd)
             .env("GIT_LITERAL_PATHSPECS", "1")
             .arg("-c")
-            .arg("core.quotepath=false")
-            .args(args);
+            .arg("core.quotepath=false");
+        if self.temporary_index().is_some() {
+            // `git status` writes what it found to the index, to save time later. A temporary one is
+            // only written with `edit_index`.
+            cmd.arg("--no-optional-locks");
+        }
+        cmd.args(args);
         if let Some(ref idx) = self.index_file {
             cmd.env("GIT_INDEX_FILE", idx);
         }
@@ -310,6 +331,14 @@ fn checked(args: &[&str], out: Output) -> Result<Vec<u8>, GitError> {
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         })
     }
+}
+
+/// Copy an index file for a command that must not change the original.
+fn copy_index(index: &mut File, copy: &Path) -> std::io::Result<()> {
+    let mut copy = File::create(copy)?;
+    std::io::copy(index, &mut copy)?;
+    // Git looks closer at files that are as new as the index.
+    copy.set_modified(index.metadata()?.modified()?)
 }
 
 /// Join a scoped thread, forwarding its panic to the caller.

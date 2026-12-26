@@ -18,7 +18,7 @@ use std::thread;
 
 use super::CHECK_OUT;
 use super::inspect::RepoLock;
-use super::{Git, GitError, encode_nul_paths, join_scoped};
+use super::{Git, GitError, copy_index, encode_nul_paths, join_scoped};
 
 const DIFF: &[&str] = &["diff", "--name-only", "-z"];
 
@@ -55,7 +55,7 @@ impl Restore<'_> {
             (changed.clone(), changed)
         } else {
             // Without filters, the answer is right for every file that has none.
-            let copy = self.copy_index()?;
+            let copy = self.with_copied_index()?;
             let off = self.filters_off();
             let changed: BTreeSet<String> = list(&copy, off, DIFF)?.collect();
             // Unlike `git diff`, this also lists a file that has exactly the content in Git.
@@ -231,15 +231,9 @@ impl Restore<'_> {
 
     /// `git diff` remembers in the index which files did not change. Without filters, it can be wrong
     /// about that, so it must not write to the index of the backup.
-    fn copy_index(&self) -> Result<Git, GitError> {
+    fn with_copied_index(&self) -> Result<Git, GitError> {
         let copy = self.index.with_extension("unfiltered");
-        fs::copy(self.index, &copy)?;
-        // Git looks closer at files that are as new as the index.
-        let time = fs::metadata(self.index)?.modified()?;
-        File::options()
-            .write(true)
-            .open(&copy)?
-            .set_modified(time)?;
+        copy_index(&mut File::open(self.index)?, &copy)?;
         Ok(self.git.with_index(copy))
     }
 }

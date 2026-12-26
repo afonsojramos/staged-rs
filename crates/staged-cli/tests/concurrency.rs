@@ -1474,6 +1474,14 @@ fn git_dropping_its_index_mid_run_fails_without_recreating_it() {
     }
 }
 
+/// A `PATH` with this script as `git`. It finds the real one with `PATH=${PATH#*:}`.
+fn path_with_git(bin: &Path, wrapper: &str) -> String {
+    fs::create_dir_all(bin).unwrap();
+    fs::write(bin.join("git"), wrapper).unwrap();
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+}
+
 /// How a `script` makes Git's index disappear: right away, or before or after the next time that
 /// `staged` compares the files with it.
 const DROPS: [&str; 3] = [
@@ -1488,24 +1496,25 @@ fn run_with_git_index(fx: &Fixture, script: &str, flags: &[&str]) -> Output {
     let index = fx.root.join(".git/index.lock");
     fs::copy(fx.root.join(".git/index"), &index).unwrap();
     let bin = fx.control.join("bin");
-    fs::create_dir_all(&bin).unwrap();
     let wrapper = "#!/bin/sh
         PATH=${PATH#*:}
         drop() {
-            case \"$*\" in *'diff --name-only'*) test ! -e \".git/$when\" || rm -f .git/index.lock ;; esac
+            case \"$when $*\" in
+                'drop-before '*'add --pathspec'*) test ! -e .git/drop-add || rm -f .git/index.lock ;;
+                *'diff --name-only'*) test ! -e \".git/$when\" || rm -f .git/index.lock ;;
+            esac
         }
         when=drop-before; drop \"$@\"
         git \"$@\"
         code=$?
         when=drop-after; drop \"$@\"
+        case \"$*\" in *'diff --cached --quiet') test ! -e .git/drop-late || rm -f .git/index.lock ;; esac
         exit $code";
-    fs::write(bin.join("git"), wrapper).unwrap();
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::var("PATH").unwrap();
+    let path = path_with_git(&bin, wrapper);
     let out = Command::new(BIN)
         .current_dir(&fx.root)
         .env("GIT_INDEX_FILE", &index)
-        .env("PATH", format!("{}:{path}", bin.display()))
+        .env("PATH", path)
         .arg("--config")
         .arg(fx.config_running("task", script))
         .args(flags)
@@ -1526,7 +1535,8 @@ fn a_dropped_index_does_not_hide_what_the_tasks_changed() {
     let overlaps = "printf 'staged\\n2\\n3\\ntask\\n5\\n' > \"$1\"";
     let with_task = format!("{mine}task\n");
     let only_task = staged.replace('4', "task");
-    for drops in DROPS {
+    // Also while `git add` runs, which must not bring the index back.
+    for drops in DROPS.into_iter().chain(["touch .git/drop-add"]) {
         for (flags, script, expected, is_back) in [
             (&[][..], appends, &mine, true),
             (&["--no-revert"], appends, &with_task, true),
@@ -1549,6 +1559,35 @@ fn a_dropped_index_does_not_hide_what_the_tasks_changed() {
             assert_eq!(!stderr.contains("Merge conflict"), is_back, "{stderr}");
             assert_eq!(fx.backup_refs().is_empty(), is_back, "{stderr}");
         }
+    }
+}
+
+/// Git can also drop its index when the hidden edits are back already. A second merge would find the
+/// deleted file, and report a conflict with an edit that is in its place.
+#[test]
+fn an_index_that_is_dropped_late_causes_no_conflict() {
+    for flags in [&["--no-revert"][..], &["--no-stash"], &[]] {
+        let fx = Fixture::new("dropped-late");
+        fs::write(fx.root.join("README.md"), "staged\n").unwrap();
+        fs::write(fx.root.join("other.txt"), "staged\n").unwrap();
+        git(&fx.root, &["add", "README.md", "other.txt"]);
+        fs::remove_file(fx.root.join("other.txt")).unwrap();
+
+        let script = "echo task >> \"$1\"; touch .git/drop-late";
+        let out = run_with_git_index(&fx, script, flags);
+        let stderr = format!("{flags:?}: {}", stderr(&out));
+        assert_eq!(out.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains("its commit was aborted"), "{stderr}");
+        assert!(!stderr.contains("Merge conflict"), "{stderr}");
+        assert!(!fx.root.join("other.txt").exists(), "{stderr}");
+        assert!(fx.backup_refs().is_empty(), "{stderr}");
+        assert!(fx.run_dirs().is_empty(), "{stderr}");
+        let expected = if flags.is_empty() {
+            "staged\n"
+        } else {
+            "staged\ntask\n"
+        };
+        assert_eq!(read(&fx, "README.md"), expected, "{stderr}");
     }
 }
 
@@ -1595,6 +1634,189 @@ fn a_failed_task_keeps_its_changes_when_git_drops_its_index() {
             assert!(fx.backup_refs().is_empty(), "{stderr}");
         }
     }
+}
+
+fn stage_readme(fx: &Fixture) {
+    fs::write(fx.root.join("README.md"), "staged\n").unwrap();
+    git(&fx.root, &["add", "README.md"]);
+}
+
+/// Runs `staged` for a commit whose temporary index has this path, with `wrapper` as `git`.
+fn run_for_index(fx: &Fixture, index: &Path, wrapper: &str, script: &str) -> Output {
+    staged_for_index(fx, index, wrapper, script)
+        .output()
+        .unwrap()
+}
+
+fn staged_for_index(fx: &Fixture, index: &Path, wrapper: &str, script: &str) -> Command {
+    let wrapper = format!("#!/bin/sh\nPATH=${{PATH#*:}}\n{wrapper}\nexec git \"$@\"");
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(&fx.root)
+        .env("GIT_INDEX_FILE", index)
+        .env("PATH", path_with_git(&fx.control.join("bin"), &wrapper))
+        .arg("--config")
+        .arg(fx.config_running("task", script));
+    command
+}
+
+/// After a cancelled commit, `.git/index.lock` can belong to another Git process. Neither staging nor
+/// the rollback after it may write there.
+#[test]
+fn the_index_of_another_git_process_is_left_alone() {
+    for command in [
+        "add --pathspec",
+        "diff --name-only",
+        "diff --cached --quiet",
+    ] {
+        let fx = Fixture::new("other-lock");
+        stage_readme(&fx);
+        // The index of the other process is valid too, and has another file.
+        let other = fx.root.join(".git/other");
+        fs::write(fx.root.join("other.txt"), "other\n").unwrap();
+        git(&fx.root, &["add", "other.txt"]);
+        fs::copy(fx.root.join(".git/index"), &other).unwrap();
+        git(&fx.root, &["reset", "-q", "other.txt"]);
+        let index = fx.root.join(".git/index.lock");
+        fs::copy(fx.root.join(".git/index"), &index).unwrap();
+
+        let takes_over = format!(
+            "case \"$*\" in *'{command}'*)
+                test ! -e .git/ran || {{ rm .git/index.lock; cp .git/other .git/index.lock; }} ;;
+            esac"
+        );
+        let out = run_for_index(
+            &fx,
+            &index,
+            &takes_over,
+            "echo task >> \"$1\"; touch .git/ran",
+        );
+        let stderr = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{command}: {stderr}");
+        assert_eq!(
+            fs::read(&index).unwrap(),
+            fs::read(&other).unwrap(),
+            "{command}: {stderr}"
+        );
+    }
+}
+
+/// Without `HEAD`, `staged` looks at the tree of the index, and `git write-tree` can write the index.
+#[test]
+fn looking_at_the_tree_of_a_dropped_index_does_not_bring_it_back() {
+    for script in [
+        "echo task >> \"$1\"",
+        "touch .git/drop; echo task >> \"$1\"",
+    ] {
+        let fx = Fixture::new("first-commit");
+        git(&fx.root, &["update-ref", "-d", "HEAD"]);
+        let index = fx.root.join(".git/index.lock");
+        fs::copy(fx.root.join(".git/index"), &index).unwrap();
+        // During the backup, or after the task.
+        if !script.contains("drop") {
+            fs::write(fx.root.join(".git/drop"), "").unwrap();
+        }
+        let drops =
+            "case \"$*\" in *write-tree*) test ! -e .git/drop || rm -f .git/index.lock ;; esac";
+        let out = run_for_index(&fx, &index, drops, script);
+        assert!(!index.exists(), "{script}: {}", stderr(&out));
+    }
+}
+
+/// In `git commit <paths>`, Git has two temporary indexes. It would commit something else when only
+/// one of them is left.
+#[test]
+fn losing_one_of_two_indexes_ends_the_commit() {
+    for lost in ["index.lock", "next-index-1.lock"] {
+        for when in ["task", "add --pathspec", "diff --cached --quiet"] {
+            let fx = Fixture::new("two-indexes");
+            stage_readme(&fx);
+            let active = fx.root.join(".git/next-index-1.lock");
+            for index in ["index.lock", "next-index-1.lock"] {
+                fs::copy(fx.root.join(".git/index"), fx.root.join(".git").join(index)).unwrap();
+            }
+            let drop = format!("rm -f .git/{lost}");
+            let (wrapper, script) = if when == "task" {
+                (String::new(), format!("echo task >> \"$1\"; {drop}"))
+            } else {
+                // The first `git add` is for the other index.
+                let first = if when.starts_with("add") {
+                    "mkdir .git/first 2>/dev/null"
+                } else {
+                    "false"
+                };
+                let second = format!("case \"$*\" in *'{when}'*) {first} || {drop} ;; esac");
+                (second, "echo task >> \"$1\"".to_owned())
+            };
+            let out = run_for_index(&fx, &active, &wrapper, &script);
+            let stderr = stderr(&out);
+            assert_eq!(out.status.code(), Some(1), "{lost}, {when}: {stderr}");
+            assert!(
+                stderr.contains("its commit was aborted"),
+                "{lost}, {when}: {stderr}"
+            );
+            assert!(!fx.root.join(".git").join(lost).exists(), "{lost}, {when}");
+            assert_eq!(read(&fx, "README.md"), "staged\n");
+        }
+    }
+}
+
+/// Then the backup has no copy of the index, because no tracked file is hidden.
+#[test]
+fn a_dropped_index_brings_hidden_untracked_files_back() {
+    for flags in [&["--hide-all"][..], &["--hide-all", "--no-stash"]] {
+        let fx = Fixture::new("dropped-untracked");
+        stage_readme(&fx);
+        fs::write(fx.root.join("draft.txt"), "draft\n").unwrap();
+        let out = run_with_git_index(&fx, &format!("test ! -e draft.txt; {}", DROPS[0]), flags);
+        let stderr = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{flags:?}: {stderr}");
+        assert!(
+            stderr.contains("its commit was aborted"),
+            "{flags:?}: {stderr}"
+        );
+        assert_eq!(read(&fx, "draft.txt"), "draft\n");
+        assert!(fx.run_dirs().is_empty(), "{:?}", fx.run_dirs());
+    }
+}
+
+/// A file that a task writes without a change is new for Git, but `--fail-on-changes` is about content.
+#[test]
+fn a_task_can_touch_files_in_a_commit_with_a_temporary_index() {
+    let fx = Fixture::new("touched");
+    fs::write(fx.root.join("other.md"), "other\n").unwrap();
+    git(&fx.root, &["add", "other.md"]);
+    git(&fx.root, &["commit", "-qm", "other"]);
+    stage_readme(&fx);
+    let index = fx.root.join(".git/index.lock");
+    fs::copy(fx.root.join(".git/index"), &index).unwrap();
+    let script = "for file in README.md other.md; do cp $file .git/new; cat .git/new > $file; done";
+    let mut command = staged_for_index(&fx, &index, "", script);
+    assert_success(&command.arg("--fail-on-changes").output().unwrap());
+    fs::remove_file(&index).unwrap();
+}
+
+/// Somebody can call `staged` with an index that is on another file system than the repository.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_temporary_index_can_be_on_another_file_system() {
+    let index = PathBuf::from(format!("/dev/shm/staged-{}.lock", std::process::id()));
+    let fx = Fixture::new("other-file-system");
+    stage_readme(&fx);
+    if fs::copy(fx.root.join(".git/index"), &index).is_err() {
+        eprintln!("skipped: no /dev/shm");
+        return;
+    }
+    let out = run_for_index(&fx, &index, "", "echo task >> \"$1\"");
+    let staged = Command::new("git")
+        .current_dir(&fx.root)
+        .env("GIT_INDEX_FILE", &index)
+        .args(["show", ":README.md"])
+        .output()
+        .unwrap();
+    fs::remove_file(&index).unwrap();
+    assert_success(&out);
+    assert_eq!(String::from_utf8_lossy(&staged.stdout), "staged\ntask\n");
 }
 
 /// The commit is dead, and a file is not back. The user has to learn about both.

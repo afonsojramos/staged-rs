@@ -408,11 +408,12 @@ impl Run<'_> {
         targeted: &BTreeSet<String>,
         task_results: Vec<TaskResult>,
     ) -> Result<RunOutcome, EngineError> {
+        session.start_to_end();
         let fate = self.fate(&stop);
         let passed = matches!(stop, Stop::Passed);
         let ended = match self.end_with(session, fate, passed, targeted) {
             // Git dropped its index since the last look. Nothing is staged yet, so end like that.
-            Err(GitError::IndexDiscarded(index)) => {
+            Err(GitError::IndexDiscarded(index)) if !matches!(stop, Stop::IndexDiscarded(_)) => {
                 return self.end(session, Stop::IndexDiscarded(index), targeted, task_results);
             }
             ended => ended,

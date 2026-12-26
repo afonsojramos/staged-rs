@@ -9,7 +9,7 @@ use super::backup::BackupState;
 use super::restore::{Left, Restore, is_version_of, with_options};
 use super::session::GitSession;
 use super::vault::{UNTRACKED_VAULT_DIR_NAME, remove_worktree_deleted_safe, restore_vaulted_force};
-use super::{GitError, encode_nul_paths};
+use super::{Git, GitError, encode_nul_paths};
 
 impl GitSession {
     /// Whether a file on disk is what Git would check out from `tree`.
@@ -79,11 +79,8 @@ impl GitSession {
             to_restore.retain(|path| !deleted.contains(path));
             unsure.retain(|path| !deleted.contains(path));
 
-            // Under `git commit -a`, `-i`, or `--only`, Git passes its own lock file (for example
-            // `.git/index.lock`) as `GIT_INDEX_FILE`. When a signal hits the whole process group,
-            // Git deletes that file and exits before this rollback runs. Writing the index then
-            // would re-create the lock file and block every later `git add`, and there is no
-            // commit left for it to serve, so restore only the working tree.
+            // When a signal hits the whole process group, Git deletes its temporary index before this
+            // rollback runs. No commit is left that needs it, so restore only the working tree.
             if self.discarded_index().is_none() {
                 index_error = self.restore_index(&backup.orig_index_tree).err();
             }
@@ -128,11 +125,8 @@ impl GitSession {
                         .iter()
                         .map(String::as_str),
                 );
-                let _ = self.git.run_locked(
-                    &["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                    &stdin,
-                    &self.lock,
-                );
+                let args = ["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"];
+                let _ = self.edit_index(&self.git, |git| git.run_locked(&args, &stdin, &self.lock));
             }
         }
 
@@ -205,11 +199,12 @@ impl GitSession {
         let deadline = Instant::now() + PATIENCE;
         loop {
             let args = ["read-tree", "--reset", tree];
-            let Err(error) = self.git.run_locked(&args, &[], &self.lock) else {
+            let read_tree = |git: &Git| git.run_locked(&args, &[], &self.lock);
+            let Err(error) = self.edit_index(&self.git, read_tree) else {
                 return Ok(());
             };
             // Under `git commit -a`, `-i`, or `<paths>`, Git throws its index away after the failure.
-            if self.has_temporary_index() {
+            if self.git.temporary_index().is_some() {
                 return Ok(());
             }
             // Git also compares files on disk here, although nothing in the index depends on them.

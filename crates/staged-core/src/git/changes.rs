@@ -67,11 +67,8 @@ impl GitSession {
         self.pre_task_index_tree = match &self.backup {
             Some(backup) => Some(backup.orig_index_tree.clone()),
             // Fails for an index with conflicts, which only `--diff` accepts.
-            None if record_index
-                || self.pending_default_index().is_some()
-                || !self.drafts().is_empty() =>
-            {
-                self.git.run_string(&["write-tree"]).ok()
+            None if record_index || self.default_index.is_some() || !self.drafts().is_empty() => {
+                self.write_tree().ok()
             }
             None => None,
         };
@@ -141,33 +138,27 @@ impl GitSession {
 
     /// Tracked files that differ from the index. Submodules are left out, as in inspection, and
     /// renames are not paired, so a deleted file is reported under its own name.
+    ///
+    /// Git also remembers in the index which files it found unchanged. Without that, tasks that run
+    /// `git diff-files` would see the hidden files as changed.
     fn worktree_changes(&self) -> Result<Vec<String>, GitError> {
-        let compare = |git: &Git, options: &[&str]| -> Result<Vec<String>, GitError> {
-            let diff = [
-                "diff",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--ignore-submodules=all",
-            ];
-            let raw = git.run(&[options, &diff].concat())?;
-            Ok(raw
-                .split(|&b| b == 0)
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| String::from_utf8(s.to_vec()).ok())
-                .collect())
-        };
-        let changes = compare(&self.git, &[]);
-        // Git deletes its index when its commit dies, at any moment, and finds no changes without one.
-        // The backup has a copy from before the tasks when tracked files are hidden, and only those
-        // matter then.
+        let mut changes = Vec::new();
+        let compared = self.edit_index(&self.git, |git| {
+            changes = changed_files(git, &[])?;
+            Ok(())
+        });
+        if self.discarded_index().is_none() {
+            return compared.map(|()| changes);
+        }
+        // Git deletes its index when its commit dies, at any moment. The backup has a copy from before
+        // the tasks when tracked files are hidden, and only those matter then.
         match &self.backup {
-            Some(backup) if self.discarded_index().is_some() && backup.base_index.exists() => {
-                // Git would write what it found to the copy, and then run a hook of the user.
-                let no_refresh = ["-c", "diff.autoRefreshIndex=false"];
-                compare(&self.git.with_index(&backup.base_index), &no_refresh)
+            Some(backup) if backup.base_index.exists() => {
+                // No hook of the user has to know about this copy.
+                let no_hooks = ["-c", "core.hooksPath=/dev/null"];
+                changed_files(&self.git.with_index(&backup.base_index), &no_hooks)
             }
-            _ => changes,
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -265,6 +256,23 @@ impl GitSession {
     }
 }
 
+/// Tracked files on disk that differ from the index of `git`.
+fn changed_files(git: &Git, options: &[&str]) -> Result<Vec<String>, GitError> {
+    let diff = [
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=all",
+    ];
+    let raw = git.run(&[options, &diff].concat())?;
+    Ok(raw
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| String::from_utf8(s.to_vec()).ok())
+        .collect())
+}
+
 /// Lightweight deterministic fingerprint (`(len, fnv1a_64, executable)`) of a file or symlink
 /// on disk. Returns `None` if the path does not exist.
 fn file_fingerprint(path: &std::path::Path) -> Option<Fingerprint> {
@@ -291,7 +299,7 @@ fn file_fingerprint(path: &std::path::Path) -> Option<Fingerprint> {
 /// The checksum at the end of an index file, with SHA-1 or SHA-256. File times are not enough: on
 /// Windows, two versions of the same size can have the same ones. `None` when Git left the checksum
 /// out (`index.skipHash`), or there is no file.
-fn index_checksum(path: &Path) -> Option<Vec<u8>> {
+pub(super) fn index_checksum(path: &Path) -> Option<Vec<u8>> {
     let mut file = fs::File::open(path).ok()?;
     file.seek(SeekFrom::End(-32)).ok()?;
     let mut end = vec![0; 32];

@@ -44,7 +44,7 @@ pub use crate::run::run;
 pub use crate::scheduler::TaskResult;
 
 /// Shared cancellation flag that the CLI sets on SIGINT, SIGTERM, or SIGHUP, and that an
-/// embedding host (`vite-plus`) sets from its own signal handling.
+/// embedding host sets from its own signal handling.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 

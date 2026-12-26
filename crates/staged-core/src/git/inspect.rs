@@ -105,7 +105,7 @@ impl Status {
 /// `git_dir` is per worktree, so runs in sibling worktrees never contend for this lock; they share
 /// only the object database and `refs/`, which backups touch through unique ref names.
 ///
-/// Runs inside one process (an embedding host such as `vite-plus`) are also excluded through a
+/// Runs inside one process (an embedding host) are also excluded through a
 /// process-wide registry, because NFS emulates `flock` with per-process POSIX locks that never
 /// conflict within a process.
 #[derive(Debug)]

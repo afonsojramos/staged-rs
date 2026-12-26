@@ -4,7 +4,7 @@
 
 **Fast, zero-C Rust engine and CLI for running tasks on Git staged files.**
 
-Runs your `lint-staged` 17 config as it is, adds a config format that knows what fixes and what checks, and embeds as the native engine of [`vite-plus`](https://github.com/voidzero-dev/vite-plus) (`vp staged`).
+Runs your `lint-staged` 17 config as it is, and adds a config format that knows what fixes and what checks.
 
 <p>
   <a href="https://crates.io/crates/staged-core"><img src="https://img.shields.io/crates/v/staged-core.svg?label=staged-core" alt="staged-core on crates.io" /></a>
@@ -37,7 +37,7 @@ Runs your `lint-staged` 17 config as it is, adds a config format that knows what
 
 `staged-rs` splits staged-file task execution into two crates:
 
-- **[`staged-core`](crates/staged-core/README.md)** is a pure-Rust library crate with a single dependency (`thiserror`). It has no async runtime, no `libgit2`, no C toolchain, and no config parser. Hosts such as `vite-plus` link it directly into an existing binary or N-API addon.
+- **[`staged-core`](crates/staged-core/README.md)** is a pure-Rust library crate with a single dependency (`thiserror`). It has no async runtime, no `libgit2`, no C toolchain, and no config parser. A host can link it directly into an existing binary or N-API addon.
 - **[`staged-cli`](crates/staged-cli/README.md)** is the standalone `staged` binary. It reads existing `lint-staged` and `staged` configs (JSON, TOML, YAML, `package.json`, `package.yaml`, and JS/TS modules on demand), discovers per-package configs in monorepos, and runs hooks without starting Node.js unless a JS or TS config has code.
 
 ## Quick start
@@ -122,9 +122,9 @@ With [`--cache`](#skip-rules-that-already-passed), a retried commit takes **7 ms
 
 The numbers are medians of 30 runs (1,000 files) or 20 runs (50,000 files, 7 in the last row). Runs alternate between the two tools, start from freshly staged files, and use an explicit `--config`. The machine runs Linux x86_64 with Git `2.56.1` and Node.js `v24.24.0`.
 
-### Embedded in Vite+: `vp staged` (`staged-core` vs bundled `lint-staged`)
+### Proposed for Vite+: `vp staged` with `staged-core`
 
-[voidzero-dev/vite-plus#4003](https://github.com/voidzero-dev/vite-plus/pull/4003) replaces the `lint-staged` in Vite+ with `staged-core`. Both versions of `vp staged` start Node.js once to load `vite.config.ts`, so the difference is smaller than between the standalone tools. Each cell shows `vp staged` with `staged-core`, then `vp staged` with `lint-staged` (`vite-plus@1.11.1`), then the speedup:
+Today, `vp staged` in Vite+ runs `lint-staged`. An open pull request, [voidzero-dev/vite-plus#4003](https://github.com/voidzero-dev/vite-plus/pull/4003), proposes to use `staged-core` instead. These numbers compare a build of that pull request with the release. Both start Node.js once to load `vite.config.ts`, so the difference is smaller than between the standalone tools. Each cell shows `vp staged` with `staged-core`, then `vp staged` with `lint-staged` (`vite-plus@1.11.1`), then the speedup:
 
 | Scenario | 1,000-file repository | 50,000-file repository |
 | --- | ---: | ---: |
@@ -146,7 +146,7 @@ The size of the repository makes no difference. Each number is the median peak o
 | `staged` | **4.8 MiB** |
 | `staged`, `.mjs` config with code | **4.8 MiB**, and 51 MiB for the Node.js process that reads the config |
 | `lint-staged 17.7.0` | 70 MiB |
-| `vp staged` with `staged-core` | 84 MiB |
+| `vp staged` with `staged-core` (proposed) | 84 MiB |
 | `vp staged` with `lint-staged` | 82 MiB |
 
 In Vite+, the engine makes no difference, because Node.js and the rest of Vite+ take most of the memory.
@@ -392,7 +392,7 @@ let options = RunOptions {
 let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())?;
 ```
 
-To drive custom configs (such as JavaScript rules over N-API in `vite-plus`), implement [`CommandResolver`](crates/staged-core/src/resolver.rs) and [`EventSink`](crates/staged-core/src/events.rs). Pure resolvers (`is_pure_for() == true`) run before creating backups so zero-match commits exit with zero repository mutation. Impure resolvers run after unstaged changes are backed up and hidden.
+To drive custom configs, such as JavaScript rules over N-API, implement [`CommandResolver`](crates/staged-core/src/resolver.rs) and [`EventSink`](crates/staged-core/src/events.rs). Pure resolvers (`is_pure_for() == true`) run before creating backups so zero-match commits exit with zero repository mutation. Impure resolvers run after unstaged changes are backed up and hidden.
 
 See [`crates/staged-core/README.md`](crates/staged-core/README.md) for the full library guide.
 

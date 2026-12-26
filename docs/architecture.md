@@ -9,7 +9,7 @@ This document explains how `staged-core` and `staged-cli` work under the hood, w
 - **`staged-core`** owns Git inspection, backup and rollback, partial-staging hiding and 3-way merging, glob matching, task scheduling, argument chunking, and process-tree cancellation. It depends only on `thiserror` and standard library threads, with no C libraries and no async runtime.
 - **`staged-cli`** owns argument parsing (`clap`), config discovery (JSON, YAML, TOML, `package.{json,yaml,yml}`, and an on-demand Node.js worker for JS/TS configs), signal bridging (`ctrlc`), and terminal output.
 
-Embedders such as `vite-plus` depend only on `staged-core`, implement `CommandResolver` and `EventSink`, and link the engine directly into their existing binary.
+An embedder depends only on `staged-core`, implements `CommandResolver` and `EventSink`, and links the engine directly into its own binary.
 
 ## Git plumbing state machine
 

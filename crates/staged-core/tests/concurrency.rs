@@ -176,7 +176,7 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
 }
 
-/// Two runs in sibling worktrees overlap in time inside one process (the way `vite-plus` embeds
+/// Two runs in sibling worktrees overlap in time inside one process (the way a host embeds
 /// the engine). While both are paused mid-task, the user pushes a stash in the main worktree.
 /// Each run must own a distinct backup ref, restore exactly its own worktree, and leave the
 /// shared stash list untouched.

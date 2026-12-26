@@ -135,7 +135,7 @@ pub enum Event<'a> {
     },
 }
 
-/// Structured lifecycle sink so callers (the standalone CLI or `vite-plus`) own all
+/// Structured lifecycle sink so callers (the standalone CLI or another host) own all
 /// formatting, logging, and snapshot output without hardcoded stdout in `staged-core`.
 pub trait EventSink: Send + Sync {
     fn on_event(&self, event: Event<'_>);

@@ -7,7 +7,7 @@ Embeddable, zero-C Rust library for running tasks on Git staged files.
 ## Design goals
 
 - **Minimal dependency footprint**: Only `thiserror` in `[dependencies]`. No `tokio`, no `serde`, no `clap`, no `libgit2`, and no C build toolchain.
-- **Config-agnostic**: Implement `CommandResolver` to feed rules from static files, Rust structs, or dynamic JavaScript functions (such as `vite-plus`'s N-API binding).
+- **Config-agnostic**: Implement `CommandResolver` to feed rules from static files, Rust structs, or dynamic JavaScript functions (for example over N-API).
 - **UI-agnostic**: Structured lifecycle events stream to a caller-supplied `EventSink` with no hardcoded terminal output.
 - **Safe Git plumbing**: Uses `write-tree`, an isolated `GIT_INDEX_FILE`, `checkout-index`, batched parallel `git merge-file`, and `read-tree --reset` instead of `git stash` or `git reset --hard`.
 

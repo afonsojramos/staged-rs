@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.3.0...staged-core-v0.3.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **core:** finish a run despite Ctrl+C ([3f74e54](https://github.com/afonsojramos/staged-rs/commit/3f74e548242334ff5fe58da89fba7c30eb00a02a))
+* **core:** only write the index of the commit that runs the hook ([debfc8b](https://github.com/afonsojramos/staged-rs/commit/debfc8be260bd366ed4bff38cdc63370d4215fb8))
+
 ## [0.3.0](https://github.com/afonsojramos/staged-rs/compare/staged-core-v0.2.5...staged-core-v0.3.0) (2026-12-26)
 
 

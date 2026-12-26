@@ -1,4 +1,6 @@
 /target
+/npm/binaries
+/npm/dist
 *.swp
 *.swo
 .DS_Store

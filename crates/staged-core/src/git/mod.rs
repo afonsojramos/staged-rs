@@ -8,6 +8,8 @@ mod restore;
 mod rollback;
 pub(crate) mod session;
 pub(crate) mod settle;
+#[cfg(unix)]
+mod shield;
 mod stage;
 mod vault;
 
@@ -16,8 +18,12 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::sync::Arc;
 
 use thiserror::Error;
+
+use crate::CancelToken;
 
 /// Overwrite the listed files with their content in the index.
 const CHECK_OUT: &[&str] = &["checkout-index", "-f", "-z", "--stdin"];
@@ -169,6 +175,8 @@ fn lines(errors: &[GitError]) -> String {
 pub struct Git {
     cwd: PathBuf,
     index_file: Option<PathBuf>,
+    #[cfg(unix)]
+    shield: Option<Arc<shield::Shield>>,
 }
 
 impl Git {
@@ -176,6 +184,8 @@ impl Git {
         Self {
             cwd: cwd.into(),
             index_file: None,
+            #[cfg(unix)]
+            shield: None,
         }
     }
 
@@ -186,6 +196,18 @@ impl Git {
             index_file: Some(index_file.into()),
             ..self.clone()
         }
+    }
+
+    /// From now on, no signal of the terminal ends a command; see `shield.rs`.
+    ///
+    /// On Windows, Ctrl+C still reaches them. A process there cannot end a command together with what
+    /// it started, unless that also ends when this process is killed.
+    pub(crate) fn finish_despite_signals(&mut self, cancel: &CancelToken) {
+        #[cfg(unix)]
+        self.shield
+            .get_or_insert_with(|| shield::Shield::raise(cancel));
+        #[cfg(not(unix))]
+        let _ = (&self.cwd, cancel);
     }
 
     /// The index, when Git made it only for one commit. Git deletes it when that commit ends.
@@ -217,10 +239,11 @@ impl Git {
 
     /// Run a git command and return raw output without failing on non-zero exit.
     pub fn raw(&self, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output, GitError> {
-        Self::output(self.build_cmd(args), stdin_bytes, Stdio::piped())
+        self.output(self.build_cmd(args), stdin_bytes, Stdio::piped())
     }
 
     fn output(
+        &self,
         mut cmd: Command,
         stdin_bytes: Option<&[u8]>,
         stdout: Stdio,
@@ -233,6 +256,10 @@ impl Git {
             cmd.stdin(Stdio::null());
         }
 
+        #[cfg(unix)]
+        if let Some(shield) = &self.shield {
+            return Ok(shield.output(cmd, stdin_bytes)?);
+        }
         let mut child = cmd.spawn()?;
         if let Some(bytes) = stdin_bytes {
             let stdin = child.stdin.take();
@@ -280,14 +307,14 @@ impl Git {
         let stdout = lock.inheritable().unwrap_or_else(Stdio::null);
         checked(
             args,
-            Self::output(self.build_cmd(args), Some(stdin_bytes), stdout)?,
+            self.output(self.build_cmd(args), Some(stdin_bytes), stdout)?,
         )
         .map(drop)
     }
 
     /// Run a git command only to see whether it works. Its output can be a large file.
     pub(crate) fn run_unread(&self, args: &[&str]) -> Result<(), GitError> {
-        let output = Self::output(self.build_cmd(args), None, Stdio::null())?;
+        let output = self.output(self.build_cmd(args), None, Stdio::null())?;
         checked(args, output).map(drop)
     }
 

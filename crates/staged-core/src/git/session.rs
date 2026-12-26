@@ -16,7 +16,7 @@ use super::changes::{Fingerprint, ResolverWatch};
 use super::inspect::{RepoLock, RepoSnapshot, Status};
 use super::vault::VaultedFile;
 use super::{Git, GitError};
-use crate::RunOptions;
+use crate::{CancelToken, RunOptions};
 
 /// What one run does to the repository.
 ///
@@ -25,6 +25,7 @@ use crate::RunOptions;
 /// is not restored yet.
 pub(crate) struct GitSession {
     pub(super) git: Git,
+    cancel: CancelToken,
     pub(super) snapshot: RepoSnapshot,
     /// The second index of `git commit <paths>`; see [`find_default_index`]. Known from the start,
     /// because Git can delete it at any moment, and the commit is then still one for these paths.
@@ -68,7 +69,12 @@ pub(crate) struct GitSession {
 }
 
 impl GitSession {
-    pub fn begin(snapshot: RepoSnapshot, lock: RepoLock, options: &RunOptions) -> Self {
+    pub fn begin(
+        snapshot: RepoSnapshot,
+        lock: RepoLock,
+        options: &RunOptions,
+        cancel: &CancelToken,
+    ) -> Self {
         let mut git = Git::new(&snapshot.repo_root);
         if let Some(ref idx) = snapshot.explicit_index_env {
             git = git.with_index(idx);
@@ -79,6 +85,7 @@ impl GitSession {
             open_indexes: Vec::new(),
             lost_index: OnceLock::new(),
             git,
+            cancel: cancel.clone(),
             snapshot,
             chooses_files: options.all || options.diff.is_some(),
             lock,
@@ -154,9 +161,10 @@ impl GitSession {
         }
     }
 
-    /// Call this when no task runs any more. From here on, nobody but Git replaces the index of its
-    /// commit.
+    /// Call this when no task runs any more. From here on, Ctrl+C does not keep Git from putting the
+    /// files in order, and nobody but Git replaces the index of its commit.
     pub fn start_to_end(&mut self) {
+        self.git.finish_despite_signals(&self.cancel);
         #[cfg(unix)]
         if self.open_indexes.is_empty() && self.git.temporary_index().is_some() {
             let mut open_indexes = Vec::new();

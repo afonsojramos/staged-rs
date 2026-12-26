@@ -400,9 +400,9 @@ fn apply_executable_bit(_path: &std::path::Path, _executable: bool) {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::RunOptions;
     use crate::git::Git;
     use crate::git::inspect::{RepoLock, inspect_staged, resolve_repo_paths};
+    use crate::{CancelToken, RunOptions};
 
     #[test]
     fn no_overwrite_restore_error_preserves_all_subsequent_vaulted_entries() {
@@ -431,7 +431,7 @@ mod tests {
             hide_all: true,
             ..RunOptions::default()
         };
-        let mut session = GitSession::begin(snap, lock, &options);
+        let mut session = GitSession::begin(snap, lock, &options, &CancelToken::new());
         session.create_backup().unwrap();
         session.hide_unstaged(false, true).unwrap();
         assert_eq!(session.hidden_untracked.len(), 3);

@@ -55,7 +55,7 @@ pub fn run(
         is_merged: snapshot.status.unmerged.is_empty(),
         nothing_staged: snapshot.status.staged.is_empty(),
     };
-    let mut session = GitSession::begin(snapshot, lock, options);
+    let mut session = GitSession::begin(snapshot, lock, options, cancel);
     let outcome = run
         .execute(&mut session)
         .map_err(|error| with_rollback(error, session.abandon()))?;

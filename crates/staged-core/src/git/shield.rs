@@ -1,0 +1,312 @@
+//! Lets Git put the files in order at the end of a run, also when the user presses Ctrl+C.
+//!
+//! A terminal sends the signal to all processes of its foreground group, so also to the Git commands
+//! of a run. Half of their work is worse than none. Before the tasks, that only ends the run, and the
+//! rollback cleans up. At the end, nothing comes after them, so they run in groups of their own.
+//!
+//! That takes two things away from a command, and this module gives them back:
+//!
+//! - Only this process can end a command that hangs, for example in a filter that waits for a server.
+//!   After a signal, each command has a time limit.
+//! - Only the foreground group can read from the terminal, for example in a filter that asks for a
+//!   passphrase. The system stops all others that try.
+
+use std::io::{self, Read, Write as _};
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use super::join_scoped;
+use crate::CancelToken;
+use crate::exec::{has_stopped, own_group, signal_group};
+
+/// How long a command can still take after a signal. Only a command that hangs needs that long. It
+/// cannot depend on more signals: the first Ctrl+C ends `git commit`, and then the shell gets the
+/// others.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// The same after a few signals, when the user does not want to wait any more.
+const LITTLE_PATIENCE: Duration = Duration::from_secs(1);
+/// How many signals that takes. A tool such as npm can pass on the signal of the terminal, so one key
+/// press can count twice.
+const SIGNALS: u32 = 3;
+/// What is left of the time for each command after the first one that had to be ended.
+const LATER: u32 = 5;
+/// How long a command can take to clean up.
+const GRACE: Duration = Duration::from_secs(1);
+/// How long the signal that ended a command can take to reach this process.
+const DELAY: Duration = Duration::from_secs(1);
+
+const SIGHUP: i32 = 1;
+const SIGINT: i32 = 2;
+const SIGKILL: i32 = 9;
+const SIGTERM: i32 = 15;
+const SIGCONT: i32 = if cfg!(any(target_os = "linux", target_os = "android")) {
+    18
+} else {
+    19
+};
+
+#[derive(Debug)]
+pub(crate) struct Shield {
+    cancel: CancelToken,
+    /// Signals that came before, which have ended the tasks.
+    earlier: u32,
+    /// When this shield noticed the first signal.
+    signalled: OnceLock<Instant>,
+    patience: Duration,
+    running: Mutex<Vec<Running>>,
+    gave_up: AtomicBool,
+    /// A command needed the terminal. The next ones probably do too, so they all get it, and Ctrl+C
+    /// reaches them.
+    shares_terminal: AtomicBool,
+}
+
+#[derive(Debug)]
+struct Running {
+    group: u32,
+    since: Instant,
+    ended: Option<(Instant, Reason)>,
+}
+
+/// Why this process ended a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    Hangs,
+    NeedsTerminal,
+}
+
+impl Shield {
+    pub fn raise(cancel: &CancelToken) -> Arc<Self> {
+        Self::with_patience(cancel, PATIENCE)
+    }
+
+    fn with_patience(cancel: &CancelToken, patience: Duration) -> Arc<Self> {
+        let shield = Arc::new(Self {
+            cancel: cancel.clone(),
+            earlier: cancel.signals(),
+            signalled: OnceLock::new(),
+            patience,
+            running: Mutex::default(),
+            gave_up: AtomicBool::new(false),
+            shares_terminal: AtomicBool::new(false),
+        });
+        let weak = Arc::downgrade(&shield);
+        let watch = move || {
+            while let Some(shield) = weak.upgrade() {
+                shield.look();
+                drop(shield);
+                thread::sleep(Duration::from_millis(100));
+            }
+        };
+        if thread::Builder::new().spawn(watch).is_err() {
+            // Nothing would end a command that hangs, except the terminal.
+            shield.shares_terminal.store(true, Ordering::Relaxed);
+        }
+        shield
+    }
+
+    /// Like [`Command::output`], with something to write to stdin. The caller sets up the pipes.
+    pub fn output(&self, mut command: Command, stdin: Option<&[u8]>) -> io::Result<Output> {
+        loop {
+            let is_shielded = !self.shares_terminal.load(Ordering::Relaxed);
+            command.process_group(if is_shielded { 0 } else { own_group() });
+            let signals = self.cancel.signals();
+            let (output, ended) = self.output_once(&mut command, stdin, is_shielded)?;
+            let is_done = match ended {
+                _ if output.status.success() || !is_shielded => true,
+                Some(Reason::Hangs) => true,
+                Some(Reason::NeedsTerminal) => {
+                    self.shares_terminal.store(true, Ordering::Relaxed);
+                    false
+                }
+                // A new process is in the group of this one for a moment, and then the signal of the
+                // terminal ends it before it becomes Git. It has done nothing yet, so start it again.
+                // A signal to Git alone can come when Git has done its work, and doing it twice could
+                // stage a later version of a file.
+                None => {
+                    !matches!(output.status.signal(), Some(SIGHUP | SIGINT | SIGTERM))
+                        || !self.got_signal_since(signals)
+                }
+            };
+            if is_done {
+                return Ok(output);
+            }
+        }
+    }
+
+    /// Also returns why [`Self::look`] ended the command.
+    fn output_once(
+        &self,
+        command: &mut Command,
+        stdin: Option<&[u8]>,
+        is_shielded: bool,
+    ) -> io::Result<(Output, Option<Reason>)> {
+        let mut child = command.spawn()?;
+        let group = child.id();
+        if is_shielded {
+            self.running().push(Running {
+                group,
+                since: Instant::now(),
+                ended: None,
+            });
+        }
+        let input = child.stdin.take().zip(stdin);
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let (stdout, stderr) = thread::scope(|scope| {
+            if let Some((mut pipe, bytes)) = input {
+                scope.spawn(move || {
+                    let _ = pipe.write_all(bytes);
+                });
+            }
+            let stdout = stdout.map(|pipe| scope.spawn(|| read(pipe)));
+            let stderr = stderr.map_or_else(|| Ok(Vec::new()), read);
+            (stdout.map_or_else(|| Ok(Vec::new()), join_scoped), stderr)
+        });
+        // Once somebody has waited for the child, another process can get its ID.
+        let mut running = self.running();
+        let at = running.iter().position(|running| running.group == group);
+        let ended = at.and_then(|at| running.swap_remove(at).ended);
+        drop(running);
+        let output = Output {
+            status: child.wait()?,
+            stdout: stdout?,
+            stderr: stderr?,
+        };
+        Ok((output, ended.map(|(_, reason)| reason)))
+    }
+
+    fn running(&self) -> MutexGuard<'_, Vec<Running>> {
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn got_signal_since(&self, signals: u32) -> bool {
+        let start = Instant::now();
+        while self.cancel.signals() == signals {
+            if start.elapsed() > DELAY {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// End the commands that hang or that need the terminal.
+    fn look(&self) {
+        let signals = self.cancel.signals();
+        let signalled = (signals > 0).then(|| *self.signalled.get_or_init(Instant::now));
+        let mut patience = self.patience;
+        if signals.saturating_sub(self.earlier) >= SIGNALS {
+            patience = patience.min(LITTLE_PATIENCE);
+        }
+        if self.gave_up.load(Ordering::Relaxed) {
+            patience /= LATER;
+        }
+        for running in self.running().iter_mut() {
+            let Running { group, since, .. } = *running;
+            if let Some((ended, _)) = running.ended {
+                if ended.elapsed() > GRACE {
+                    signal_group(group, SIGKILL);
+                }
+                continue;
+            }
+            let reason = if has_stopped(group) {
+                Reason::NeedsTerminal
+            } else if signalled.is_some_and(|at| at.max(since).elapsed() > patience) {
+                self.gave_up.store(true, Ordering::Relaxed);
+                Reason::Hangs
+            } else {
+                continue;
+            };
+            running.ended = Some((Instant::now(), reason));
+            signal_group(group, SIGTERM);
+            // A process that is stopped only gets the other signal when it continues.
+            signal_group(group, SIGCONT);
+        }
+    }
+}
+
+fn read(mut pipe: impl Read) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+
+    use super::*;
+
+    fn shell(script: &str, file: &Path) -> Command {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", script])
+            .arg(file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn new_file(name: &str) -> PathBuf {
+        let name = format!("staged-shield-{name}-{}", std::process::id());
+        let file = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&file);
+        file
+    }
+
+    /// The test cannot end a command before it starts, so this one ends itself.
+    #[test]
+    fn a_command_that_a_signal_ends_is_started_again_when_the_signal_also_came_here() {
+        let script = "test -e \"$0\" || { touch \"$0\"; kill -TERM $$; }; cat; echo err >&2";
+        for came_here in [true, false] {
+            let file = new_file(&format!("start-{came_here}"));
+            let cancel = CancelToken::new();
+            let shield = Shield::raise(&cancel);
+            let output = thread::scope(|scope| {
+                scope.spawn(|| {
+                    while came_here && !file.exists() {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    if came_here {
+                        cancel.cancel();
+                    }
+                });
+                shield.output(shell(script, &file), Some(b"in")).unwrap()
+            });
+            std::fs::remove_file(&file).unwrap();
+            assert_eq!(output.status.success(), came_here);
+            let expected = if came_here { ("in", "err\n") } else { ("", "") };
+            let texts = [output.stdout, output.stderr].map(|text| String::from_utf8(text).unwrap());
+            assert_eq!((texts[0].as_str(), texts[1].as_str()), expected);
+            assert!(shield.running().is_empty());
+        }
+    }
+
+    /// One signal is enough, because nobody can send more when `git commit` is gone. The command can
+    /// clean up however long it has run.
+    #[test]
+    fn a_command_that_hangs_ends_some_time_after_a_signal() {
+        let file = new_file("hangs");
+        let script = "trap 'sleep 0.3; echo cleaned; exit 1' TERM; touch \"$0\"; sleep 60 & wait";
+        let cancel = CancelToken::new();
+        let shield = Shield::with_patience(&cancel, Duration::from_millis(500));
+        let start = Instant::now();
+        let output = thread::scope(|scope| {
+            scope.spawn(|| {
+                thread::sleep(Duration::from_millis(2500));
+                assert_eq!(shield.running().len(), 1, "it ended without a signal");
+                cancel.cancel();
+            });
+            shield.output(shell(script, &file), None).unwrap()
+        });
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.stdout, b"cleaned\n");
+        assert!(start.elapsed() < Duration::from_secs(20));
+        std::fs::remove_file(&file).unwrap();
+    }
+}

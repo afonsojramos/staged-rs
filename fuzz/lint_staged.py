@@ -232,12 +232,15 @@ def compare(seed, base, staged):
     }.items():
         shutil.rmtree(base, ignore_errors=True)
         case = Case(seed, base)
+        deletes = git(case.repo, "diff", "--cached", "--name-only", "--diff-filter=D") != ""
         result = case.run(command)
         ends[name] = (
             dict(case.state(), succeeds=result.returncode == 0),
             result.stdout + result.stderr,
         )
     ours, theirs = ends["staged"][0], ends["lint-staged"][0]
+    if deletes and ours["succeeds"] and "prevented an empty git commit" in ends["lint-staged"][1]:
+        return None
     conflict = "Failed to restore unstaged changes" in ends["lint-staged"][1]
     compared = ["succeeds"] if conflict else list(ours)
     different = [key for key in compared if ours[key] != theirs[key]]

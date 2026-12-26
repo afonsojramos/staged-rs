@@ -39,7 +39,12 @@ def write(path, lines):
     path.write_text("".join(f"{line}\n" for line in lines))
 
 
-def arguments(description, count=None):
+def program(path):
+    return str(Path(path).resolve())
+
+
+def arguments(description, count=None, paths=None, flags=None):
+    """`paths` are other programs that a script needs. Both map a name to its help."""
     parser = argparse.ArgumentParser(
         description=description, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -49,9 +54,13 @@ def arguments(description, count=None):
     parser.add_argument(
         "--staged",
         default=HERE.parent / "target/release/staged",
-        type=lambda path: str(Path(path).resolve()),
+        type=program,
         help="the program to test (default: the release build)",
     )
+    for name, text in (paths or {}).items():
+        parser.add_argument(name, required=True, type=program, help=text)
+    for name, text in (flags or {}).items():
+        parser.add_argument(name, action="store_true", help=text)
     return parser.parse_args()
 
 

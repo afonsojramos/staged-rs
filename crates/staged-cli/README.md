@@ -4,6 +4,18 @@ Fast native CLI for running linters, formatters, and custom checks on Git staged
 
 ## Installation
 
+Install a binary for Linux, macOS, or Windows with npm, pnpm, Yarn, or Bun:
+
+```sh
+npm install --save-dev staged-rs
+```
+
+Install with Cargo:
+
+```sh
+cargo install staged-cli
+```
+
 Build from the workspace root:
 
 ```sh
@@ -20,8 +32,8 @@ cargo install --path crates/staged-cli
 
 `staged` auto-discovers the closest configuration file for every staged file, walking up to the Git repository root:
 
-- **Static formats (zero Node.js startup)**: `.stagedrc.{json,toml,yaml,yml}`, `staged.{json,toml,yaml,yml}`, `.stagedrc`, `.lintstagedrc.{json,yaml,yml}`, `.lintstagedrc`, `package.json`, `package.yaml`, `package.yml`.
-- **Dynamic formats (Node.js only starts when the config has code, such as an import or a function that uses the names of the files)**: `.stagedrc.{mjs,mts,js,ts,cjs,cts}`, `staged.config.*`, `.lintstagedrc.{mjs,mts,js,ts,cjs,cts}`, `lint-staged.config.*`.
+- **Static formats (read without Node.js)**: `.stagedrc.{json,toml,yaml,yml}`, `staged.{json,toml,yaml,yml}`, `.stagedrc`, `.lintstagedrc.{json,yaml,yml}`, `.lintstagedrc`, `package.json`, `package.yaml`, `package.yml`.
+- **Dynamic formats (read with Node.js only when the config has code, such as an import or a function that uses the names of the files)**: `.stagedrc.{mjs,mts,js,ts,cjs,cts}`, `staged.config.*`, `.lintstagedrc.{mjs,mts,js,ts,cjs,cts}`, `lint-staged.config.*`.
 
 Pass `-c, --config <PATH>` to load one explicit config file instead of auto-discovering.
 

@@ -10,6 +10,8 @@ These scripts compare `staged` with `lint-staged`, `picomatch`, and Node.js, or 
 | `globs.py` | The paths that a random glob matches | `picomatch` 4.0.7 |
 | `configs.py` | The rules of a random JavaScript config, which `staged` reads from its text | Node.js |
 | `skips.py` | Runs that may skip a `check` with `inputs` | The same run with `--no-cache` |
+| `ctrl_c.py` | The files and locks after Ctrl+C in a real commit, at a random moment while the run ends | What must be true after every commit |
+| `releases.py` | Everything that a user can see after a run in a random repository | Another build of `staged` |
 
 ## Run them
 
@@ -24,6 +26,7 @@ python3 fuzz/configs.py
 python3 fuzz/discovery.py
 python3 fuzz/lint_staged.py
 python3 fuzz/skips.py
+python3 fuzz/ctrl_c.py
 ```
 
 `--staged` tests another build. In the scripts with random cases, `--seed` sets the first seed, and `--count` sets how many cases to run.
@@ -37,6 +40,19 @@ python3 fuzz/lint_staged.py --seed 975 --count 1
 ```
 
 In `configs.py`, a seed stands for 2,000 configs. `globs.py` prints the globs instead, and `suite.py` prints the name of the test.
+
+`ctrl_c.py` depends on timing, so a seed can fail once and pass the next time. Run it with a higher `--count` instead.
+
+## Compare two builds
+
+`releases.py` shows what a change does, for example that a refactoring does nothing:
+
+```sh
+cargo install staged-cli --version 0.3.0 --locked --root /tmp/release
+python3 fuzz/releases.py --release /tmp/release/bin/staged --count 5000
+```
+
+It groups the differences and prints one example of each group. A difference can be on purpose, so this script does not run in CI.
 
 ## Differences on purpose
 

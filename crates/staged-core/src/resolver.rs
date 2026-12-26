@@ -340,7 +340,7 @@ impl ResolvedTask {
 }
 
 /// Core extension point: implemented directly by [`StaticRules`] in Rust,
-/// or by a JS callback bridge in `vite-plus`'s N-API binding.
+/// or by a host, for example with a bridge to callbacks in JavaScript.
 pub trait CommandResolver: Send + Sync {
     /// If `true`, resolver has no side effects and can run before hiding unstaged changes
     /// so zero-match runs exit in ~5ms without touching the working tree.

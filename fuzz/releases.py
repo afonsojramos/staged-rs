@@ -23,7 +23,7 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 
-from common import arguments, git, run_all, write
+from common import arguments, git, run_all, write, write_hook
 
 FILES = ["a.ts", "b.ts", "c.ts", "d.md", "sub/e.ts", "sub/f.md", "g.bin"]
 LINES = [f"line {number}" for number in range(8)]
@@ -229,9 +229,8 @@ class Case:
         self.task("task.sh", breaks=True)
         self.task("second.sh", breaks=False)
         if self.chance(0.04):
-            hook = self.repo / ".git/hooks/post-index-change"
-            write(hook, ["#!/bin/sh", "test ! -e .git/ran || echo hook > draft.md"])
-            hook.chmod(0o755)
+            script = "test ! -e .git/ran || echo hook > draft.md"
+            write_hook(self.repo, "post-index-change", [script])
             task = self.repo / ".git/task.sh"
             task.write_text("touch .git/ran\n" + task.read_text())
             self.story.append("a hook writes draft.md after the task")
@@ -256,9 +255,7 @@ class Case:
     def run(self, staged):
         command = [staged, *self.options]
         if self.mode in COMMITS:
-            hook = self.repo / ".git/hooks/pre-commit"
-            write(hook, ["#!/bin/sh", f"exec '{staged}' {' '.join(self.options)}"])
-            hook.chmod(0o755)
+            write_hook(self.repo, "pre-commit", [f"exec '{staged}' {' '.join(self.options)}"])
             command = ["git", "commit", "-qm", "next", *COMMITS[self.mode]]
         first = self.end(command)
         (self.repo / "sub").is_dir() and (self.repo / "sub").chmod(0o755)

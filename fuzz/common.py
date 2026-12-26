@@ -39,6 +39,15 @@ def write(path, lines):
     path.write_text("".join(f"{line}\n" for line in lines))
 
 
+def write_hook(repo, name, lines):
+    # This process does not write the file. Another process that a thread starts at that moment would
+    # inherit the open file, and Linux does not run a file that is open for writing.
+    script = 'mkdir -p .git/hooks && cat > "$0" && chmod +x "$0"'
+    text = "".join(f"{line}\n" for line in ["#!/bin/sh", *lines])
+    command = ["sh", "-c", script, f".git/hooks/{name}"]
+    subprocess.run(command, cwd=repo, input=text, text=True, check=True)
+
+
 def program(path):
     return str(Path(path).resolve())
 

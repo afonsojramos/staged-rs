@@ -500,10 +500,56 @@ fn terminate_process_tree(child: &mut Child) {
     }
 }
 
+/// Send a signal to a process group. Its first process must still exist, or nobody has waited for it.
+#[cfg(unix)]
+pub(crate) fn signal_group(group: u32, signal: i32) {
+    if let Ok(group) = i32::try_from(group) {
+        // SAFETY: `kill` only takes numbers.
+        unsafe {
+            unix_kill(-group, signal);
+        }
+    }
+}
+
+/// The process group of this process.
+#[cfg(unix)]
+pub(crate) fn own_group() -> i32 {
+    // SAFETY: `getpgrp` takes nothing, and always succeeds.
+    unsafe { getpgrp() }
+}
+
+/// Whether a child of this process has stopped since the last call. The system stops a process that
+/// reads from the terminal and is not in its foreground group.
+#[cfg(unix)]
+pub(crate) fn has_stopped(child: u32) -> bool {
+    const P_PID: i32 = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
+        0
+    } else if cfg!(target_os = "openbsd") {
+        2
+    } else {
+        1
+    };
+    const WNOHANG: i32 = 1;
+    const WSTOPPED: i32 = if cfg!(target_vendor = "apple") { 8 } else { 2 };
+    let mut info = SignalInfo([0; 32]);
+    // SAFETY: `info` is as large as `siginfo_t` on every system. Without `WEXITED`, the child stays,
+    // so `Child::wait` still works.
+    let result = unsafe { waitid(P_PID, child, &raw mut info, WSTOPPED | WNOHANG) };
+    // The first field is the signal. It stays 0 when nothing has happened.
+    result == 0 && info.0[0] != 0
+}
+
+/// `siginfo_t`, which has 128 bytes on Linux and less on other systems.
+#[cfg(unix)]
+#[repr(C, align(8))]
+struct SignalInfo([i32; 32]);
+
 #[cfg(unix)]
 unsafe extern "C" {
     #[link_name = "kill"]
     fn unix_kill(pid: i32, sig: i32) -> i32;
+    fn getpgrp() -> i32;
+    fn waitid(kind: i32, id: u32, info: *mut SignalInfo, options: i32) -> i32;
 }
 
 #[cfg(not(unix))]

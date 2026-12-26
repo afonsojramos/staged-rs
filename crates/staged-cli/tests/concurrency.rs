@@ -4,8 +4,8 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::Read;
-use std::os::fd::AsRawFd;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -1480,6 +1480,263 @@ fn path_with_git(bin: &Path, wrapper: &str) -> String {
     fs::write(bin.join("git"), wrapper).unwrap();
     fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
     format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+}
+
+/// `staged` with `wrapper` as `git`, in a process group of its own, as in a terminal. SIGINT has its
+/// default meaning, also when the tests run in the background of a shell.
+fn staged_in_terminal(fx: &Fixture, wrapper: &str, script: &str, flags: &[&str]) -> Command {
+    use std::os::unix::process::CommandExt as _;
+
+    let wrapper = format!("#!/bin/sh\nPATH=${{PATH#*:}}\n{wrapper}");
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(&fx.root)
+        .env("PATH", path_with_git(&fx.control.join("bin"), &wrapper))
+        .arg("--config")
+        .arg(fx.config_running("task", script))
+        .args(flags)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    // SAFETY: `signal` can run between `fork` and `exec`.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            Ok(())
+        });
+    }
+    command
+}
+
+/// How a run looks to the user when it is over.
+#[derive(Debug, PartialEq)]
+struct End {
+    code: Option<i32>,
+    file: String,
+    staged: String,
+    backups: usize,
+    run_dirs: usize,
+    is_locked: bool,
+}
+
+/// Runs a task for a partially staged file. Somebody presses Ctrl+C when the Git command with the
+/// number `at` after the task starts, or when it is done. Returns `None` when there are not that many.
+fn run_with_ctrl_c(script: &str, flags: &[&str], at: usize, when: &str) -> Option<End> {
+    let fx = Fixture::new("ctrl-c");
+    let lines = "1\n2\n3\n4\n5\n";
+    fs::write(fx.root.join("README.md"), lines).unwrap();
+    git(&fx.root, &["commit", "-qam", "lines"]);
+    let staged = lines.replace('1', "staged");
+    fs::write(fx.root.join("README.md"), &staged).unwrap();
+    git(&fx.root, &["add", "README.md"]);
+    fs::write(fx.root.join("README.md"), staged.replace('3', "mine")).unwrap();
+
+    // The parent of the command is `staged`, which leads the group.
+    let wrapper = format!(
+        "test -e .git/ran || exec git \"$@\"
+        number=1
+        until mkdir .git/ran/$number 2> /dev/null; do number=$((number + 1)); done
+        press() {{ touch .git/pressed; kill -s INT -- -$PPID; sleep 0.02; }}
+        test $number-{when} != {at}-start || press
+        git \"$@\"
+        code=$?
+        test $number-{when} != {at}-done || press
+        exit $code"
+    );
+    let script = format!("{script}\nmkdir .git/ran\nexit $code");
+    let out = staged_in_terminal(&fx, &wrapper, &script, flags)
+        .output()
+        .unwrap();
+    let stderr = stderr(&out);
+    assert!(
+        !stderr.contains("git command failed"),
+        "{script}, {flags:?}, command {at}, {when}: {stderr}"
+    );
+    (at == 0 || fx.root.join(".git/pressed").exists()).then(|| End {
+        code: out.status.code(),
+        file: read(&fx, "README.md"),
+        staged: git(&fx.root, &["show", ":README.md"]),
+        backups: fx.backup_refs().len(),
+        run_dirs: fx.run_dirs().len(),
+        is_locked: fx.root.join(".git/index.lock").exists(),
+    })
+}
+
+/// Ctrl+C in a terminal goes to the whole process group. When a run ends, it needs each of its Git
+/// commands, so the end has to be the same as without the signal.
+#[test]
+fn ctrl_c_does_not_change_how_a_run_ends() {
+    let passes = "code=0; echo task >> \"$1\"";
+    let fails = "code=1; echo task >> \"$1\"";
+    let overlaps = "code=0; printf 'staged\\n2\\ntask\\n4\\n5\\n' > \"$1\"";
+    let cases = [
+        (passes, &[][..]),
+        (passes, &["--no-stash"]),
+        (passes, &["--fail-on-changes"]),
+        (fails, &[]),
+        (fails, &["--no-revert"]),
+        (overlaps, &[]),
+        (overlaps, &["--no-revert"]),
+    ];
+    thread::scope(|scope| {
+        for (script, flags) in cases {
+            scope.spawn(move || {
+                let expected = run_with_ctrl_c(script, flags, 0, "never").unwrap();
+                for when in ["start", "done"] {
+                    let mut commands = 0;
+                    while let Some(end) = run_with_ctrl_c(script, flags, commands + 1, when) {
+                        commands += 1;
+                        let case = format!("{script}, {flags:?}, command {commands}, {when}");
+                        assert_eq!(end, expected, "{case}");
+                    }
+                    assert!(
+                        commands >= 4,
+                        "{script}, {flags:?}: only {commands} commands"
+                    );
+                }
+            });
+        }
+    });
+}
+
+/// Three signals end a command that hangs, and one does not. The run hangs in a merge, in `git add`,
+/// or in a filter that the rollback needs more than once.
+#[test]
+fn more_signals_end_a_git_command_that_hangs() {
+    for (hangs, script) in [
+        ("merge-file", "echo task >> \"$1\""),
+        ("clean", "echo task >> \"$1\""),
+        ("smudge", "echo task >> \"$1\"; touch .git/ran; exit 1"),
+    ] {
+        let fx = Fixture::new("hanging-git");
+        let clean =
+            "test ! -e .git/adds || test -e .git/hangs || { touch .git/hangs; sleep 60; }; cat";
+        let smudge = "test ! -e .git/ran || { touch .git/hangs; sleep 60; }; cat";
+        let mut wrapper = "case \"$*\" in *'add --pathspec'*) touch .git/adds ;; esac; git \"$@\"";
+        if hangs == "merge-file" {
+            wrapper = "case \"$*\" in *merge-file*) touch .git/hangs; sleep 60 ;; esac; git \"$@\"";
+        } else {
+            use_filter(&fx.root, clean, smudge);
+        }
+        let (staged, mine) = prepare_mergeable(&fx.root);
+        let mut run = staged_in_terminal(&fx, wrapper, script, &[])
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(fx.control.join("stderr")).unwrap())
+            .spawn()
+            .unwrap();
+        wait_for(&fx.root.join(".git/hangs"), hangs);
+        let has_lock = fx.root.join(".git/index.lock").exists();
+        assert_eq!(has_lock, hangs == "clean", "{hangs}");
+        let group = i32::try_from(run.id()).unwrap();
+        let press = || {
+            send(-group, libc::SIGINT);
+            thread::sleep(Duration::from_millis(100));
+        };
+        press();
+        // Git still needs time to delete its lock when it has already hung for long.
+        thread::sleep(Duration::from_millis(2500));
+        assert!(
+            run.try_wait().unwrap().is_none(),
+            "{hangs}: one signal ended it"
+        );
+        press();
+        press();
+        let status = wait_for_exit(&mut run, hangs);
+        let stderr = fs::read_to_string(fx.control.join("stderr")).unwrap();
+        assert_eq!(status.code(), Some(1), "{hangs}: {stderr}");
+        assert!(stderr.contains("was killed"), "{hangs}: {stderr}");
+        assert!(!fx.root.join(".git/index.lock").exists(), "{hangs}");
+        if hangs == "smudge" {
+            // The backup has the unstaged edit, and the next run restores it.
+            assert!(stderr.contains("could not restore README.md"), "{stderr}");
+            assert_eq!(fx.backup_refs().len(), 1, "{stderr}");
+        } else {
+            assert_eq!(read(&fx, "README.md"), mine, "{stderr}");
+        }
+        assert_eq!(git(&fx.root, &["show", ":README.md"]), staged, "{stderr}");
+    }
+}
+
+/// A staged edit in the first line of `README.md` and an unstaged one in the third. A task can append
+/// something without a conflict.
+fn prepare_mergeable(root: &Path) -> (String, String) {
+    let staged = "staged\n2\n3\n4\n5\n".to_owned();
+    fs::write(root.join("README.md"), &staged).unwrap();
+    git(root, &["add", "README.md"]);
+    let mine = staged.replace('3', "mine");
+    fs::write(root.join("README.md"), &mine).unwrap();
+    (staged, mine)
+}
+
+/// Filter all Markdown files of a repository.
+fn use_filter(root: &Path, clean: &str, smudge: &str) {
+    git(root, &["config", "filter.test.clean", clean]);
+    git(root, &["config", "filter.test.smudge", smudge]);
+    git(root, &["config", "filter.test.required", "true"]);
+    fs::write(root.join(".git/info/attributes"), "*.md filter=test\n").unwrap();
+}
+
+/// A new pseudo terminal: what the user types into, and what programs read from.
+fn open_terminal() -> (fs::File, OwnedFd) {
+    let (mut keyboard, mut terminal) = (-1, -1);
+    // SAFETY: `openpty` opens two files that nobody else owns.
+    unsafe {
+        let result = libc::openpty(
+            &raw mut keyboard,
+            &raw mut terminal,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(result, 0);
+        let keyboard = OwnedFd::from_raw_fd(keyboard);
+        (keyboard.into(), OwnedFd::from_raw_fd(terminal))
+    }
+}
+
+/// A filter can ask for a passphrase. The system only lets the foreground group of the terminal read
+/// from it, and stops the others.
+#[test]
+fn a_filter_can_ask_in_the_terminal() {
+    let fx = Fixture::new("asking-filter");
+    let clean = "test ! -e .git/ran || test -e .git/answer || {
+        read -r answer < /dev/tty; echo \"$answer\" > .git/answer; }; cat";
+    use_filter(&fx.root, clean, "cat");
+    let (staged, mine) = prepare_mergeable(&fx.root);
+
+    let (mut keyboard, terminal) = open_terminal();
+    let mut command = Command::new(BIN);
+    command
+        .current_dir(&fx.root)
+        .arg("--config")
+        .arg(fx.config_running("task", "echo task >> \"$1\"; touch .git/ran"))
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(fx.control.join("stderr")).unwrap());
+    let terminal_fd = terminal.as_raw_fd();
+    // SAFETY: `setsid` and `ioctl` can run between `fork` and `exec`.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() == -1 || libc::ioctl(terminal_fd, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut run = command.spawn().unwrap();
+    // On macOS, the first process of a terminal only exits when somebody has read all output, here the
+    // echo of the answer.
+    let mut screen = keyboard.try_clone().unwrap();
+    thread::spawn(move || std::io::copy(&mut screen, &mut std::io::sink()));
+    keyboard.write_all(b"secret\n").unwrap();
+    wait_for(&fx.root.join(".git/answer"), "the filter to get its answer");
+    let status = wait_for_exit(&mut run, "staged with a filter that asks");
+    let stderr = fs::read_to_string(fx.control.join("stderr")).unwrap();
+    assert!(status.success(), "{stderr}");
+    assert_eq!(read(&fx, ".git/answer"), "secret\n");
+    assert_eq!(read(&fx, "README.md"), format!("{mine}task\n"), "{stderr}");
+    let index = git(&fx.root, &["show", ":README.md"]);
+    assert_eq!(index, format!("{staged}task\n"), "{stderr}");
+    assert!(!fx.root.join(".git/index.lock").exists());
 }
 
 /// How a `script` makes Git's index disappear: right away, or before or after the next time that

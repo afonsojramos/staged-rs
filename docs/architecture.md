@@ -110,13 +110,19 @@ A run reverts by default. It does not with `--no-revert` or `--no-stash`, which 
 - With `--all` or `--diff`, a file with only unstaged changes that the tasks could see is not staged.
 - With `--diff`, nothing is staged while the index has conflicts.
 
+Hidden edits come back in every row. The exception is an edit that overlaps a change which stays on disk. The file then keeps the version of the task, and the edit is in a patch and in the backup. The run says where they are.
+
+In a terminal, Ctrl+C goes to all processes of the foreground group: `staged`, the `git commit` that started it, and the Git commands of `staged`. (Tasks run in groups of their own, and `staged` ends them.) Before and during the tasks, a killed Git command only ends the run, and the rollback follows. After the tasks, the run needs its Git commands to put the files in order. So they then run in groups of their own too, and do not get the signal (`git/shield.rs`). On Windows, Ctrl+C still reaches these Git commands.
+
+Then only `staged` can end a Git command that hangs, for example in a filter that waits for a server. Each command has 30 seconds after a signal. It cannot depend on more signals, because the first Ctrl+C ends `git commit`, and the shell gets the others. When `staged` runs without `git commit`, three signals shorten the time to one second. After the first command that had to be ended, the others get a fifth of the time.
+
+Only the foreground group can read from the terminal. When a filter asks for a passphrase, the system stops its Git command, and `staged` notices that. It then runs this command and all later ones in its own group, where Ctrl+C reaches them.
+
 In `git commit -a`, `git commit -i`, and `git commit <paths>`, Git's index is a temporary file with the name of a lock, such as `.git/index.lock`. Git deletes it at any moment when the commit is cancelled, and then another Git process can create a file with this name. A command that writes the index by name would bring a stale lock back, or replace the file of the other process. So:
 
 - The commands of `staged` get a copy, and `staged` writes the result into the file that it has open (`edit_index` in `git/stage.rs`).
 - When the tasks are over, nobody but Git replaces the file any more. From then on, `staged` keeps it open, and compares it with what is at the path (`is_there` in `git/session.rs`). Once it is gone, it stays gone. On Windows, `staged` only looks whether a file is there.
 - In `git commit <paths>` there are two such files. If one is gone, the run fails, because Git would commit something else.
-
-Hidden edits come back in every row. The exception is an edit that overlaps a change which stays on disk. The file then keeps the version of the task, and the edit is in a patch and in the backup. The run says where they are.
 
 ### Atomic rollback without `git reset --hard`
 

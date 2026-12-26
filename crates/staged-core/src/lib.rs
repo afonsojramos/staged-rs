@@ -23,7 +23,7 @@ mod scheduler;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use thiserror::Error;
 
@@ -43,21 +43,27 @@ pub use crate::resolver::{
 pub use crate::run::run;
 pub use crate::scheduler::TaskResult;
 
-/// Shared cancellation flag that the CLI sets on SIGINT, SIGTERM, or SIGHUP, and that an
-/// embedding host sets from its own signal handling.
+/// Cancels a run. The CLI does this on SIGINT, SIGTERM, or SIGHUP, and an embedding host does it from
+/// its own signal handling.
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken(Arc<AtomicU32>);
 
 impl CancelToken {
     pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self::default()
     }
 
+    /// Call this once for every signal. The first one ends the tasks, and then the run puts the files in
+    /// order. It waits up to 30 seconds for a Git command that hangs, and less after a few more signals.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.fetch_add(1, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
+        self.signals() > 0
+    }
+
+    pub(crate) fn signals(&self) -> u32 {
         self.0.load(Ordering::Acquire)
     }
 }

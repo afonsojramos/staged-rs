@@ -20,7 +20,7 @@ use super::{Git, GitError, encode_nul_paths, join_scoped};
 
 pub(super) struct BackupState {
     pub(super) run_dir: PathBuf,
-    /// Copy of the original index (Base O). Only exists when tracked files have unstaged edits.
+    /// Copy of the original index (Base O). Only exists when there are unstaged edits.
     pub(super) base_index: PathBuf,
     /// Index of the tracked working tree (Theirs B).
     pub(super) backup_index: PathBuf,
@@ -87,18 +87,26 @@ impl GitSession {
     }
 
     fn write_backup(&self, run_id: &str, run_dir: &Path) -> Result<BackupState, GitError> {
+        self.check_index()?;
         // Copy the real index into an isolated index file first: `write-tree` below may replace
         // the real one to store its cache.
         let backup_index = run_dir.join("backup.index");
         fs::copy(&self.snapshot.index_file, &backup_index)?;
         let base_index = run_dir.join("base.index");
-        if !self.snapshot.status.unstaged_tracked.is_empty() {
-            fs::copy(&backup_index, &base_index)?;
-        }
         // The content of a file after `git add -N` is only on disk.
         let has_unstaged_edits = !self.snapshot.status.unstaged_tracked.is_empty()
             || !self.snapshot.status.intent_to_add.is_empty();
+        if has_unstaged_edits {
+            fs::copy(&backup_index, &base_index)?;
+        }
         let backup_git = self.git.with_index(&backup_index);
+        // `git write-tree` stores the tree in the index, which saves time in the commit. But it must
+        // not write a temporary index; see `edit_index`.
+        let index_git = match self.git.temporary_index() {
+            None => self.git.clone(),
+            Some(_) if has_unstaged_edits => self.git.with_index(&base_index),
+            Some(_) => backup_git.clone(),
+        };
 
         // The two trees use separate index files, so they are built at once. Nothing in the working
         // tree changes until both and the ref are done.
@@ -113,7 +121,7 @@ impl GitSession {
             });
             // Base O: exact pre-run staged index (operates on GIT_INDEX_FILE when set). Its
             // backup commit needs nothing else, so create it here too.
-            let index_tree = self.git.run_string(&["write-tree"]).and_then(|tree| {
+            let index_tree = index_git.run_string(&["write-tree"]).and_then(|tree| {
                 let commit = match self.snapshot.head_oid.as_deref() {
                     Some(head) if self.stash_enabled => {
                         Some(self.commit_tree(&tree, &[head], &index_commit_message(run_id))?)
@@ -362,7 +370,11 @@ impl GitSession {
         };
         // Git throws the index of `git commit -a` or `git commit <paths>` away when the run fails.
         // Then what is staged in it is not staged anywhere.
-        let staged = self.has_temporary_index().then(|| self.staged_on_disk());
+        let staged = self
+            .git
+            .temporary_index()
+            .is_some()
+            .then(|| self.staged_on_disk());
         let visible: BTreeSet<String> = self
             .snapshot
             .status
@@ -439,7 +451,7 @@ fn index_commit_message(run_id: &str) -> String {
 ///
 /// `create_dir` (unlike `create_dir_all`) fails when the directory exists, so two runs never
 /// share scratch space even if their IDs collide; a collision just draws a new ID.
-fn create_run_dir(git_dir: &Path) -> Result<(String, PathBuf), GitError> {
+pub(super) fn create_run_dir(git_dir: &Path) -> Result<(String, PathBuf), GitError> {
     let mut collision = None;
     for _ in 0..8 {
         let run_id = new_run_id();

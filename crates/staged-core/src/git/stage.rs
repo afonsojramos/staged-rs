@@ -1,12 +1,16 @@
 //! Stages what the tasks changed.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Seek as _};
+use std::path::Path;
 
-use super::changes::TaskChanges;
-use super::session::GitSession;
+use super::backup::create_run_dir;
+use super::changes::{TaskChanges, index_checksum};
+use super::interrupted::delete_run_dir;
+use super::session::{GitSession, is_at};
 use super::settle::{EMPTY_TREE_OID_SHA1, EMPTY_TREE_OID_SHA256};
-use super::{Git, GitError, encode_nul_paths};
+use super::{Git, GitError, copy_index, encode_nul_paths};
 
 /// Most changed files that are staged with `git add`; see `GitSession::stage_paths`.
 const PATHSPEC_ADD_LIMIT: usize = 100;
@@ -18,7 +22,7 @@ impl GitSession {
         changed: &[String],
         targeted_files: &BTreeSet<String>,
     ) -> Vec<String> {
-        let all = self.pending_default_index().is_none();
+        let all = self.default_index.is_none();
         changed
             .iter()
             .filter(|path| all || targeted_files.contains(*path))
@@ -29,54 +33,115 @@ impl GitSession {
     /// Stage what the tasks changed into the index Git gave this run, and into the one that Git
     /// installs after `git commit <paths>`.
     ///
-    /// Fails with [`GitError::IndexDiscarded`] before it stages anything when Git dropped its index.
+    /// Fails with [`GitError::IndexDiscarded`] when Git dropped its index. Then nothing is staged.
     pub(super) fn stage(
         &self,
         by_tasks: &TaskChanges,
         targeted_files: &BTreeSet<String>,
     ) -> Result<(), GitError> {
-        // This can happen at any moment. `git add` would create Git's lock file again.
-        if let Some(index) = self.discarded_index() {
-            return Err(GitError::IndexDiscarded(index.to_path_buf()));
-        }
-        let default_index = self.pending_default_index();
+        self.check_index()?;
         let drafts = self.drafts();
-        self.unstage(
-            by_tasks
-                .index
-                .iter()
-                .map(String::as_str)
-                .filter(|path| drafts.contains(path)),
-        )?;
         let to_stage = |changed: &[String]| -> Vec<String> {
             let mut paths = self.part_of_commit(changed, targeted_files);
             paths.retain(|path| {
                 // With `--all` or `--diff`, rules also match files outside a `git commit <paths>`,
                 // which can have something else staged for a later commit.
                 let is_outside = self.chooses_files
-                    && default_index.is_some()
+                    && self.default_index.is_some()
                     && !self.snapshot.status.staged.contains(path);
                 !is_outside && !drafts.contains(path.as_str())
             });
             paths
         };
         let unstaged = to_stage(&by_tasks.unstaged);
-        self.stage_paths(&self.git, &unstaged)?;
-        if let Some(default_index) = &default_index {
-            let git = self.git.with_index(default_index);
-            self.stage_paths(&git, &unstaged)?;
-            // Tasks staged these only in the other index. Git refuses some of them, such as files
-            // outside a sparse checkout, and the commit is right without it.
-            let self_staged = to_stage(&by_tasks.self_staged);
-            let _ = self.stage_paths(&git, &self_staged);
+        let staged_drafts = by_tasks.index.iter().map(String::as_str);
+        let staged_drafts: Vec<&str> = staged_drafts.filter(|path| drafts.contains(path)).collect();
+        if !staged_drafts.is_empty() || !unstaged.is_empty() {
+            self.edit_index(&self.git, |git| {
+                self.unstage(git, &staged_drafts)?;
+                self.stage_paths(git, &unstaged)
+            })?;
         }
-        Ok(())
+        let self_staged = to_stage(&by_tasks.self_staged);
+        if let Some(default_index) = &self.default_index
+            && !(unstaged.is_empty() && self_staged.is_empty())
+        {
+            self.edit_index(&self.git.with_index(default_index), |git| {
+                self.stage_paths(git, &unstaged)?;
+                // Tasks staged these only in the other index. Git refuses some of them, such as files
+                // outside a sparse checkout, and the commit is right without it.
+                let _ = self.stage_paths(git, &self_staged);
+                Ok(())
+            })?;
+        }
+        // With only one of the two left, Git would commit something else.
+        self.check_index()
+    }
+
+    /// Run Git commands that write the index of `git`.
+    ///
+    /// Git deletes a temporary index at any moment, when its commit is cancelled. A command that then
+    /// writes it creates `.git/index.lock` again, which blocks every later `git add`, or replaces the
+    /// lock of another Git process. So the commands get a copy, and the result goes into the file
+    /// that was open all the time. When Git has deleted that file, nobody sees the result, and this
+    /// fails with [`GitError::IndexDiscarded`].
+    pub(super) fn edit_index(
+        &self,
+        git: &Git,
+        edit: impl FnOnce(&Git) -> Result<(), GitError>,
+    ) -> Result<(), GitError> {
+        let Some(path) = git.temporary_index() else {
+            return edit(git);
+        };
+        let failed = |source: io::Error| {
+            if source.kind() == ErrorKind::NotFound {
+                self.lose_index(path)
+            } else {
+                let path = path.to_path_buf();
+                GitError::IndexNotWritten { path, source }
+            }
+        };
+        let mut index = File::options()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(failed)?;
+        self.check_index()?;
+        // The next run deletes this directory if this one is killed.
+        let (_, dir) = create_run_dir(&self.snapshot.git_dir)?;
+        let copy = dir.join("commit.index");
+        let edited = copy_index(&mut index, &copy)
+            .map_err(failed)
+            .and_then(|()| {
+                let before = index_checksum(&copy);
+                edit(&git.with_index(&copy))?;
+                if before.is_some() && before == index_checksum(&copy) {
+                    return Ok(());
+                }
+                replace_content(&mut index, &copy).map_err(failed)
+            });
+        delete_run_dir(&dir);
+        if is_at(&index, path) {
+            edited
+        } else {
+            Err(self.lose_index(path))
+        }
+    }
+
+    /// The tree of what is staged. `git write-tree` also stores it in the index, which saves time in
+    /// the commit.
+    pub(super) fn write_tree(&self) -> Result<String, GitError> {
+        let mut tree = String::new();
+        self.edit_index(&self.git, |git| {
+            tree = git.run_string(&["write-tree"])?;
+            Ok(())
+        })?;
+        Ok(tree)
     }
 
     /// Give these files the index entries that they had before the tasks, because a task ran
     /// `git add` on a draft.
-    fn unstage<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Result<(), GitError> {
-        let paths: Vec<&str> = paths.collect();
+    fn unstage(&self, git: &Git, paths: &[&str]) -> Result<(), GitError> {
         let Some(tree) = self
             .pre_task_index_tree
             .as_deref()
@@ -86,7 +151,7 @@ impl GitSession {
         };
         let from_stdin = ["--pathspec-from-file=-", "--pathspec-file-nul"];
         let source = format!("--source={tree}");
-        self.git.run_locked(
+        git.run_locked(
             &[&["restore", "--staged", &source], &from_stdin[..]].concat(),
             &encode_nul_paths(paths.iter().copied()),
             &self.lock,
@@ -101,7 +166,7 @@ impl GitSession {
             .filter(|path| paths.contains(path))
             .collect();
         if !intended.is_empty() {
-            self.git.run_locked(
+            git.run_locked(
                 &[&["add", "-N"], &from_stdin[..]].concat(),
                 &encode_nul_paths(intended),
                 &self.lock,
@@ -174,8 +239,17 @@ impl GitSession {
             let diff_cached = self.git.raw(&["diff", "--cached", "--quiet"], None)?;
             Ok(diff_cached.status.success())
         } else {
-            let tree = self.git.run_string(&["write-tree"])?;
+            let tree = self.write_tree()?;
             Ok(tree == EMPTY_TREE_OID_SHA1 || tree == EMPTY_TREE_OID_SHA256)
         }
     }
+}
+
+/// Give `index` the content and the time of the file at `from`.
+fn replace_content(index: &mut File, from: &Path) -> io::Result<()> {
+    let mut from = File::open(from)?;
+    index.rewind()?;
+    let length = io::copy(&mut from, index)?;
+    index.set_len(length)?;
+    index.set_modified(from.metadata()?.modified()?)
 }

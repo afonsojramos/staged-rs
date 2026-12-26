@@ -38,13 +38,11 @@ fn run_git(dir: &PathBuf, args: &[&str]) -> String {
 
 /// Verifies `GIT_INDEX_FILE` handling during a real `git commit -a` and `git commit <file>`
 /// pre-commit hook invocation (caught on PDF pages 23-24).
-#[cfg(unix)]
 #[test]
 fn git_commit_only_and_commit_all_hook_honor_git_index_file() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = temp_repo("hook-index-file");
-    let bin = env!("CARGO_BIN_EXE_staged");
+    // The hook runs in a shell, also on Windows.
+    let bin = env!("CARGO_BIN_EXE_staged").replace('\\', "/");
 
     fs::write(
         repo.join(".stagedrc.json"),
@@ -58,9 +56,11 @@ fn git_commit_only_and_commit_all_hook_honor_git_index_file() {
 
     let hook_path = repo.join(".git/hooks/pre-commit");
     fs::write(&hook_path, format!("#!/bin/sh\nexec \"{bin}\"\n")).unwrap();
-    let mut perms = fs::metadata(&hook_path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&hook_path, perms).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     // `git commit <file>` (--only) sets GIT_INDEX_FILE to a temporary index file!
     fs::write(repo.join("a.ts"), "raw-a\n").unwrap();

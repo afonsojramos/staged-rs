@@ -10,6 +10,12 @@ Install a binary for Linux, macOS, or Windows with npm, pnpm, Yarn, or Bun:
 npm install --save-dev staged-rs
 ```
 
+Install the same binary with [mise](https://mise.jdx.dev):
+
+```sh
+mise use 'github:afonsojramos/staged-rs[version_prefix=staged-cli-v]'
+```
+
 Install with Cargo:
 
 ```sh

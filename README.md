@@ -58,6 +58,12 @@ npm install --save-dev staged-rs
 
 This guide writes `staged`. In your project, that is `node_modules/.bin/staged`, or `yarn staged` with Yarn Plug'n'Play. You can also run `npx staged-rs`, but do not write `npx staged`. Without an installed `staged-rs`, that downloads a package of somebody else.
 
+With [mise](https://mise.jdx.dev), `staged` comes from the [GitHub releases](https://github.com/afonsojramos/staged-rs/releases), which have the same binaries:
+
+```sh
+mise use 'github:afonsojramos/staged-rs[version_prefix=staged-cli-v]'
+```
+
 With Cargo, `staged` is on your `PATH`:
 
 ```sh

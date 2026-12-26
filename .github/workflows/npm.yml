@@ -93,7 +93,30 @@ jobs:
           if-no-files-found: error
           # A second attempt has the same name.
           overwrite: true
-          retention-days: 7
+          # As long as GitHub lets somebody run a failed job again.
+          retention-days: 30
+      # For the GitHub release.
+      - name: Pack the binary
+        env:
+          # Otherwise tar on macOS can add files with attributes.
+          COPYFILE_DISABLE: 1
+        run: |
+          mkdir "$RUNNER_TEMP/pack"
+          cp "$BINARY" LICENSE "$RUNNER_TEMP/pack"
+          archive="$PWD/staged-$RUST_TARGET"
+          cd "$RUNNER_TEMP/pack"
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a "$archive.zip" ./*
+          else
+            tar -czf "$archive.tar.gz" ./*
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: staged-${{ matrix.rust }}
+          path: staged-${{ matrix.rust }}.*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
       - name: Install the packages and make commits
         if: ${{ !endsWith(matrix.target, 'musl') }}
         run: node npm/test.mjs "$BINARY"

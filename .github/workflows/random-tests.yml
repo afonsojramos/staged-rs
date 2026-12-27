@@ -85,6 +85,9 @@ jobs:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     env:
       SEED: ${{ github.event_name == 'schedule' && github.run_id || inputs.seed || '1' }}
       SCALE: ${{ github.event_name == 'schedule' && '2' || inputs.scale || '1' }}
@@ -98,6 +101,9 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build
         run: |
@@ -108,10 +114,10 @@ jobs:
         working-directory: fuzz
       - name: Match globs like picomatch
         if: ${{ !cancelled() }}
-        run: python3 fuzz/globs.py --seed "$SEED" --count "$((10000 * SCALE))"
+        run: python fuzz/globs.py --seed "$SEED" --count "$((10000 * SCALE))"
       - name: Check a monorepo like lint-staged (macOS)
         if: ${{ runner.os == 'macOS' && !cancelled() }}
-        run: python3 fuzz/discovery.py --seed "$SEED" --count "$((200 * SCALE))"
+        run: python fuzz/discovery.py --seed "$SEED" --count "$((200 * SCALE))"
       - name: Never skip a check that fails (macOS)
         if: ${{ runner.os == 'macOS' && !cancelled() }}
-        run: python3 fuzz/skips.py --seed "$SEED" --count "$((50 * SCALE))"
+        run: python fuzz/skips.py --seed "$SEED" --count "$((50 * SCALE))"

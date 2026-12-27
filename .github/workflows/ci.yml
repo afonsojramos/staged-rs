@@ -47,6 +47,9 @@ jobs:
   msrv:
     name: MSRV (1.89.0)
     runs-on: ubuntu-latest
+    env:
+      # Override rust-toolchain.toml so Cargo checks with the declared MSRV.
+      RUSTUP_TOOLCHAIN: 1.89.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,7 +61,10 @@ jobs:
         with:
           key: msrv-1.89.0
       - name: Check workspace on MSRV
-        run: cargo check --locked --workspace --all-targets
+        run: |
+          rustc --version
+          cargo --version
+          cargo check --locked --workspace --all-targets
 
   test:
     name: Test (${{ matrix.os }})

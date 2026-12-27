@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       cli_tag:
-        description: Existing CLI release tag for manual recovery (for example staged-cli-v0.3.2)
-        required: false
+        description: Existing CLI release tag to recover (for example staged-cli-v0.3.2)
+        required: true
         type: string
       publish_crates:
-        description: Publish staged-core and staged-cli to crates.io
+        description: Publish staged-core and staged-cli to crates.io (skips versions already published)
         default: false
         type: boolean
       publish_github_binaries:
@@ -49,17 +49,99 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  publish:
-    name: Publish to crates.io
+  prepare:
+    name: Resolve release target
     needs: release-please
     if: >-
-      !failure() && !cancelled() && (
-        (github.event_name == 'workflow_dispatch' && inputs.publish_crates) ||
-        (needs.release-please.result == 'success' && (
-          needs.release-please.outputs.core_released == 'true' ||
-          needs.release-please.outputs.cli_released == 'true'
-        ))
-      )
+      always() &&
+      (needs.release-please.result == 'success' || needs.release-please.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
+      cli_tag: ${{ steps.resolve.outputs.cli_tag }}
+      core_version: ${{ steps.resolve.outputs.core_version }}
+      cli_version: ${{ steps.resolve.outputs.cli_version }}
+      do_crates: ${{ steps.resolve.outputs.do_crates }}
+      do_core: ${{ steps.resolve.outputs.do_core }}
+      do_cli: ${{ steps.resolve.outputs.do_cli }}
+      do_npm_build: ${{ steps.resolve.outputs.do_npm_build }}
+      do_github_binaries: ${{ steps.resolve.outputs.do_github_binaries }}
+      do_npm_publish: ${{ steps.resolve.outputs.do_npm_publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          ref: refs/tags/${{ inputs.cli_tag }}
+          persist-credentials: false
+      - name: Resolve and validate release target
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_SHA: ${{ github.sha }}
+          RP_CORE_RELEASED: ${{ needs.release-please.outputs.core_released }}
+          RP_CLI_RELEASED: ${{ needs.release-please.outputs.cli_released }}
+          RP_CORE_VERSION: ${{ needs.release-please.outputs.core_version }}
+          RP_CLI_VERSION: ${{ needs.release-please.outputs.cli_version }}
+          RP_CLI_TAG: ${{ needs.release-please.outputs.cli_tag }}
+          IN_CLI_TAG: ${{ inputs.cli_tag }}
+          IN_CRATES: ${{ inputs.publish_crates }}
+          IN_BINARIES: ${{ inputs.publish_github_binaries }}
+          IN_NPM: ${{ inputs.publish_npm }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            do_core="${RP_CORE_RELEASED:-false}"
+            do_cli="${RP_CLI_RELEASED:-false}"
+            do_crates=false
+            if [ "$do_core" = "true" ] || [ "$do_cli" = "true" ]; then
+              do_crates=true
+            fi
+            {
+              echo "target_sha=$GITHUB_SHA"
+              echo "cli_tag=${RP_CLI_TAG:-}"
+              echo "core_version=${RP_CORE_VERSION:-}"
+              echo "cli_version=${RP_CLI_VERSION:-}"
+              echo "do_crates=$do_crates"
+              echo "do_core=$do_core"
+              echo "do_cli=$do_cli"
+              echo "do_npm_build=$do_cli"
+              echo "do_github_binaries=$do_cli"
+              echo "do_npm_publish=$do_cli"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          target_sha="$(git rev-parse HEAD)"
+          core_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-core/Cargo.toml | head -n 1)"
+          cli_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-cli/Cargo.toml | head -n 1)"
+          expected_tag="staged-cli-v${cli_version}"
+          if [ "$IN_CLI_TAG" != "$expected_tag" ]; then
+            echo "Tag ${IN_CLI_TAG} points to ${target_sha}, whose staged-cli version is ${cli_version} (expected ${expected_tag})" >&2
+            exit 1
+          fi
+          do_npm_build=false
+          if [ "$IN_BINARIES" = "true" ] || [ "$IN_NPM" = "true" ]; then
+            do_npm_build=true
+          fi
+          {
+            echo "target_sha=$target_sha"
+            echo "cli_tag=$IN_CLI_TAG"
+            echo "core_version=$core_version"
+            echo "cli_version=$cli_version"
+            echo "do_crates=$IN_CRATES"
+            echo "do_core=$IN_CRATES"
+            echo "do_cli=$IN_CRATES"
+            echo "do_npm_build=$do_npm_build"
+            echo "do_github_binaries=$IN_BINARIES"
+            echo "do_npm_publish=$IN_NPM"
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish to crates.io
+    needs: prepare
+    if: needs.prepare.outputs.do_crates == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -67,6 +149,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -81,51 +164,60 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish staged-core
-        if: needs.release-please.outputs.core_released == 'true' || github.event_name == 'workflow_dispatch'
+        if: needs.prepare.outputs.do_core == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked -p staged-core
+          CORE_VERSION: ${{ needs.prepare.outputs.core_version }}
+        run: |
+          if cargo info --registry crates-io --quiet "staged-core@${CORE_VERSION}" >/dev/null 2>&1; then
+            echo "staged-core@${CORE_VERSION} is already on crates.io"
+          else
+            cargo publish --locked -p staged-core
+          fi
       - name: Wait for staged-core on crates.io index
         if: >-
-          (needs.release-please.outputs.core_released == 'true' &&
-          needs.release-please.outputs.cli_released == 'true') ||
-          github.event_name == 'workflow_dispatch'
+          needs.prepare.outputs.do_core == 'true' &&
+          needs.prepare.outputs.do_cli == 'true'
         env:
-          CORE_VERSION: ${{ needs.release-please.outputs.core_version }}
+          CORE_VERSION: ${{ needs.prepare.outputs.core_version }}
         run: |
-          version="${CORE_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-core/Cargo.toml | head -n 1)}"
           for _ in $(seq 1 24); do
-            if cargo info --quiet "staged-core@${version}" >/dev/null 2>&1; then
+            if cargo info --registry crates-io --quiet "staged-core@${CORE_VERSION}" >/dev/null 2>&1; then
               exit 0
             fi
             sleep 5
           done
-          echo "Timed out waiting for staged-core@${version} on crates.io" >&2
+          echo "Timed out waiting for staged-core@${CORE_VERSION} on crates.io" >&2
           exit 1
       - name: Publish staged-cli
-        if: needs.release-please.outputs.cli_released == 'true' || github.event_name == 'workflow_dispatch'
+        if: needs.prepare.outputs.do_cli == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked -p staged-cli
+          CLI_VERSION: ${{ needs.prepare.outputs.cli_version }}
+        run: |
+          if cargo info --registry crates-io --quiet "staged-cli@${CLI_VERSION}" >/dev/null 2>&1; then
+            echo "staged-cli@${CLI_VERSION} is already on crates.io"
+          else
+            cargo publish --locked -p staged-cli
+          fi
 
   npm-build:
     name: npm packages
-    needs: release-please
-    if: >-
-      !failure() && !cancelled() && (
-        (github.event_name == 'workflow_dispatch' && (inputs.publish_github_binaries || inputs.publish_npm)) ||
-        (needs.release-please.result == 'success' && needs.release-please.outputs.cli_released == 'true')
-      )
+    needs: prepare
+    if: needs.prepare.outputs.do_npm_build == 'true'
     uses: ./.github/workflows/npm.yml
+    with:
+      ref: ${{ needs.prepare.outputs.target_sha }}
 
   github-binaries:
     name: Attach the binaries to the GitHub release
-    needs: [release-please, publish, npm-build]
+    needs: [prepare, publish, npm-build]
     if: >-
-      !failure() && !cancelled() && needs.npm-build.result == 'success' && (
-        (github.event_name == 'workflow_dispatch' && inputs.publish_github_binaries) ||
-        needs.release-please.outputs.cli_released == 'true'
-      )
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      needs.npm-build.result == 'success' &&
+      needs.prepare.outputs.do_github_binaries == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -154,24 +246,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.release-please.outputs.cli_tag || inputs.cli_tag }}
+          TAG: ${{ needs.prepare.outputs.cli_tag }}
         # A second attempt replaces the files of the first one.
         run: |
-          if [ -z "$TAG" ]; then
-            echo "cli_tag is required when running workflow_dispatch with publish_github_binaries" >&2
-            exit 1
-          fi
           set -- archives/staged-* archives/SHA256SUMS
           gh release upload "$TAG" "$@" --clobber
 
   npm-publish:
     name: Publish to npm
-    needs: [release-please, publish, npm-build]
+    needs: [prepare, publish, npm-build]
     if: >-
-      !failure() && !cancelled() && needs.npm-build.result == 'success' && (
-        (github.event_name == 'workflow_dispatch' && inputs.publish_npm) ||
-        needs.release-please.outputs.cli_released == 'true'
-      )
+      always() &&
+      needs.prepare.result == 'success' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      needs.npm-build.result == 'success' &&
+      needs.prepare.outputs.do_npm_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -180,6 +269,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

@@ -149,11 +149,17 @@
           "description": "Glob pattern(s) relative to the config directory selecting files for this rule."
         },
         "fix": {
-          "$ref": "#/$defs/commandList",
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/commandList" }
+          ],
           "description": "Command(s) that may modify matched files (default mode)."
         },
         "check": {
-          "$ref": "#/$defs/commandList",
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/commandList" }
+          ],
           "description": "Read-only verification command(s) used by `--check` (or by default when `fix` is omitted)."
         },
         "passFiles": {
@@ -162,7 +168,10 @@
           "description": "Whether matched file paths are appended as arguments to commands."
         },
         "inputs": {
-          "$ref": "#/$defs/inputsGlobOrGlobs",
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/inputsGlobOrGlobs" }
+          ],
           "description": "Glob pattern(s) covering every file whose content affects `check` (enables content-addressed skipping)."
         }
       }

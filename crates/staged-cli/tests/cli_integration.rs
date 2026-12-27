@@ -123,14 +123,16 @@ fix = "sh -c 'for f in \"$@\"; do sed \"s/v1/v2/\" \"$f\" > \"$f.tmp\" && mv \"$
     let _ = fs::remove_dir_all(&repo);
 }
 
-#[cfg(unix)]
 fn write_executable(path: &std::path::Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(path, body).unwrap();
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
 }
 
 /// Each staged file uses its closest config (lint-staged multi-config behavior); commands run in
@@ -205,13 +207,10 @@ fn missing_config_fails_clearly() {
 /// `git commit <paths>` (`--only`) commits a temporary index (`next-index-*.lock`) and then
 /// writes `.git/index.lock` as the new index. Task fixes staged only into the temporary index
 /// would leave a diff that reverts them in the real index after the commit.
-#[cfg(unix)]
 #[test]
 fn commit_only_leaves_no_diff_after_task_fixes() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = temp_repo("commit-only-index");
-    let bin = env!("CARGO_BIN_EXE_staged");
+    let bin = env!("CARGO_BIN_EXE_staged").replace('\\', "/");
     fs::write(
         repo.join(".stagedrc.json"),
         r#"{ "*.ts": "sh -c 'for f in \"$@\"; do sed \"s/raw/FORMATTED/\" \"$f\" > \"$f.tmp\" && mv \"$f.tmp\" \"$f\"; done' sh" }"#,
@@ -221,9 +220,10 @@ fn commit_only_leaves_no_diff_after_task_fixes() {
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-m", "init"]);
 
-    let hook_path = repo.join(".git/hooks/pre-commit");
-    fs::write(&hook_path, format!("#!/bin/sh\nexec \"{bin}\"\n")).unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(
+        &repo.join(".git/hooks/pre-commit"),
+        &format!("#!/bin/sh\nexec \"{bin}\"\n"),
+    );
 
     fs::write(repo.join("a.ts"), "raw-a\n").unwrap();
     run_git(&repo, &["commit", "-m", "only a", "a.ts"]);
@@ -239,7 +239,6 @@ fn commit_only_leaves_no_diff_after_task_fixes() {
 /// edits are hidden. The change belongs into the working tree, together with the edits.
 /// With `--diff` or `--all`, a hook also checks files that are not part of `git commit <paths>`.
 /// What the user staged there for the next commit stays, and nothing else gets into this one.
-#[cfg(unix)]
 #[test]
 fn commit_only_takes_no_other_files_that_a_task_fixes() {
     for (flags, adds) in [
@@ -249,7 +248,7 @@ fn commit_only_takes_no_other_files_that_a_task_fixes() {
         ("--all", "git add -- \"$@\"\n"),
     ] {
         let repo = temp_repo("commit-only-other-files");
-        let bin = env!("CARGO_BIN_EXE_staged");
+        let bin = env!("CARGO_BIN_EXE_staged").replace('\\', "/");
         fs::write(repo.join("a.ts"), "a\n").unwrap();
         fs::write(repo.join("b.ts"), "b\n").unwrap();
         run_git(&repo, &["add", "-A"]);
@@ -283,13 +282,10 @@ fn commit_only_takes_no_other_files_that_a_task_fixes() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn commit_only_keeps_changes_to_hidden_files_that_are_not_part_of_the_commit() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = temp_repo("commit-only-hidden");
-    let bin = env!("CARGO_BIN_EXE_staged");
+    let bin = env!("CARGO_BIN_EXE_staged").replace('\\', "/");
     fs::write(
         repo.join(".stagedrc.json"),
         r#"{ "*.ts": "sh -c 'sed s/one/TASK/ b.md > .git/t && cat .git/t > b.md'" }"#,
@@ -299,13 +295,10 @@ fn commit_only_keeps_changes_to_hidden_files_that_are_not_part_of_the_commit() {
     fs::write(repo.join("b.md"), "one\n2\n3\n4\n5\n").unwrap();
     run_git(&repo, &["add", ".stagedrc.json", "a.ts", "b.md"]);
     run_git(&repo, &["commit", "-m", "init"]);
-    let hook_path = repo.join(".git/hooks/pre-commit");
-    fs::write(
-        &hook_path,
-        format!("#!/bin/sh\nexec \"{bin}\" --hide-unstaged\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(
+        &repo.join(".git/hooks/pre-commit"),
+        &format!("#!/bin/sh\nexec \"{bin}\" --hide-unstaged\n"),
+    );
 
     fs::write(repo.join("a.ts"), "changed\n").unwrap();
     fs::write(repo.join("b.md"), "one\n2\n3\n4\nunstaged\n").unwrap();
@@ -321,22 +314,20 @@ fn commit_only_keeps_changes_to_hidden_files_that_are_not_part_of_the_commit() {
 }
 
 /// With `git commit <paths>`, a check can change a file that is not part of the commit.
-#[cfg(unix)]
 #[test]
 fn check_mode_sees_every_changed_file_in_commit_only() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = temp_repo("commit-only-check");
-    let bin = env!("CARGO_BIN_EXE_staged");
+    let bin = env!("CARGO_BIN_EXE_staged").replace('\\', "/");
     let config = r#"{ "c": { "files": "*.ts", "check": "sh -c 'echo changed > b.md'" } }"#;
     fs::write(repo.join("staged.json"), config).unwrap();
     fs::write(repo.join("a.ts"), "init\n").unwrap();
     fs::write(repo.join("b.md"), "init\n").unwrap();
     run_git(&repo, &["add", "staged.json", "a.ts", "b.md"]);
     run_git(&repo, &["commit", "-m", "init"]);
-    let hook_path = repo.join(".git/hooks/pre-commit");
-    fs::write(&hook_path, format!("#!/bin/sh\nexec \"{bin}\" --check\n")).unwrap();
-    fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(
+        &repo.join(".git/hooks/pre-commit"),
+        &format!("#!/bin/sh\nexec \"{bin}\" --check\n"),
+    );
     fs::write(repo.join("a.ts"), "changed\n").unwrap();
     let out = Command::new("git")
         .current_dir(&repo)
@@ -409,7 +400,6 @@ fn unusual_lint_staged_configs_work() {
 /// Covers standalone lint-staged 17 CLI parity: `--all`, `package.yaml`, single-value brace
 /// rewriting with warning, empty config rejection, `--quiet` still reporting task error output,
 /// and `↓` lines for skipped commands.
-#[cfg(unix)]
 #[test]
 fn standalone_cli_lint_staged_parity() {
     let bin = env!("CARGO_BIN_EXE_staged");
@@ -498,7 +488,6 @@ fn standalone_cli_lint_staged_parity() {
 /// Standalone `staged` evaluates `.lintstagedrc.mjs` / `lint-staged.config.mjs` on demand via
 /// Node.js (supporting command functions, nested parallel arrays, and `{ title, task }` objects)
 /// while keeping zero Node overhead for JSON/YAML/TOML configs.
-#[cfg(unix)]
 #[test]
 fn js_config_functions_and_task_objects_work_standalone() {
     if Command::new("node").arg("--version").output().is_err() {
@@ -582,7 +571,6 @@ export default {
 /// - dynamic JS command functions run with unstaged hunks hidden (`is_pure() == false`);
 /// - invalid `lint-staged` field in valid `package.json` surfaces a parse error;
 /// - `--no-color` clears inherited `FORCE_COLOR=1`.
-#[cfg(unix)]
 #[test]
 fn review_regressions_js_worker_cwd_cjs_package_manifest_and_color() {
     if Command::new("node").arg("--version").output().is_err() {
@@ -868,7 +856,6 @@ fn cli_hide_all_suppresses_no_hide_partially_staged_warning() {
 }
 
 /// A repository with `a.ts` and `b.md` committed, and a shell script that logs how it was called.
-#[cfg(unix)]
 fn named_rules_repo(label: &str) -> std::path::PathBuf {
     let repo = temp_repo(label);
     fs::write(repo.join("a.ts"), "base\n").unwrap();
@@ -894,7 +881,6 @@ done
     repo
 }
 
-#[cfg(unix)]
 fn run_staged(repo: &std::path::Path, args: &[&str]) -> (Option<i32>, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_staged"))
         .current_dir(repo)
@@ -906,7 +892,6 @@ fn run_staged(repo: &std::path::Path, args: &[&str]) -> (Option<i32>, String) {
 }
 
 /// Lines that the tool logged since the last call.
-#[cfg(unix)]
 fn take_log(repo: &std::path::Path) -> Vec<String> {
     let log = fs::read_to_string(repo.join("log")).unwrap_or_default();
     let _ = fs::remove_file(repo.join("log"));
@@ -916,7 +901,6 @@ fn take_log(repo: &std::path::Path) -> Vec<String> {
 }
 
 /// The same rules in a static config, and in a JavaScript config where one is a function.
-#[cfg(unix)]
 #[test]
 fn named_rules_fix_check_and_remember() {
     let configs = [
@@ -925,14 +909,14 @@ fn named_rules_fix_check_and_remember() {
             r#"
 [types]
 files = "*.ts"
-check = "./tool.sh types"
+check = "sh tool.sh types"
 passFiles = false
 inputs = ["*.ts", ".env"]
 
 [format]
 files = ["*", "!tool.sh", "!staged*"]
-fix = "./tool.sh fix"
-check = "./tool.sh check"
+fix = "sh tool.sh fix"
+check = "sh tool.sh check"
 "#,
         ),
         (
@@ -941,14 +925,14 @@ check = "./tool.sh check"
 export default {
     types: {
         files: '*.ts',
-        check: './tool.sh types',
+        check: 'sh tool.sh types',
         passFiles: false,
         inputs: ['*.ts', '.env'],
     },
     format: {
         files: ['*', '!tool.sh', '!staged*'],
-        fix: (files) => `./tool.sh fix ${files.join(' ')}`,
-        check: './tool.sh check',
+        fix: (files) => `sh tool.sh fix ${files.join(' ')}`,
+        check: 'sh tool.sh check',
     },
 };
 ",
@@ -999,11 +983,10 @@ export default {
 }
 
 /// A rule without `check` runs its fixer, which must not change anything, and is undone.
-#[cfg(unix)]
 #[test]
 fn check_mode_fails_when_a_fixer_changes_something() {
     let repo = named_rules_repo("check-fixer");
-    let config = r#"{ "format": { "files": "*.ts", "fix": "./tool.sh fix" } }"#;
+    let config = r#"{ "format": { "files": "*.ts", "fix": "sh tool.sh fix" } }"#;
     fs::write(repo.join("staged.json"), config).unwrap();
     fs::write(repo.join("a.ts"), "raw\n").unwrap();
     run_git(&repo, &["add", "a.ts"]);
@@ -1029,13 +1012,12 @@ fn check_mode_fails_when_a_fixer_changes_something() {
 }
 
 /// lint-staged rules and named rules can share a file, so a config can be converted step by step.
-#[cfg(unix)]
 #[test]
 fn lint_staged_rules_and_named_rules_mix() {
     let repo = named_rules_repo("mixed");
     let config = r#"{
-        "*.md": "./tool.sh fix",
-        "types": { "files": "*.ts", "check": "./tool.sh check" }
+        "*.md": "sh tool.sh fix",
+        "types": { "files": "*.ts", "check": "sh tool.sh check" }
     }"#;
     fs::write(repo.join(".lintstagedrc.json"), config).unwrap();
     fs::write(repo.join("a.ts"), "good\n").unwrap();
@@ -1049,55 +1031,54 @@ fn lint_staged_rules_and_named_rules_mix() {
 }
 
 /// The JavaScript loader and the static one agree on what a rule is.
-#[cfg(unix)]
 #[test]
 fn both_loaders_treat_a_named_rule_alike() {
     // Each rule, whether it is valid, and what the tool logs for a normal run and with `--check`.
     let cases = [
         (
-            r#"{ "files": "*.ts", "fix": "", "check": "./tool.sh check" }"#,
+            r#"{ "files": "*.ts", "fix": "", "check": "sh tool.sh check" }"#,
             true,
             "check 1",
             "check 1",
         ),
         (
-            r#"{ "files": "*.ts", "fix": [], "check": "./tool.sh check" }"#,
+            r#"{ "files": "*.ts", "fix": [], "check": "sh tool.sh check" }"#,
             true,
             "check 1",
             "check 1",
         ),
         (
-            r#"{ "files": "*.ts", "fix": "./tool.sh fix", "check": null }"#,
+            r#"{ "files": "*.ts", "fix": "sh tool.sh fix", "check": null }"#,
             true,
             "fix 1",
             "fix 1",
         ),
         (
-            r#"{ "files": "*.ts", "fix": "./tool.sh fix", "inputs": [] }"#,
+            r#"{ "files": "*.ts", "fix": "sh tool.sh fix", "inputs": [] }"#,
             true,
             "fix 1",
             "fix 1",
         ),
         (
-            r#"{ "files": "*.ts", "fix": ["./tool.sh fix", ["./tool.sh a"]], "passFiles": false }"#,
+            r#"{ "files": "*.ts", "fix": ["sh tool.sh fix", ["sh tool.sh a"]], "passFiles": false }"#,
             true,
             "a 0,fix 0",
             "a 0,fix 0",
         ),
         (
-            r#"{ "files": "*.ts", "fix": "./tool.sh fix", "inputs": "*.ts" }"#,
+            r#"{ "files": "*.ts", "fix": "sh tool.sh fix", "inputs": "*.ts" }"#,
             false,
             "",
             "",
         ),
         (
-            r#"{ "files": "*.ts", "check": "./tool.sh check", "inputs": "/src" }"#,
+            r#"{ "files": "*.ts", "check": "sh tool.sh check", "inputs": "/src" }"#,
             false,
             "",
             "",
         ),
         (
-            r#"{ "files": "*.ts", "fix": [null], "check": "./tool.sh check" }"#,
+            r#"{ "files": "*.ts", "fix": [null], "check": "sh tool.sh check" }"#,
             false,
             "",
             "",
@@ -1105,13 +1086,13 @@ fn both_loaders_treat_a_named_rule_alike() {
         (r#"{ "files": "*.ts", "fix": "" }"#, false, "", ""),
         (r#"{ "files": "*.ts", "fix": [[]] }"#, false, "", ""),
         (
-            r#"{ "files": "*.ts", "fix": "./tool.sh fix", "check": [[[]]] }"#,
+            r#"{ "files": "*.ts", "fix": "sh tool.sh fix", "check": [[[]]] }"#,
             false,
             "",
             "",
         ),
         (
-            r#"{ "files": "*.ts", "fix": "./tool.sh fix", "check": 123 }"#,
+            r#"{ "files": "*.ts", "fix": "sh tool.sh fix", "check": 123 }"#,
             false,
             "",
             "",
@@ -1148,14 +1129,13 @@ fn both_loaders_treat_a_named_rule_alike() {
     }
     // Only JavaScript has functions. `passFiles` applies to the other commands of the list.
     let text = "export default { rule: { files: '*.ts', passFiles: false, \
-                check: [() => './tool.sh a', './tool.sh b'] } };";
+                check: [() => 'sh tool.sh a', 'sh tool.sh b'] } };";
     fs::write(repo.join("staged.config.mjs"), text).unwrap();
     assert_eq!(run_staged(&repo, &[]).0, Some(0));
     assert_eq!(take_log(&repo), ["a 0", "b 0"]);
     let _ = fs::remove_dir_all(&repo);
 }
 
-#[cfg(unix)]
 #[test]
 fn mistakes_in_a_javascript_rule_are_explained() {
     let repo = named_rules_repo("js-mistakes");
@@ -1269,10 +1249,10 @@ fn mistakes_in_a_javascript_rule_are_explained() {
     // counts as blank when choosing between `fix` and `check`, whereas non-JS whitespace
     // (`\u0085`) does not; sparse command arrays never break transport.
     for text in [
-        "export default { lint: { files: '*.ts', fix: '\u{feff}', check: './tool.sh bom-static' } };",
-        "export default { lint: { files: '*.ts', fix: '\\uFEFF', check: './tool.sh bom-node' } };",
-        "export default { lint: { files: '*.ts', fix: Array(1), check: './tool.sh sparse-empty' } };",
-        "export default { lint: { files: '*.ts', fix: './tool.sh sparse-fix', check: ['./tool.sh sparse-chk', , './tool.sh sparse-chk2'] } };",
+        "export default { lint: { files: '*.ts', fix: '\u{feff}', check: 'sh tool.sh bom-static' } };",
+        "export default { lint: { files: '*.ts', fix: '\\uFEFF', check: 'sh tool.sh bom-node' } };",
+        "export default { lint: { files: '*.ts', fix: Array(1), check: 'sh tool.sh sparse-empty' } };",
+        "export default { lint: { files: '*.ts', fix: 'sh tool.sh sparse-fix', check: ['sh tool.sh sparse-chk', , 'sh tool.sh sparse-chk2'] } };",
     ] {
         fs::write(repo.join("staged.config.mjs"), text).unwrap();
         let (code, stderr) = run_staged(&repo, &[]);
@@ -1293,7 +1273,7 @@ fn mistakes_in_a_javascript_rule_are_explained() {
     // never silently skipped to `check`.
     fs::write(
         repo.join("staged.config.mjs"),
-        "export default { lint: { files: '*.ts', fix: '\\u0085', check: './tool.sh nel' } };",
+        "export default { lint: { files: '*.ts', fix: '\\u0085', check: 'sh tool.sh nel' } };",
     )
     .unwrap();
     let (code, _) = run_staged(&repo, &[]);
@@ -1370,24 +1350,24 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         )
     };
 
-    for valid in [
+    let valid_cases = [
         r#"{"*.js":[]}"#,
         r#"{"$schema":"https://example.net/s.json","*.ts":"echo ok"}"#,
         r#"{"lint":{"files":"*","check":"lint","inputs":[]}}"#,
         r#"{"lint":{"files":"*","fix":[],"check":"lint"}}"#,
         r#"{"lint":{"files":"*","fix":"fmt","inputs":[]}}"#,
+        r#"{"lint":{"files":"*","fix":null,"check":"lint","inputs":null}}"#,
+        r#"{"lint":{"files":"*","fix":"fmt","check":null}}"#,
         r#"{"lint":{"files":"*","check":[["","lint"]]}}"#,
         r#"{"lint":{"files":"*","check":"lint","inputs":["*","!(a|b)"," !","!\uFEFF"]}}"#,
         r#"{"files":{"files":"*.ts","fix":"fmt"},"fix":{"files":"*.rs","fix":"rustfmt"}}"#,
-    ] {
-        let (code, err) = parse_with_cli(valid);
-        assert_eq!(code, Some(0), "expected CLI to accept {valid}: {err}");
-    }
-
-    for invalid in [
+    ];
+    let invalid_cases = [
         r#"{"$schema":"https://example.net/s.json"}"#,
         r#"{"files":"*.ts","fix":"fmt"}"#,
         r#"{"lint":{"files":"*","fix":"fmt","inputs":["*"]}}"#,
+        r#"{"lint":{"files":"*","fix":null,"check":null}}"#,
+        r#"{"lint":{"files":"*","fix":"fmt","check":null,"inputs":["*"]}}"#,
         r#"{"lint":{"files":"*","check":[[]]}}"#,
         r#"{"lint":{"files":"*","check":[]}}"#,
         r#"{"lint":{"files":"*","check":"   "}}"#,
@@ -1398,15 +1378,127 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","check":"lint","inputs":["*","!   "]}}"#,
         r#"{"lint":{"files":"*","check":"lint","inputs":["*","!\u0085"]}}"#,
         r#"{"lint":{"files":"*","check":"lint","inputs":["*","\u0085"]}}"#,
-    ] {
+    ];
+
+    for valid in valid_cases {
+        let (code, err) = parse_with_cli(valid);
+        assert_eq!(code, Some(0), "expected CLI to accept {valid}: {err}");
+    }
+
+    for invalid in invalid_cases {
         let (code, err) = parse_with_cli(invalid);
         assert_ne!(code, Some(0), "expected CLI to reject {invalid}: {err}");
+    }
+
+    // Evaluate `schema.json` directly against every valid/invalid case using ECMA-262 regexes in
+    // Node.js (the Draft 2020-12 regex dialect) so schema drift is caught immediately.
+    if Command::new("node").arg("--version").output().is_ok() {
+        let validator = r"
+const fs = require('node:fs');
+const root = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
+const KNOWN = new Set([
+  '$schema', '$id', 'title', 'description', 'default', '$defs',
+  '$ref', 'type', 'minProperties', 'required', 'properties', 'additionalProperties',
+  'minItems', 'items', 'contains', 'minLength', 'pattern',
+  'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else',
+]);
+function jsonType(v) {
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return 'array';
+  return typeof v;
+}
+function resolveRef(ref) {
+  const m = /^#\/\$defs\/(.+)$/.exec(ref);
+  if (!m || !(m[1] in root.$defs)) throw new Error('unknown $ref: ' + ref);
+  return root.$defs[m[1]];
+}
+function validate(schema, v) {
+  if (typeof schema === 'boolean') return schema;
+  for (const key of Object.keys(schema)) {
+    if (!KNOWN.has(key)) throw new Error('unsupported schema keyword: ' + key);
+  }
+  if ('$ref' in schema && !validate(resolveRef(schema.$ref), v)) return false;
+  if ('type' in schema && jsonType(v) !== schema.type) return false;
+  if (typeof v === 'string') {
+    if ('minLength' in schema && [...v].length < schema.minLength) return false;
+    if ('pattern' in schema && !new RegExp(schema.pattern, 'u').test(v)) return false;
+  }
+  if (Array.isArray(v)) {
+    if ('minItems' in schema && v.length < schema.minItems) return false;
+    if ('items' in schema && !v.every((item) => validate(schema.items, item))) return false;
+    if ('contains' in schema && !v.some((item) => validate(schema.contains, item))) return false;
+  }
+  if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
+    const keys = Object.keys(v);
+    if ('minProperties' in schema && keys.length < schema.minProperties) return false;
+    if ('required' in schema && !schema.required.every((k) => Object.prototype.hasOwnProperty.call(v, k))) return false;
+    const props = schema.properties || {};
+    for (const [k, sub] of Object.entries(props)) {
+      if (Object.prototype.hasOwnProperty.call(v, k) && !validate(sub, v[k])) return false;
+    }
+    if ('additionalProperties' in schema) {
+      for (const k of keys) {
+        if (!Object.prototype.hasOwnProperty.call(props, k) && !validate(schema.additionalProperties, v[k])) return false;
+      }
+    }
+  }
+  if ('allOf' in schema && !schema.allOf.every((s) => validate(s, v))) return false;
+  if ('anyOf' in schema && !schema.anyOf.some((s) => validate(s, v))) return false;
+  if ('oneOf' in schema && schema.oneOf.filter((s) => validate(s, v)).length !== 1) return false;
+  if ('not' in schema && validate(schema.not, v)) return false;
+  if ('if' in schema) {
+    if (validate(schema.if, v)) {
+      if ('then' in schema && !validate(schema.then, v)) return false;
+    } else if ('else' in schema && !validate(schema.else, v)) {
+      return false;
+    }
+  }
+  return true;
+}
+for (const raw of cases.valid) {
+  if (!validate(root, JSON.parse(raw))) {
+    console.error('schema.json rejected valid case: ' + raw);
+    process.exit(1);
+  }
+}
+for (const raw of cases.invalid) {
+  if (validate(root, JSON.parse(raw))) {
+    console.error('schema.json accepted invalid case: ' + raw);
+    process.exit(1);
+  }
+}
+";
+        let payload = serde_json::json!({
+            "valid": valid_cases,
+            "invalid": invalid_cases,
+        });
+        let mut child = Command::new("node")
+            .args(["-e", validator])
+            .arg(&schema_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "schema.json evaluation mismatch:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     let _ = fs::remove_dir_all(&repo);
 }
 
-#[cfg(unix)]
 #[test]
 fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     let repo = named_rules_repo("dry-run");
@@ -1419,8 +1511,8 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
         repo.join("staged.json"),
         r#"{
             "$schema": "https://raw.githubusercontent.com/afonsojramos/staged-rs/main/schema.json",
-            "format": { "files": "*.ts", "fix": "./tool.sh fmt" },
-            "types": { "files": "*.ts", "check": "./tool.sh tsc", "inputs": ["*.ts"] }
+            "format": { "files": "*.ts", "fix": "sh tool.sh fmt" },
+            "types": { "files": "*.ts", "check": "sh tool.sh tsc", "inputs": ["*.ts"] }
         }"#,
     )
     .unwrap();
@@ -1457,8 +1549,8 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     assert!(stderr.contains("format"), "{stderr}");
     assert!(stderr.contains("types"), "{stderr}");
     assert!(stderr.contains("waits for: format"), "{stderr}");
-    assert!(stderr.contains("./tool.sh fmt"), "{stderr}");
-    assert!(stderr.contains("./tool.sh tsc"), "{stderr}");
+    assert!(stderr.contains("sh tool.sh fmt"), "{stderr}");
+    assert!(stderr.contains("sh tool.sh tsc"), "{stderr}");
     assert!(take_log(&repo).is_empty(), "dry-run must not execute tasks");
     let refs = run_git(&repo, &["for-each-ref", "refs/staged-backup/"]);
     assert!(
@@ -1492,7 +1584,7 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     // With only `types` (all-cached fast path), `--dry-run` displays definite `[cached]`.
     fs::write(
         repo.join("staged.json"),
-        r#"{ "types": { "files": "*.ts", "check": "./tool.sh tsc", "inputs": ["*.ts"] } }"#,
+        r#"{ "types": { "files": "*.ts", "check": "sh tool.sh tsc", "inputs": ["*.ts"] } }"#,
     )
     .unwrap();
     let (code, cached_err) = run_staged(&repo, &["--check", "--dry-run"]);
@@ -1529,7 +1621,7 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     fs::remove_file(repo.join("staged.json")).unwrap();
     fs::write(
         repo.join("staged.config.mjs"),
-        "import fs from 'node:fs'; fs.writeFileSync('pwned.txt', 'bad'); export default { '*.ts': (f) => './tool.sh ' + f.join(' ') };",
+        "import fs from 'node:fs'; fs.writeFileSync('pwned.txt', 'bad'); export default { '*.ts': (f) => 'sh tool.sh ' + f.join(' ') };",
     )
     .unwrap();
     let (code, js_err) = run_staged(&repo, &["--dry-run"]);
@@ -1543,7 +1635,6 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     let _ = fs::remove_dir_all(&repo);
 }
 
-#[cfg(unix)]
 #[test]
 fn clear_cache_removes_worktree_cache_and_forces_rerun() {
     use std::process::Stdio;
@@ -1553,7 +1644,7 @@ fn clear_cache_removes_worktree_cache_and_forces_rerun() {
     run_git(&repo, &["add", "a.ts"]);
     fs::write(
         repo.join("staged.json"),
-        r#"{ "check": { "files": "*.ts", "check": "./tool.sh check", "inputs": ["*.ts"] } }"#,
+        r#"{ "check": { "files": "*.ts", "check": "sh tool.sh check", "inputs": ["*.ts"] } }"#,
     )
     .unwrap();
 
@@ -1630,7 +1721,6 @@ fn clear_cache_removes_worktree_cache_and_forces_rerun() {
     let _ = fs::remove_dir_all(&repo);
 }
 
-#[cfg(unix)]
 #[test]
 fn reporter_color_and_buffered_output_behavior() {
     let repo = named_rules_repo("color-buffer");
@@ -1892,4 +1982,289 @@ fn two_package_mjs_and_mts_loads_sibling_ts_with_strip_types_and_preserves_cwd()
     );
 
     let _ = fs::remove_dir_all(&repo);
+}
+
+/// Regression test for CLI flag override symmetry (`--no-concurrent --concurrent 2`,
+/// `--concurrent 2 --no-concurrent`, `--check --no-check`, `--dry-run --no-dry-run`),
+/// `--quiet` warning suppression (broken sibling configs), and `--dry-run` parity for explicit
+/// config warnings and `[not cached: ...]` reasons.
+#[test]
+fn cli_flag_overrides_and_diagnostics_consistency() {
+    let repo = named_rules_repo("flag-overrides");
+    fs::write(repo.join("a.ts"), "raw\n").unwrap();
+    fs::write(repo.join("b.md"), "raw\n").unwrap();
+    run_git(&repo, &["add", "a.ts", "b.md"]);
+
+    // 1. `--no-concurrent --concurrent 2` must run two independent tasks concurrently
+    //    (verified with a deterministic file handshake barrier, no timing assumptions).
+    fs::write(
+        repo.join("staged.json"),
+        r#"{
+            "t1": { "files": "*.ts", "check": "sh -c 'touch .git/t1.ready; i=0; while [ ! -f .git/t2.ready ]; do i=$((i+1)); [ $i -gt 400 ] && exit 9; sleep 0.01; done'" },
+            "t2": { "files": "*.md", "check": "sh -c 'touch .git/t2.ready; i=0; while [ ! -f .git/t1.ready ]; do i=$((i+1)); [ $i -gt 400 ] && exit 9; sleep 0.01; done'" }
+        }"#,
+    )
+    .unwrap();
+    let (code, stderr) = run_staged(
+        &repo,
+        &["--no-concurrent", "--concurrent", "2", "--no-cache"],
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "--no-concurrent --concurrent 2 must run tasks in parallel: {stderr}"
+    );
+    let _ = fs::remove_file(repo.join(".git/t1.ready"));
+    let _ = fs::remove_file(repo.join(".git/t2.ready"));
+
+    // 2. `--concurrent 2 --no-concurrent` must run serially (no overlap between tasks).
+    fs::write(
+        repo.join("staged.json"),
+        r#"{
+            "t1": { "files": "*.ts", "check": "sh -c 'echo start1 >> .git/seq; sleep 0.05; echo end1 >> .git/seq'" },
+            "t2": { "files": "*.md", "check": "sh -c 'echo start2 >> .git/seq; sleep 0.05; echo end2 >> .git/seq'" }
+        }"#,
+    )
+    .unwrap();
+    let (code, stderr) = run_staged(
+        &repo,
+        &["--concurrent", "2", "--no-concurrent", "--no-cache"],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let seq: Vec<String> = fs::read_to_string(repo.join(".git/seq"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        seq == ["start1", "end1", "start2", "end2"] || seq == ["start2", "end2", "start1", "end1"],
+        "--concurrent 2 --no-concurrent must run serially, got {seq:?}"
+    );
+
+    // 3. `--check --no-check` runs `fix` (not `check`), and `--dry-run --no-dry-run` executes tasks.
+    fs::write(
+        repo.join("staged.json"),
+        r#"{ "fmt": { "files": "*.ts", "fix": "sh tool.sh fix", "check": "sh tool.sh check" } }"#,
+    )
+    .unwrap();
+    let (code, stderr) = run_staged(
+        &repo,
+        &["--check", "--no-check", "--dry-run", "--no-dry-run"],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(take_log(&repo), ["fix 1"]);
+    assert_eq!(run_git(&repo, &["show", ":a.ts"]), "fixed\n");
+
+    // 4. `--quiet` suppresses warnings about broken sibling configs.
+    fs::write(repo.join(".stagedrc.json"), "{ invalid json").unwrap();
+    let (code, loud_err) = run_staged(&repo, &[]);
+    assert_eq!(code, Some(0), "{loud_err}");
+    assert!(
+        loud_err.contains("Ignoring a config that does not work"),
+        "expected broken sibling warning in normal mode: {loud_err}"
+    );
+    let (code, quiet_err) = run_staged(&repo, &["--quiet"]);
+    assert_eq!(code, Some(0), "{quiet_err}");
+    assert!(
+        !quiet_err.contains("Ignoring a config that does not work"),
+        "--quiet must suppress broken sibling warning: {quiet_err}"
+    );
+    fs::remove_file(repo.join(".stagedrc.json")).unwrap();
+
+    // 5. Explicit `-c staged.json --dry-run` emits brace warnings (matching discovered `--dry-run`)
+    //    and reports `[not cached: ...]` for unusable `inputs`; `--quiet` suppresses warnings.
+    fs::write(
+        repo.join("staged.json"),
+        r#"{ "lint": { "files": "*.{ts}", "check": "sh tool.sh check", "inputs": ["missing-file.cfg"] } }"#,
+    )
+    .unwrap();
+    let (code, explicit_dry) = run_staged(&repo, &["-c", "staged.json", "--dry-run"]);
+    assert_eq!(code, Some(0), "{explicit_dry}");
+    assert!(
+        explicit_dry.contains("Detected incorrect braces"),
+        "explicit -c --dry-run should surface brace warning: {explicit_dry}"
+    );
+    assert!(
+        explicit_dry.contains("[not cached:"),
+        "--dry-run should show unusable inputs reason: {explicit_dry}"
+    );
+    let (code, quiet_dry) = run_staged(&repo, &["-c", "staged.json", "--dry-run", "--quiet"]);
+    assert_eq!(code, Some(0), "{quiet_dry}");
+    assert!(
+        quiet_dry.is_empty(),
+        "--dry-run --quiet must stay silent: {quiet_dry}"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+/// Regression bounds on Git subprocess fan-out using an isolated child-process `PATH` wrapper:
+/// - `--all --hide-all` runs `git status` once (not twice);
+/// - 1 fixer + 4 warm `inputs` checks coalesce `git ls-files` in `is_last_round`;
+/// - impure JS config + 4 warm `inputs` checks short-circuit without backup/diff overhead.
+#[cfg(unix)]
+#[test]
+fn git_subprocess_counts_stay_bounded_on_cached_and_hide_all_runs() {
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    let run_counted = |label: &str,
+                       setup: &dyn Fn(&std::path::Path),
+                       args: &[&str],
+                       warmup: bool|
+     -> (usize, usize, usize) {
+        let repo = temp_repo(label);
+        let wrapper_dir = repo.join(".git/shim-bin");
+        let log_file = repo.join(".git/git-calls.log");
+        fs::create_dir_all(&wrapper_dir).unwrap();
+        write_executable(
+            &wrapper_dir.join("git"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+                log_file.display(),
+                real_git
+            ),
+        );
+        setup(&repo);
+        let path_env = format!(
+            "{}:{}",
+            wrapper_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        if warmup {
+            let out = Command::new(bin)
+                .current_dir(&repo)
+                .env("PATH", &path_env)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{label} warmup failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            fs::write(&log_file, "").unwrap();
+        }
+        let out = Command::new(bin)
+            .current_dir(&repo)
+            .env("PATH", &path_env)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label} run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let log = fs::read_to_string(&log_file).unwrap_or_default();
+        let (mut status, mut ls_files, mut diff) = (0, 0, 0);
+        for line in log.lines() {
+            let mut parts = line.split_whitespace();
+            let subcmd = loop {
+                match parts.next() {
+                    Some("-c") => {
+                        let _ = parts.next();
+                    }
+                    other => break other,
+                }
+            };
+            match subcmd {
+                Some("status") => status += 1,
+                Some("ls-files") => ls_files += 1,
+                Some("diff") => diff += 1,
+                _ => {}
+            }
+        }
+        let _ = fs::remove_dir_all(&repo);
+        (status, ls_files, diff)
+    };
+
+    // 1. `--all --hide-all` runs `git status` once (not twice).
+    let (status_n, _, _) = run_counted(
+        "count-all-hide-all",
+        &|repo| {
+            fs::write(repo.join("a.txt"), "1\n").unwrap();
+            fs::write(repo.join("staged.json"), r#"{"*.txt": "true"}"#).unwrap();
+            run_git(&repo.to_path_buf(), &["add", "-A"]);
+            run_git(&repo.to_path_buf(), &["commit", "-m", "init"]);
+            fs::write(repo.join("u.txt"), "untracked\n").unwrap();
+        },
+        &["--all", "--hide-all", "--no-cache"],
+        false,
+    );
+    assert_eq!(status_n, 1, "--all --hide-all should run git status once");
+
+    // 2. 1 fixer + 4 warm `inputs` checks: single-flight snapshot keeps `ls-files` <= 6.
+    let (_, ls_files_n, _) = run_counted(
+        "count-single-flight",
+        &|repo| {
+            fs::write(repo.join("a.txt"), "1\n").unwrap();
+            fs::write(repo.join("cfg.json"), "{}\n").unwrap();
+            fs::write(
+                repo.join("staged.json"),
+                r#"{
+                    "fix": {"files": "*.txt", "fix": "true"},
+                    "c1": {"files": "*.txt", "check": "true", "inputs": ["cfg.json"]},
+                    "c2": {"files": "*.txt", "check": "true", "inputs": ["cfg.json"]},
+                    "c3": {"files": "*.txt", "check": "true", "inputs": ["cfg.json"]},
+                    "c4": {"files": "*.txt", "check": "true", "inputs": ["cfg.json"]}
+                }"#,
+            )
+            .unwrap();
+            run_git(&repo.to_path_buf(), &["add", "-A"]);
+            run_git(&repo.to_path_buf(), &["commit", "-m", "init"]);
+            fs::write(repo.join("a.txt"), "2\n").unwrap();
+            run_git(&repo.to_path_buf(), &["add", "a.txt"]);
+        },
+        &["--no-stash"],
+        true,
+    );
+    assert!(
+        ls_files_n <= 6,
+        "expected single-flight inputs cache to use <= 6 ls-files calls, got {ls_files_n}"
+    );
+
+    // 3. Genuinely impure JS config + 4 warm `inputs` checks short-circuit before task snapshot
+    //    and task execution (no per-task `ls-files` herd or pre/post-task `git diff`).
+    if Command::new("node").arg("--version").output().is_ok() {
+        let (_, ls_files_n, diff_n) = run_counted(
+            "count-impure-warm",
+            &|repo| {
+                fs::write(repo.join("a.txt"), "1\n").unwrap();
+                fs::write(repo.join("cfg.json"), "{}\n").unwrap();
+                fs::write(
+                    repo.join("staged.config.mjs"),
+                    r#"export default {
+                        c1: { files: "*.txt", check: (f) => f.length ? "true" : "true", inputs: ["cfg.json"] },
+                        c2: { files: "*.txt", check: (f) => f.length ? "true" : "true", inputs: ["cfg.json"] },
+                        c3: { files: "*.txt", check: (f) => f.length ? "true" : "true", inputs: ["cfg.json"] },
+                        c4: { files: "*.txt", check: (f) => f.length ? "true" : "true", inputs: ["cfg.json"] },
+                    };"#,
+                )
+                .unwrap();
+                run_git(&repo.to_path_buf(), &["add", "-A"]);
+                run_git(&repo.to_path_buf(), &["commit", "-m", "init"]);
+                fs::write(repo.join("a.txt"), "2\n").unwrap();
+                run_git(&repo.to_path_buf(), &["add", "a.txt"]);
+            },
+            &[],
+            true,
+        );
+        assert!(
+            ls_files_n <= 4,
+            "impure warm all-cached run used too many ls-files calls: {ls_files_n}"
+        );
+        assert!(
+            diff_n <= 2,
+            "impure warm all-cached run should skip pre/post-task diffs, got {diff_n}"
+        );
+    }
 }

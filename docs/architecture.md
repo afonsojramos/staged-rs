@@ -46,13 +46,13 @@ When `stash` is enabled, `staged-core` writes a stash-compatible merge commit (p
 
 ### 4. Hiding unstaged edits
 
-When `hide_partially_staged` or `hide_unstaged` is active, `staged-core` sets `self.hidden = true` before mutating the working tree, then runs:
+When `hide_partially_staged` or `hide_unstaged` is active, `GitSession` records the hidden state inside its `SessionPhase::BackedUp` phase before mutating the working tree, then runs:
 
 ```sh
 git checkout-index -f -z --stdin
 ```
 
-If `checkout-index` fails partway through, `abandon` still observes `self.hidden == true` and restores the pre-run state instead of deleting the backup.
+If `checkout-index` fails partway through, `abandon` observes the recorded hidden state and restores the pre-run state instead of deleting the backup.
 
 ### 5. Scheduling and execution
 
@@ -166,7 +166,8 @@ A run records the tasks that passed in `<git-dir>/staged-cache`, and a later run
 - Tasks that write are never skipped. They can change files that nobody declared, such as generated code or the index, and a skip would leave those changes out.
 - The scheduler computes the digest right before the task starts, because the writers that it waits for can change its files. It computes it again after the task, and records the pass only when both are equal.
 - A writer can also change files that it did not match, which a check does not wait for. The scheduler therefore sets a check aside when its digest is recorded. When all other tasks are done, it computes the digest again, and skips or runs the check. Nothing waits for a check, so the order of the others stays the same, and no task runs twice.
-- Before anything is hidden, the content on disk is not what the task will see. The decision waits until the files are hidden when a pattern can select one of them, also when it is missing on disk, or when an input is a link. Otherwise a run in which every task is skipped exits before the backup.
+- Before anything is hidden, the content on disk is not what the task will see. The decision waits until the files are hidden when a pattern can select one of them, also when it is missing on disk, or when an input is a link. Otherwise a run in which every task is skipped exits before the backup (and impure runs without `fail_on_changes` also skip task-snapshot diffing when every resolved task is already cached).
+- Quiescent `inputs` checks serialize repository listing via a single-flight snapshot cache (`InputsCache::shared_snapshot`) so a parallel wave of readers shares one `git ls-files` pass and per-file SHA-256 cache instead of spawning duplicate listings. When no files await hiding, `CachePlan` hands that snapshot directly into task execution.
 - `plan_order` compares names. A check whose input is a link to a file does not wait for the fixers of that file.
 - Content is compared, not file times, so a branch switch and back does not matter.
 - `inputs.rs` splits every pattern into a fixed directory at the start and a glob below it, relative to the repository root. The result depends only on the text of the pattern, because a file can be missing on disk while it is staged. A name such as `[id].ts` counts as a name and as a glob. On Windows and macOS, entries ignore case and exceptions do not. A pattern that cannot be split, such as `{a/b,c}/*.ts`, is an error, because a guess leads to a wrong skip.

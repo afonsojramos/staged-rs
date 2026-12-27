@@ -1892,3 +1892,159 @@ fn random_histories_end_like_runs_without_the_cache() {
     assert!(skipped >= enough, "only {skipped} skips");
     assert!(failed >= enough, "only {failed} failures");
 }
+
+/// Concurrent multi-rule DAG + `inputs` stress test: mixes overlapping fixers (which must serialize
+/// in declaration order), dependent `Reads` checks, independent `Reads` checks, undeclared side
+/// effects, and failing tasks under `concurrency = 4` + `CacheMode::Inputs`, comparing every step
+/// against a serial `CacheMode::Off` reference copy.
+#[test]
+fn concurrent_dag_and_inputs_stress_matches_serial_no_cache() {
+    let fx = Fixture::new("dag-inputs-stress");
+    fx.write("a.ts", "clean\n");
+    fx.write("b.ts", "clean\n");
+    fx.write("shared.cfg", "ok\n");
+    fx.write("trigger.log", "idle\n");
+    fx.commit(&["a.ts", "b.ts", "shared.cfg", "trigger.log"]);
+
+    let scratch1 = shell_path(&fx.outside.join("s1"));
+    let scratch2 = shell_path(&fx.outside.join("s2"));
+    let fix1 = fx.tool(
+        "fix1",
+        &format!(
+            r#"for f in "$@"; do sed 's/STAGE1/STAGE2/g' "$f" > '{scratch1}' && cat '{scratch1}' > "$f"; done"#
+        ),
+    );
+    let fix2 = fx.tool(
+        "fix2",
+        &format!(
+            r#"for f in "$@"; do sed 's/STAGE2/DONE/g' "$f" > '{scratch2}' && cat '{scratch2}' > "$f"; done"#
+        ),
+    );
+    let check_ts = fx.tool(
+        "check_ts",
+        r"if grep -qE 'BAD|STAGE1|STAGE2' a.ts b.ts || grep -q BROKEN shared.cfg; then exit 1; fi",
+    );
+    let check_cfg = fx.tool(
+        "check_cfg",
+        r"if grep -q BROKEN shared.cfg; then exit 1; fi",
+    );
+    let side_effect = fx.tool("side_effect", r"echo BROKEN > shared.cfg");
+
+    let make_rules = |with_side_effect: bool| {
+        let mut rules = Vec::new();
+        if with_side_effect {
+            // Declared first with no declared file overlap with `check_ts` / `check_cfg`: serial
+            // runs execute it before the checks, while cached concurrent runs rely on
+            // `is_last_round` deferral to re-verify `shared.cfg` after it finishes.
+            rules.push(fix_rule("*.log", &side_effect));
+        }
+        rules.extend([
+            fix_rule("*.ts", &fix1),
+            fix_rule("*.ts", &fix2),
+            check_rule("*.ts", &check_ts, &["*.ts", "shared.cfg"]),
+            check_rule("*.cfg", &check_cfg, &["shared.cfg"]),
+        ]);
+        rules
+    };
+
+    let run_and_compare = |step_name: &str, with_side_effect: bool, hide: HideMode| {
+        let copy = fx.root.with_file_name("dag-copy");
+        let _ = fs::remove_dir_all(&copy);
+        let status = Command::new("cp")
+            .arg("-Rp")
+            .args([&fx.root, &copy])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{step_name}: cp failed");
+
+        let cached_opts = RunOptions::new(&fx.root)
+            .with_cache(CacheMode::Inputs)
+            .with_concurrency(4)
+            .with_hide(hide);
+        let serial_opts = RunOptions::new(&copy)
+            .with_cache(CacheMode::Off)
+            .with_concurrency(1)
+            .with_hide(hide);
+
+        let with_cache = run_rules(&cached_opts, make_rules(with_side_effect));
+        let without_cache = run_rules(&serial_opts, make_rules(with_side_effect));
+        assert_eq!(with_cache.status, without_cache.status, "{step_name}");
+        assert_eq!(
+            fx.git(&["ls-files", "-s"]),
+            git(&copy, &["ls-files", "-s"]),
+            "{step_name}: index mismatch"
+        );
+        assert_eq!(
+            worktree(&fx.root),
+            worktree(&copy),
+            "{step_name}: worktree mismatch"
+        );
+        with_cache
+    };
+
+    // 1. Cold run: two chained fixers transform STAGE1 -> STAGE2 -> DONE before `check_ts` runs,
+    //    while `check_cfg` checks the staged `shared.cfg` concurrently.
+    fx.write("a.ts", "STAGE1\n");
+    fx.write("b.ts", "STAGE1\n");
+    fx.write("shared.cfg", "ok-v1\n");
+    fx.git(&["add", "a.ts", "b.ts", "shared.cfg"]);
+    let out = run_and_compare("cold-chain", false, HideMode::PartiallyStaged);
+    assert_eq!(out.status, RunStatus::Success);
+    assert_eq!(fx.git(&["show", ":a.ts"]), "DONE\n");
+    assert_eq!(fx.git(&["show", ":b.ts"]), "DONE\n");
+    assert_eq!(cached(&out), [false, false, false, false]);
+
+    // 2. Warm retry with no edits: both `Reads` checks skip via the shared inputs snapshot
+    //    (`fix1` and `fix2` still run because fixers are never skipped under `CacheMode::Inputs`).
+    let out = run_and_compare("warm-retry", false, HideMode::PartiallyStaged);
+    assert_eq!(out.status, RunStatus::Success);
+    assert_eq!(
+        cached(&out),
+        [false, false, true, true],
+        "warm retry should skip both checks while running fixers"
+    );
+
+    // 3. Partially staged edit on `a.ts` plus unstaged edit: fixers & checks see staged only.
+    fx.write("a.ts", "STAGE1\nline2\nline3\nline4\n");
+    fx.git(&["add", "a.ts"]);
+    fx.write("a.ts", "STAGE1\nline2\nline3\nline4\nunstaged\n");
+    let out = run_and_compare("partial-hide", false, HideMode::PartiallyStaged);
+    assert_eq!(out.status, RunStatus::Success);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("a.ts")).unwrap(),
+        "DONE\nline2\nline3\nline4\nunstaged\n"
+    );
+
+    // 4. Re-warm clean state, then trigger an undeclared side effect writing `BROKEN` to
+    //    `shared.cfg`: deferred `is_last_round` recheck must NOT skip `check_cfg` or `check_ts`.
+    fx.write("a.ts", "DONE\n");
+    fx.write("shared.cfg", "ok-v2\n");
+    fx.write("trigger.log", "go\n");
+    fx.git(&["add", "a.ts", "shared.cfg", "trigger.log"]);
+    let out = run_and_compare("pre-side-effect-warm", false, HideMode::PartiallyStaged);
+    assert_eq!(out.status, RunStatus::Success);
+
+    let out = run_and_compare("undeclared-side-effect", true, HideMode::PartiallyStaged);
+    assert_eq!(
+        out.status,
+        RunStatus::TaskFailed,
+        "deferred recheck must detect undeclared mutation to shared.cfg"
+    );
+    // Rollback restored `shared.cfg`.
+    assert_eq!(
+        fs::read_to_string(fx.root.join("shared.cfg")).unwrap(),
+        "ok-v2\n"
+    );
+
+    // 5. Failing check on `BAD` content rolls back and does not poison subsequent clean pass.
+    fx.write("b.ts", "BAD\n");
+    fx.git(&["add", "b.ts"]);
+    let out = run_and_compare("bad-content-fail", false, HideMode::All);
+    assert_eq!(out.status, RunStatus::TaskFailed);
+
+    fx.write("b.ts", "STAGE1\n");
+    fx.git(&["add", "b.ts"]);
+    let out = run_and_compare("recover-clean", false, HideMode::All);
+    assert_eq!(out.status, RunStatus::Success);
+    assert_eq!(fx.git(&["show", ":b.ts"]), "DONE\n");
+}

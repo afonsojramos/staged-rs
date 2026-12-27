@@ -2,7 +2,6 @@
 //! host callback steps (`{ title, task }` objects), command titles, task environment, and the
 //! repository-root working directory for `git` commands.
 
-#[cfg(unix)]
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,12 +9,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(unix)]
 use staged_core::NoopEventSink;
 use staged_core::{
-    BackupMode, CallbackResult, CancelToken, ChangePolicy, CommandResolver, CommandSpec, Event,
-    EventSink, FileSelection, HideMode, ResolveContext, ResolveError, ResolvedTask, RunOptions,
-    RunStatus, StaticRule, StaticRules, TaskAction, TaskCallback,
+    BackupMode, CacheMode, CacheStatus, CallbackResult, CancelToken, ChangePolicy, CommandResolver,
+    CommandSpec, Event, EventSink, FileSelection, HideMode, ResolveContext, ResolveError,
+    ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules, TaskAction, TaskCallback,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -82,7 +80,6 @@ impl Drop for Repo {
     }
 }
 
-#[cfg(unix)]
 fn sh(script: &str) -> CommandSpec {
     CommandSpec {
         program: "sh".to_owned(),
@@ -93,9 +90,9 @@ fn sh(script: &str) -> CommandSpec {
     }
 }
 
-#[cfg(unix)]
 fn quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    format!("'{}'", normalized.replace('\'', r"'\''"))
 }
 
 /// Records `(title, exit code, stdout)` for every finished command or callback.
@@ -122,7 +119,6 @@ impl EventSink for Recorder {
 
 /// Both actions of a parallel step must be running at the same time: each waits until the
 /// other has started, which would deadlock (and time out) if the step ran them in sequence.
-#[cfg(unix)]
 #[test]
 fn parallel_step_runs_its_actions_concurrently() {
     let repo = Repo::new("parallel");
@@ -149,7 +145,6 @@ fn parallel_step_runs_its_actions_concurrently() {
 }
 
 /// A failing action in a parallel step stops its sibling at once, and later steps never run.
-#[cfg(unix)]
 #[test]
 fn failing_parallel_action_kills_its_sibling_and_skips_later_steps() {
     let repo = Repo::new("parallel-fail");
@@ -285,7 +280,6 @@ fn failing_callback_rolls_back() {
 }
 
 /// Events name a parsed command by the string written in the config, quotes included.
-#[cfg(unix)]
 #[test]
 fn command_events_use_the_configured_title() {
     let repo = Repo::new("title");
@@ -310,7 +304,6 @@ fn command_events_use_the_configured_title() {
 
 /// `task_env` reaches every command, and `git` runs from the repository root even when the
 /// run's working directory is a subdirectory.
-#[cfg(unix)]
 #[test]
 fn task_env_and_git_working_directory() {
     let repo = Repo::new("env-git");
@@ -353,7 +346,6 @@ fn task_env_and_git_working_directory() {
 
 /// While a merge is in progress, lint-staged runs tasks only on files that also differ from
 /// `MERGE_HEAD`: a file taken unchanged from the merged branch is not linted again.
-#[cfg(unix)]
 #[test]
 fn merge_commit_runs_tasks_only_on_files_changed_against_both_parents() {
     let repo = Repo::new("merge-filter");
@@ -424,7 +416,6 @@ fn spawn_failure_is_reported_as_an_event() {
 
 /// During a merge, a partially staged file that equals `MERGE_HEAD` gets no task, but its
 /// unstaged edits must still be hidden from tasks that read the whole project.
-#[cfg(unix)]
 #[test]
 fn merge_filter_still_hides_unstaged_edits_of_filtered_files() {
     let repo = Repo::new("merge-hide");
@@ -457,7 +448,6 @@ fn merge_filter_still_hides_unstaged_edits_of_filtered_files() {
 
 /// Like lint-staged, changes that tasks make to tracked files outside the matched set (such as
 /// generated files) are staged, and `--fail-on-changes` counts them.
-#[cfg(unix)]
 #[test]
 fn task_changes_to_other_tracked_files_are_staged() {
     let repo = Repo::new("generated");
@@ -494,7 +484,6 @@ fn task_changes_to_other_tracked_files_are_staged() {
 
 /// A sibling killed because another action of its step failed is part of that failure: the
 /// task is reported as failed, not cancelled.
-#[cfg(unix)]
 #[test]
 fn killed_parallel_sibling_does_not_mark_the_task_cancelled() {
     let repo = Repo::new("sibling-killed");
@@ -512,7 +501,6 @@ fn killed_parallel_sibling_does_not_mark_the_task_cancelled() {
 
 /// A panic inside one parallel action (here, in the event sink) fails the step at once and
 /// kills its sibling, like an ordinary failure.
-#[cfg(unix)]
 #[test]
 fn panicking_parallel_action_stops_its_sibling() {
     struct PanicOn(&'static str);
@@ -547,7 +535,6 @@ fn panicking_parallel_action_stops_its_sibling() {
 
 /// `--fail-on-changes` without `--revert` (lint-staged's default) leaves the task's fixes in
 /// the working tree for review and merges the unstaged edits back into them.
-#[cfg(unix)]
 #[test]
 fn fail_on_changes_without_revert_keeps_fixes_and_unstaged_edits() {
     let repo = Repo::new("foc-keep");
@@ -575,7 +562,6 @@ fn fail_on_changes_without_revert_keeps_fixes_and_unstaged_edits() {
 
 /// When the kept fixes overlap the unstaged edits, the task's version stays on disk and the run
 /// reports the backup that holds the unstaged edits.
-#[cfg(unix)]
 #[test]
 fn fail_on_changes_without_revert_reports_conflicting_unstaged_edits() {
     let repo = Repo::new("foc-conflict");
@@ -614,7 +600,6 @@ fn fail_on_changes_without_revert_reports_conflicting_unstaged_edits() {
 
 /// An unstaged submodule change is not a task change: it is neither staged nor counted by
 /// `--fail-on-changes`, as with lint-staged.
-#[cfg(unix)]
 #[test]
 fn unstaged_submodule_changes_are_not_task_changes() {
     let repo = Repo::new("submodule-dirty");
@@ -690,7 +675,6 @@ fn unstaged_submodule_changes_are_not_task_changes() {
 }
 
 /// In `--diff` mode, uncommitted edits that were there before the tasks are not task changes.
-#[cfg(unix)]
 #[test]
 fn diff_mode_ignores_uncommitted_edits_made_before_the_tasks() {
     let repo = Repo::new("diff-dirty");
@@ -720,7 +704,6 @@ fn diff_mode_ignores_uncommitted_edits_made_before_the_tasks() {
 }
 
 /// A task stopped because a different task failed was cancelled, not failed on its own.
-#[cfg(unix)]
 #[test]
 fn task_stopped_by_another_tasks_failure_is_cancelled() {
     let repo = Repo::new("other-task-failed");
@@ -743,7 +726,6 @@ fn task_stopped_by_another_tasks_failure_is_cancelled() {
 /// `--no-stash` still hides partially-staged unstaged hunks during task runs, merges them back
 /// cleanly (without creating any `refs/staged-backup/`), and on task failure stages fixes from
 /// tasks that already succeeded while restoring hidden unstaged hunks.
-#[cfg(unix)]
 #[test]
 fn no_stash_hides_partial_and_stages_succeeded_fixes_on_failure() {
     let repo = Repo::new("no-stash-partial-and-fail");
@@ -809,7 +791,6 @@ fn no_stash_hides_partial_and_stages_succeeded_fixes_on_failure() {
 }
 
 /// Skipped commands (later steps in the failing task and unstarted tasks) emit `CommandSkipped`.
-#[cfg(unix)]
 #[test]
 fn skipped_commands_emit_command_skipped_events() {
     #[derive(Default)]
@@ -854,7 +835,6 @@ fn skipped_commands_emit_command_skipped_events() {
 
 /// `--diff-filter` works without `--diff`, and `--all` runs against all tracked files without
 /// needing staged changes.
-#[cfg(unix)]
 #[test]
 fn diff_filter_without_diff_and_all_mode() {
     let repo = Repo::new("diff-filter-and-all");
@@ -903,6 +883,7 @@ fn diff_filter_without_diff_and_all_mode() {
 /// - staged symlinks (`AD`, `AT`) are excluded by Git index mode rather than `lstat`;
 /// - `--all` skips tracked files deleted in the working tree;
 /// - `--diff --diff-filter=D` excludes deleted symlinks.
+#[cfg(unix)]
 #[cfg(unix)]
 #[test]
 fn symlink_index_mode_and_deleted_files_in_all_and_diff() {
@@ -968,7 +949,6 @@ fn symlink_index_mode_and_deleted_files_in_all_and_diff() {
 /// Rules that match the same file run at the same time, like lint-staged: users split read-only
 /// checks into separate globs to get exactly that (#1). Each task waits for the other to start,
 /// so running them in sequence would time out and fail.
-#[cfg(unix)]
 #[test]
 fn overlapping_rules_that_do_not_look_like_fixers_run_in_parallel() {
     let repo = Repo::new("overlap-parallel");
@@ -997,7 +977,6 @@ fn overlapping_rules_that_do_not_look_like_fixers_run_in_parallel() {
 /// Two fixers read a file, take their time, and write it back. In parallel, the last one wins and
 /// the other fix is lost. That is what lint-staged does with this config, which its README warns
 /// about: `{ "*": "prettier --write", "*.ts": "eslint --fix" }`.
-#[cfg(unix)]
 #[test]
 fn fixers_of_one_file_keep_each_others_changes() {
     let repo = Repo::new("two-fixers");
@@ -1023,7 +1002,6 @@ fn fixers_of_one_file_keep_each_others_changes() {
 }
 
 /// `--concurrent false` is how lint-staged users get a fixed order, also when a rule waits.
-#[cfg(unix)]
 #[test]
 fn one_worker_runs_the_rules_in_declaration_order() {
     let repo = Repo::new("one-worker");
@@ -1051,7 +1029,6 @@ fn one_worker_runs_the_rules_in_declaration_order() {
 }
 
 /// A check that is declared as one sees what the fixers leave, although it is declared first.
-#[cfg(unix)]
 #[test]
 fn a_check_runs_after_the_fixers_of_its_files() {
     use staged_core::Access;
@@ -1074,7 +1051,6 @@ fn a_check_runs_after_the_fixers_of_its_files() {
 
 /// Staging looks each changed path up directly. When a task replaces a tracked file with a
 /// directory, the deletion and the files inside the directory are both staged.
-#[cfg(unix)]
 #[test]
 fn task_replacing_a_file_with_a_directory_is_staged() {
     let repo = Repo::new("file-to-dir");
@@ -1102,7 +1078,6 @@ fn task_replacing_a_file_with_a_directory_is_staged() {
 
 /// A filter that does not round-trip leaves a hidden file different from the index even though no
 /// task touched it. That is not a task change.
-#[cfg(unix)]
 #[test]
 fn hidden_file_with_a_lossy_filter_is_not_a_task_change() {
     let repo = Repo::new("lossy-filter");
@@ -1132,7 +1107,6 @@ fn hidden_file_with_a_lossy_filter_is_not_a_task_change() {
 
 /// `--all` and `--diff` only choose the files. A fix is staged, and what the user did not stage
 /// stays out of the index, also when a task fails.
-#[cfg(unix)]
 #[test]
 fn all_and_diff_keep_unstaged_changes_out_of_the_index() {
     for selection in [
@@ -1193,7 +1167,6 @@ fn all_and_diff_keep_unstaged_changes_out_of_the_index() {
 }
 
 /// `--diff` can check a repository in the middle of a merge, where Git cannot make a backup.
-#[cfg(unix)]
 #[test]
 fn diff_works_next_to_conflicts_but_not_with_a_backup() {
     let repo = Repo::new("diff-conflict");
@@ -1232,7 +1205,6 @@ fn diff_works_next_to_conflicts_but_not_with_a_backup() {
 }
 
 /// With `D` in `--diff-filter`, tasks get the names of files whose deletion is staged.
-#[cfg(unix)]
 #[test]
 fn a_task_can_get_and_restore_deleted_files() {
     let names = r#"test "$(basename "$1") $(basename "$2")" = "a.txt b.txt""#;
@@ -1294,7 +1266,6 @@ fn a_task_can_get_and_restore_deleted_files() {
 
 /// `--all` and `--diff` also run tasks on files that only have unstaged changes. To stage the fix
 /// would stage these changes too.
-#[cfg(unix)]
 #[test]
 fn a_fix_in_a_file_with_only_unstaged_changes_is_not_staged() {
     for selection in [
@@ -1339,7 +1310,6 @@ fn a_fix_in_a_file_with_only_unstaged_changes_is_not_staged() {
 
 /// A run with `--all` or `--diff` does not need a commit. But when there is one, it must not
 /// become empty.
-#[cfg(unix)]
 #[test]
 fn all_and_diff_notice_an_empty_commit() {
     for selection in [
@@ -1373,7 +1343,6 @@ fn all_and_diff_notice_an_empty_commit() {
 }
 
 /// A resolver can start to read files when no other run hides them. This run hides them later.
-#[cfg(unix)]
 #[test]
 fn a_resolver_is_called_at_the_right_moments() {
     struct Moments {
@@ -1529,6 +1498,7 @@ fn a_resolver_hears_when_no_task_runs_any_more() {
 }
 
 #[cfg(unix)]
+#[cfg(unix)]
 #[test]
 fn a_process_tree_ends_with_everything_it_started() {
     use std::io::{BufRead, BufReader};
@@ -1574,6 +1544,7 @@ fn a_process_tree_ends_with_everything_it_started() {
 
 /// After `git rm --cached`, only the disk has the file. A rollback restores its bytes and its
 /// permissions, although Git would change both.
+#[cfg(unix)]
 #[cfg(unix)]
 #[test]
 fn a_file_that_left_git_is_restored_exactly() {
@@ -1628,7 +1599,6 @@ fn a_file_that_left_git_is_restored_exactly() {
 }
 
 /// A formatter would work on everything in the directory.
-#[cfg(unix)]
 #[test]
 fn a_task_does_not_get_a_directory_in_the_place_of_a_file() {
     let repo = Repo::new("directory-in-place");
@@ -1653,7 +1623,6 @@ fn a_task_does_not_get_a_directory_in_the_place_of_a_file() {
     }
 }
 
-#[cfg(unix)]
 #[test]
 fn normal_exit_does_not_hang_on_grandchild_holding_stdout() {
     let repo = Repo::new("grandchild-pipe");
@@ -2097,8 +2066,6 @@ fn callback_calling_cancel_cancels_the_run_and_skips_later_steps() {
 
 #[test]
 fn recovery_info_and_run_options_builders_cover_typed_api() {
-    use staged_core::CacheMode;
-
     struct RewriteCallback;
     impl TaskCallback for RewriteCallback {
         fn run(&self, files: &[String], _cancel: &CancelToken) -> CallbackResult {
@@ -2185,5 +2152,183 @@ fn recovery_info_and_run_options_builders_cover_typed_api() {
             "git update-ref --no-deref -d {} {}",
             backup_ref.name, backup_ref.commit
         ))
+    );
+}
+
+#[test]
+fn resolver_finished_called_on_early_exit_and_errors() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct LifecycleResolver {
+        fail_resolve: bool,
+        emit_task: bool,
+        cancel_in_resolve: bool,
+        started: AtomicUsize,
+        finished: Mutex<Vec<bool>>,
+    }
+
+    impl LifecycleResolver {
+        fn new(fail_resolve: bool, emit_task: bool) -> Self {
+            Self {
+                fail_resolve,
+                emit_task,
+                cancel_in_resolve: false,
+                started: AtomicUsize::new(0),
+                finished: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl CommandResolver for LifecycleResolver {
+        fn started(&self, _repo_root: &Path) {
+            self.started.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.cancel_in_resolve {
+                ctx.cancel.cancel();
+                return Err(ResolveError::Custom("cancelled".to_owned()));
+            }
+            if self.fail_resolve {
+                return Err(ResolveError::Custom("synthetic resolve failure".to_owned()));
+            }
+            if !self.emit_task {
+                return Ok(Vec::new());
+            }
+            let files = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            Ok(vec![ResolvedTask::new(
+                "*.txt",
+                vec![vec![TaskAction::Command(sh("true"))]],
+                files,
+            )])
+        }
+
+        fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+            self.finished.lock().unwrap().push(succeeded);
+            Ok(())
+        }
+    }
+
+    // 1. NoStagedFiles -> started(1), finished([true]).
+    let repo = Repo::new("resolver-lifecycle");
+    let resolver = LifecycleResolver::new(false, true);
+    let out = staged_core::run(
+        &repo.options(),
+        &resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(out.status, RunStatus::NoStagedFiles);
+    assert_eq!(resolver.started.load(Ordering::Relaxed), 1);
+    assert_eq!(*resolver.finished.lock().unwrap(), vec![true]);
+
+    // 2. NoMatchingTasks -> started(1), finished([true]).
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+    let resolver = LifecycleResolver::new(false, false);
+    let out = staged_core::run(
+        &repo.options(),
+        &resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(out.status, RunStatus::NoMatchingTasks);
+    assert_eq!(resolver.started.load(Ordering::Relaxed), 1);
+    assert_eq!(*resolver.finished.lock().unwrap(), vec![true]);
+
+    // 3. Pure resolve() error -> started(1), finished([false]).
+    let resolver = LifecycleResolver::new(true, false);
+    let err = staged_core::run(
+        &repo.options(),
+        &resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    );
+    assert!(err.is_err());
+    assert_eq!(resolver.started.load(Ordering::Relaxed), 1);
+    assert_eq!(*resolver.finished.lock().unwrap(), vec![false]);
+
+    // 4. plan() with NoStagedFiles -> started(1), finished([true]).
+    let empty_repo = Repo::new("resolver-plan-lifecycle");
+    let resolver = LifecycleResolver::new(false, true);
+    let plan = staged_core::plan(&empty_repo.options(), &resolver, &CancelToken::new()).unwrap();
+    assert_eq!(plan.staged_files.len(), 0);
+    assert_eq!(resolver.started.load(Ordering::Relaxed), 1);
+    assert_eq!(*resolver.finished.lock().unwrap(), vec![true]);
+
+    // 5a. plan() with pre-cancelled token exits before `started()`, so `finished()` is not called.
+    let resolver = LifecycleResolver::new(false, true);
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let plan = staged_core::plan(&repo.options(), &resolver, &cancel).unwrap();
+    assert!(plan.cancelled);
+    assert_eq!(plan.tasks.len(), 0);
+    assert_eq!(resolver.started.load(Ordering::Relaxed), 0);
+    assert_eq!(*resolver.finished.lock().unwrap(), Vec::<bool>::new());
+
+    // 5b. plan() cancelled during `resolve()` calls `finished(false)` and reports `cancelled`.
+    let mut resolver = LifecycleResolver::new(false, true);
+    resolver.cancel_in_resolve = true;
+    let cancel = CancelToken::new();
+    let plan = staged_core::plan(&repo.options(), &resolver, &cancel).unwrap();
+    assert!(plan.cancelled);
+    assert_eq!(plan.tasks.len(), 0);
+    assert_eq!(resolver.started.load(Ordering::Relaxed), 1);
+    assert_eq!(*resolver.finished.lock().unwrap(), vec![false]);
+}
+
+#[test]
+fn plan_respects_cancel_and_reports_unusable_inputs_and_cache_unavailable() {
+    use staged_core::Access;
+
+    let repo = Repo::new("plan-cache-diagnostics");
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    // 1. Unusable `inputs` pattern matching no files is surfaced as CacheStatus::Unusable.
+    let mut rule = StaticRule::new("*.txt", vec![sh("true")]);
+    rule.access = Some(Access::Reads);
+    rule.inputs = vec!["does-not-exist.cfg".to_owned()];
+    let rules = StaticRules::new(vec![rule]);
+
+    let plan = staged_core::plan(&repo.options(), &rules, &CancelToken::new()).unwrap();
+    assert!(!plan.cancelled);
+    assert_eq!(plan.tasks.len(), 1);
+    assert!(
+        matches!(&plan.tasks[0].cache_status, CacheStatus::Unusable(reason) if reason.contains("does-not-exist.cfg")),
+        "expected Unusable status mentioning missing input, got {:?}",
+        plan.tasks[0].cache_status
+    );
+
+    // 2. CacheMode::All in a repo containing a nested Git repository reports `cache_unavailable`.
+    let nested = repo.root.join("nested-repo");
+    fs::create_dir_all(&nested).unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&nested)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let simple_rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh("true")])]);
+    let plan = staged_core::plan(
+        &repo.options().with_cache(CacheMode::All),
+        &simple_rules,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert!(
+        plan.cache_unavailable
+            .as_deref()
+            .is_some_and(|r| r.contains("Git repository")),
+        "expected cache_unavailable reason for nested repo, got {:?}",
+        plan.cache_unavailable
     );
 }

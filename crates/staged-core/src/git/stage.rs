@@ -182,7 +182,7 @@ impl GitSession {
         if !self.policy.chooses_files {
             return HashSet::new();
         }
-        let hidden: HashSet<&String> = self.hidden.paths.iter().collect();
+        let hidden: HashSet<&String> = self.hidden_paths().iter().collect();
         self.snapshot
             .status
             .unstaged_tracked

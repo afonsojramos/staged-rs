@@ -68,7 +68,7 @@ impl GitSession {
         &mut self,
         record_index: bool,
     ) -> Result<(), GitError> {
-        self.baseline.index_tree = match &self.backup {
+        self.baseline.index_tree = match self.backup() {
             Some(backup) => Some(backup.orig_index_tree.clone()),
             // Fails for an index with conflicts, which only `--diff` accepts.
             None if record_index
@@ -81,7 +81,7 @@ impl GitSession {
         };
         let before = self.worktree_changes()?;
         let mut map = HashMap::with_capacity(before.len());
-        let hidden: HashSet<&str> = self.hidden.paths.iter().map(String::as_str).collect();
+        let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
         for path in before {
             // A hidden file normally equals the index now. When the user saved it since, leave it
             // out: then it counts as changed by the tasks, and is merged with the hidden edits
@@ -103,7 +103,7 @@ impl GitSession {
         self.baseline.fingerprints = Some(map);
         // Last, because `git diff` can write the index to remember what it found on disk.
         self.baseline.index_checksum = index_checksum(&self.snapshot.index_file);
-        self.worktree_touched = true;
+        self.mark_worktree_touched();
         Ok(())
     }
 
@@ -123,7 +123,7 @@ impl GitSession {
     /// Remember the unstaged edits that are not hidden, before code of a resolver runs. With
     /// `changes_count`, the files that it changes count as changed by the tasks.
     pub(crate) fn watch_resolver(&mut self, changes_count: bool) {
-        let hidden: HashSet<&str> = self.hidden.paths.iter().map(String::as_str).collect();
+        let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
         let edits = self.snapshot.status.unstaged_tracked.iter();
         let edits = edits.filter(|path| !hidden.contains(path.as_str()));
         let edits = edits.map(|path| {
@@ -163,7 +163,7 @@ impl GitSession {
         }
         // Git deletes its index when its commit dies, at any moment. The backup has a copy from before
         // the tasks when tracked files are hidden, and only those matter then.
-        match &self.backup {
+        match self.backup() {
             Some(backup) if backup.base_index.exists() => {
                 // No hook of the user has to know about this copy.
                 let no_hooks = ["-c", "core.hooksPath=/dev/null"];
@@ -176,8 +176,7 @@ impl GitSession {
     /// Whether a hidden file has the content that hiding gave it. Git can report such a file as
     /// modified, because a filter does not have to turn it back into what is in the index.
     fn is_checked_out(&self, path: &str) -> bool {
-        self.backup
-            .as_ref()
+        self.backup()
             .is_none_or(|backup| self.is_version_of(&backup.orig_index_tree, path))
     }
 

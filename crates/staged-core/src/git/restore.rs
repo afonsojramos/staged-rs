@@ -14,11 +14,11 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::thread;
 
 use super::CHECK_OUT;
 use super::inspect::RepoLock;
-use super::{Git, GitError, copy_index, encode_nul_paths, join_scoped};
+use super::{Git, GitError, copy_index, encode_nul_paths};
+use crate::parallel;
 
 const DIFF: &[&str] = &["diff", "--name-only", "-z"];
 
@@ -293,22 +293,12 @@ fn is_attributes(path: &str) -> bool {
     path.rsplit('/').next() == Some(".gitattributes")
 }
 
-/// Run `check`, which starts a Git command, for every path, a few at a time.
+/// Run `check`, which starts a Git command, for every path using a work-stealing pool.
 fn in_parallel<T: Send>(
     paths: impl IntoIterator<Item = String>,
     check: impl Fn(&str) -> T + Sync,
 ) -> Vec<(String, T)> {
-    const AT_ONCE: usize = 8;
     let paths: Vec<String> = paths.into_iter().collect();
-    let mut results = Vec::with_capacity(paths.len());
-    for group in paths.chunks(AT_ONCE) {
-        thread::scope(|scope| {
-            let running: Vec<_> = group
-                .iter()
-                .map(|path| scope.spawn(|| check(path)))
-                .collect();
-            results.extend(running.into_iter().map(join_scoped));
-        });
-    }
+    let results = parallel::map(&paths, parallel::DEFAULT_MAX_WORKERS, |path| check(path));
     paths.into_iter().zip(results).collect()
 }

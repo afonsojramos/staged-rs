@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use super::{Git, GitError, encode_nul_paths};
+use crate::parallel;
 
 pub(crate) enum MergeFileResult {
     Clean {
@@ -308,63 +308,36 @@ pub(crate) fn merge_partial_files(
     };
 
     // 4. Run `git merge-file -p` across candidates in parallel with a bounded worker pool.
-    let worker_count = thread::available_parallelism()
-        .map_or(4, std::num::NonZeroUsize::get)
-        .min(8)
-        .min(candidates.len());
-    let next = AtomicUsize::new(0);
-    let mut candidate_results: Vec<Option<Result<MergeFileResult, GitError>>> =
-        (0..candidates.len()).map(|_| None).collect();
-    let slots: Vec<std::sync::Mutex<Option<Result<MergeFileResult, GitError>>>> = (0..candidates
-        .len())
-        .map(|_| std::sync::Mutex::new(None))
-        .collect();
+    let candidate_results = parallel::map_indexed(
+        &candidates,
+        parallel::DEFAULT_MAX_WORKERS,
+        |pos, &(_, repo_path, worktree_executable)| {
+            if checked_out_prefix {
+                let base_path = base_root.join(repo_path);
+                let theirs_path = theirs_root.join(repo_path);
+                run_merge_file(
+                    batch.git,
+                    &base_path,
+                    &theirs_path,
+                    repo_path,
+                    worktree_executable,
+                )
+            } else {
+                merge_single_flat(
+                    batch.git,
+                    batch.merge_dir,
+                    pos,
+                    batch.orig_index_tree,
+                    batch.orig_worktree_tree,
+                    repo_path,
+                    worktree_executable,
+                )
+            }
+        },
+    );
 
-    thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                loop {
-                    let pos = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(_, repo_path, worktree_executable)) = candidates.get(pos) else {
-                        break;
-                    };
-                    let res = if checked_out_prefix {
-                        let base_path = base_root.join(repo_path);
-                        let theirs_path = theirs_root.join(repo_path);
-                        run_merge_file(
-                            batch.git,
-                            &base_path,
-                            &theirs_path,
-                            repo_path,
-                            worktree_executable,
-                        )
-                    } else {
-                        merge_single_flat(
-                            batch.git,
-                            batch.merge_dir,
-                            pos,
-                            batch.orig_index_tree,
-                            batch.orig_worktree_tree,
-                            repo_path,
-                            worktree_executable,
-                        )
-                    };
-                    *slots[pos]
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
-                }
-            });
-        }
-    });
-
-    for (pos, slot) in slots.into_iter().enumerate() {
-        candidate_results[pos] = slot
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-    }
-    for (pos, res) in candidate_results.into_iter().enumerate() {
-        let (idx, _, _) = candidates[pos];
-        results[idx] = Some(res.expect("every candidate merged")?);
+    for ((idx, _, _), res) in candidates.into_iter().zip(candidate_results) {
+        results[idx] = Some(res?);
     }
 
     Ok(results

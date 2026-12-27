@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::backup::BackupState;
 use super::restore::{Left, Restore, is_version_of, with_options};
-use super::session::GitSession;
+use super::session::{GitSession, SessionPhase};
 use super::vault::{UNTRACKED_VAULT_DIR_NAME, remove_worktree_deleted_safe, restore_vaulted_force};
 use super::{Git, GitError, encode_nul_paths};
 
@@ -20,11 +20,15 @@ impl GitSession {
     /// Force-restore all vaulted untracked files during rollback, clearing any task-created files
     /// or obstructing non-directory ancestors along the way.
     fn restore_hidden_untracked_force(&mut self, keep_vault_copy: bool) -> std::io::Result<()> {
+        let repo_root = self.snapshot.repo_root.clone();
+        let Some(hidden) = self.hidden_mut() else {
+            return Ok(());
+        };
         let mut result = Ok(());
-        for entry in std::mem::take(&mut self.hidden.untracked) {
-            let restored = restore_vaulted_force(&self.snapshot.repo_root, &entry, keep_vault_copy);
+        for entry in std::mem::take(&mut hidden.untracked) {
+            let restored = restore_vaulted_force(&repo_root, &entry, keep_vault_copy);
             if restored.is_err() {
-                self.hidden.untracked.push(entry);
+                hidden.untracked.push(entry);
             }
             result = result.and(restored);
         }
@@ -48,12 +52,12 @@ impl GitSession {
         let mut errors = Vec::new();
         let mut index_error = None;
         let mut left = Left::default();
-        if let Some(ref backup) = self.backup {
+        if let Some(backup) = self.backup() {
             // Compute the exact set of tracked paths currently diverging from Theirs (B)
             // before resetting the index. The backup index holds B, so this needs no real index,
             // which may be gone (below).
             let restore = self.restore(backup);
-            let mut to_restore: BTreeSet<String> = self.hidden.paths.iter().cloned().collect();
+            let mut to_restore: BTreeSet<String> = self.hidden_paths().iter().cloned().collect();
             let mut unsure = Vec::new();
             if undo_tasks {
                 match restore.changed() {
@@ -117,7 +121,7 @@ impl GitSession {
             errors.push(self.untracked_not_restored(source));
         }
 
-        if let Some(ref backup) = self.backup {
+        if let Some(backup) = self.backup() {
             errors.extend(self.restore(backup).second_try(left));
 
             // After the checkout, because Git refuses all of them when one is not on disk.
@@ -137,15 +141,12 @@ impl GitSession {
             }
         }
 
-        self.hidden.active = false;
-        self.hidden.paths.clear();
         if errors.is_empty() {
             self.discard_backup();
         } else {
             // Leave the record as it is. The next run compares the backup with the files, and then
             // restores, deletes, or reports it.
-            self.backup = None;
-            self.finalized = true;
+            self.phase = SessionPhase::Finalized;
         }
         errors.extend(index_error);
         match errors.pop() {
@@ -173,7 +174,7 @@ impl GitSession {
     /// files that the user took out of Git.
     fn restore_vault(&mut self, undo_tasks: bool, keep_vault_copy: bool) -> std::io::Result<()> {
         let hidden = self.restore_hidden_untracked_force(keep_vault_copy);
-        let copies = self.backup.iter().flat_map(|backup| &backup.kept_copies);
+        let copies = self.backup().into_iter().flat_map(|b| &b.kept_copies);
         let changed = copies
             .filter(|copy| undo_tasks && !copy.is_in_place(&self.snapshot.repo_root))
             .map(|copy| restore_vaulted_force(&self.snapshot.repo_root, copy, true));
@@ -183,10 +184,10 @@ impl GitSession {
     }
 
     fn untracked_not_restored(&self, source: std::io::Error) -> GitError {
-        let hidden = self.hidden.untracked.iter();
-        let copies = self.backup.iter().flat_map(|backup| &backup.kept_copies);
+        let hidden = self.hidden().into_iter().flat_map(|h| &h.untracked);
+        let copies = self.backup().into_iter().flat_map(|b| &b.kept_copies);
         let copies = copies.filter(|copy| !copy.is_in_place(&self.snapshot.repo_root));
-        let run_dir = self.backup.as_ref().map(|backup| &backup.run_dir);
+        let run_dir = self.backup().map(|backup| &backup.run_dir);
         GitError::UntrackedNotRestored {
             vault: run_dir
                 .map(|dir| dir.join(UNTRACKED_VAULT_DIR_NAME))

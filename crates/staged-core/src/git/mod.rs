@@ -479,12 +479,7 @@ fn copy_index(index: &mut File, copy: &Path) -> std::io::Result<()> {
     copy.set_modified(index.metadata()?.modified()?)
 }
 
-/// Join a scoped thread, forwarding its panic to the caller.
-pub(crate) fn join_scoped<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
-    handle
-        .join()
-        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-}
+pub(crate) use crate::parallel::join_scoped;
 
 /// Encode repo-relative paths as a NUL-separated byte buffer for `-z --stdin`.
 pub(crate) fn encode_nul_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u8> {

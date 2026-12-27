@@ -194,7 +194,6 @@ impl GitSession {
         if let Some(patch) = patch {
             let recovery = self.recovery(patch, conflicts, on_conflict);
             if on_conflict == OnConflict::Keep {
-                self.hidden.active = false;
                 self.keep_backup();
             }
             return Ok(Settled::Conflict(recovery));
@@ -206,12 +205,11 @@ impl GitSession {
         {
             if on_conflict == OnConflict::Keep {
                 // All edits are back. A second merge would find them in the files, and fail.
-                self.hidden.active = false;
                 self.discard_backup();
             }
             return Err(error);
         }
-        self.hidden.active = false;
+        self.clear_hidden();
         // After an error here, the backup is still needed.
         let is_empty = is_empty.transpose()?.unwrap_or(false);
         self.discard_backup();
@@ -229,7 +227,7 @@ impl GitSession {
         on_conflict: OnConflict,
     ) -> Result<Option<PathBuf>, GitError> {
         let Conflicts { tracked, untracked } = conflicts;
-        let Some(backup) = &self.backup else {
+        let Some(backup) = self.backup() else {
             return Ok(None);
         };
         if tracked.is_empty() && untracked.is_empty() {
@@ -264,10 +262,7 @@ impl GitSession {
         conflicts: Conflicts,
         on_conflict: OnConflict,
     ) -> RecoveryInfo {
-        let kept = self
-            .backup
-            .as_ref()
-            .filter(|_| on_conflict == OnConflict::Keep);
+        let kept = self.backup().filter(|_| on_conflict == OnConflict::Keep);
         let backup = kept.map(|backup| {
             let backup_ref = backup
                 .backup_ref
@@ -299,10 +294,10 @@ impl GitSession {
             conflicted: Vec::new(),
             settled: changed.iter().map(String::as_str).collect(),
         };
-        let Some(backup) = self.backup.as_ref() else {
+        let Some(backup) = self.backup() else {
             return Ok(merge);
         };
-        let hidden: HashSet<&str> = self.hidden.paths.iter().map(String::as_str).collect();
+        let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
         let deleted: HashSet<&str> = self
             .snapshot
             .status
@@ -358,9 +353,10 @@ impl GitSession {
     }
 
     fn restore_untouched_unstaged(&self, skip: &HashSet<&str>) -> Result<(), GitError> {
-        let Some(ref backup) = self.backup else {
+        let Some(backup) = self.backup() else {
             return Ok(());
         };
+        let hidden_paths = self.hidden_paths();
         let deleted_set: HashSet<&str> = self
             .snapshot
             .status
@@ -368,9 +364,7 @@ impl GitSession {
             .iter()
             .map(String::as_str)
             .collect();
-        let to_restore: Vec<&str> = self
-            .hidden
-            .paths
+        let to_restore: Vec<&str> = hidden_paths
             .iter()
             .map(String::as_str)
             .filter(|p| !skip.contains(p) && !deleted_set.contains(p))
@@ -382,7 +376,7 @@ impl GitSession {
             backup_git.run_locked(CHECK_OUT, &stdin, &self.lock)?;
         }
 
-        let hidden_set: HashSet<&str> = self.hidden.paths.iter().map(String::as_str).collect();
+        let hidden_set: HashSet<&str> = hidden_paths.iter().map(String::as_str).collect();
         for del in &self.snapshot.status.worktree_deleted {
             if hidden_set.contains(del.as_str()) && !skip.contains(del.as_str()) {
                 remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
@@ -392,7 +386,10 @@ impl GitSession {
     }
 
     fn collided_hidden_untracked(&self) -> Vec<String> {
-        self.hidden
+        let Some(hidden) = self.hidden() else {
+            return Vec::new();
+        };
+        hidden
             .untracked
             .iter()
             .filter(|entry| {
@@ -403,18 +400,22 @@ impl GitSession {
     }
 
     /// Restore every vaulted untracked file without overwriting any existing entry or obstructing
-    /// ancestor. Entries that could not be restored remain in `self.hidden.untracked` (and in
+    /// ancestor. Entries that could not be restored remain in `hidden.untracked` (and in
     /// `<run_dir>/untracked-vault/`) and their repo-relative paths are returned as collisions.
     fn restore_hidden_untracked_no_overwrite(&mut self) -> Result<Vec<String>, GitError> {
-        if self.hidden.untracked.is_empty() {
+        let repo_root = self.snapshot.repo_root.clone();
+        let Some(hidden) = self.hidden_mut() else {
+            return Ok(Vec::new());
+        };
+        if hidden.untracked.is_empty() {
             return Ok(Vec::new());
         }
         let mut remaining = Vec::new();
         let mut collided = Vec::new();
-        let entries = std::mem::take(&mut self.hidden.untracked);
+        let entries = std::mem::take(&mut hidden.untracked);
         let mut iter = entries.into_iter();
         while let Some(entry) = iter.next() {
-            match restore_vaulted_no_overwrite(&self.snapshot.repo_root, &entry) {
+            match restore_vaulted_no_overwrite(&repo_root, &entry) {
                 Ok(RestoreStatus::Restored) => {}
                 Ok(RestoreStatus::Collided) => {
                     collided.push(entry.repo_path.clone());
@@ -423,12 +424,12 @@ impl GitSession {
                 Err(err) => {
                     remaining.push(entry);
                     remaining.extend(iter);
-                    self.hidden.untracked = remaining;
+                    hidden.untracked = remaining;
                     return Err(err.into());
                 }
             }
         }
-        self.hidden.untracked = remaining;
+        hidden.untracked = remaining;
         Ok(collided)
     }
 }
@@ -496,19 +497,19 @@ mod tests {
         let mut session = GitSession::begin(snap, lock, &options, &CancelToken::new());
         session.create_backup().unwrap();
         session.hide_unstaged(false, true).unwrap();
-        assert_eq!(session.hidden.untracked.len(), 3);
+        assert_eq!(session.hidden().unwrap().untracked.len(), 3);
 
         // Inject an unexpected I/O error on the first vaulted entry by pointing its vault path
         // to a missing file (NotFound is not an obstruction error, so restore returns Err).
-        let saved_vault_path = session.hidden.untracked[0].vault_path.clone();
-        session.hidden.untracked[0].vault_path = dir.join("missing-vault-entry");
+        let saved_vault_path = session.hidden().unwrap().untracked[0].vault_path.clone();
+        session.hidden_mut().unwrap().untracked[0].vault_path = dir.join("missing-vault-entry");
         let err = session.restore_hidden_untracked_no_overwrite();
         assert!(err.is_err(), "expected unexpected I/O error to surface");
 
         // All 3 entries (failed entry + both subsequent unprocessed entries) MUST still be
-        // preserved in `session.hidden.untracked` so rollback restores every single one.
-        assert_eq!(session.hidden.untracked.len(), 3);
-        session.hidden.untracked[0].vault_path = saved_vault_path;
+        // preserved in `hidden.untracked` so rollback restores every single one.
+        assert_eq!(session.hidden().unwrap().untracked.len(), 3);
+        session.hidden_mut().unwrap().untracked[0].vault_path = saved_vault_path;
         session.undo().unwrap();
         drop(session);
 

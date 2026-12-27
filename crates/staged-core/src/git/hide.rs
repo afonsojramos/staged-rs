@@ -27,7 +27,7 @@ impl GitSession {
     ) -> Result<usize, GitError> {
         let hide_tracked =
             hide_partially_staged || hide_all_unstaged || self.policy.include_untracked;
-        if self.hidden.active || !hide_tracked {
+        if self.is_hidden() || !hide_tracked {
             return Ok(0);
         }
 
@@ -49,33 +49,37 @@ impl GitSession {
             check_tracked_hide_safe(&self.snapshot.repo_root, rel)?;
         }
 
-        self.create_backup()?;
+        let (expected_untracked, vault_dir, kept_copy_paths) = {
+            let backup = self.ensure_backup()?;
+            let expected: Vec<(String, RawEntryFingerprint)> = untracked_to_hide
+                .iter()
+                .filter_map(|rel| {
+                    backup
+                        .untracked_fingerprints
+                        .get(rel)
+                        .map(|fp| (rel.clone(), fp.clone()))
+                })
+                .collect();
+            let vault_dir = backup.run_dir.join(UNTRACKED_VAULT_DIR_NAME);
+            let copies: Vec<String> = backup
+                .kept_copies
+                .iter()
+                .map(|copy| copy.repo_path.clone())
+                .collect();
+            (expected, vault_dir, copies)
+        };
 
         // Verify every untracked file still matches its backup fingerprint BEFORE mutating any
         // tracked or untracked file, so a save made between `create_backup` and `hide_unstaged`
         // (e.g. during `Event::BackupCreated`) is never silently discarded.
-        let planned_untracked: Vec<(String, RawEntryFingerprint)> = if untracked_to_hide.is_empty()
-        {
-            Vec::new()
-        } else {
-            let backup = self
-                .backup
-                .as_ref()
-                .expect("backup must exist before hiding");
-            let mut planned = Vec::with_capacity(untracked_to_hide.len());
-            for rel in &untracked_to_hide {
-                let Some(expected) = backup.untracked_fingerprints.get(rel) else {
-                    // File was already absent when backup ran; nothing to hide.
-                    continue;
-                };
-                let abs = self.snapshot.repo_root.join(rel);
-                if raw_entry_fingerprint(&abs)?.as_ref() != Some(expected) {
-                    return Err(GitError::ConcurrentModification { path: rel.clone() });
-                }
-                planned.push((rel.clone(), expected.clone()));
+        let mut planned_untracked = Vec::with_capacity(expected_untracked.len());
+        for (rel, expected) in expected_untracked {
+            let abs = self.snapshot.repo_root.join(&rel);
+            if raw_entry_fingerprint(&abs)?.as_ref() != Some(&expected) {
+                return Err(GitError::ConcurrentModification { path: rel });
             }
-            planned
-        };
+            planned_untracked.push((rel, expected));
+        }
 
         if !paths_to_hide.is_empty() || !planned_untracked.is_empty() {
             let untracked = planned_untracked
@@ -86,35 +90,23 @@ impl GitSession {
         }
 
         if !paths_to_hide.is_empty() {
-            self.hidden.paths.clone_from(&paths_to_hide);
             // Mark hidden BEFORE mutating tracked files so a midway checkout-index error still
             // triggers atomic rollback in Drop instead of deleting the backup.
-            self.worktree_touched = true;
-            self.hidden.active = true;
+            self.set_hidden_tracked(paths_to_hide.clone());
             let stdin = encode_nul_paths(paths_to_hide.iter().map(String::as_str));
             self.git.run_locked(CHECK_OUT, &stdin, &self.lock)?;
         }
 
         if !planned_untracked.is_empty() {
-            let backup = self
-                .backup
-                .as_ref()
-                .expect("backup must exist before vaulting");
-            let vault_dir = backup.run_dir.join(UNTRACKED_VAULT_DIR_NAME);
             fs::create_dir_all(&vault_dir)?;
             // For people who look into the vault of an interrupted run.
-            let copies: Vec<String> = backup
-                .kept_copies
-                .iter()
-                .map(|copy| copy.repo_path.clone())
-                .collect();
             let moved = planned_untracked.iter().map(|(rel, _)| rel);
             let mut manifest = String::new();
-            for (idx, rel) in copies.iter().chain(moved).enumerate() {
+            for (idx, rel) in kept_copy_paths.iter().chain(moved).enumerate() {
                 let _ = writeln!(manifest, "{idx}\t{rel}");
             }
             let _ = fs::write(vault_dir.join("manifest.txt"), manifest);
-            for (idx, (rel, expected)) in (copies.len()..).zip(planned_untracked) {
+            for (idx, (rel, expected)) in (kept_copy_paths.len()..).zip(planned_untracked) {
                 let abs = self.snapshot.repo_root.join(&rel);
                 let meta = fs::symlink_metadata(&abs)?;
                 let is_symlink = meta.file_type().is_symlink();
@@ -129,9 +121,7 @@ impl GitSession {
                     // File changed in the microsecond before rename: put the newer version back
                     // immediately and abort rather than discarding it.
                     if move_entry_to_vault(&vault_path, &abs).is_err() {
-                        self.worktree_touched = true;
-                        self.hidden.active = true;
-                        self.hidden.untracked.push(VaultedFile {
+                        self.push_hidden_untracked(VaultedFile {
                             repo_path: rel.clone(),
                             vault_path,
                             is_symlink,
@@ -141,9 +131,7 @@ impl GitSession {
                     }
                     return Err(GitError::ConcurrentModification { path: rel });
                 }
-                self.worktree_touched = true;
-                self.hidden.active = true;
-                self.hidden.untracked.push(VaultedFile {
+                self.push_hidden_untracked(VaultedFile {
                     repo_path: rel.clone(),
                     vault_path,
                     is_symlink,
@@ -154,7 +142,10 @@ impl GitSession {
             }
         }
 
-        Ok(self.hidden.paths.len() + self.hidden.untracked.len())
+        let hidden_count = self
+            .hidden()
+            .map_or(0, |hidden| hidden.paths.len() + hidden.untracked.len());
+        Ok(hidden_count)
     }
 
     /// Tracked files whose unstaged edits [`Self::hide_unstaged`] hides for the same arguments.

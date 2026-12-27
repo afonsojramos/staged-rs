@@ -17,6 +17,7 @@ mod git;
 mod glob;
 mod hash;
 mod inputs;
+mod parallel;
 mod platform;
 mod resolver;
 mod run;

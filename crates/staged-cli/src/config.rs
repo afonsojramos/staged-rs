@@ -1750,4 +1750,23 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
             );
         }
     }
+
+    #[test]
+    fn static_javascript_parser_treats_literal_bom_as_blank_command() {
+        let dir = std::env::temp_dir().join(format!("staged-js-bom-static-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("staged.config.mjs");
+        let text = "export default { lint: { files: '*.ts', fix: '\u{feff}', check: 'lint' } };";
+        fs::write(&path, text).unwrap();
+
+        let parsed = parse_javascript(&path, text, &options(false))
+            .expect("literal U+FEFF must be parsed statically without Node.js")
+            .expect("valid static config");
+        assert_eq!(parsed.rules.rules.len(), 1);
+        assert_eq!(parsed.rules.rules[0].access, Some(Access::Reads));
+        assert_eq!(parsed.rules.rules[0].steps[0][0].title, "lint");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

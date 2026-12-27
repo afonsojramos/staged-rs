@@ -1265,11 +1265,12 @@ fn mistakes_in_a_javascript_rule_are_explained() {
         fs::remove_file(repo.join(name)).unwrap();
     }
 
-    // JavaScript whitespace (\uFEFF) counts as blank when choosing between `fix` and `check`,
-    // whereas non-JS whitespace (\u0085) does not; sparse command arrays never break transport.
+    // JavaScript whitespace (literal U+FEFF for static `js_text`, escaped `\uFEFF` for Node)
+    // counts as blank when choosing between `fix` and `check`, whereas non-JS whitespace
+    // (`\u0085`) does not; sparse command arrays never break transport.
     for text in [
-        "export default { lint: { files: '*.ts', fix: '\\uFEFF', check: './tool.sh bom-static' } };",
-        "const fix = '\\uFEFF'; export default { lint: { files: '*.ts', fix, check: './tool.sh bom-node' } };",
+        "export default { lint: { files: '*.ts', fix: '\u{feff}', check: './tool.sh bom-static' } };",
+        "export default { lint: { files: '*.ts', fix: '\\uFEFF', check: './tool.sh bom-node' } };",
         "export default { lint: { files: '*.ts', fix: Array(1), check: './tool.sh sparse-empty' } };",
         "export default { lint: { files: '*.ts', fix: './tool.sh sparse-fix', check: ['./tool.sh sparse-chk', , './tool.sh sparse-chk2'] } };",
     ] {
@@ -1376,7 +1377,7 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","fix":[],"check":"lint"}}"#,
         r#"{"lint":{"files":"*","fix":"fmt","inputs":[]}}"#,
         r#"{"lint":{"files":"*","check":[["","lint"]]}}"#,
-        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!(a|b)"]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!(a|b)"," !","!\uFEFF"]}}"#,
         r#"{"files":{"files":"*.ts","fix":"fmt"},"fix":{"files":"*.rs","fix":"rustfmt"}}"#,
     ] {
         let (code, err) = parse_with_cli(valid);
@@ -1395,6 +1396,8 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","check":"lint","inputs":["   "]}}"#,
         r#"{"lint":{"files":"*","check":"lint","inputs":["*","!"]}}"#,
         r#"{"lint":{"files":"*","check":"lint","inputs":["*","!   "]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!\u0085"]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","\u0085"]}}"#,
     ] {
         let (code, err) = parse_with_cli(invalid);
         assert_ne!(code, Some(0), "expected CLI to reject {invalid}: {err}");
@@ -1663,7 +1666,9 @@ fn reporter_color_and_buffered_output_behavior() {
     assert_eq!(plain_err.matches("ERR_FAIL").count(), 1, "{plain_err}");
 
     // `--quiet` suppresses runner chrome AND buffered command headers, printing only failure body.
-    let (code, quiet_err) = run_staged(&repo, &["--quiet", "--no-color"]);
+    // Pass `--continue-on-error` so the passing `ok` task completes cleanly rather than being
+    // aborted mid-stdout by `bad` (which would flush a killed command's output).
+    let (code, quiet_err) = run_staged(&repo, &["--quiet", "--continue-on-error", "--no-color"]);
     assert_eq!(code, Some(1), "{quiet_err}");
     let quiet_lines: Vec<&str> = quiet_err.lines().collect();
     assert_eq!(

@@ -1913,36 +1913,182 @@ fn failed_sibling_cancels_active_callback_and_respects_continue_on_error() {
 }
 
 /// Cancellation observed during resolution returns `RunStatus::Cancelled` instead of a resolver
-/// error, while still rolling back hidden edits.
+/// error or `NoMatchingTasks`, calls `finished(false)` once, and restores pre-run backups even
+/// under `BackupMode::StashOnly` (`--no-revert`).
 #[test]
 fn cancelled_resolver_returns_cancelled_status() {
-    struct CancellingImpureResolver;
-    impl CommandResolver for CancellingImpureResolver {
+    struct CancellingResolver {
+        pure: bool,
+        return_empty: bool,
+        overwrite_draft: Option<PathBuf>,
+        finished_calls: Mutex<Vec<bool>>,
+    }
+    impl CommandResolver for CancellingResolver {
         fn is_pure(&self) -> bool {
-            false
+            self.pure
         }
         fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if let Some(draft) = &self.overwrite_draft {
+                fs::write(draft, "generated\n").unwrap();
+            }
             ctx.cancel.cancel();
-            Err(ResolveError::Custom("cancelled".to_owned()))
+            if self.return_empty {
+                Ok(Vec::new())
+            } else {
+                Err(ResolveError::Custom("cancelled".to_owned()))
+            }
+        }
+        fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+            self.finished_calls.lock().unwrap().push(succeeded);
+            Ok(())
         }
     }
 
-    let repo = Repo::new("resolver-cancel");
-    repo.stage_partial();
-    let cancel = CancelToken::new();
-    let outcome = staged_core::run(
-        &repo.options(),
-        &CancellingImpureResolver,
-        &staged_core::NoopEventSink,
-        &cancel,
-    )
-    .unwrap();
-    assert_eq!(outcome.status, RunStatus::Cancelled);
-    assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
-    assert_eq!(
-        fs::read_to_string(repo.root.join("a.txt")).unwrap(),
-        format!("{STAGED}unstaged\n")
-    );
+    for (pure, return_empty, backup) in [
+        (true, false, BackupMode::StashAndRevert),
+        (true, true, BackupMode::StashAndRevert),
+        (false, false, BackupMode::StashAndRevert),
+        (false, true, BackupMode::StashAndRevert),
+        (false, false, BackupMode::StashOnly),
+        (false, true, BackupMode::StashOnly),
+    ] {
+        let repo = Repo::new("resolver-cancel");
+        fs::write(repo.root.join("draft.md"), "base-draft\n").unwrap();
+        repo.git(&["add", "draft.md"]);
+        repo.git(&["commit", "-q", "-m", "add draft"]);
+        repo.stage_partial();
+        fs::write(repo.root.join("draft.md"), "precious-draft\n").unwrap();
+
+        let resolver = CancellingResolver {
+            pure,
+            return_empty,
+            overwrite_draft: (!pure).then(|| repo.root.join("draft.md")),
+            finished_calls: Mutex::new(Vec::new()),
+        };
+        let cancel = CancelToken::new();
+        let outcome = staged_core::run(
+            &repo.options().with_backup(backup),
+            &resolver,
+            &staged_core::NoopEventSink,
+            &cancel,
+        )
+        .unwrap();
+        let ctx_label = format!("pure={pure} empty={return_empty} backup={backup:?}");
+        assert_eq!(outcome.status, RunStatus::Cancelled, "{ctx_label}");
+        assert_eq!(
+            *resolver.finished_calls.lock().unwrap(),
+            vec![false],
+            "{ctx_label}: finished(false) must run exactly once"
+        );
+        assert_eq!(repo.git(&["show", ":a.txt"]), STAGED, "{ctx_label}");
+        assert_eq!(
+            fs::read_to_string(repo.root.join("a.txt")).unwrap(),
+            format!("{STAGED}unstaged\n"),
+            "{ctx_label}"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.root.join("draft.md")).unwrap(),
+            "precious-draft\n",
+            "{ctx_label}: visible draft overwritten by cancelled resolver must be restored"
+        );
+    }
+}
+
+/// Calling `cancel.cancel()` from inside a `TaskCallback` cancels the entire run (both when the
+/// callback returns `success: true` and `success: false`), skips later steps, and rolls back edits.
+#[test]
+fn callback_calling_cancel_cancels_the_run_and_skips_later_steps() {
+    use std::sync::atomic::AtomicBool;
+
+    struct SelfCancellingCallback {
+        succeed: bool,
+    }
+    impl TaskCallback for SelfCancellingCallback {
+        fn run(&self, files: &[String], cancel: &CancelToken) -> CallbackResult {
+            for file in files {
+                fs::write(file, "partial edit\n").unwrap();
+            }
+            cancel.cancel();
+            CallbackResult {
+                success: self.succeed,
+                output: "requested cancel".to_owned(),
+            }
+        }
+    }
+
+    struct MustNotRunCallback(Arc<AtomicBool>);
+    impl TaskCallback for MustNotRunCallback {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
+            self.0.store(true, Ordering::Release);
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+
+    struct TwoStepResolver {
+        succeed: bool,
+        second_ran: Arc<AtomicBool>,
+    }
+    impl CommandResolver for TwoStepResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let files: Vec<String> = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            let steps = vec![
+                vec![TaskAction::Callback {
+                    title: "step-1-cancels".to_owned(),
+                    callback: Arc::new(SelfCancellingCallback {
+                        succeed: self.succeed,
+                    }),
+                    cwd: None,
+                }],
+                vec![TaskAction::Callback {
+                    title: "step-2-skipped".to_owned(),
+                    callback: Arc::new(MustNotRunCallback(Arc::clone(&self.second_ran))),
+                    cwd: None,
+                }],
+            ];
+            Ok(vec![ResolvedTask::new("*.txt", steps, files)])
+        }
+    }
+
+    for succeed in [true, false] {
+        let repo = Repo::new("callback-self-cancel");
+        repo.stage_partial();
+        let second_ran = Arc::new(AtomicBool::new(false));
+        let cancel = CancelToken::new();
+        let outcome = staged_core::run(
+            &repo.options(),
+            &TwoStepResolver {
+                succeed,
+                second_ran: Arc::clone(&second_ran),
+            },
+            &staged_core::NoopEventSink,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.status,
+            RunStatus::Cancelled,
+            "succeed={succeed}: callback cancel must cancel the run"
+        );
+        assert!(cancel.is_cancelled(), "succeed={succeed}");
+        assert!(outcome.task_results[0].cancelled, "succeed={succeed}");
+        assert!(
+            !second_ran.load(Ordering::Acquire),
+            "succeed={succeed}: step 2 must not start after cancellation"
+        );
+        assert_eq!(repo.git(&["show", ":a.txt"]), STAGED, "succeed={succeed}");
+        assert_eq!(
+            fs::read_to_string(repo.root.join("a.txt")).unwrap(),
+            format!("{STAGED}unstaged\n"),
+            "succeed={succeed}"
+        );
+    }
 }
 
 #[test]

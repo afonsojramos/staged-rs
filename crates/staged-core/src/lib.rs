@@ -25,7 +25,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use crate::access::Access;
 pub use crate::cache::CacheMode;
@@ -47,8 +47,12 @@ pub use crate::scheduler::TaskResult;
 /// its own signal handling.
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
+    /// Caller/run cancellation counter. Calling [`Self::cancel`] always increments this shared
+    /// counter, including from inside a [`TaskCallback`].
     signals: Arc<AtomicU32>,
-    parent: Option<Box<Self>>,
+    /// Optional read-only fail-fast abort signal observed by [`Self::is_cancelled`] without
+    /// mutating [`Self::signals`].
+    abort: Option<Arc<AtomicBool>>,
 }
 
 impl CancelToken {
@@ -64,20 +68,22 @@ impl CancelToken {
 
     pub fn is_cancelled(&self) -> bool {
         self.signals() > 0
+            || self
+                .abort
+                .as_deref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     pub(crate) fn signals(&self) -> u32 {
-        self.signals
-            .load(Ordering::Acquire)
-            .saturating_add(self.parent.as_deref().map_or(0, Self::signals))
+        self.signals.load(Ordering::Acquire)
     }
 
-    /// Create a linked token that observes both `self` and its own cancellations without mutating
-    /// `self`. Used internally to propagate fail-fast task aborts to active callbacks.
-    pub(crate) fn child(&self) -> Self {
+    /// Create a view of `self` that also observes `abort` in [`Self::is_cancelled`]. Calling
+    /// [`Self::cancel`] on the returned token still cancels the shared caller token.
+    pub(crate) fn with_abort(&self, abort: Arc<AtomicBool>) -> Self {
         Self {
-            signals: Arc::new(AtomicU32::new(0)),
-            parent: Some(Box::new(self.clone())),
+            signals: Arc::clone(&self.signals),
+            abort: Some(abort),
         }
     }
 }

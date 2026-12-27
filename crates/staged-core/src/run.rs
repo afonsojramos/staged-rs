@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use crate::cache::Store;
@@ -306,13 +306,22 @@ enum Stop {
     Idle(RunStatus),
     /// Code of the resolver failed before any task ran.
     Unresolved(ResolveError),
-    Cancelled,
+    Cancelled {
+        /// True when cancellation happened after backup/hiding but before any task ran, so any
+        /// created backup must still be restored even under `BackupMode::StashOnly`.
+        before_tasks: bool,
+    },
     TaskFailed,
     /// Git dropped its index while tasks ran, so its commit is dead. Staging into that path would
     /// create Git's lock file again, and a commit that survived (its SIGHUP ignored) would record an
     /// empty tree.
     IndexDiscarded(PathBuf),
     Passed,
+}
+
+enum ImpureResolve {
+    Tasks(Vec<ResolvedTask>),
+    Cancelled,
 }
 
 /// What happens to the changes of the tasks at the end of a run.
@@ -381,20 +390,32 @@ impl Run<'_> {
         let ctx = self.context(session, &hidden);
         if self.resolver.is_pure_for(&ctx) {
             let tasks = match self.resolver.resolve(&ctx) {
-                Ok(tasks) => tasks,
-                Err(_) if self.cancel.is_cancelled() => {
+                Ok(_) | Err(_) if self.cancel.is_cancelled() => {
                     let _ = self.resolver.finished(false);
-                    return Ok(Stop::Cancelled.without_tasks());
+                    return Ok(Stop::Idle(RunStatus::Cancelled).without_tasks());
                 }
+                Ok(tasks) => tasks,
                 Err(error) => return Err(error.into()),
             };
             if tasks.is_empty() {
-                self.resolver.finished(true)?;
+                let finished = self.resolver.finished(true);
+                if self.cancel.is_cancelled() {
+                    return Ok(Stop::Idle(RunStatus::Cancelled).without_tasks());
+                }
+                finished?;
                 return Ok(Stop::Idle(RunStatus::NoMatchingTasks).without_tasks());
             }
             let plan = CachePlan::new(options, session, &tasks, self.max_arg_length, sink);
-            if plan.all_cached() && !self.cancel.is_cancelled() {
-                self.resolver.finished(true)?;
+            if self.cancel.is_cancelled() {
+                let _ = self.resolver.finished(false);
+                return Ok(Stop::Idle(RunStatus::Cancelled).without_tasks());
+            }
+            if plan.all_cached() {
+                let finished = self.resolver.finished(true);
+                if self.cancel.is_cancelled() {
+                    return Ok(Stop::Idle(RunStatus::Cancelled).without_tasks());
+                }
+                finished?;
                 return Ok(Work {
                     results: CachePlan::report_all_cached(&tasks, sink),
                     ..Stop::Idle(RunStatus::Success).without_tasks()
@@ -410,15 +431,19 @@ impl Run<'_> {
         let (tasks, plan) = match prepared {
             Some(prepared) => prepared,
             None => match self.resolve_impure(session, &hidden) {
-                Ok(tasks) if tasks.is_empty() => {
+                Ok(ImpureResolve::Cancelled) => {
+                    return Ok(Stop::Cancelled { before_tasks: true }.without_tasks());
+                }
+                Ok(ImpureResolve::Tasks(tasks)) if tasks.is_empty() => {
                     return Ok(Stop::Idle(RunStatus::NoMatchingTasks).without_tasks());
                 }
-                Ok(tasks) => {
+                Ok(ImpureResolve::Tasks(tasks)) => {
                     let plan = CachePlan::new(options, session, &tasks, self.max_arg_length, sink);
+                    if self.cancel.is_cancelled() {
+                        let _ = self.resolver.finished(false);
+                        return Ok(Stop::Cancelled { before_tasks: true }.without_tasks());
+                    }
                     (tasks, plan)
-                }
-                Err(_) if self.cancel.is_cancelled() => {
-                    return Ok(Stop::Cancelled.without_tasks());
                 }
                 Err(error) => return Ok(Stop::Unresolved(error).without_tasks()),
             },
@@ -465,26 +490,34 @@ impl Run<'_> {
         &self,
         session: &mut GitSession,
         hidden: &[String],
-    ) -> Result<Vec<ResolvedTask>, ResolveError> {
+    ) -> Result<ImpureResolve, ResolveError> {
         session.watch_resolver(self.options.change_policy.fails_on_changes());
-        let tasks = self
-            .resolver
-            .resolve(&self.context(session, hidden))
-            .and_then(|tasks| {
-                // Without tasks, a rollback follows, which brings the edits back.
-                if tasks.is_empty() && self.options.backup.creates_backup() {
-                    return Ok(tasks);
-                }
-                let changed = session.edits_changed_by_resolver();
-                if changed.is_empty() {
-                    Ok(tasks)
-                } else {
-                    Err(ResolveError::ChangedEdits(changed.join(", ")))
-                }
-            });
+        let resolved = self.resolver.resolve(&self.context(session, hidden));
+        if self.cancel.is_cancelled() {
+            let _ = self.resolver.finished(false);
+            return Ok(ImpureResolve::Cancelled);
+        }
+        let tasks = resolved.and_then(|tasks| {
+            // Without tasks, a rollback follows, which brings the edits back.
+            if tasks.is_empty() && self.options.backup.creates_backup() {
+                return Ok(tasks);
+            }
+            let changed = session.edits_changed_by_resolver();
+            if changed.is_empty() {
+                Ok(tasks)
+            } else {
+                Err(ResolveError::ChangedEdits(changed.join(", ")))
+            }
+        });
         match tasks {
-            Ok(tasks) if tasks.is_empty() => self.resolver.finished(true).map(|()| tasks),
-            Ok(tasks) => Ok(tasks),
+            Ok(tasks) if tasks.is_empty() => {
+                let finished = self.resolver.finished(true);
+                if self.cancel.is_cancelled() {
+                    return Ok(ImpureResolve::Cancelled);
+                }
+                finished.map(|()| ImpureResolve::Tasks(tasks))
+            }
+            Ok(tasks) => Ok(ImpureResolve::Tasks(tasks)),
             Err(error) => {
                 // The first error says more.
                 let _ = self.resolver.finished(false);
@@ -515,7 +548,7 @@ impl Run<'_> {
             .iter()
             .map(|file| (file.repo_path.as_str(), file))
             .collect();
-        let abort = AtomicBool::new(false);
+        let abort = Arc::new(AtomicBool::new(false));
         let index_lock = session.index_lock();
         let exec = ExecContext {
             repo_root: &session.snapshot().repo_root,
@@ -556,7 +589,9 @@ impl Run<'_> {
         }
 
         let stop = if done.cancelled {
-            Stop::Cancelled
+            Stop::Cancelled {
+                before_tasks: false,
+            }
         } else if done.any_failed {
             // Fixing one rule's failure usually changes files, but a retry of the same state (the
             // failure came from outside, or was a hook that runs after this one) can skip the rest.
@@ -581,13 +616,17 @@ impl Run<'_> {
         let reverts = options.reverts();
         match stop {
             Stop::Passed if self.is_merged => Fate::Staged,
-            Stop::Passed => Fate::Kept,
             // No task ran, so there is nothing to keep, also with `--no-revert`.
             Stop::Idle(_) => Fate::Undone(None),
             Stop::Unresolved(_) if options.backup.creates_backup() => {
                 Fate::Undone(Some(RollbackReason::ResolveFailed))
             }
-            Stop::Cancelled if reverts => Fate::Undone(Some(RollbackReason::Cancelled)),
+            Stop::Cancelled { before_tasks: true } if options.backup.creates_backup() => {
+                Fate::Undone(Some(RollbackReason::Cancelled))
+            }
+            Stop::Cancelled {
+                before_tasks: false,
+            } if reverts => Fate::Undone(Some(RollbackReason::Cancelled)),
             Stop::TaskFailed if reverts => Fate::Undone(Some(RollbackReason::TaskFailed)),
             Stop::IndexDiscarded(_) if reverts => Fate::Undone(None),
             // Like lint-staged (`updateIndexSkipped`), still stage the fixes of the tasks that ran
@@ -595,9 +634,11 @@ impl Run<'_> {
             Stop::TaskFailed if self.is_merged && !options.change_policy.fails_on_changes() => {
                 Fate::Staged
             }
-            Stop::Unresolved(_) | Stop::Cancelled | Stop::TaskFailed | Stop::IndexDiscarded(_) => {
-                Fate::Kept
-            }
+            Stop::Passed
+            | Stop::Unresolved(_)
+            | Stop::Cancelled { .. }
+            | Stop::TaskFailed
+            | Stop::IndexDiscarded(_) => Fate::Kept,
         }
     }
 
@@ -622,7 +663,7 @@ impl Run<'_> {
         let status = match stop {
             Stop::Idle(status) => Ok(status),
             Stop::Passed => Ok(RunStatus::Success),
-            Stop::Cancelled => Ok(RunStatus::Cancelled),
+            Stop::Cancelled { .. } => Ok(RunStatus::Cancelled),
             Stop::TaskFailed => Ok(RunStatus::TaskFailed),
             Stop::Unresolved(error) => Err(error.into()),
             Stop::IndexDiscarded(index) => Err(GitError::IndexDiscarded(index).into()),

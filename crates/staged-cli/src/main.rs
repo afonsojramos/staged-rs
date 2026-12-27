@@ -523,8 +523,11 @@ fn main() -> ExitCode {
             FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
             _ => reporter::SelectionKind::Staged,
         };
-        return match staged_core::plan(&options, resolver.as_ref()) {
+        return match staged_core::plan(&options, resolver.as_ref(), &cancel) {
             Ok(plan) => {
+                if plan.cancelled {
+                    return ExitCode::from(130);
+                }
                 if !cli.quiet {
                     reporter::print_plan(&plan, selection, cli.verbose, colors);
                 }

@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 
 use super::join_scoped;
 use crate::CancelToken;
-use crate::exec::{has_stopped, own_group, signal_group};
+use crate::platform::unix::{
+    SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGTERM, has_stopped, own_group, signal_group,
+};
 
 /// How long a command can still take after a signal. Only a command that hangs needs that long. It
 /// cannot depend on more signals: the first Ctrl+C ends `git commit`, and then the shell gets the
@@ -39,16 +41,6 @@ const GRACE: Duration = Duration::from_secs(1);
 /// How long the signal that ended a command can take to reach this process.
 const DELAY: Duration = Duration::from_secs(1);
 
-const SIGHUP: i32 = 1;
-const SIGINT: i32 = 2;
-const SIGKILL: i32 = 9;
-const SIGTERM: i32 = 15;
-const SIGCONT: i32 = if cfg!(any(target_os = "linux", target_os = "android")) {
-    18
-} else {
-    19
-};
-
 #[derive(Debug)]
 pub(crate) struct Shield {
     cancel: CancelToken,
@@ -62,6 +54,9 @@ pub(crate) struct Shield {
     /// A command needed the terminal. The next ones probably do too, so they all get it, and Ctrl+C
     /// reaches them.
     shares_terminal: AtomicBool,
+    /// Lazily starts the watcher thread on the first shielded command execution so fast exits and
+    /// no-op cleanups never spawn an OS thread.
+    watcher_started: AtomicBool,
     /// Signals the watcher thread to exit immediately when the last `Arc<Shield>` drops.
     shutdown: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -95,7 +90,7 @@ impl Shield {
 
     fn with_patience(cancel: &CancelToken, patience: Duration) -> Arc<Self> {
         let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
-        let shield = Arc::new(Self {
+        Arc::new(Self {
             cancel: cancel.clone(),
             earlier: cancel.signals(),
             signalled: OnceLock::new(),
@@ -103,9 +98,17 @@ impl Shield {
             running: Mutex::default(),
             gave_up: AtomicBool::new(false),
             shares_terminal: AtomicBool::new(false),
-            shutdown: Arc::clone(&shutdown),
-        });
-        let weak = Arc::downgrade(&shield);
+            watcher_started: AtomicBool::new(false),
+            shutdown,
+        })
+    }
+
+    fn ensure_watcher(self: &Arc<Self>) {
+        if self.watcher_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let shutdown = Arc::clone(&self.shutdown);
         let watch = move || {
             let (stopped, wake) = &*shutdown;
             let mut guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
@@ -128,13 +131,17 @@ impl Shield {
         };
         if thread::Builder::new().spawn(watch).is_err() {
             // Nothing would end a command that hangs, except the terminal.
-            shield.shares_terminal.store(true, Ordering::Relaxed);
+            self.shares_terminal.store(true, Ordering::Relaxed);
         }
-        shield
     }
 
     /// Like [`Command::output`], with something to write to stdin. The caller sets up the pipes.
-    pub fn output(&self, mut command: Command, stdin: Option<&[u8]>) -> io::Result<Output> {
+    pub fn output(
+        self: &Arc<Self>,
+        mut command: Command,
+        stdin: Option<&[u8]>,
+    ) -> io::Result<Output> {
+        self.ensure_watcher();
         loop {
             let is_shielded = !self.shares_terminal.load(Ordering::Relaxed);
             command.process_group(if is_shielded { 0 } else { own_group() });

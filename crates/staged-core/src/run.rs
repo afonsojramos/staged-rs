@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use crate::cache::Store;
-use crate::cache::plan::{CachePlan, hidden_paths};
+use crate::cache::plan::{CacheEnv, CachePlan, hidden_paths};
 use crate::exec::{DEFAULT_MAX_ARG_LENGTH, ExecContext};
 use crate::git::changes::TaskChanges;
 use crate::git::inspect::{self, RepoLock, RepoSnapshot};
@@ -21,13 +21,13 @@ use crate::git::settle::{OnConflict, Settled, Staging};
 use crate::git::vault::UNTRACKED_VAULT_DIR_NAME;
 use crate::git::{Git, GitError};
 use crate::{
-    Access, CancelToken, CommandResolver, EngineError, Event, EventSink, FileSelection,
+    Access, BackupRef, CancelToken, CommandResolver, EngineError, Event, EventSink, FileSelection,
     InterruptedBackup, NoopEventSink, RecoveryInfo, ResolveContext, ResolveError, ResolvedTask,
     RollbackReason, RunOptions, RunOutcome, RunStatus, StagedFile, TaskResult, resolver, scheduler,
 };
 
 /// Whether a planned task will be skipped by the cache during execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CacheStatus {
     /// No recorded pass (or caching is off); the task will run.
@@ -40,6 +40,9 @@ pub enum CacheStatus {
     /// One or more `inputs` are obscured by unstaged or untracked edits that will be hidden before
     /// tasks run; execution will check the cache after hiding.
     PendingHide,
+    /// The task declared `inputs`, but they cannot be digested (for example, a pattern matched no
+    /// files or crossed a symlink to a directory). The task will always run.
+    Unusable(String),
 }
 
 /// One task in a [`RunPlan`] returned by [`plan()`].
@@ -67,7 +70,48 @@ pub struct RunPlan {
     pub staged_files: Vec<StagedFile>,
     /// True when the resolver needs to execute dynamic config code (skipped during dry-run).
     pub impure_config: bool,
+    /// True when planning stopped early because `cancel` was triggered.
+    pub cancelled: bool,
+    /// Reason why `--cache` (`CacheMode::All`) cannot skip tasks without `inputs` on this repo.
+    pub cache_unavailable: Option<String>,
     pub tasks: Vec<PlannedTask>,
+}
+
+/// Ensures [`CommandResolver::finished`] is called at most once and always called before rollback
+/// or lock release whenever [`CommandResolver::started`] ran.
+struct ResolverGuard<'a> {
+    resolver: &'a dyn CommandResolver,
+    finished: bool,
+}
+
+impl<'a> ResolverGuard<'a> {
+    fn new(resolver: &'a dyn CommandResolver) -> Self {
+        Self {
+            resolver,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, succeeded: bool) -> Result<(), ResolveError> {
+        if self.finished {
+            return Ok(());
+        }
+        self.finished = true;
+        self.resolver.finished(succeeded)
+    }
+
+    fn finish_ignored(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            let _ = self.resolver.finished(false);
+        }
+    }
+}
+
+impl Drop for ResolverGuard<'_> {
+    fn drop(&mut self) {
+        self.finish_ignored();
+    }
 }
 
 /// Remove the worktree's cached task results while holding the repository run lock.
@@ -81,66 +125,136 @@ pub fn clear_cache(cwd: &Path, repo_root: Option<&Path>) -> Result<bool, GitErro
 
 /// Inspect the repository and compute which tasks would run, in what dependency order, and which
 /// would be skipped by the cache, without creating backups, hiding files, or running commands.
-pub fn plan(options: &RunOptions, resolver: &dyn CommandResolver) -> Result<RunPlan, EngineError> {
+pub fn plan(
+    options: &RunOptions,
+    resolver: &dyn CommandResolver,
+    cancel: &CancelToken,
+) -> Result<RunPlan, EngineError> {
     let search_dir = options.repo_root.as_deref().unwrap_or(&options.cwd);
     let (repo_root, git_dir) = inspect::resolve_repo_paths(search_dir)?;
-    let lock = RepoLock::acquire(&git_dir)?;
+    let _lock = RepoLock::acquire(&git_dir)?;
+    if cancel.is_cancelled() {
+        return Ok(RunPlan {
+            repo_root,
+            staged_files: Vec::new(),
+            impure_config: false,
+            cancelled: true,
+            cache_unavailable: None,
+            tasks: Vec::new(),
+        });
+    }
     resolver.started(&repo_root);
+    let mut resolver_guard = ResolverGuard::new(resolver);
 
     let snapshot = inspect_repo(options, repo_root, git_dir, true)?;
     let repo_root_out = snapshot.repo_root.clone();
     let staged_files_out = snapshot.status.staged_files.clone();
-    if staged_files_out.is_empty() {
+    if cancel.is_cancelled() {
+        resolver_guard.finish_ignored();
         return Ok(RunPlan {
             repo_root: repo_root_out,
             staged_files: staged_files_out,
             impure_config: false,
+            cancelled: true,
+            cache_unavailable: None,
+            tasks: Vec::new(),
+        });
+    }
+    if staged_files_out.is_empty() {
+        resolver_guard.finish(true)?;
+        return Ok(RunPlan {
+            repo_root: repo_root_out,
+            staged_files: staged_files_out,
+            impure_config: false,
+            cancelled: false,
+            cache_unavailable: None,
             tasks: Vec::new(),
         });
     }
 
     let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
-    let cancel = CancelToken::new();
     let is_merged = snapshot.status.unmerged.is_empty();
-    let session = GitSession::begin_read_only(snapshot, lock, options, &cancel);
+    let mut git = Git::new(&snapshot.repo_root).with_no_optional_locks();
+    if let Some(ref idx) = snapshot.explicit_index_env {
+        git = git.with_index(idx);
+    }
     let hidden = if is_merged {
-        hidden_paths(options, &session)
+        hidden_paths(options, &snapshot)
     } else {
         Vec::new()
     };
     let ctx = ResolveContext {
-        repo_root: &session.snapshot().repo_root,
+        repo_root: &snapshot.repo_root,
         cwd: &options.cwd,
-        staged_files: &session.snapshot().status.staged_files,
+        staged_files: &snapshot.status.staged_files,
         max_arg_length,
         hidden: &hidden,
         hides_untracked: options.hide.hides_untracked(),
-        cancel: &cancel,
+        cancel,
     };
 
     if !resolver.is_pure_for(&ctx) {
-        resolver.finished(true)?;
+        let finished = resolver_guard.finish(!cancel.is_cancelled());
+        if cancel.is_cancelled() {
+            return Ok(RunPlan {
+                repo_root: repo_root_out,
+                staged_files: staged_files_out,
+                impure_config: true,
+                cancelled: true,
+                cache_unavailable: None,
+                tasks: Vec::new(),
+            });
+        }
+        finished?;
         return Ok(RunPlan {
             repo_root: repo_root_out,
             staged_files: staged_files_out,
             impure_config: true,
+            cancelled: false,
+            cache_unavailable: None,
             tasks: Vec::new(),
         });
     }
 
-    let planned = resolver.resolve(&ctx)?;
-    resolver.finished(true)?;
+    let planned = match resolver.resolve(&ctx) {
+        Ok(_) | Err(_) if cancel.is_cancelled() => {
+            resolver_guard.finish_ignored();
+            return Ok(RunPlan {
+                repo_root: repo_root_out,
+                staged_files: staged_files_out,
+                impure_config: false,
+                cancelled: true,
+                cache_unavailable: None,
+                tasks: Vec::new(),
+            });
+        }
+        Ok(planned) => planned,
+        Err(error) => {
+            resolver_guard.finish_ignored();
+            return Err(error.into());
+        }
+    };
+    resolver_guard.finish(true)?;
     if planned.is_empty() {
         return Ok(RunPlan {
             repo_root: repo_root_out,
             staged_files: staged_files_out,
             impure_config: false,
+            cancelled: false,
+            cache_unavailable: None,
             tasks: Vec::new(),
         });
     }
 
-    let cache_plan = CachePlan::new(options, &session, &planned, max_arg_length, &NoopEventSink);
+    let mut cache_plan = CachePlan::new(
+        options,
+        CacheEnv::read_only(&git, &snapshot),
+        &planned,
+        max_arg_length,
+        &NoopEventSink,
+    );
     let all_cached = cache_plan.all_cached();
+    let cache_unavailable = cache_plan.cache_unavailable.take();
     let mut waits_for = vec![Vec::new(); planned.len()];
     for (producer, node) in cache_plan.order.iter().enumerate() {
         for &dependent in &node.dependents {
@@ -165,6 +279,12 @@ pub fn plan(options: &RunOptions, resolver: &dyn CommandResolver) -> Result<RunP
                 .unwrap_or(false)
             {
                 CacheStatus::PendingHide
+            } else if let Some(reason) = cache_plan
+                .unusable_inputs
+                .get_mut(task_index)
+                .and_then(Option::take)
+            {
+                CacheStatus::Unusable(reason)
             } else {
                 CacheStatus::Miss
             };
@@ -192,6 +312,8 @@ pub fn plan(options: &RunOptions, resolver: &dyn CommandResolver) -> Result<RunP
         repo_root: repo_root_out,
         staged_files: staged_files_out,
         impure_config: false,
+        cancelled: false,
+        cache_unavailable,
         tasks,
     })
 }
@@ -211,6 +333,7 @@ pub fn run(
     let lock = RepoLock::acquire(&git_dir)?;
     report_interrupted_runs(&lock, &repo_root, &git_dir, sink);
     resolver.started(&repo_root);
+    let mut resolver_guard = ResolverGuard::new(resolver);
 
     let snapshot = inspect_repo(options, repo_root, git_dir, false)?;
     sink.on_event(Event::RepoInspected {
@@ -229,8 +352,12 @@ pub fn run(
     };
     let mut session = GitSession::begin(snapshot, lock, options, cancel);
     let outcome = run
-        .execute(&mut session)
-        .map_err(|error| with_rollback(error, session.abandon()))?;
+        .execute(&mut session, &mut resolver_guard)
+        .map_err(|error| {
+            resolver_guard.finish_ignored();
+            with_rollback(error, session.abandon())
+        })?;
+    resolver_guard.finish_ignored();
     sink.on_event(Event::Completed {
         status: outcome.status,
         duration: started.elapsed(),
@@ -248,7 +375,9 @@ fn inspect_repo(
     let cwd = &options.cwd;
     let hide_all = options.hide.hides_untracked();
     let mut snapshot = match &options.selection {
-        FileSelection::All => inspect::inspect_all(repo_root, git_dir, cwd, no_optional_locks)?,
+        FileSelection::All => {
+            inspect::inspect_all(repo_root, git_dir, cwd, hide_all, no_optional_locks)?
+        }
         FileSelection::Diff { range, diff_filter } => {
             let range = resolver::split_shell_words(range);
             inspect::inspect_diff(
@@ -257,6 +386,7 @@ fn inspect_repo(
                 cwd,
                 &range,
                 diff_filter.as_deref().unwrap_or("ACMR"),
+                hide_all,
                 no_optional_locks,
             )?
         }
@@ -269,9 +399,6 @@ fn inspect_repo(
             no_optional_locks,
         )?,
     };
-    if hide_all && options.selection.chooses_files() {
-        snapshot.status.untracked_files = inspect::list_untracked(&snapshot, no_optional_locks)?;
-    }
     // Git can neither back up, hide, nor stage anything next to a file with conflicts.
     if options.backup.creates_backup() || options.hide.hides_all_unstaged() {
         snapshot.status = snapshot.status.merged()?;
@@ -356,13 +483,17 @@ impl Stop {
 }
 
 impl Run<'_> {
-    fn execute(&self, session: &mut GitSession) -> Result<RunOutcome, EngineError> {
+    fn execute(
+        &self,
+        session: &mut GitSession,
+        resolver_guard: &mut ResolverGuard<'_>,
+    ) -> Result<RunOutcome, EngineError> {
         let Work {
             stop,
             results,
             targeted,
             plan,
-        } = self.work(session)?;
+        } = self.work(session, resolver_guard)?;
         let outcome = self.end(session, stop, &targeted, results)?;
         if let Some(mut plan) = plan
             && outcome.status == RunStatus::Success
@@ -373,13 +504,22 @@ impl Run<'_> {
     }
 
     /// Find the tasks, hide what they must not see, and run them.
-    fn work(&self, session: &mut GitSession) -> Result<Work, EngineError> {
+    fn work(
+        &self,
+        session: &mut GitSession,
+        resolver_guard: &mut ResolverGuard<'_>,
+    ) -> Result<Work, EngineError> {
         let &Self { options, sink, .. } = self;
         if session.snapshot().status.staged_files.is_empty() {
+            let finished = resolver_guard.finish(true);
+            if self.cancel.is_cancelled() {
+                return Ok(Stop::Idle(RunStatus::Cancelled).without_tasks());
+            }
+            finished?;
             return Ok(Stop::Idle(RunStatus::NoStagedFiles).without_tasks());
         }
         let hidden = if self.is_merged {
-            hidden_paths(options, session)
+            hidden_paths(options, session.snapshot())
         } else {
             Vec::new()
         };
@@ -391,27 +531,36 @@ impl Run<'_> {
         if self.resolver.is_pure_for(&ctx) {
             let tasks = match self.resolver.resolve(&ctx) {
                 Ok(_) | Err(_) if self.cancel.is_cancelled() => {
-                    let _ = self.resolver.finished(false);
+                    resolver_guard.finish_ignored();
                     return Ok(Stop::Idle(RunStatus::Cancelled).without_tasks());
                 }
                 Ok(tasks) => tasks,
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    resolver_guard.finish_ignored();
+                    return Err(error.into());
+                }
             };
             if tasks.is_empty() {
-                let finished = self.resolver.finished(true);
+                let finished = resolver_guard.finish(true);
                 if self.cancel.is_cancelled() {
                     return Ok(Stop::Idle(RunStatus::Cancelled).without_tasks());
                 }
                 finished?;
                 return Ok(Stop::Idle(RunStatus::NoMatchingTasks).without_tasks());
             }
-            let plan = CachePlan::new(options, session, &tasks, self.max_arg_length, sink);
+            let plan = CachePlan::new(
+                options,
+                CacheEnv::from_session(session),
+                &tasks,
+                self.max_arg_length,
+                sink,
+            );
             if self.cancel.is_cancelled() {
-                let _ = self.resolver.finished(false);
+                resolver_guard.finish_ignored();
                 return Ok(Stop::Idle(RunStatus::Cancelled).without_tasks());
             }
             if plan.all_cached() {
-                let finished = self.resolver.finished(true);
+                let finished = resolver_guard.finish(true);
                 if self.cancel.is_cancelled() {
                     return Ok(Stop::Idle(RunStatus::Cancelled).without_tasks());
                 }
@@ -424,13 +573,18 @@ impl Run<'_> {
             prepared = Some((tasks, plan));
         }
 
-        self.hide(session)?;
+        let hid_files = self.hide(session)?;
 
         // Any other resolver, such as functions in JavaScript, runs when the unstaged work is backed
         // up and hidden.
         let (tasks, plan) = match prepared {
-            Some(prepared) => prepared,
-            None => match self.resolve_impure(session, &hidden) {
+            Some((tasks, mut plan)) => {
+                if hid_files {
+                    plan.invalidate_snapshot();
+                }
+                (tasks, plan)
+            }
+            None => match self.resolve_impure(session, &hidden, resolver_guard) {
                 Ok(ImpureResolve::Cancelled) => {
                     return Ok(Stop::Cancelled { before_tasks: true }.without_tasks());
                 }
@@ -438,17 +592,40 @@ impl Run<'_> {
                     return Ok(Stop::Idle(RunStatus::NoMatchingTasks).without_tasks());
                 }
                 Ok(ImpureResolve::Tasks(tasks)) => {
-                    let plan = CachePlan::new(options, session, &tasks, self.max_arg_length, sink);
+                    let plan = CachePlan::new(
+                        options,
+                        CacheEnv::from_session(session),
+                        &tasks,
+                        self.max_arg_length,
+                        sink,
+                    );
                     if self.cancel.is_cancelled() {
-                        let _ = self.resolver.finished(false);
+                        resolver_guard.finish_ignored();
                         return Ok(Stop::Cancelled { before_tasks: true }.without_tasks());
+                    }
+                    // When all resolved tasks are already cached and `--check`/`--fail-on-changes`
+                    // does not need to audit tracked files that config code might have mutated,
+                    // finish the resolver and restore without running the scheduler.
+                    if plan.all_cached() && !options.change_policy.fails_on_changes() {
+                        let finished = resolver_guard.finish(true);
+                        if self.cancel.is_cancelled() {
+                            return Ok(Stop::Cancelled { before_tasks: true }.without_tasks());
+                        }
+                        if let Err(error) = finished {
+                            sink.on_event(Event::ResolverFailed { error: &error });
+                            return Ok(Stop::TaskFailed.without_tasks());
+                        }
+                        return Ok(Work {
+                            results: CachePlan::report_all_cached(&tasks, sink),
+                            ..Stop::Idle(RunStatus::Success).without_tasks()
+                        });
                     }
                     (tasks, plan)
                 }
                 Err(error) => return Ok(Stop::Unresolved(error).without_tasks()),
             },
         };
-        self.run_tasks(session, &tasks, plan)
+        self.run_tasks(session, &tasks, plan, resolver_guard)
     }
 
     fn context<'a>(&'a self, session: &'a GitSession, hidden: &'a [String]) -> ResolveContext<'a> {
@@ -465,7 +642,8 @@ impl Run<'_> {
 
     /// Back up everything, and hide unstaged changes. Even with `--no-stash`, those of partially
     /// staged files are hidden, unless `--no-hide-partially-staged` is set, as in lint-staged 17.
-    fn hide(&self, session: &mut GitSession) -> Result<(), GitError> {
+    /// Returns `true` if any tracked or untracked file on disk was hidden.
+    fn hide(&self, session: &mut GitSession) -> Result<bool, GitError> {
         let &Self { options, sink, .. } = self;
         let creates_backup = options.backup.creates_backup();
         if creates_backup && let Some(backup_ref) = session.create_backup()? {
@@ -473,16 +651,18 @@ impl Run<'_> {
                 backup_ref: &backup_ref,
             });
         }
+        let mut hid_files = false;
         if self.is_merged {
             let file_count = session.hide_unstaged(
                 options.hide.hides_partially_staged(),
                 options.hide.hides_all_unstaged(),
             )?;
-            if creates_backup || file_count > 0 {
+            hid_files = file_count > 0;
+            if creates_backup || hid_files {
                 sink.on_event(Event::UnstagedHidden { file_count });
             }
         }
-        Ok(())
+        Ok(hid_files)
     }
 
     /// Without tasks, or after an error, the resolver is finished.
@@ -490,11 +670,12 @@ impl Run<'_> {
         &self,
         session: &mut GitSession,
         hidden: &[String],
+        resolver_guard: &mut ResolverGuard<'_>,
     ) -> Result<ImpureResolve, ResolveError> {
         session.watch_resolver(self.options.change_policy.fails_on_changes());
         let resolved = self.resolver.resolve(&self.context(session, hidden));
         if self.cancel.is_cancelled() {
-            let _ = self.resolver.finished(false);
+            resolver_guard.finish_ignored();
             return Ok(ImpureResolve::Cancelled);
         }
         let tasks = resolved.and_then(|tasks| {
@@ -511,7 +692,7 @@ impl Run<'_> {
         });
         match tasks {
             Ok(tasks) if tasks.is_empty() => {
-                let finished = self.resolver.finished(true);
+                let finished = resolver_guard.finish(true);
                 if self.cancel.is_cancelled() {
                     return Ok(ImpureResolve::Cancelled);
                 }
@@ -520,7 +701,7 @@ impl Run<'_> {
             Ok(tasks) => Ok(ImpureResolve::Tasks(tasks)),
             Err(error) => {
                 // The first error says more.
-                let _ = self.resolver.finished(false);
+                resolver_guard.finish_ignored();
                 Err(error)
             }
         }
@@ -532,12 +713,13 @@ impl Run<'_> {
         session: &mut GitSession,
         tasks: &[ResolvedTask],
         mut plan: CachePlan,
+        resolver_guard: &mut ResolverGuard<'_>,
     ) -> Result<Work, EngineError> {
         let &Self { options, sink, .. } = self;
         if let Err(error) =
             session.snapshot_pre_task_worktree(options.change_policy.fails_on_staged_changes())
         {
-            let _ = self.resolver.finished(false);
+            resolver_guard.finish_ignored();
             return Err(error.into());
         }
 
@@ -571,7 +753,7 @@ impl Run<'_> {
             inputs: inputs_cache.as_ref(),
         };
         let mut done = scheduler::run_tasks(tasks, &repo_to_file, &schedule, &exec);
-        if let Err(error) = self.resolver.finished(!done.cancelled && !done.any_failed) {
+        if let Err(error) = resolver_guard.finish(!done.cancelled && !done.any_failed) {
             if self.cancel.is_cancelled() {
                 done.cancelled = true;
             } else if !done.any_failed {
@@ -650,7 +832,9 @@ impl Run<'_> {
         targeted: &BTreeSet<String>,
         task_results: Vec<TaskResult>,
     ) -> Result<RunOutcome, EngineError> {
-        session.start_to_end();
+        if !matches!(stop, Stop::Idle(_)) || session.needs_cleanup() {
+            session.start_to_end();
+        }
         let fate = self.fate(&stop);
         let passed = matches!(stop, Stop::Passed);
         let ended = match self.end_with(session, fate, passed, targeted) {
@@ -815,8 +999,14 @@ fn report_interrupted_runs(
                     run_dir: kept.run_dir.clone(),
                     vault_dir,
                     vault_manifest,
-                    backup_ref: kept.backup_ref.clone(),
-                    backup_commit: kept.backup_commit.clone(),
+                    backup_ref: kept
+                        .backup_ref
+                        .as_ref()
+                        .zip(kept.backup_commit.as_ref())
+                        .map(|(name, commit)| BackupRef {
+                            name: name.clone(),
+                            commit: commit.clone(),
+                        }),
                     diff_base: kept.diff_base.clone(),
                     files: kept.files.clone(),
                     untracked_files: kept.untracked.clone(),

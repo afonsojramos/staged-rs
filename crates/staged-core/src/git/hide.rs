@@ -5,12 +5,14 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
+use super::inspect::RepoSnapshot;
 use super::session::GitSession;
 use super::vault::{
     RawEntryFingerprint, UNTRACKED_VAULT_DIR_NAME, VaultedFile, move_entry_to_vault,
     prune_empty_parents, raw_entry_fingerprint,
 };
 use super::{CHECK_OUT, GitError, encode_nul_paths};
+use crate::HideMode;
 
 impl GitSession {
     /// Phase 3: Check out exact staged snapshots for tracked files that have unstaged changes.
@@ -161,13 +163,25 @@ impl GitSession {
         hide_partially_staged: bool,
         hide_all_unstaged: bool,
     ) -> Vec<String> {
-        if hide_all_unstaged || self.policy.include_untracked {
-            self.snapshot.status.unstaged_tracked.clone()
+        let hide = if hide_all_unstaged || self.policy.include_untracked {
+            HideMode::Unstaged
         } else if hide_partially_staged {
-            self.snapshot.status.partially_staged.clone()
+            HideMode::PartiallyStaged
         } else {
-            Vec::new()
-        }
+            HideMode::None
+        };
+        tracked_paths_to_hide(&self.snapshot, hide)
+    }
+}
+
+/// Tracked paths whose unstaged edits a run with `hide` hides from tasks.
+pub(crate) fn tracked_paths_to_hide(snapshot: &RepoSnapshot, hide: HideMode) -> Vec<String> {
+    if hide.hides_all_unstaged() {
+        snapshot.status.unstaged_tracked.clone()
+    } else if hide.hides_partially_staged() {
+        snapshot.status.partially_staged.clone()
+    } else {
+        Vec::new()
     }
 }
 

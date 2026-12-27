@@ -1,6 +1,6 @@
 pub(crate) mod backup;
 pub(crate) mod changes;
-mod hide;
+pub(crate) mod hide;
 pub(crate) mod inspect;
 pub(crate) mod interrupted;
 mod merge;
@@ -211,7 +211,7 @@ impl std::error::Error for GitError {
             | Self::UntrackedNotRestored { source, .. } => Some(source),
             Self::IndexNotRestored { source, .. }
             | Self::FilesNotRestored { source, .. }
-            | Self::ChangesUnknown { source, .. } => Some(source),
+            | Self::ChangesUnknown { source, .. } => Some(source.as_ref()),
             Self::InvalidUtf8(err) => Some(err),
             Self::NotARepo
             | Self::AlreadyLocked(_)

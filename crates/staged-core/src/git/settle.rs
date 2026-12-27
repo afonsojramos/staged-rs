@@ -22,47 +22,75 @@ pub(super) const EMPTY_TREE_OID_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fb
 pub(super) const EMPTY_TREE_OID_SHA256: &str =
     "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
+/// A pinned backup ref (`refs/staged-backup/<id>`) paired with its observed commit OID so ref
+/// operations stay guarded against concurrent repointing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BackupRef {
+    /// Ref name (`refs/staged-backup/<id>`).
+    pub name: String,
+    /// Commit OID the ref pointed at when created or observed.
+    pub commit: String,
+}
+
+impl BackupRef {
+    /// Suggested Git command to delete this backup ref, pinned to its observed commit OID so a
+    /// repointed ref is never deleted.
+    pub fn delete_command(&self) -> String {
+        format!("git update-ref --no-deref -d {} {}", self.name, self.commit)
+    }
+}
+
+/// Preserved backup directory and optional pinned ref kept when a conflict does not roll back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PreservedBackup {
+    /// Run directory kept with the backup (backup index and scratch files). Delete it together
+    /// with [`Self::backup_ref`] after recovering.
+    pub dir: PathBuf,
+    /// Pinned backup ref and commit OID, or `None` for `--no-stash` runs.
+    pub backup_ref: Option<BackupRef>,
+    /// `git stash apply --index <commit>` restores the pre-run index and working tree onto a
+    /// clean checkout of the same `HEAD`. False for `--no-stash` runs and initial commits (which
+    /// have no `HEAD`).
+    pub stash_compatible: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RecoveryInfo {
     /// Guaranteed to remain on disk when `Some` (never deleted before reporting).
     pub patch_path: Option<PathBuf>,
-    pub backup_ref: Option<String>,
-    /// Commit the backup ref pointed at when the run created it. Still valid for recovery if the
-    /// ref is later deleted or repointed.
-    pub backup_commit: Option<String>,
-    /// `git stash apply --index <backup>` restores the pre-run index and working tree onto a
-    /// clean checkout of the same `HEAD`. False for initial commits, which have no `HEAD`.
-    pub stash_compatible: bool,
     /// The run restores the original index and working tree, so nothing but the patch is left.
     /// [`Event::MergeConflict`](crate::Event::MergeConflict) comes before that, and the run ends with
     /// an error if it does not work. False when the run does not revert, and conflicted files keep the
-    /// task's version.
+    /// task's version alongside [`Self::backup`].
     pub restored: bool,
-    /// Run directory kept with the backup (backup index and scratch files). Delete it together
-    /// with `backup_ref` after recovering.
-    pub backup_dir: Option<PathBuf>,
+    /// Preserved backup directory and optional pinned ref. Always `None` when [`Self::restored`] is
+    /// `true`.
+    pub backup: Option<PreservedBackup>,
     pub conflicted_files: Vec<String>,
 }
 
 impl RecoveryInfo {
-    /// Suggested Git command to apply the backup stash onto a clean worktree at `HEAD`, when the
-    /// backup commit is stash-compatible.
+    /// Suggested Git command to apply the backup stash onto a clean worktree at `HEAD`, when a
+    /// stash-compatible backup was preserved.
     pub fn stash_apply_command(&self) -> Option<String> {
-        self.stash_compatible
-            .then_some(self.backup_commit.as_deref())
-            .flatten()
-            .map(|commit| format!("git stash apply --index {commit}"))
+        let backup = self.backup.as_ref()?;
+        let backup_ref = backup
+            .stash_compatible
+            .then_some(backup.backup_ref.as_ref())?;
+        backup_ref.map(|r| format!("git stash apply --index {}", r.commit))
     }
 
     /// Suggested Git command to remove the preserved backup ref after recovery, pinned to the
     /// original backup commit so a repointed ref is never deleted.
     pub fn delete_ref_command(&self) -> Option<String> {
-        let backup_ref = self.backup_ref.as_deref()?;
-        let backup_commit = self.backup_commit.as_deref()?;
-        Some(format!(
-            "git update-ref --no-deref -d {backup_ref} {backup_commit}"
-        ))
+        self.backup
+            .as_ref()?
+            .backup_ref
+            .as_ref()
+            .map(BackupRef::delete_command)
     }
 }
 
@@ -236,15 +264,29 @@ impl GitSession {
         conflicts: Conflicts,
         on_conflict: OnConflict,
     ) -> RecoveryInfo {
-        let backup = self.backup.as_ref();
-        let kept = backup.filter(|_| on_conflict == OnConflict::Keep);
+        let kept = self
+            .backup
+            .as_ref()
+            .filter(|_| on_conflict == OnConflict::Keep);
+        let backup = kept.map(|backup| {
+            let backup_ref = backup
+                .backup_ref
+                .as_ref()
+                .zip(backup.backup_commit.as_ref())
+                .map(|(name, commit)| BackupRef {
+                    name: name.clone(),
+                    commit: commit.clone(),
+                });
+            PreservedBackup {
+                dir: backup.run_dir.clone(),
+                stash_compatible: backup.stash_compatible && backup_ref.is_some(),
+                backup_ref,
+            }
+        });
         RecoveryInfo {
             patch_path: Some(patch),
-            backup_ref: kept.and_then(|backup| backup.backup_ref.clone()),
-            backup_commit: kept.and_then(|backup| backup.backup_commit.clone()),
-            stash_compatible: backup.is_some_and(|backup| backup.stash_compatible),
             restored: on_conflict == OnConflict::Stop,
-            backup_dir: kept.map(|backup| backup.run_dir.clone()),
+            backup,
             conflicted_files: [conflicts.tracked, conflicts.untracked].concat(),
         }
     }

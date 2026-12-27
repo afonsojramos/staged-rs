@@ -412,6 +412,7 @@ impl CommandResolver for DiscoveredConfigResolver {
     }
 
     fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+        self.listing.stop_and_join();
         self.programs.finished(succeeded)
     }
 

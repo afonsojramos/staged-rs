@@ -3,10 +3,43 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::git::Git;
+use crate::git::hide::tracked_paths_to_hide;
+use crate::git::inspect::RepoSnapshot;
 use crate::git::session::GitSession;
 use crate::{
     Access, CacheMode, Event, EventSink, ResolvedTask, RunOptions, TaskResult, cache, scheduler,
 };
+
+/// Read-only view of the repository state needed to plan caching without requiring a mutable
+/// [`GitSession`].
+#[derive(Clone, Copy)]
+pub(crate) struct CacheEnv<'a> {
+    pub git: &'a Git,
+    pub snapshot: &'a RepoSnapshot,
+    pub is_hidden: bool,
+    pub has_hidden_untracked: bool,
+}
+
+impl<'a> CacheEnv<'a> {
+    pub(crate) fn from_session(session: &'a GitSession) -> Self {
+        Self {
+            git: session.git(),
+            snapshot: session.snapshot(),
+            is_hidden: session.is_hidden(),
+            has_hidden_untracked: session.has_hidden_untracked(),
+        }
+    }
+
+    pub(crate) fn read_only(git: &'a Git, snapshot: &'a RepoSnapshot) -> Self {
+        Self {
+            git,
+            snapshot,
+            is_hidden: false,
+            has_hidden_untracked: false,
+        }
+    }
+}
 
 /// Which tasks a run can skip, how to remember the ones that pass, and which ones wait for others.
 pub(crate) struct CachePlan {
@@ -18,75 +51,100 @@ pub(crate) struct CachePlan {
     pub cached: Vec<bool>,
     /// Per task: `inputs` lookup could not complete before hiding unstaged/untracked edits.
     pub deferred_by_hidden: Vec<bool>,
+    /// Per task: reason why declared `inputs` could not be digested, if any.
+    pub unusable_inputs: Vec<Option<String>>,
+    /// Reason why `--cache` (`CacheMode::All`) was unavailable for this run, if any.
+    pub cache_unavailable: Option<String>,
     pub order: Vec<scheduler::DagNode>,
+    /// Reusable quiescent snapshot captured during planning when nothing was obscured by hiding.
+    initial_snapshot: Option<Arc<cache::inputs::InputsSnapshot>>,
 }
 
 impl CachePlan {
     pub fn new(
         options: &RunOptions,
-        session: &GitSession,
+        env: CacheEnv<'_>,
         tasks: &[ResolvedTask],
         max_arg_length: usize,
         sink: &dyn EventSink,
     ) -> Self {
-        let snapshot = session.snapshot();
+        let snapshot = env.snapshot;
         let mut plan = Self {
             store: cache::Store::open(&snapshot.git_dir),
             state: None,
             keys: vec![None; tasks.len()],
             cached: vec![false; tasks.len()],
             deferred_by_hidden: vec![false; tasks.len()],
+            unusable_inputs: vec![None; tasks.len()],
+            cache_unavailable: None,
             order: scheduler::plan_order(tasks),
+            initial_snapshot: None,
         };
         let needs_state = tasks.iter().any(|task| task.skippable_by().is_none());
         let has_inputs = tasks.iter().any(|task| task.skippable_by().is_some());
         let capture_state =
             options.cache == CacheMode::All && needs_state && !options.selection.chooses_files();
+        let hidden = hidden_paths(options, snapshot);
         // When both whole-repo state and `inputs` rules are checked in this plan, share one
         // `git ls-files` listing across both instead of spawning Git twice.
         let shared_snapshot = if capture_state && has_inputs {
-            cache::RepoListing::capture(session.git())
+            cache::RepoListing::capture(env.git)
                 .map(|listing| Arc::new(cache::inputs::InputsSnapshot::from_listing(listing)))
         } else {
             None
         };
         if capture_state {
-            let hidden = hidden_paths(options, session);
             match cache::RunState::capture(
-                session.git(),
+                env.git,
                 snapshot,
-                visibility(options, session, &hidden),
+                visibility(options, env, &hidden),
                 &options.task_env,
                 shared_snapshot.as_ref().map(|snap| snap.listed_bytes()),
             ) {
                 Ok(state) => plan.state = Some(state),
-                Err(reason) => sink.on_event(Event::CacheUnavailable { reason }),
+                Err(reason) => {
+                    plan.cache_unavailable = Some(reason.to_owned());
+                    sink.on_event(Event::CacheUnavailable { reason });
+                }
             }
         }
         // What a hidden file looks like to a task is unknown until it is hidden.
-        let hidden = hidden_paths(options, session);
-        let not_visible: HashSet<&str> = if session.is_hidden() {
+        let not_visible: HashSet<&str> = if env.is_hidden {
             HashSet::new()
         } else {
-            let untracked = visibility(options, session, &hidden).hidden_untracked;
+            let untracked = visibility(options, env, &hidden).hidden_untracked;
             hidden.iter().chain(untracked).map(String::as_str).collect()
         };
-        if let Some(inputs) =
-            plan.inputs_cache_with_snapshot(options, session, max_arg_length, shared_snapshot)
-        {
-            let mut cached = vec![false; tasks.len()];
-            let mut deferred = vec![false; tasks.len()];
-            for (index, task) in tasks.iter().enumerate() {
-                match inputs.key_shared(task, &not_visible) {
-                    Ok(key) => cached[index] = inputs.passed_before(&key),
-                    Err(cache::inputs::NoDigest::BlockedByHidden) => {
-                        deferred[index] = true;
+        let inputs_check = plan
+            .inputs_cache_with_snapshot(options, env.git, snapshot, max_arg_length, shared_snapshot)
+            .map(|inputs| {
+                let mut cached = vec![false; tasks.len()];
+                let mut deferred = vec![false; tasks.len()];
+                let mut unusable = vec![None; tasks.len()];
+                for (index, task) in tasks.iter().enumerate() {
+                    match inputs.key_shared(task, &not_visible) {
+                        Ok(key) => cached[index] = inputs.passed_before(&key),
+                        Err(cache::inputs::NoDigest::BlockedByHidden) => {
+                            deferred[index] = true;
+                        }
+                        Err(cache::inputs::NoDigest::Because(reason)) => {
+                            unusable[index] = Some(reason);
+                        }
+                        Err(cache::inputs::NoDigest::NotRemembered) => {}
                     }
-                    Err(_) => {}
                 }
-            }
+                // Reuse this quiescent snapshot in `run_tasks` when nothing still awaits hiding.
+                let initial_snapshot = not_visible
+                    .is_empty()
+                    .then(|| inputs.current_snapshot())
+                    .flatten();
+                (cached, deferred, unusable, initial_snapshot)
+            });
+        if let Some((cached, deferred, unusable, initial_snapshot)) = inputs_check {
             plan.cached = cached;
             plan.deferred_by_hidden = deferred;
+            plan.unusable_inputs = unusable;
+            plan.initial_snapshot = initial_snapshot;
         }
         if let Some(state) = &plan.state {
             for (index, task) in tasks.iter().enumerate() {
@@ -117,6 +175,11 @@ impl CachePlan {
         plan
     }
 
+    /// Discard any pre-hide snapshot once files have been hidden on disk.
+    pub fn invalidate_snapshot(&mut self) {
+        self.initial_snapshot = None;
+    }
+
     /// Decides about tasks that declare their inputs, unless the cache is off.
     pub fn inputs_cache<'a>(
         &'a self,
@@ -124,20 +187,27 @@ impl CachePlan {
         session: &'a GitSession,
         max_arg_length: usize,
     ) -> Option<cache::inputs::InputsCache<'a>> {
-        self.inputs_cache_with_snapshot(options, session, max_arg_length, None)
+        self.inputs_cache_with_snapshot(
+            options,
+            session.git(),
+            session.snapshot(),
+            max_arg_length,
+            self.initial_snapshot.clone(),
+        )
     }
 
     fn inputs_cache_with_snapshot<'a>(
         &'a self,
         options: &'a RunOptions,
-        session: &'a GitSession,
+        git: &'a Git,
+        snapshot: &'a RepoSnapshot,
         max_arg_length: usize,
         initial: Option<Arc<cache::inputs::InputsSnapshot>>,
     ) -> Option<cache::inputs::InputsCache<'a>> {
         (options.cache != CacheMode::Off).then(|| {
             cache::inputs::InputsCache::new(
-                session.git(),
-                &session.snapshot().repo_root,
+                git,
+                &snapshot.repo_root,
                 &options.cwd,
                 options.relative,
                 max_arg_length,
@@ -215,13 +285,14 @@ impl CachePlan {
                 .collect()
         };
         let (passed, failed) = (keys(true), keys(false));
-        let hidden = hidden_paths(options, session);
+        let env = CacheEnv::from_session(session);
+        let hidden = hidden_paths(options, env.snapshot);
         let nothing_changed = !passed.is_empty()
             && session.tasks_changed_nothing()
             && state.still_holds(
-                session.git(),
-                session.snapshot(),
-                visibility(options, session, &hidden),
+                env.git,
+                env.snapshot,
+                visibility(options, env, &hidden),
                 &options.task_env,
             );
         let passed = if nothing_changed { passed } else { Vec::new() };
@@ -229,23 +300,20 @@ impl CachePlan {
     }
 }
 
-pub(crate) fn hidden_paths(options: &RunOptions, session: &GitSession) -> Vec<String> {
-    session.tracked_paths_to_hide(
-        options.hide.hides_partially_staged(),
-        options.hide.hides_all_unstaged(),
-    )
+pub(crate) fn hidden_paths(options: &RunOptions, snapshot: &RepoSnapshot) -> Vec<String> {
+    tracked_paths_to_hide(snapshot, options.hide)
 }
 
 fn visibility<'a>(
     options: &RunOptions,
-    session: &'a GitSession,
+    env: CacheEnv<'a>,
     hidden: &'a [String],
 ) -> cache::Visibility<'a> {
     cache::Visibility {
         hidden,
         // While they are hidden, Git lists only what the tasks can see.
-        hidden_untracked: if options.hide.hides_untracked() && !session.has_hidden_untracked() {
-            &session.snapshot().status.untracked_files
+        hidden_untracked: if options.hide.hides_untracked() && !env.has_hidden_untracked {
+            &env.snapshot.status.untracked_files
         } else {
             &[]
         },

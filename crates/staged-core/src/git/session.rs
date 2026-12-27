@@ -99,29 +99,6 @@ impl GitSession {
         if let Some(ref idx) = snapshot.explicit_index_env {
             git = git.with_index(idx);
         }
-        Self::with_git(git, snapshot, lock, options, cancel)
-    }
-
-    pub(crate) fn begin_read_only(
-        snapshot: RepoSnapshot,
-        lock: RepoLock,
-        options: &RunOptions,
-        cancel: &CancelToken,
-    ) -> Self {
-        let mut git = Git::new(&snapshot.repo_root).with_no_optional_locks();
-        if let Some(ref idx) = snapshot.explicit_index_env {
-            git = git.with_index(idx);
-        }
-        Self::with_git(git, snapshot, lock, options, cancel)
-    }
-
-    fn with_git(
-        git: Git,
-        snapshot: RepoSnapshot,
-        lock: RepoLock,
-        options: &RunOptions,
-        cancel: &CancelToken,
-    ) -> Self {
         let commit_indexes = CommitIndexes {
             default_index: find_default_index(&git, &snapshot.git_dir),
             #[cfg(unix)]
@@ -146,6 +123,11 @@ impl GitSession {
             worktree_touched: false,
             finalized: false,
         }
+    }
+
+    /// Whether this session created a backup, hid files, or ran tasks that require cleanup.
+    pub(crate) fn needs_cleanup(&self) -> bool {
+        self.backup.is_some() || self.hidden.active || self.worktree_touched
     }
 
     pub(crate) fn snapshot(&self) -> &RepoSnapshot {
@@ -286,6 +268,10 @@ impl GitSession {
     /// Restore what is not restored yet, after an error or a panic.
     pub(crate) fn abandon(&mut self) -> Result<(), GitError> {
         if self.finalized {
+            return Ok(());
+        }
+        if !self.needs_cleanup() {
+            self.finalized = true;
             return Ok(());
         }
         self.start_to_end();

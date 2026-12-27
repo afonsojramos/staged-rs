@@ -595,11 +595,15 @@ fn fail_on_changes_without_revert_reports_conflicting_unstaged_edits() {
         .expect("recovery info for the unstaged edits");
     assert!(!recovery.restored);
     assert_eq!(recovery.conflicted_files, ["a.txt"]);
-    let backup_ref = recovery.backup_ref.expect("backup kept");
+    let backup_ref = recovery
+        .backup
+        .as_ref()
+        .and_then(|b| b.backup_ref.as_ref())
+        .expect("backup kept");
     assert_eq!(
         repo.git(&["for-each-ref", "--format=%(refname)", "refs/staged-backup/"])
             .trim(),
-        backup_ref
+        backup_ref.name
     );
     assert!(recovery.patch_path.unwrap().is_file());
     assert_eq!(
@@ -1542,7 +1546,7 @@ fn a_process_tree_ends_with_everything_it_started() {
     let script = "sleep 30 & echo $!; (trap '' TERM; sleep 30) & echo $!; wait";
     command.args(["-c", script]).stdout(Stdio::piped());
     let mut tree = staged_core::ProcessTree::spawn(&mut command).unwrap();
-    let stdout = BufReader::new(tree.child().stdout.take().unwrap());
+    let stdout = BufReader::new(tree.take_stdout().unwrap());
     let pids: Vec<String> = stdout.lines().take(2).map(Result::unwrap).collect();
     assert!(pids.iter().all(|pid| is_running(pid)), "{pids:?}");
     assert!(!tree.kill().unwrap().success());
@@ -1554,7 +1558,7 @@ fn a_process_tree_ends_with_everything_it_started() {
     let script = "sleep 30 >&2 & echo $!; exit 7";
     command.args(["-c", script]).stdout(Stdio::piped());
     let mut tree = staged_core::ProcessTree::spawn(&mut command).unwrap();
-    let stdout = BufReader::new(tree.child().stdout.take().unwrap());
+    let stdout = BufReader::new(tree.take_stdout().unwrap());
     let pid = stdout.lines().next().unwrap().unwrap();
     let status = loop {
         if let Some(status) = tree.try_wait().unwrap() {
@@ -2168,16 +2172,18 @@ fn recovery_info_and_run_options_builders_cover_typed_api() {
     )
     .unwrap();
     let recovery = outcome.recovery.expect("recovery info");
-    let backup_ref = recovery.backup_ref.as_deref().expect("backup ref");
-    let backup_commit = recovery.backup_commit.as_deref().expect("backup commit");
+    let preserved = recovery.backup.as_ref().expect("preserved backup");
+    let backup_ref = preserved.backup_ref.as_ref().expect("backup ref");
+    assert!(preserved.stash_compatible);
     assert_eq!(
         recovery.stash_apply_command(),
-        Some(format!("git stash apply --index {backup_commit}"))
+        Some(format!("git stash apply --index {}", backup_ref.commit))
     );
     assert_eq!(
         recovery.delete_ref_command(),
         Some(format!(
-            "git update-ref --no-deref -d {backup_ref} {backup_commit}"
+            "git update-ref --no-deref -d {} {}",
+            backup_ref.name, backup_ref.commit
         ))
     );
 }

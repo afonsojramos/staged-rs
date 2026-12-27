@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::CancelToken;
 use crate::events::{Event, EventSink};
+use crate::platform;
 use crate::resolver::CommandSpec;
 
 /// Default maximum command-line byte budget before chunking file arguments.
@@ -410,16 +411,11 @@ fn drain_tree_pipes<R>(
 /// Windows.
 pub struct ProcessTree {
     child: Child,
-    job: Option<Job>,
+    job: Option<platform::Job>,
     /// Another process can have the ID of the child after somebody waited for it, so nothing may
     /// send a signal to its group any more.
     is_over: bool,
 }
-
-#[cfg(windows)]
-type Job = WindowsJobGuard;
-#[cfg(not(windows))]
-type Job = ();
 
 impl ProcessTree {
     pub fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
@@ -432,15 +428,11 @@ impl ProcessTree {
     }
 
     fn spawn_inner(cmd: &mut Command, shielded: bool) -> std::io::Result<Self> {
-        configure_process_group(cmd, shielded);
+        platform::configure_process_group(cmd, shielded);
         let mut child = cmd.spawn()?;
         // Never resume a child that could not be placed in the Job Object: `kill` would otherwise
         // leave grandchildren behind that hold inherited pipes.
-        let job = attach_windows_job(&child).and_then(|job| {
-            resume_windows_process(&mut child)?;
-            Ok(job)
-        });
-        match job {
+        match platform::attach_and_resume_job(&mut child) {
             Ok(job) => Ok(Self {
                 child,
                 job: Some(job),
@@ -454,9 +446,24 @@ impl ProcessTree {
         }
     }
 
-    /// For its pipes. To wait for it, use [`Self::try_wait`].
-    pub fn child(&mut self) -> &mut Child {
-        &mut self.child
+    /// OS process identifier of the root child process.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Take the child's piped standard input handle, if configured with [`Stdio::piped`].
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Take the child's piped standard output handle, if configured with [`Stdio::piped`].
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Take the child's piped standard error handle, if configured with [`Stdio::piped`].
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
     }
 
     /// How the child ended, if it did. This then also ends everything that it left running.
@@ -469,11 +476,11 @@ impl ProcessTree {
             // Peek without reaping (`WNOWAIT`) so the PID cannot be recycled before we kill any
             // lingering grandchildren in the process group. `SIGKILL` to an already-exited zombie
             // leader is a no-op and preserves its exit code.
-            match has_exited_unreaped(self.child.id()) {
+            match platform::unix::has_exited_unreaped(self.child.id()) {
                 Ok(false) => Ok(None),
                 Ok(true) => {
                     self.is_over = true;
-                    signal_group(self.child.id(), 9);
+                    platform::unix::signal_group(self.child.id(), platform::unix::SIGKILL);
                     self.child.wait().map(Some)
                 }
                 Err(_) => {
@@ -507,7 +514,7 @@ impl ProcessTree {
             // Close the job handle first (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE), so that
             // grandchildren release inherited pipes before anyone waits for these.
             let _ = self.job.take();
-            terminate_process_tree(&mut self.child);
+            platform::terminate_process_tree(&mut self.child);
         }
     }
 }
@@ -535,374 +542,6 @@ fn let_git_write_the_index(index_lock: &Path) {
 /// made every fast command cost 10 ms.
 fn poll_interval(elapsed: Duration) -> Duration {
     (elapsed / 10).clamp(Duration::from_micros(100), Duration::from_millis(10))
-}
-
-#[cfg(unix)]
-fn configure_process_group(cmd: &mut Command, _shielded: bool) {
-    use std::os::unix::process::CommandExt;
-    // Place child in its own process group (pgid == child pid) so cancellation kills
-    // grandchildren as well as the direct child.
-    cmd.process_group(0);
-}
-
-#[cfg(windows)]
-fn configure_process_group(cmd: &mut Command, shielded: bool) {
-    use std::os::windows::process::CommandExt;
-    // Start the child with its primary thread suspended so `attach_windows_job` can place it in
-    // the Job Object BEFORE the process can execute a single instruction or spawn grandchildren.
-    const CREATE_SUSPENDED: u32 = 0x0000_0004;
-    // Place shielded children in a new console process group so console Ctrl+C does not kill them
-    // mid-rollback or mid-settle.
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-    let flags = if shielded {
-        CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP
-    } else {
-        CREATE_SUSPENDED
-    };
-    cmd.creation_flags(flags);
-}
-
-#[cfg(not(any(unix, windows)))]
-fn configure_process_group(_cmd: &mut Command, _shielded: bool) {}
-
-#[cfg(unix)]
-fn terminate_process_tree(child: &mut Child) {
-    const SIGTERM: i32 = 15;
-    const SIGKILL: i32 = 9;
-
-    let raw_pid = child.id();
-    if let Ok(pid) = i32::try_from(raw_pid) {
-        // SAFETY: sending signals to the negative process group id created by `process_group(0)`.
-        // The caller has not reaped `child` yet, so `pid` cannot be recycled before `SIGKILL`.
-        unsafe {
-            unix_kill(-pid, SIGTERM);
-        }
-        // Keep the leader unreaped for the full 200 ms grace period so grandchildren that trap
-        // SIGTERM (such as `git add` removing `.git/index.lock`) can finish cleanup even if the
-        // shell leader exits immediately, while preventing PID reuse before `SIGKILL`.
-        thread::sleep(Duration::from_millis(200));
-        unsafe {
-            unix_kill(-pid, SIGKILL);
-        }
-    } else {
-        let _ = child.kill();
-    }
-}
-
-/// Platform `id_t` passed to `waitid(2)`: 64-bit signed on FreeBSD/DragonFly, 32-bit unsigned
-/// elsewhere.
-#[cfg(all(unix, any(target_os = "freebsd", target_os = "dragonfly")))]
-type WaitId = i64;
-#[cfg(all(unix, not(any(target_os = "freebsd", target_os = "dragonfly"))))]
-type WaitId = u32;
-
-/// Whether `child` has exited and is waiting to be reaped (`WNOWAIT`), leaving its PID reserved.
-#[cfg(unix)]
-fn has_exited_unreaped(child: u32) -> std::io::Result<bool> {
-    const P_PID: i32 = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
-        0
-    } else if cfg!(target_os = "openbsd") {
-        2
-    } else {
-        1
-    };
-    const WNOHANG: i32 = 1;
-    const WEXITED: i32 = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
-        16
-    } else if cfg!(target_os = "netbsd") {
-        0x0000_0020
-    } else {
-        4
-    };
-    const WNOWAIT: i32 = if cfg!(target_vendor = "apple") {
-        0x0000_0020
-    } else if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
-        0x0000_0008
-    } else if cfg!(target_os = "openbsd") {
-        0x0000_0010
-    } else if cfg!(target_os = "netbsd") {
-        0x0001_0000
-    } else {
-        0x0100_0000
-    };
-    let mut info = SignalInfo([0; 64]);
-    loop {
-        // SAFETY: `info` is 256 bytes and 8-byte aligned, which exceeds `siginfo_t` on every
-        // supported Unix system (including 136-byte 64-bit OpenBSD). `WNOWAIT` leaves the child
-        // unreaped so `Child::wait` still collects its exit status.
-        let result = unsafe {
-            waitid(
-                P_PID,
-                WaitId::from(child),
-                &raw mut info,
-                WEXITED | WNOHANG | WNOWAIT,
-            )
-        };
-        if result == 0 {
-            return Ok(info.0[0] != 0);
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
-/// Send a signal to a process group. Its first process must still exist, or nobody has waited for it.
-#[cfg(unix)]
-pub(crate) fn signal_group(group: u32, signal: i32) {
-    if let Ok(group) = i32::try_from(group) {
-        // SAFETY: `kill` only takes numbers.
-        unsafe {
-            unix_kill(-group, signal);
-        }
-    }
-}
-
-/// The process group of this process.
-#[cfg(unix)]
-pub(crate) fn own_group() -> i32 {
-    // SAFETY: `getpgrp` takes nothing, and always succeeds.
-    unsafe { getpgrp() }
-}
-
-/// Whether a child of this process has stopped since the last call. The system stops a process that
-/// reads from the terminal and is not in its foreground group.
-#[cfg(unix)]
-pub(crate) fn has_stopped(child: u32) -> bool {
-    const P_PID: i32 = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
-        0
-    } else if cfg!(target_os = "openbsd") {
-        2
-    } else {
-        1
-    };
-    const WNOHANG: i32 = 1;
-    const WSTOPPED: i32 = if cfg!(target_vendor = "apple") { 8 } else { 2 };
-    // `CLD_STOPPED` in DragonFly BSD `<sys/_siginfo.h>`.
-    const DRAGONFLY_CLD_STOPPED: i32 = 5;
-    let mut info = SignalInfo([0; 64]);
-    loop {
-        // SAFETY: `info` is 256 bytes and 8-byte aligned, exceeding `siginfo_t` on every system.
-        // Without `WEXITED`, the child stays, so `Child::wait` still works.
-        let result = unsafe {
-            waitid(
-                P_PID,
-                WaitId::from(child),
-                &raw mut info,
-                WSTOPPED | WNOHANG,
-            )
-        };
-        if result == 0 {
-            // The first field is `si_signo`, which stays 0 when nothing has happened.
-            // On DragonFly BSD, `waitid` for a stopped child leaves `si_signo` as 0 and sets
-            // `si_code` (`info.0[2]`) to `CLD_STOPPED`.
-            return info.0[0] != 0
-                || (cfg!(target_os = "dragonfly") && info.0[2] == DRAGONFLY_CLD_STOPPED);
-        }
-        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-            return false;
-        }
-    }
-}
-
-/// Storage for `siginfo_t` (256 bytes, 8-byte aligned; exceeds Linux's 128 bytes and 64-bit
-/// OpenBSD's 136 bytes). `0[0]` is always `si_signo`.
-#[cfg(unix)]
-#[repr(C, align(8))]
-struct SignalInfo([i32; 64]);
-
-#[cfg(unix)]
-unsafe extern "C" {
-    #[link_name = "kill"]
-    fn unix_kill(pid: i32, sig: i32) -> i32;
-    fn getpgrp() -> i32;
-    fn waitid(kind: i32, id: WaitId, info: *mut SignalInfo, options: i32) -> i32;
-}
-
-#[cfg(not(unix))]
-fn terminate_process_tree(child: &mut Child) {
-    let _ = child.kill();
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn CreateJobObjectW(attrs: *const core::ffi::c_void, name: *const u16) -> isize;
-    fn SetInformationJobObject(
-        job: isize,
-        class: u32,
-        info: *const core::ffi::c_void,
-        len: u32,
-    ) -> i32;
-    fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
-    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
-    fn Thread32First(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
-    fn Thread32Next(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
-    fn OpenThread(access: u32, inherit_handle: i32, thread_id: u32) -> isize;
-    fn ResumeThread(thread: isize) -> u32;
-    fn CloseHandle(handle: isize) -> i32;
-}
-
-#[cfg(windows)]
-#[repr(C)]
-struct ThreadEntry32 {
-    dw_size: u32,
-    cnt_usage: u32,
-    th32_thread_id: u32,
-    th32_owner_process_id: u32,
-    tp_base_pri: i32,
-    tp_delta_pri: i32,
-    dw_flags: u32,
-}
-
-#[cfg(windows)]
-struct WindowsJobGuard(isize);
-
-#[cfg(windows)]
-impl Drop for WindowsJobGuard {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(windows)]
-fn attach_windows_job(child: &Child) -> std::io::Result<WindowsJobGuard> {
-    use std::os::windows::io::AsRawHandle;
-    attach_windows_job_to_handle(child.as_raw_handle() as isize)
-}
-
-#[cfg(windows)]
-fn attach_windows_job_to_handle(proc_handle: isize) -> std::io::Result<WindowsJobGuard> {
-    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
-    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
-
-    #[repr(C)]
-    struct IoCounters {
-        read_op: u64,
-        write_op: u64,
-        other_op: u64,
-        read_bytes: u64,
-        write_bytes: u64,
-        other_bytes: u64,
-    }
-
-    #[repr(C)]
-    struct JobObjectBasicLimitInformation {
-        per_process_user_time_limit: i64,
-        per_job_user_time_limit: i64,
-        limit_flags: u32,
-        minimum_working_set_size: usize,
-        maximum_working_set_size: usize,
-        active_process_limit: u32,
-        affinity: usize,
-        priority_class: u32,
-        scheduling_class: u32,
-    }
-
-    #[repr(C)]
-    struct JobObjectExtendedLimitInformation {
-        basic: JobObjectBasicLimitInformation,
-        io: IoCounters,
-        process_memory_limit: usize,
-        job_memory_limit: usize,
-        peak_process_memory_used: usize,
-        peak_job_memory_used: usize,
-    }
-
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
-        info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let info_len = u32::try_from(std::mem::size_of::<JobObjectExtendedLimitInformation>())
-            .expect("JobObjectExtendedLimitInformation fits in u32");
-        let ok = SetInformationJobObject(
-            job,
-            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
-            (&raw const info).cast(),
-            info_len,
-        );
-        if ok == 0 {
-            let err = std::io::Error::last_os_error();
-            CloseHandle(job);
-            return Err(err);
-        }
-        if AssignProcessToJobObject(job, proc_handle) == 0 {
-            let err = std::io::Error::last_os_error();
-            CloseHandle(job);
-            return Err(err);
-        }
-        Ok(WindowsJobGuard(job))
-    }
-}
-
-#[cfg(windows)]
-fn resume_windows_process(child: &mut Child) -> std::io::Result<()> {
-    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
-    const THREAD_SUSPEND_RESUME: u32 = 0x0002;
-    const INVALID_HANDLE_VALUE: isize = -1;
-
-    let pid = child.id();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if snap == 0 || snap == INVALID_HANDLE_VALUE {
-            return Err(std::io::Error::last_os_error());
-        }
-        let mut entry: ThreadEntry32 = std::mem::zeroed();
-        entry.dw_size =
-            u32::try_from(std::mem::size_of::<ThreadEntry32>()).expect("ThreadEntry32 fits in u32");
-        let mut resumed_any = false;
-        let mut last_err = None;
-        if Thread32First(snap, &raw mut entry) != 0 {
-            loop {
-                if entry.th32_owner_process_id == pid {
-                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id);
-                    if thread != 0 {
-                        if ResumeThread(thread) != u32::MAX {
-                            resumed_any = true;
-                        } else {
-                            last_err = Some(std::io::Error::last_os_error());
-                        }
-                        CloseHandle(thread);
-                    } else {
-                        last_err = Some(std::io::Error::last_os_error());
-                    }
-                }
-                if Thread32Next(snap, &raw mut entry) == 0 {
-                    break;
-                }
-            }
-        } else {
-            last_err = Some(std::io::Error::last_os_error());
-        }
-        CloseHandle(snap);
-        if resumed_any {
-            Ok(())
-        } else {
-            Err(last_err.unwrap_or_else(|| {
-                std::io::Error::other(format!("failed to resume suspended process {pid}"))
-            }))
-        }
-    }
-}
-
-#[cfg(not(windows))]
-#[allow(clippy::unnecessary_wraps)]
-fn attach_windows_job(_child: &Child) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(not(windows))]
-#[allow(clippy::unnecessary_wraps)]
-fn resume_windows_process(_child: &mut Child) -> std::io::Result<()> {
-    Ok(())
 }
 
 /// Collect existing `node_modules/.bin` directories walking upward from `cwd` through `repo_root`
@@ -1050,15 +689,15 @@ mod tests {
             .args(["-c", "sleep 30 & echo $!; wait"])
             .stdout(Stdio::piped());
         let mut tree = ProcessTree::spawn(&mut command).unwrap();
-        let stdout = BufReader::new(tree.child().stdout.take().unwrap());
+        let stdout = BufReader::new(tree.take_stdout().unwrap());
         let grandchild_pid: i32 = stdout.lines().next().unwrap().unwrap().parse().unwrap();
-        assert_eq!(unsafe { unix_kill(grandchild_pid, 0) }, 0);
+        assert!(platform::unix::process_exists(grandchild_pid));
         drop(tree);
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline && unsafe { unix_kill(grandchild_pid, 0) } == 0 {
+        while Instant::now() < deadline && platform::unix::process_exists(grandchild_pid) {
             thread::sleep(Duration::from_millis(10));
         }
-        assert_ne!(unsafe { unix_kill(grandchild_pid, 0) }, 0);
+        assert!(!platform::unix::process_exists(grandchild_pid));
     }
 
     #[cfg(unix)]
@@ -1076,7 +715,7 @@ mod tests {
             .env("STAGED_MARKER", &marker)
             .stdout(Stdio::piped());
         let mut tree = ProcessTree::spawn(&mut command).unwrap();
-        let stdout = BufReader::new(tree.child().stdout.take().unwrap());
+        let stdout = BufReader::new(tree.take_stdout().unwrap());
         assert_eq!(stdout.lines().next().unwrap().unwrap(), "ready");
 
         let _ = tree.kill().unwrap();
@@ -1122,27 +761,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn has_stopped_reports_child_stop_once_and_allows_reaping_after_continue() {
-        const SIGCONT: i32 = if cfg!(any(
-            target_vendor = "apple",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "openbsd",
-            target_os = "netbsd"
-        )) {
-            19
-        } else {
-            18
-        };
-
         let mut command = Command::new("sh");
         command.args(["-c", "kill -STOP $$"]);
         let mut tree = ProcessTree::spawn(&mut command).unwrap();
-        let pid = tree.child().id();
+        let pid = tree.id();
 
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut saw_stop = false;
         while Instant::now() < deadline {
-            if has_stopped(pid) {
+            if platform::unix::has_stopped(pid) {
                 saw_stop = true;
                 break;
             }
@@ -1150,12 +777,17 @@ mod tests {
         }
         assert!(saw_stop, "expected has_stopped to detect SIGSTOP");
         assert!(
-            !has_stopped(pid),
+            !platform::unix::has_stopped(pid),
             "expected has_stopped to report a single stop only once"
         );
 
-        signal_group(pid, SIGCONT);
-        let status = tree.child().wait().unwrap();
+        platform::unix::signal_group(pid, platform::unix::SIGCONT);
+        let status = loop {
+            if let Some(status) = tree.try_wait().unwrap() {
+                break status;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         assert!(
             status.success(),
             "child should exit cleanly after SIGCONT: {status}"
@@ -1190,7 +822,7 @@ mod tests {
     #[test]
     fn windows_job_assignment_failure_returns_err() {
         // Assigning an invalid process handle (0) must fail with an OS error and close the job.
-        assert!(attach_windows_job_to_handle(0).is_err());
+        assert!(platform::windows::attach_job_to_handle(0).is_err());
     }
 
     #[cfg(windows)]

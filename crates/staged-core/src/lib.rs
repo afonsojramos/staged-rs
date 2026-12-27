@@ -17,6 +17,7 @@ mod git;
 mod glob;
 mod hash;
 mod inputs;
+mod platform;
 mod resolver;
 mod run;
 mod scheduler;
@@ -33,7 +34,7 @@ pub use crate::events::{Event, EventSink, InterruptedBackup, NoopEventSink, Roll
 pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH, ProcessTree};
 pub use crate::git::GitError;
 pub use crate::git::inspect::{StagedFile, StagedState, relative_slash_path};
-pub use crate::git::settle::RecoveryInfo;
+pub use crate::git::settle::{BackupRef, PreservedBackup, RecoveryInfo};
 pub use crate::glob::GlobError;
 pub use crate::inputs::Inputs;
 pub use crate::resolver::{
@@ -434,7 +435,7 @@ impl std::error::Error for EngineError {
         match self {
             Self::Git(err) => err.source(),
             Self::Resolve(err) => err.source(),
-            Self::RollbackFailed { .. } => None,
+            Self::RollbackFailed { error, .. } => Some(error.as_ref()),
         }
     }
 }
@@ -487,15 +488,15 @@ mod tests {
         assert_eq!(chain_len(&invalid_glob), 2);
         assert!(invalid_glob.source().unwrap().is::<GlobError>());
 
-        // EngineError::RollbackFailed exposes no source.
+        // EngineError::RollbackFailed exposes the original underlying error via source().
         let rollback_failed = EngineError::RollbackFailed {
             error: Box::new(EngineError::Git(GitError::NotARepo)),
             rollback: GitError::NotARepo,
         };
-        assert_eq!(chain_len(&rollback_failed), 1);
-        assert!(rollback_failed.source().is_none());
+        assert_eq!(chain_len(&rollback_failed), 2);
+        assert!(rollback_failed.source().unwrap().is::<EngineError>());
 
-        // Boxed GitError sources preserve Box<GitError> downcast target.
+        // Boxed GitError sources downcast directly to GitError (not Box<GitError>).
         let index_err = GitError::IndexNotRestored {
             lock: PathBuf::from(".git/index.lock"),
             index_tree: "abc123".to_owned(),
@@ -503,9 +504,9 @@ mod tests {
             source: Box::new(GitError::NotARepo),
         };
         assert_eq!(chain_len(&index_err), 2);
-        assert!(index_err.source().unwrap().is::<Box<GitError>>());
+        assert!(index_err.source().unwrap().is::<GitError>());
         let wrapped = EngineError::from(index_err);
         assert_eq!(chain_len(&wrapped), 2);
-        assert!(wrapped.source().unwrap().is::<Box<GitError>>());
+        assert!(wrapped.source().unwrap().is::<GitError>());
     }
 }

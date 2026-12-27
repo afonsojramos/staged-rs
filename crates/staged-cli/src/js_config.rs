@@ -89,7 +89,7 @@ fn probe_node_version_with(
     let Ok(mut tree) = ProcessTree::spawn(&mut command) else {
         return Ok(None);
     };
-    let stdout = tree.child().stdout.take();
+    let stdout = tree.take_stdout();
     let started = Instant::now();
 
     thread::scope(|scope| {
@@ -725,7 +725,7 @@ impl Node {
             ConfigError::Parse { path, message }
         })?;
 
-        let mut stdout = BufReader::new(tree.child().stdout.take().expect("piped stdout"));
+        let mut stdout = BufReader::new(tree.take_stdout().expect("piped stdout"));
         let pending = Arc::new((
             Mutex::new(PendingState {
                 responses: HashMap::new(),
@@ -755,7 +755,7 @@ impl Node {
         });
 
         // Drain `stderr` all the time, so that Node.js never waits for a full pipe.
-        let mut stderr = tree.child().stderr.take().expect("piped stderr");
+        let mut stderr = tree.take_stderr().expect("piped stderr");
         let printed = Arc::new(Mutex::new(Printed {
             text: Vec::new(),
             is_kept: true,
@@ -775,7 +775,7 @@ impl Node {
             }
         });
 
-        let mut stdin = tree.child().stdin.take().expect("piped stdin");
+        let mut stdin = tree.take_stdin().expect("piped stdin");
         let (stdin_tx, stdin_rx) = mpsc::channel::<WriterMsg>();
         thread::spawn(move || {
             for msg in stdin_rx {

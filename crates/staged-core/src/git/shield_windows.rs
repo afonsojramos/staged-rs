@@ -48,9 +48,9 @@ impl Shield {
 
     pub fn output(&self, mut command: Command, stdin: Option<&[u8]>) -> io::Result<Output> {
         let mut tree = ProcessTree::spawn_shielded(&mut command)?;
-        let input = tree.child().stdin.take().zip(stdin);
-        let stdout = tree.child().stdout.take();
-        let stderr = tree.child().stderr.take();
+        let input = tree.take_stdin().zip(stdin);
+        let stdout = tree.take_stdout();
+        let stderr = tree.take_stderr();
         let started = Instant::now();
 
         // Keep `tree` owned inside `thread::scope` so that if spawning a reader/writer thread

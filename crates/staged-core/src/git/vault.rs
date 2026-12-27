@@ -166,11 +166,6 @@ pub(crate) fn is_cross_device_or_unsupported(err: &std::io::Error) -> bool {
     ) {
         return true;
     }
-    #[cfg(unix)]
-    if err.raw_os_error() == Some(18) {
-        // EXDEV
-        return true;
-    }
     #[cfg(windows)]
     if err.raw_os_error() == Some(17) {
         // ERROR_NOT_SAME_DEVICE
@@ -187,11 +182,6 @@ fn is_obstruction_error(err: &std::io::Error) -> bool {
             | ErrorKind::IsADirectory
             | ErrorKind::NotADirectory
     ) {
-        return true;
-    }
-    #[cfg(unix)]
-    if matches!(err.raw_os_error(), Some(17 | 20 | 21 | 13)) {
-        // EEXIST, ENOTDIR, EISDIR, EACCES
         return true;
     }
     #[cfg(windows)]

@@ -83,6 +83,9 @@ pub(crate) struct InputsCache<'a> {
     pub store: &'a Store,
     pub results: Mutex<Results>,
     shared: RwLock<SharedSlot>,
+    /// Serializes concurrent `RepoListing::capture` calls on a cold shared slot so a parallel
+    /// wave of `Reads` tasks spawns one listing instead of N. Never acquired by `invalidate()`.
+    capture_lock: Mutex<()>,
 }
 
 /// Digests of the tasks that ran.
@@ -137,7 +140,16 @@ impl<'a> InputsCache<'a> {
                 epoch: 0,
                 snapshot: initial,
             }),
+            capture_lock: Mutex::new(()),
         }
+    }
+
+    pub(crate) fn current_snapshot(&self) -> Option<Arc<InputsSnapshot>> {
+        self.shared
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .snapshot
+            .clone()
     }
 
     pub(crate) fn passed_before(&self, key: &str) -> bool {
@@ -194,6 +206,19 @@ impl<'a> InputsCache<'a> {
     }
 
     fn shared_snapshot(&self) -> Digested<Arc<InputsSnapshot>> {
+        {
+            let slot = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = &slot.snapshot {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        // Single-flight capture: one worker lists the repository while peer readers wait for the
+        // populated snapshot instead of each spawning duplicate `git ls-files` processes.
+        // `invalidate()` only touches `self.shared`, so starting a writer never blocks on this lock.
+        let _capture = self
+            .capture_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let captured_epoch = {
             let slot = self.shared.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = &slot.snapshot {

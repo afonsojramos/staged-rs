@@ -315,20 +315,21 @@ fn partial_staging_overlapping_conflict_preserves_patch() {
     // Recovery patch MUST exist on disk (never deleted before reporting, #3356).
     let recovery = outcome.recovery.expect("recovery info on conflict");
     assert_eq!(recovery.conflicted_files, vec!["app.ts"]);
-    let patch_path = recovery.patch_path.expect("patch path");
+    let patch_path = recovery.patch_path.as_ref().expect("patch path");
     assert!(
         patch_path.exists(),
         "recovery patch was deleted before reporting: {}",
         patch_path.display()
     );
-    let patch_text = fs::read_to_string(&patch_path).expect("read recovery patch");
+    let patch_text = fs::read_to_string(patch_path).expect("read recovery patch");
     assert!(patch_text.contains("unstaged_change"));
 
     // Rollback restored everything, so only the patch remains; the backup is gone.
     assert!(recovery.restored);
-    assert_eq!(recovery.backup_ref, None);
-    assert_eq!(recovery.backup_dir, None);
-    assert_eq!(patch_path, repo.git_dir().join("staged-unstaged.patch"));
+    assert_eq!(recovery.backup, None);
+    assert_eq!(recovery.stash_apply_command(), None);
+    assert_eq!(recovery.delete_ref_command(), None);
+    assert_eq!(*patch_path, repo.git_dir().join("staged-unstaged.patch"));
     repo.assert_no_leftover_artifacts();
 }
 
@@ -1934,9 +1935,9 @@ fn hide_all_detects_post_index_change_hook_collision_without_losing_original() {
         } else {
             assert!(!recovery.restored);
             assert_eq!(repo.read("draft"), "hook\n");
-            let backup_dir = recovery.backup_dir.expect("backup dir preserved");
-            assert!(backup_dir.join("untracked-vault").is_dir());
-            assert!(patch_path.starts_with(&backup_dir));
+            let backup = recovery.backup.expect("backup preserved");
+            assert!(backup.dir.join("untracked-vault").is_dir());
+            assert!(patch_path.starts_with(&backup.dir));
         }
     }
 }
@@ -2044,7 +2045,7 @@ fn repeated_no_stash_collisions_preserve_each_unique_recovery_patch() {
     assert_eq!(run1.status, RunStatus::MergeConflict);
     let rec1 = run1.recovery.expect("recovery 1");
     let patch1 = rec1.patch_path.expect("patch 1");
-    assert!(rec1.backup_dir.is_some());
+    assert!(rec1.backup.is_some());
     assert_eq!(repo.read("draft"), "task1\n");
 
     let run2 = staged_core::run(
@@ -2063,7 +2064,7 @@ fn repeated_no_stash_collisions_preserve_each_unique_recovery_patch() {
     assert_eq!(run2.status, RunStatus::MergeConflict);
     let rec2 = run2.recovery.expect("recovery 2");
     let patch2 = rec2.patch_path.expect("patch 2");
-    assert!(rec2.backup_dir.is_some());
+    assert!(rec2.backup.is_some());
     assert_ne!(
         patch1, patch2,
         "repeated --no-stash runs must not overwrite"
@@ -2221,8 +2222,8 @@ fn no_revert_detects_obstructing_parent_file_symlink_and_inaccessible_dir() {
         assert!(patch_path.is_file());
         let patch = fs::read_to_string(&patch_path).unwrap();
         assert!(patch.contains("original-draft"));
-        let backup_dir = recovery.backup_dir.expect("backup dir");
-        assert!(backup_dir.join("untracked-vault").is_dir());
+        let backup = recovery.backup.expect("backup preserved");
+        assert!(backup.dir.join("untracked-vault").is_dir());
 
         if is_file {
             assert_eq!(repo.read("data"), "task-file\n");

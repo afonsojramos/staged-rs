@@ -3,6 +3,24 @@ name: Release
 on:
   push:
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      cli_tag:
+        description: Existing CLI release tag to recover (for example staged-cli-v0.3.2)
+        required: true
+        type: string
+      publish_crates:
+        description: Publish staged-core and staged-cli to crates.io (skips versions already published)
+        default: false
+        type: boolean
+      publish_github_binaries:
+        description: Build and upload GitHub Release archives, SHA256SUMS, and provenance attestations
+        default: true
+        type: boolean
+      publish_npm:
+        description: Publish staged-rs and its platform packages to npm
+        default: true
+        type: boolean
 
 permissions:
   contents: read
@@ -13,6 +31,7 @@ env:
 jobs:
   release-please:
     name: Release Please
+    if: github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -22,6 +41,8 @@ jobs:
       cli_released: ${{ steps.release.outputs['crates/staged-cli--release_created'] }}
       core_version: ${{ steps.release.outputs['crates/staged-core--version'] }}
       cli_version: ${{ steps.release.outputs['crates/staged-cli--version'] }}
+      core_sha: ${{ steps.release.outputs['crates/staged-core--sha'] }}
+      cli_sha: ${{ steps.release.outputs['crates/staged-cli--sha'] }}
       cli_tag: ${{ steps.release.outputs['crates/staged-cli--tag_name'] }}
     steps:
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
@@ -30,12 +51,124 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  publish:
-    name: Publish to crates.io
+  prepare:
+    name: Resolve release target
     needs: release-please
     if: >-
-      needs.release-please.outputs.core_released == 'true' ||
-      needs.release-please.outputs.cli_released == 'true'
+      !cancelled() &&
+      (github.event_name == 'workflow_dispatch' ||
+      (needs.release-please.result == 'success' &&
+      (needs.release-please.outputs.core_released == 'true' ||
+      needs.release-please.outputs.cli_released == 'true')))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      target_sha: ${{ steps.resolve.outputs.target_sha }}
+      cli_tag: ${{ steps.resolve.outputs.cli_tag }}
+      core_version: ${{ steps.resolve.outputs.core_version }}
+      cli_version: ${{ steps.resolve.outputs.cli_version }}
+      do_crates: ${{ steps.resolve.outputs.do_crates }}
+      do_core: ${{ steps.resolve.outputs.do_core }}
+      do_cli: ${{ steps.resolve.outputs.do_cli }}
+      do_npm_build: ${{ steps.resolve.outputs.do_npm_build }}
+      do_github_binaries: ${{ steps.resolve.outputs.do_github_binaries }}
+      do_npm_publish: ${{ steps.resolve.outputs.do_npm_publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          ref: refs/tags/${{ inputs.cli_tag }}
+          persist-credentials: false
+      - name: Resolve and validate release target
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RP_CORE_RELEASED: ${{ needs.release-please.outputs.core_released }}
+          RP_CLI_RELEASED: ${{ needs.release-please.outputs.cli_released }}
+          RP_CORE_VERSION: ${{ needs.release-please.outputs.core_version }}
+          RP_CLI_VERSION: ${{ needs.release-please.outputs.cli_version }}
+          RP_CORE_SHA: ${{ needs.release-please.outputs.core_sha }}
+          RP_CLI_SHA: ${{ needs.release-please.outputs.cli_sha }}
+          RP_CLI_TAG: ${{ needs.release-please.outputs.cli_tag }}
+          IN_CLI_TAG: ${{ inputs.cli_tag }}
+          IN_CRATES: ${{ inputs.publish_crates }}
+          IN_BINARIES: ${{ inputs.publish_github_binaries }}
+          IN_NPM: ${{ inputs.publish_npm }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            do_core="${RP_CORE_RELEASED:-false}"
+            do_cli="${RP_CLI_RELEASED:-false}"
+            if [ "$do_core" = "true" ] && [ "$do_cli" = "true" ]; then
+              if [ -z "$RP_CORE_SHA" ] || [ -z "$RP_CLI_SHA" ] || [ "$RP_CORE_SHA" != "$RP_CLI_SHA" ]; then
+                echo "Released packages point to different commits (core=${RP_CORE_SHA:-<empty>}, cli=${RP_CLI_SHA:-<empty>})" >&2
+                exit 1
+              fi
+              target_sha="$RP_CORE_SHA"
+            elif [ "$do_core" = "true" ]; then
+              if [ -z "$RP_CORE_SHA" ]; then
+                echo "Missing release SHA for staged-core" >&2
+                exit 1
+              fi
+              target_sha="$RP_CORE_SHA"
+            elif [ "$do_cli" = "true" ]; then
+              if [ -z "$RP_CLI_SHA" ]; then
+                echo "Missing release SHA for staged-cli" >&2
+                exit 1
+              fi
+              target_sha="$RP_CLI_SHA"
+            else
+              echo "No released packages found in Release Please outputs" >&2
+              exit 1
+            fi
+            {
+              echo "target_sha=$target_sha"
+              echo "cli_tag=${RP_CLI_TAG:-}"
+              echo "core_version=${RP_CORE_VERSION:-}"
+              echo "cli_version=${RP_CLI_VERSION:-}"
+              echo "do_crates=true"
+              echo "do_core=$do_core"
+              echo "do_cli=$do_cli"
+              echo "do_npm_build=$do_cli"
+              echo "do_github_binaries=$do_cli"
+              echo "do_npm_publish=$do_cli"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          target_sha="$(git rev-parse HEAD)"
+          core_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-core/Cargo.toml | head -n 1)"
+          cli_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-cli/Cargo.toml | head -n 1)"
+          expected_tag="staged-cli-v${cli_version}"
+          if [ "$IN_CLI_TAG" != "$expected_tag" ]; then
+            echo "Tag ${IN_CLI_TAG} points to ${target_sha}, whose staged-cli version is ${cli_version} (expected ${expected_tag})" >&2
+            exit 1
+          fi
+          do_npm_build=false
+          if [ "$IN_BINARIES" = "true" ] || [ "$IN_NPM" = "true" ]; then
+            do_npm_build=true
+          fi
+          {
+            echo "target_sha=$target_sha"
+            echo "cli_tag=$IN_CLI_TAG"
+            echo "core_version=$core_version"
+            echo "cli_version=$cli_version"
+            echo "do_crates=$IN_CRATES"
+            echo "do_core=$IN_CRATES"
+            echo "do_cli=$IN_CRATES"
+            echo "do_npm_build=$do_npm_build"
+            echo "do_github_binaries=$IN_BINARIES"
+            echo "do_npm_publish=$IN_NPM"
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish to crates.io
+    needs: prepare
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.do_crates == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -43,6 +176,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
@@ -57,19 +191,25 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish staged-core
-        if: needs.release-please.outputs.core_released == 'true'
+        if: needs.prepare.outputs.do_core == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked -p staged-core
+          CORE_VERSION: ${{ needs.prepare.outputs.core_version }}
+        run: |
+          if cargo info --registry crates-io --quiet "staged-core@${CORE_VERSION}" >/dev/null 2>&1; then
+            echo "staged-core@${CORE_VERSION} is already on crates.io"
+          else
+            cargo publish --locked -p staged-core
+          fi
       - name: Wait for staged-core on crates.io index
         if: >-
-          needs.release-please.outputs.core_released == 'true' &&
-          needs.release-please.outputs.cli_released == 'true'
+          needs.prepare.outputs.do_core == 'true' &&
+          needs.prepare.outputs.do_cli == 'true'
         env:
-          CORE_VERSION: ${{ needs.release-please.outputs.core_version }}
+          CORE_VERSION: ${{ needs.prepare.outputs.core_version }}
         run: |
           for _ in $(seq 1 24); do
-            if cargo info --quiet "staged-core@${CORE_VERSION}" >/dev/null 2>&1; then
+            if cargo info --registry crates-io --quiet "staged-core@${CORE_VERSION}" >/dev/null 2>&1; then
               exit 0
             fi
             sleep 5
@@ -77,46 +217,80 @@ jobs:
           echo "Timed out waiting for staged-core@${CORE_VERSION} on crates.io" >&2
           exit 1
       - name: Publish staged-cli
-        if: needs.release-please.outputs.cli_released == 'true'
+        if: needs.prepare.outputs.do_cli == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked -p staged-cli
+          CLI_VERSION: ${{ needs.prepare.outputs.cli_version }}
+        run: |
+          if cargo info --registry crates-io --quiet "staged-cli@${CLI_VERSION}" >/dev/null 2>&1; then
+            echo "staged-cli@${CLI_VERSION} is already on crates.io"
+          else
+            cargo publish --locked -p staged-cli
+          fi
 
   npm-build:
     name: npm packages
-    needs: release-please
-    if: needs.release-please.outputs.cli_released == 'true'
+    needs: prepare
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.do_npm_build == 'true'
     uses: ./.github/workflows/npm.yml
+    with:
+      ref: ${{ needs.prepare.outputs.target_sha }}
 
   github-binaries:
     name: Attach the binaries to the GitHub release
-    needs: [release-please, publish, npm-build]
+    needs: [prepare, publish, npm-build]
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      needs.npm-build.result == 'success' &&
+      needs.prepare.outputs.do_github_binaries == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: staged-*
           merge-multiple: true
           path: archives
-      - name: Upload the archives
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.release-please.outputs.cli_tag }}
-        # A second attempt replaces the files of the first one.
+      - name: Generate SHA256SUMS
         run: |
-          set -- archives/*
+          cd archives
+          set -- staged-*
           if [ $# != 8 ]; then
             echo "Expected the archives of 8 systems, but found: $*" >&2
             exit 1
           fi
+          sha256sum "$@" > SHA256SUMS
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: archives/staged-*
+      - name: Upload the archives and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.cli_tag }}
+        # A second attempt replaces the files of the first one.
+        run: |
+          set -- archives/staged-* archives/SHA256SUMS
           gh release upload "$TAG" "$@" --clobber
 
   npm-publish:
     name: Publish to npm
-    needs: [publish, npm-build]
+    needs: [prepare, publish, npm-build]
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
+      needs.npm-build.result == 'success' &&
+      needs.prepare.outputs.do_npm_publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -125,6 +299,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.target_sha }}
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

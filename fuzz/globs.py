@@ -13,6 +13,7 @@ Needs the example that reads globs: cargo build --release -p staged-core --examp
 """
 
 import json
+import os
 import random
 import re
 import subprocess
@@ -199,8 +200,9 @@ if __name__ == "__main__":
     rng = random.Random(options.seed)
     globs = {random_glob(rng) for _ in range(options.count)}
     globs = sorted(glob for glob in globs if not is_different_on_purpose(glob))
+    example = "match_globs.exe" if os.name == "nt" else "match_globs"
     ours = lines(
-        [str(HERE.parent / "target/release/examples/match_globs")],
+        [str(HERE.parent / "target/release/examples" / example)],
         "".join("\t".join([glob, *PATHS]) + "\n" for glob in globs),
     )
     theirs = lines(

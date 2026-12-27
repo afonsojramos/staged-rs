@@ -9,6 +9,7 @@ use std::thread;
 use super::inspect::Status;
 use super::session::GitSession;
 use super::{Git, GitError, join_scoped};
+use crate::hash::{hash_bytes, hash_reader};
 
 /// What the tasks of a run changed.
 #[derive(Debug, Default)]
@@ -44,8 +45,8 @@ struct IndexChange {
     deleted: bool,
 }
 
-/// `(length, FNV-1a hash, executable)` of a file's content.
-pub(super) type Fingerprint = (u64, u64, bool);
+/// `(length, SHA-256, executable)` of a file's content.
+pub(super) type Fingerprint = (u64, [u8; 32], bool);
 
 /// What to compare with after code of a resolver ran.
 #[derive(Debug)]
@@ -271,27 +272,20 @@ fn changed_files(git: &Git, options: &[&str]) -> Result<Vec<String>, GitError> {
         .collect()
 }
 
-/// Lightweight deterministic fingerprint (`(len, fnv1a_64, executable)`) of a file or symlink
+/// Deterministic streaming fingerprint (`(len, sha256, executable)`) of a file or symlink
 /// on disk. Returns `None` if the path does not exist.
 fn file_fingerprint(path: &std::path::Path) -> Option<Fingerprint> {
     let meta = fs::symlink_metadata(path).ok()?;
-    let bytes = if meta.file_type().is_symlink() {
-        fs::read_link(path)
-            .ok()?
-            .to_string_lossy()
-            .into_owned()
-            .into_bytes()
+    let (len, sha256) = if meta.file_type().is_symlink() {
+        let target = fs::read_link(path).ok()?;
+        let bytes = target.as_os_str().as_encoded_bytes();
+        (bytes.len() as u64, hash_bytes(bytes))
     } else if meta.file_type().is_file() {
-        fs::read(path).ok()?
+        hash_reader(fs::File::open(path).ok()?).ok()?
     } else {
         return None;
     };
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in &bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    Some((bytes.len() as u64, hash, is_executable(&meta)))
+    Some((len, sha256, is_executable(&meta)))
 }
 
 /// The checksum at the end of an index file, with SHA-1 or SHA-256. File times are not enough: on

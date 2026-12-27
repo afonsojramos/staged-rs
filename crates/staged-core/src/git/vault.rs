@@ -1,10 +1,12 @@
 //! Moves and copies untracked files exactly as they are, which Git cannot do.
 
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::GitError;
+use crate::hash::{hash_bytes, hash_reader};
 
 /// An untracked filesystem entry moved into `<run_dir>/untracked-vault/` while hidden.
 /// Keeping the real entry in private storage preserves raw bytes (no clean/smudge filters),
@@ -88,15 +90,14 @@ pub(super) enum RestoreStatus {
     Collided,
 }
 
-/// Raw filesystem fingerprint (type, full mode, length, 128-bit dual hash) for detecting
+/// Raw filesystem fingerprint (type, full mode, length, SHA-256) for detecting
 /// concurrent saves or chmods on untracked files between `create_backup` and `hide_unstaged`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RawEntryFingerprint {
     pub(super) is_symlink: bool,
     pub(super) mode: u32,
     pub(super) len: u64,
-    hash_fwd: u64,
-    hash_rev: u64,
+    sha256: [u8; 32],
 }
 
 pub(super) fn prune_empty_parents(mut dir: Option<&Path>, stop_at: &Path) {
@@ -247,21 +248,121 @@ pub(super) fn copy_entry_exact(
             is_symlink_dir,
         );
     }
-    let bytes = fs::read(src)?;
+    let mut src_file = File::open(src)?;
+    copy_reader_exact(&mut src_file, &meta.permissions(), dst, create_new)
+}
+
+static TEMP_COPY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempPathGuard(Option<PathBuf>);
+
+impl TempPathGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = remove_entry_checked(&path);
+        }
+    }
+}
+
+/// Stream a regular file into a private temporary file in `dst`'s directory and publish it once
+/// the entire source has been read. A mid-stream I/O error therefore cleans up the temporary file
+/// without leaving a partial file at `dst`.
+fn copy_reader_exact(
+    reader: &mut dyn Read,
+    perms: &fs::Permissions,
+    dst: &Path,
+    create_new: bool,
+) -> io::Result<()> {
+    if create_new && fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+    }
+
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = TEMP_COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".staged-copy-{pid}-{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        // Keep private while writing; the original file may contain secrets.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    };
+    let mut guard = TempPathGuard(Some(tmp_path.clone()));
+
+    io::copy(reader, &mut tmp_file)?;
+    drop(tmp_file);
+
+    #[cfg(unix)]
+    fs::set_permissions(&tmp_path, perms.clone())?;
+
+    if create_new {
+        publish_new_file(&tmp_path, dst, perms, true)?;
+        guard.disarm();
+    } else {
+        fs::rename(&tmp_path, dst)?;
+        guard.disarm();
+        #[cfg(not(unix))]
+        fs::set_permissions(dst, perms.clone())?;
+    }
+
+    Ok(())
+}
+
+/// Publish a fully-written local temp file to `dst` without ever overwriting an existing entry.
+///
+/// Prefers `fs::hard_link` (atomic `O_EXCL`-equivalent publication). When the destination
+/// filesystem does not support hard links, falls back to `OpenOptions::create_new(true)` copying
+/// from the completed local temp file so concurrent user files are never overwritten.
+fn publish_new_file(
+    tmp_path: &Path,
+    dst: &Path,
+    perms: &fs::Permissions,
+    allow_hard_link: bool,
+) -> io::Result<()> {
+    if allow_hard_link {
+        match fs::hard_link(tmp_path, dst) {
+            Ok(()) => {
+                let _ = remove_entry_checked(tmp_path);
+                #[cfg(not(unix))]
+                fs::set_permissions(dst, perms.clone())?;
+                return Ok(());
+            }
+            Err(err) if is_cross_device_or_unsupported(&err) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let mut local_src = File::open(tmp_path)?;
     let mut opts = OpenOptions::new();
-    opts.write(true);
-    // Until it has the permissions of the original, which can have secrets.
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    if create_new {
-        opts.create_new(true);
-    } else {
-        opts.create(true).truncate(true);
-    }
-    let mut file = opts.open(dst)?;
-    std::io::Write::write_all(&mut file, &bytes)?;
-    drop(file);
-    fs::set_permissions(dst, meta.permissions())?;
+    let mut dst_file = opts.open(dst)?;
+    // `dst` was exclusively created by us above; clean it up if copying or chmod fails.
+    let mut dst_guard = TempPathGuard(Some(dst.to_path_buf()));
+    io::copy(&mut local_src, &mut dst_file)?;
+    drop(dst_file);
+    fs::set_permissions(dst, perms.clone())?;
+    dst_guard.disarm();
+    let _ = remove_entry_checked(tmp_path);
     Ok(())
 }
 
@@ -467,19 +568,12 @@ pub(super) fn raw_entry_fingerprint(path: &Path) -> Result<Option<RawEntryFinger
         Err(err) => return Err(err.into()),
     };
     let is_symlink = meta.file_type().is_symlink();
-    let bytes = if is_symlink {
+    let (len, sha256) = if is_symlink {
         let target = fs::read_link(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            target.as_os_str().as_bytes().to_vec()
-        }
-        #[cfg(not(unix))]
-        {
-            target.to_string_lossy().into_owned().into_bytes()
-        }
+        let bytes = target.as_os_str().as_encoded_bytes();
+        (bytes.len() as u64, hash_bytes(bytes))
     } else if meta.file_type().is_file() {
-        fs::read(path)?
+        hash_reader(File::open(path)?)?
     } else {
         return Ok(None);
     };
@@ -492,22 +586,102 @@ pub(super) fn raw_entry_fingerprint(path: &Path) -> Result<Option<RawEntryFinger
     #[cfg(not(unix))]
     let mode = u32::from(meta.permissions().readonly());
 
-    let mut hash_fwd: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in &bytes {
-        hash_fwd ^= u64::from(*b);
-        hash_fwd = hash_fwd.wrapping_mul(0x0100_0000_01b3);
-    }
-    let mut hash_rev: u64 = 0x8422_2325_cbf2_9ce4;
-    for b in bytes.iter().rev() {
-        hash_rev ^= u64::from(*b);
-        hash_rev = hash_rev.wrapping_mul(0x0100_0000_01b3);
-    }
-
     Ok(Some(RawEntryFingerprint {
         is_symlink,
         mode,
-        len: bytes.len() as u64,
-        hash_fwd,
-        hash_rev,
+        len,
+        sha256,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingReader {
+        first_chunk: Vec<u8>,
+        sent_first: bool,
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.sent_first {
+                Err(io::Error::other("injected source read failure"))
+            } else {
+                self.sent_first = true;
+                let n = buf.len().min(self.first_chunk.len());
+                buf[..n].copy_from_slice(&self.first_chunk[..n]);
+                Ok(n)
+            }
+        }
+    }
+
+    #[test]
+    fn copy_reader_exact_leaves_no_partial_file_on_read_error_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "staged-vault-copy-test-{}-{}",
+            std::process::id(),
+            TEMP_COPY_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_ref = dir.join("perms.ref");
+        fs::write(&src_ref, b"ref").unwrap();
+        let perms = fs::symlink_metadata(&src_ref).unwrap().permissions();
+        let dst = dir.join("restored.bin");
+
+        let mut failing = FailingReader {
+            first_chunk: vec![b'a'; 64 * 1024],
+            sent_first: false,
+        };
+        let err = copy_reader_exact(&mut failing, &perms, &dst, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert!(
+            !dst.exists(),
+            "partial file must not be published on source read error"
+        );
+        // No leftover temp files in destination directory.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["perms.ref"]);
+
+        // Retry with full source succeeds.
+        let payload = b"complete restored payload\n";
+        let mut ok_reader = io::Cursor::new(payload);
+        copy_reader_exact(&mut ok_reader, &perms, &dst, true).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+
+        // Concurrent user file at `dst` is preserved when `create_new` is true.
+        fs::write(&dst, b"concurrent user edit\n").unwrap();
+        let mut retry_reader = io::Cursor::new(payload);
+        let err = copy_reader_exact(&mut retry_reader, &perms, &dst, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), b"concurrent user edit\n");
+
+        // Force the unsupported-hard-link fallback with a competing file created immediately
+        // before publication: must report `AlreadyExists` and preserve both the user file and the
+        // completed temporary file.
+        let staged_tmp = dir.join("staged-local.tmp");
+        fs::write(&staged_tmp, b"vaulted backup content\n").unwrap();
+        let competing = dir.join("competing.bin");
+        fs::write(&competing, b"user arrived just before publish\n").unwrap();
+        let err = publish_new_file(&staged_tmp, &competing, &perms, false).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(&competing).unwrap(),
+            b"user arrived just before publish\n"
+        );
+        assert_eq!(fs::read(&staged_tmp).unwrap(), b"vaulted backup content\n");
+
+        // When no competing file exists, the unsupported-hard-link fallback publishes cleanly.
+        let fresh_dst = dir.join("fallback-published.bin");
+        publish_new_file(&staged_tmp, &fresh_dst, &perms, false).unwrap();
+        assert_eq!(fs::read(&fresh_dst).unwrap(), b"vaulted backup content\n");
+        assert!(!staged_tmp.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

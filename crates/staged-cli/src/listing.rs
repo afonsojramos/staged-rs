@@ -319,6 +319,7 @@ mod tests {
                 cancel: staged_core::CancelToken::new(),
                 quiet: true,
                 check: false,
+                package_types: crate::js_text::PackageTypeCache::default(),
             };
             let ours = list(&self.0, &dir, &options)
                 .unwrap()

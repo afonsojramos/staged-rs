@@ -6,13 +6,22 @@
 //! with `../`. Most configs are one object with plain keys, so [`stays_inside`] can see that there is
 //! none. This module only accepts what it understands completely. Node.js loads every other config.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::string::String as Text;
+use std::sync::{Arc, PoisonError, RwLock};
 
 use serde::Deserialize;
+
+type PackageTypeResult = Result<Option<bool>, ()>;
+
+/// Per-run cache of ancestor `package.json` module types (`Some(true)` = ESM, `Some(false)` = CJS,
+/// `None` = unspecified, `Err(())` = invalid/unreadable manifest).
+#[derive(Clone, Default)]
+pub struct PackageTypeCache(Arc<RwLock<HashMap<PathBuf, PackageTypeResult>>>);
 
 /// Comes first in each command that a function returns, because JSON has no functions. Such a command
 /// does not get the names of the files. No other command has this character, because no program can
@@ -44,7 +53,7 @@ pub fn data(text: &str) -> Option<Data> {
 /// Whether Node.js can load a file with this data: a module does not know `module.exports`, and
 /// `CommonJS` does not know `export`. This does not ask for a version of Node.js that lint-staged
 /// supports. An older one cannot load some of these files.
-pub fn node_accepts(path: &Path, data: &Data) -> bool {
+pub fn node_accepts(path: &Path, data: &Data, package_types: &PackageTypeCache) -> bool {
     // A link can have another extension, and be in another package.
     let Ok(path) = std::fs::canonicalize(path) else {
         return false;
@@ -58,7 +67,7 @@ pub fn node_accepts(path: &Path, data: &Data) -> bool {
     let is_module = match extension {
         Some("mjs" | "mts") => Some(true),
         Some("cjs" | "cts") => Some(false),
-        Some("js" | "ts") => match package_type(&path) {
+        Some("js" | "ts") => match package_type(&path, package_types) {
             Ok(package) => package,
             Err(()) => return false,
         },
@@ -69,42 +78,108 @@ pub fn node_accepts(path: &Path, data: &Data) -> bool {
 
 /// Whether the package of a file says that it has modules or `CommonJS`. When it says neither,
 /// Node.js looks at the syntax. `Err` when the manifest may not be valid.
-fn package_type(file: &Path) -> Result<Option<bool>, ()> {
-    use serde_json::{Map, Value};
-
-    /// Node.js looks at each of several equal keys. This fails for them.
-    #[derive(Deserialize)]
-    struct Manifest {
-        #[serde(default, rename = "name", deserialize_with = "text")]
-        _name: Option<Text>,
-        #[serde(default, rename = "type", deserialize_with = "text")]
-        kind: Option<Text>,
-    }
-
-    /// Fails for `null`, like Node.js.
-    fn text<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<Text>, D::Error> {
-        Text::deserialize(value).map(Some)
-    }
+fn package_type(file: &Path, cache: &PackageTypeCache) -> Result<Option<bool>, ()> {
+    let mut visited: Vec<PathBuf> = Vec::new();
+    let mut resolved = Ok(None);
 
     for dir in file.ancestors().skip(1) {
         if dir.ends_with("node_modules") {
             break;
         }
+        if let Some(cached) = cache
+            .0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(dir)
+            .copied()
+        {
+            resolved = cached;
+            break;
+        }
+        visited.push(dir.to_path_buf());
         let text = match std::fs::read(dir.join("package.json")) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(_) => return Err(()),
+            Err(_) => {
+                resolved = Err(());
+                break;
+            }
         };
-        // The other values have to be valid too.
-        serde_json::from_slice::<Map<Text, Value>>(&text).map_err(|_| ())?;
-        let manifest: Manifest = serde_json::from_slice(&text).map_err(|_| ())?;
-        return Ok(match manifest.kind.as_deref() {
-            Some("module") => Some(true),
-            Some("commonjs") => Some(false),
-            _ => None,
-        });
+        resolved = parse_package_type(&text);
+        break;
     }
-    Ok(None)
+
+    if !visited.is_empty() {
+        let mut guard = cache.0.write().unwrap_or_else(PoisonError::into_inner);
+        for dir in visited {
+            guard.insert(dir, resolved);
+        }
+    }
+    resolved
+}
+
+/// Single-pass `package.json` parser matching Node.js's rules: validates the entire JSON object,
+/// rejects non-string `"name"`/`"type"` (including `null`), and fails on duplicate `"name"` or
+/// `"type"` keys without allocating a `serde_json::Value` tree.
+fn parse_package_type(bytes: &[u8]) -> Result<Option<bool>, ()> {
+    struct ManifestVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for ManifestVisitor {
+        type Value = Option<bool>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a package.json object")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut seen_name = false;
+            let mut seen_type = false;
+            let mut kind = None;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "name" => {
+                        if seen_name {
+                            return Err(serde::de::Error::duplicate_field("name"));
+                        }
+                        seen_name = true;
+                        let _ = map.next_value::<Text>()?;
+                    }
+                    "type" => {
+                        if seen_type {
+                            return Err(serde::de::Error::duplicate_field("type"));
+                        }
+                        seen_type = true;
+                        let value = map.next_value::<Text>()?;
+                        kind = match value.as_str() {
+                            "module" => Some(true),
+                            "commonjs" => Some(false),
+                            _ => None,
+                        };
+                    }
+                    _ => {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+            Ok(kind)
+        }
+    }
+
+    struct Manifest(Option<bool>);
+
+    impl<'de> Deserialize<'de> for Manifest {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            deserializer.deserialize_map(ManifestVisitor).map(Self)
+        }
+    }
+
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    serde_json::from_str::<Manifest>(text)
+        .map(|manifest| manifest.0)
+        .map_err(|_| ())
 }
 
 /// Whether the text proves that no pattern of the config starts with `../`: the config is a
@@ -1393,6 +1468,36 @@ mod tests {
             "export default { '*': 'x",
         ] {
             assert!(!stays_inside(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn parse_package_type_validates_strictly_in_one_pass() {
+        assert_eq!(parse_package_type(br#"{"type":"module"}"#), Ok(Some(true)));
+        assert_eq!(
+            parse_package_type(br#"{"name":"app","type":"commonjs","scripts":{"a":1}}"#),
+            Ok(Some(false))
+        );
+        assert_eq!(parse_package_type(br#"{"type":"other"}"#), Ok(None));
+        assert_eq!(parse_package_type(br#"{"name":"app"}"#), Ok(None));
+        // Duplicate non-special keys are allowed, matching Node.js.
+        assert_eq!(
+            parse_package_type(br#"{"version":"1","version":"2","type":"module"}"#),
+            Ok(Some(true))
+        );
+        // Reject duplicate `type` / `name`, non-string values (including `null`), non-objects,
+        // and invalid JSON in other fields.
+        for bad in [
+            br#"{"type":"module","type":"commonjs"}"#.as_slice(),
+            br#"{"name":"a","name":"b"}"#.as_slice(),
+            br#"{"type":null}"#.as_slice(),
+            br#"{"name":null}"#.as_slice(),
+            br#"{"type":123}"#.as_slice(),
+            b"[]".as_slice(),
+            br#"{"type":"module","broken":[}"#.as_slice(),
+            b"{\"type\":\"module\",\"description\":\"bad\xffbyte\"}".as_slice(),
+        ] {
+            assert_eq!(parse_package_type(bad), Err(()), "{bad:?}");
         }
     }
 }

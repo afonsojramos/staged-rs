@@ -1,7 +1,7 @@
 //! Decides which tasks of a run to skip, and remembers the ones that pass.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::Arc;
 
 use crate::git::session::GitSession;
 use crate::{
@@ -39,14 +39,27 @@ impl CachePlan {
             order: scheduler::plan_order(tasks),
         };
         let needs_state = tasks.iter().any(|task| task.skippable_by().is_none());
-        if options.cache == CacheMode::All && needs_state && !options.all && options.diff.is_none()
-        {
+        let has_inputs = tasks.iter().any(|task| task.skippable_by().is_some());
+        let capture_state = options.cache == CacheMode::All
+            && needs_state
+            && !options.all
+            && options.diff.is_none();
+        // When both whole-repo state and `inputs` rules are checked in this plan, share one
+        // `git ls-files` listing across both instead of spawning Git twice.
+        let shared_snapshot = if capture_state && has_inputs {
+            cache::RepoListing::capture(session.git())
+                .map(|listing| Arc::new(cache::inputs::InputsSnapshot::from_listing(listing)))
+        } else {
+            None
+        };
+        if capture_state {
             let hidden = hidden_paths(options, session);
             match cache::RunState::capture(
                 session.git(),
                 snapshot,
                 visibility(options, session, &hidden),
                 &options.task_env,
+                shared_snapshot.as_ref().map(|snap| snap.listed_bytes()),
             ) {
                 Ok(state) => plan.state = Some(state),
                 Err(reason) => sink.on_event(Event::CacheUnavailable { reason }),
@@ -60,11 +73,13 @@ impl CachePlan {
             let untracked = visibility(options, session, &hidden).hidden_untracked;
             hidden.iter().chain(untracked).map(String::as_str).collect()
         };
-        if let Some(inputs) = plan.inputs_cache(options, session, max_arg_length) {
+        if let Some(inputs) =
+            plan.inputs_cache_with_snapshot(options, session, max_arg_length, shared_snapshot)
+        {
             let mut cached = vec![false; tasks.len()];
             let mut deferred = vec![false; tasks.len()];
             for (index, task) in tasks.iter().enumerate() {
-                match inputs.key(task, &not_visible) {
+                match inputs.key_shared(task, &not_visible) {
                     Ok(key) => cached[index] = inputs.passed_before(&key),
                     Err(cache::inputs::NoDigest::BlockedByHidden) => {
                         deferred[index] = true;
@@ -111,16 +126,28 @@ impl CachePlan {
         session: &'a GitSession,
         max_arg_length: usize,
     ) -> Option<cache::inputs::InputsCache<'a>> {
-        (options.cache != CacheMode::Off).then(|| cache::inputs::InputsCache {
-            git: session.git(),
-            repo_root: &session.snapshot().repo_root,
-            default_cwd: &options.cwd,
-            relative: options.relative,
-            max_arg_length,
-            task_env: &options.task_env,
-            fails_on: [options.fail_on_changes, options.fail_on_staged_changes],
-            store: &self.store,
-            results: Mutex::default(),
+        self.inputs_cache_with_snapshot(options, session, max_arg_length, None)
+    }
+
+    fn inputs_cache_with_snapshot<'a>(
+        &'a self,
+        options: &'a RunOptions,
+        session: &'a GitSession,
+        max_arg_length: usize,
+        initial: Option<Arc<cache::inputs::InputsSnapshot>>,
+    ) -> Option<cache::inputs::InputsCache<'a>> {
+        (options.cache != CacheMode::Off).then(|| {
+            cache::inputs::InputsCache::new(
+                session.git(),
+                &session.snapshot().repo_root,
+                &options.cwd,
+                options.relative,
+                max_arg_length,
+                &options.task_env,
+                [options.fail_on_changes, options.fail_on_staged_changes],
+                &self.store,
+                initial,
+            )
         })
     }
 

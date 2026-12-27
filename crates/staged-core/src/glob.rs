@@ -58,10 +58,15 @@ enum FastMatcher {
 
 impl FastMatcher {
     fn classify(tokens: &[Token]) -> Self {
-        if tokens
-            .iter()
-            .any(|t| matches!(t, Token::ExtGlob { .. } | Token::Group(_)))
-        {
+        let has_complex = tokens.iter().enumerate().any(|(i, t)| match t {
+            Token::ExtGlob { .. } | Token::Group(_) => true,
+            Token::GlobStar => {
+                !(i + 1 == tokens.len()
+                    || (i + 2 == tokens.len() && matches!(tokens[i + 1], Token::ItselfOrBelow)))
+            }
+            _ => false,
+        });
+        if has_complex {
             return Self::Complex;
         }
 
@@ -869,13 +874,10 @@ fn match_simple(tokens: &[Token], text: &str) -> bool {
                     continue;
                 }
                 Token::GlobStar => {
-                    if ti + 1 == tokens.len() {
-                        return true;
-                    }
-                    ti += 1;
-                    st = None;
-                    gs = Some((ti, bi));
-                    continue;
+                    // `FastMatcher::classify` only routes `GlobStar` here when it is the final
+                    // token or followed only by a trailing `ItselfOrBelow` (e.g. `{**,src}/**`),
+                    // both of which match any remaining path.
+                    return true;
                 }
                 Token::ItselfOrBelow => {
                     if bi == text.len() || text.as_bytes()[bi] == b'/' {
@@ -1457,8 +1459,15 @@ mod tests {
             "log-0/.txt",
             "dir/ab/99.rs",
             "dir/éxö/file.ts",
+            "README.md",
+            "a/b",
+            "src/c",
         ];
-        for pattern in patterns {
+        for pattern in
+            patterns
+                .iter()
+                .chain([&"{**,src}/**", &"{a/**,b}/**", &"{**,a}/c", &"a/{**,b}/**"])
+        {
             let compiled = GlobPattern::compile(pattern).unwrap();
             for path in paths {
                 let normalized = path.strip_prefix("./").unwrap_or(path);
@@ -1487,6 +1496,14 @@ mod tests {
                     }
                 }
             }
+        }
+
+        let compiled = GlobPattern::compile("{**,src}/**").unwrap();
+        for path in ["README.md", "a/b", "src", "src/c"] {
+            assert!(
+                compiled.is_match(path),
+                "expected {{**,src}}/** to match {path}"
+            );
         }
     }
 }

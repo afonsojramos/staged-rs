@@ -1,8 +1,9 @@
 //! Moves and copies untracked files exactly as they are, which Git cannot do.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::GitError;
 use crate::hash::{hash_bytes, hash_reader};
@@ -248,20 +249,96 @@ pub(super) fn copy_entry_exact(
         );
     }
     let mut src_file = File::open(src)?;
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    // Until it has the permissions of the original, which can have secrets.
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    if create_new {
-        opts.create_new(true);
-    } else {
-        opts.create(true).truncate(true);
+    copy_reader_exact(&mut src_file, meta.permissions(), dst, create_new)
+}
+
+static TEMP_COPY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempPathGuard(Option<PathBuf>);
+
+impl TempPathGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
     }
-    let mut dst_file = opts.open(dst)?;
-    io::copy(&mut src_file, &mut dst_file)?;
-    drop(dst_file);
-    fs::set_permissions(dst, meta.permissions())?;
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = remove_entry_checked(&path);
+        }
+    }
+}
+
+/// Stream a regular file into a private temporary file in `dst`'s directory and publish it once
+/// the entire source has been read. A mid-stream I/O error therefore cleans up the temporary file
+/// without leaving a partial file at `dst`.
+fn copy_reader_exact(
+    reader: &mut dyn Read,
+    perms: fs::Permissions,
+    dst: &Path,
+    create_new: bool,
+) -> io::Result<()> {
+    if create_new && fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "destination already exists",
+        ));
+    }
+
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let (tmp_path, mut tmp_file) = loop {
+        let seq = TEMP_COPY_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".staged-copy-{pid}-{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        // Keep private while writing; the original file may contain secrets.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    };
+    let mut guard = TempPathGuard(Some(tmp_path.clone()));
+
+    io::copy(reader, &mut tmp_file)?;
+    drop(tmp_file);
+
+    #[cfg(unix)]
+    fs::set_permissions(&tmp_path, perms)?;
+
+    if create_new {
+        match fs::hard_link(&tmp_path, dst) {
+            Ok(()) => {
+                let _ = remove_entry_checked(&tmp_path);
+                guard.disarm();
+            }
+            Err(err) if is_cross_device_or_unsupported(&err) => {
+                if fs::symlink_metadata(dst).is_ok() {
+                    return Err(io::Error::new(
+                        ErrorKind::AlreadyExists,
+                        "destination already exists",
+                    ));
+                }
+                fs::rename(&tmp_path, dst)?;
+                guard.disarm();
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        fs::rename(&tmp_path, dst)?;
+        guard.disarm();
+    }
+
+    #[cfg(not(unix))]
+    fs::set_permissions(dst, perms)?;
+
     Ok(())
 }
 
@@ -491,4 +568,75 @@ pub(super) fn raw_entry_fingerprint(path: &Path) -> Result<Option<RawEntryFinger
         len,
         sha256,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingReader {
+        first_chunk: Vec<u8>,
+        sent_first: bool,
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.sent_first {
+                Err(io::Error::other("injected source read failure"))
+            } else {
+                self.sent_first = true;
+                let n = buf.len().min(self.first_chunk.len());
+                buf[..n].copy_from_slice(&self.first_chunk[..n]);
+                Ok(n)
+            }
+        }
+    }
+
+    #[test]
+    fn copy_reader_exact_leaves_no_partial_file_on_read_error_and_preserves_existing() {
+        let dir = std::env::temp_dir().join(format!(
+            "staged-vault-copy-test-{}-{}",
+            std::process::id(),
+            TEMP_COPY_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_ref = dir.join("perms.ref");
+        fs::write(&src_ref, b"ref").unwrap();
+        let perms = fs::symlink_metadata(&src_ref).unwrap().permissions();
+        let dst = dir.join("restored.bin");
+
+        let mut failing = FailingReader {
+            first_chunk: vec![b'a'; 64 * 1024],
+            sent_first: false,
+        };
+        let err = copy_reader_exact(&mut failing, perms.clone(), &dst, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert!(
+            !dst.exists(),
+            "partial file must not be published on source read error"
+        );
+        // No leftover temp files in destination directory.
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["perms.ref"]);
+
+        // Retry with full source succeeds.
+        let payload = b"complete restored payload\n";
+        let mut ok_reader = io::Cursor::new(payload);
+        copy_reader_exact(&mut ok_reader, perms.clone(), &dst, true).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), payload);
+
+        // Concurrent user file at `dst` is preserved when `create_new` is true.
+        fs::write(&dst, b"concurrent user edit\n").unwrap();
+        let mut retry_reader = io::Cursor::new(payload);
+        let err = copy_reader_exact(&mut retry_reader, perms, &dst, true).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst).unwrap(), b"concurrent user edit\n");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

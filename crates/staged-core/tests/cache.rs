@@ -1771,6 +1771,51 @@ fn multiple_inputs_rules_share_snapshot_and_invalidate_after_writer() {
     assert!(fx.runs("check1") >= 2 || fx.runs("check2") >= 2 || fx.runs("check3") >= 2);
 }
 
+#[test]
+fn check_without_digest_invalidates_shared_snapshot_for_following_check() {
+    let fx = Fixture::new("no-digest-invalidation");
+    fx.write("src/ok.ts", "export const ok = 1;\n");
+    fx.commit(&["src/ok.ts"]);
+    // Partially staged file keeps `check2` from being pre-cached in the plan before hiding.
+    fx.write("src/ok.ts", "export const ok = 2;\n");
+    fx.git(&["add", "src/ok.ts"]);
+    fx.write("src/ok.ts", "export const ok = 3;\n");
+
+    let check2 = fx.tool("check2", "! test -f src/bad.ts");
+    let options = RunOptions {
+        cache: CacheMode::default(),
+        concurrency: 1,
+        ..fx.options()
+    };
+
+    // Warm `check2` on the staged state (without `src/bad.ts`).
+    assert_eq!(
+        run_rules(
+            &options,
+            vec![check_rule("src/*.ts", &check2, &["src/**/*.ts"])]
+        )
+        .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("check2"), 1);
+
+    // Now run a first check whose `inputs` matches nothing (triggers `NoDigest::Because` after
+    // capturing the shared `RepoListing`) and creates a new untracked `src/bad.ts` while running.
+    // The second check must NOT reuse the stale pre-task listing and skip.
+    let mutator_check = fx.tool("mutator-check", "echo bad > src/bad.ts");
+    let rules = vec![
+        check_rule("src/*.ts", &mutator_check, &["does-not-exist/**/*.none"]),
+        check_rule("src/*.ts", &check2, &["src/**/*.ts"]),
+    ];
+    assert_eq!(run_rules(&options, rules).status, RunStatus::TaskFailed);
+    assert_eq!(fx.runs("mutator-check"), 1);
+    assert_eq!(
+        fx.runs("check2"),
+        2,
+        "second check must re-list after first check without digest ran"
+    );
+}
+
 /// Deterministic pseudo-random numbers (xorshift64), so a failure names a seed to replay.
 struct Random(u64);
 

@@ -436,7 +436,12 @@ impl TaskRun<'_> {
                         reason: &reason,
                     });
                 }
-                self.run()
+                let result = self.run();
+                // Any executed task takes time during which files can change (or the task itself
+                // may have written files despite `Access::Reads`), so discard any snapshot
+                // published before or during this check's failed key lookup.
+                cache.invalidate();
+                result
             }
         })
     }

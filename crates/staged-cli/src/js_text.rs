@@ -176,7 +176,8 @@ fn parse_package_type(bytes: &[u8]) -> Result<Option<bool>, ()> {
         }
     }
 
-    serde_json::from_slice::<Manifest>(bytes)
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    serde_json::from_str::<Manifest>(text)
         .map(|manifest| manifest.0)
         .map_err(|_| ())
 }
@@ -1494,6 +1495,7 @@ mod tests {
             br#"{"type":123}"#.as_slice(),
             b"[]".as_slice(),
             br#"{"type":"module","broken":[}"#.as_slice(),
+            b"{\"type\":\"module\",\"description\":\"bad\xffbyte\"}".as_slice(),
         ] {
             assert_eq!(parse_package_type(bad), Err(()), "{bad:?}");
         }

@@ -1755,13 +1755,229 @@ fn task_callback_observes_live_cancel_token() {
 
     assert_eq!(outcome.status, RunStatus::Cancelled);
     assert!(saw_cancel.load(Ordering::Acquire));
+    assert!(outcome.task_results[0].cancelled);
     assert!(started_at.elapsed() < Duration::from_secs(3));
     assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
+}
+
+/// A failing sibling task propagates cancellation into active callbacks when `continue_on_error`
+/// is false (reporting `TaskFailed`, not `Cancelled`), and lets them finish when
+/// `continue_on_error` is true.
+#[test]
+fn failed_sibling_cancels_active_callback_and_respects_continue_on_error() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    struct WaitForCancelOrTimeout {
+        started: Arc<AtomicBool>,
+        saw_cancel: Arc<AtomicBool>,
+        max_wait: Duration,
+    }
+    impl TaskCallback for WaitForCancelOrTimeout {
+        fn run(&self, _files: &[String], cancel: &CancelToken) -> CallbackResult {
+            self.started.store(true, Ordering::Release);
+            let deadline = Instant::now() + self.max_wait;
+            while Instant::now() < deadline {
+                if cancel.is_cancelled() {
+                    self.saw_cancel.store(true, Ordering::Release);
+                    return CallbackResult {
+                        success: false,
+                        output: "stopped by sibling".to_owned(),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            CallbackResult {
+                success: true,
+                output: "completed".to_owned(),
+            }
+        }
+    }
+
+    struct FailAfterStart(Arc<AtomicBool>);
+    impl TaskCallback for FailAfterStart {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.0.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            CallbackResult {
+                success: false,
+                output: "failed sibling".to_owned(),
+            }
+        }
+    }
+
+    struct TwoCallbacksResolver {
+        failing: Arc<FailAfterStart>,
+        waiting: Arc<WaitForCancelOrTimeout>,
+    }
+    impl CommandResolver for TwoCallbacksResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let files: Vec<String> = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            Ok(vec![
+                ResolvedTask::new(
+                    "failing",
+                    vec![vec![TaskAction::Callback {
+                        title: "fail".to_owned(),
+                        callback: self.failing.clone(),
+                        cwd: None,
+                    }]],
+                    files.clone(),
+                ),
+                ResolvedTask::new(
+                    "waiting",
+                    vec![vec![TaskAction::Callback {
+                        title: "wait".to_owned(),
+                        callback: self.waiting.clone(),
+                        cwd: None,
+                    }]],
+                    files,
+                ),
+            ])
+        }
+    }
+
+    // Part A: fail-fast cancels the active sibling callback while preserving `TaskFailed`.
+    let repo = Repo::new("sibling-callback-failfast");
+    repo.stage_partial();
+    let started = Arc::new(AtomicBool::new(false));
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let resolver = TwoCallbacksResolver {
+        failing: Arc::new(FailAfterStart(Arc::clone(&started))),
+        waiting: Arc::new(WaitForCancelOrTimeout {
+            started: Arc::clone(&started),
+            saw_cancel: Arc::clone(&saw_cancel),
+            max_wait: Duration::from_secs(10),
+        }),
+    };
+    let cancel = CancelToken::new();
+    let t0 = Instant::now();
+    let outcome = staged_core::run(
+        &repo.options().with_concurrency(2),
+        &resolver,
+        &staged_core::NoopEventSink,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert!(!cancel.is_cancelled(), "caller token must stay uncancelled");
+    assert!(saw_cancel.load(Ordering::Acquire));
+    assert!(t0.elapsed() < Duration::from_secs(4));
+    let failing_res = outcome
+        .task_results
+        .iter()
+        .find(|r| r.label == "failing")
+        .unwrap();
+    let waiting_res = outcome
+        .task_results
+        .iter()
+        .find(|r| r.label == "waiting")
+        .unwrap();
+    assert!(!failing_res.success && !failing_res.cancelled);
+    assert!(!waiting_res.success && waiting_res.cancelled);
+
+    // Part B: `continue_on_error` does NOT cancel the sibling callback.
+    let started2 = Arc::new(AtomicBool::new(false));
+    let saw_cancel2 = Arc::new(AtomicBool::new(false));
+    let resolver2 = TwoCallbacksResolver {
+        failing: Arc::new(FailAfterStart(Arc::clone(&started2))),
+        waiting: Arc::new(WaitForCancelOrTimeout {
+            started: Arc::clone(&started2),
+            saw_cancel: Arc::clone(&saw_cancel2),
+            max_wait: Duration::from_millis(120),
+        }),
+    };
+    let outcome2 = staged_core::run(
+        &repo
+            .options()
+            .with_concurrency(2)
+            .with_continue_on_error(true),
+        &resolver2,
+        &staged_core::NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome2.status, RunStatus::TaskFailed);
+    assert!(!saw_cancel2.load(Ordering::Acquire));
+    let waiting_res2 = outcome2
+        .task_results
+        .iter()
+        .find(|r| r.label == "waiting")
+        .unwrap();
+    assert!(waiting_res2.success && !waiting_res2.cancelled);
+}
+
+/// Cancellation observed during resolution returns `RunStatus::Cancelled` instead of a resolver
+/// error, while still rolling back hidden edits.
+#[test]
+fn cancelled_resolver_returns_cancelled_status() {
+    struct CancellingImpureResolver;
+    impl CommandResolver for CancellingImpureResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            ctx.cancel.cancel();
+            Err(ResolveError::Custom("cancelled".to_owned()))
+        }
+    }
+
+    let repo = Repo::new("resolver-cancel");
+    repo.stage_partial();
+    let cancel = CancelToken::new();
+    let outcome = staged_core::run(
+        &repo.options(),
+        &CancellingImpureResolver,
+        &staged_core::NoopEventSink,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::Cancelled);
+    assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
+    assert_eq!(
+        fs::read_to_string(repo.root.join("a.txt")).unwrap(),
+        format!("{STAGED}unstaged\n")
+    );
 }
 
 #[test]
 fn recovery_info_and_run_options_builders_cover_typed_api() {
     use staged_core::CacheMode;
+
+    struct RewriteCallback;
+    impl TaskCallback for RewriteCallback {
+        fn run(&self, files: &[String], _cancel: &CancelToken) -> CallbackResult {
+            for file in files {
+                fs::write(file, "rewritten\n").unwrap();
+            }
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+
+    struct RewriteResolver;
+    impl CommandResolver for RewriteResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let files: Vec<String> = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            let steps = vec![vec![TaskAction::Callback {
+                title: "rewrite".to_owned(),
+                callback: Arc::new(RewriteCallback),
+                cwd: None,
+            }]];
+            Ok(vec![ResolvedTask::new("*.txt", steps, files)])
+        }
+    }
 
     let opts = RunOptions::new("/tmp/project")
         .with_repo_root("/tmp")
@@ -1791,20 +2007,16 @@ fn recovery_info_and_run_options_builders_cover_typed_api() {
     assert_eq!(opts.cache, CacheMode::Off);
     assert_eq!(opts.max_arg_length, Some(4096));
 
-    // Also verify RecoveryInfo command helpers on a live `--no-revert` conflict.
+    // Also verify RecoveryInfo command helpers on a live `--no-revert` conflict (cross-platform).
     let repo = Repo::new("recovery-helpers");
     repo.stage_partial();
-    let rules = StaticRules::new(vec![StaticRule::new(
-        "*.txt",
-        vec![sh(r#"printf 'rewritten\n' > "$1""#)],
-    )]);
     let conflict_opts = repo
         .options()
         .with_change_policy(ChangePolicy::FailOnUnstaged)
         .with_backup(BackupMode::StashOnly);
     let outcome = staged_core::run(
         &conflict_opts,
-        &rules,
+        &RewriteResolver,
         &staged_core::NoopEventSink,
         &CancelToken::new(),
     )
@@ -1818,6 +2030,8 @@ fn recovery_info_and_run_options_builders_cover_typed_api() {
     );
     assert_eq!(
         recovery.delete_ref_command(),
-        Some(format!("git update-ref -d {backup_ref}"))
+        Some(format!(
+            "git update-ref --no-deref -d {backup_ref} {backup_commit}"
+        ))
     );
 }

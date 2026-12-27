@@ -1225,6 +1225,10 @@ fn mistakes_in_a_javascript_rule_are_explained() {
             "staged.config.mjs",
             "export default { files: ['*.ts'], title: 'x', task() { throw 'x'; } };",
         ),
+        (
+            "staged.config.mjs",
+            "export default Object.assign(Object.create({ fix: 'false' }), { files: '*.ts' });",
+        ),
     ] {
         fs::write(repo.join(name), text).unwrap();
         let (code, stderr) = run_staged(&repo, &[]);
@@ -1260,6 +1264,46 @@ fn mistakes_in_a_javascript_rule_are_explained() {
         assert_eq!(code, Some(0), "{name}: {stderr}");
         fs::remove_file(repo.join(name)).unwrap();
     }
+
+    // JavaScript whitespace (\uFEFF) counts as blank when choosing between `fix` and `check`,
+    // whereas non-JS whitespace (\u0085) does not; sparse command arrays never break transport.
+    for text in [
+        "export default { lint: { files: '*.ts', fix: '\\uFEFF', check: './tool.sh bom-static' } };",
+        "const fix = '\\uFEFF'; export default { lint: { files: '*.ts', fix, check: './tool.sh bom-node' } };",
+        "export default { lint: { files: '*.ts', fix: Array(1), check: './tool.sh sparse-empty' } };",
+        "export default { lint: { files: '*.ts', fix: './tool.sh sparse-fix', check: ['./tool.sh sparse-chk', , './tool.sh sparse-chk2'] } };",
+    ] {
+        fs::write(repo.join("staged.config.mjs"), text).unwrap();
+        let (code, stderr) = run_staged(&repo, &[]);
+        assert_eq!(code, Some(0), "{text}: {stderr}");
+        assert!(
+            !take_log(&repo).is_empty(),
+            "expected rule to execute: {text}"
+        );
+        if text.contains("sparse-chk") {
+            let (code, stderr) = run_staged(&repo, &["--check"]);
+            assert_eq!(code, Some(0), "--check {text}: {stderr}");
+            let log = take_log(&repo);
+            assert_eq!(log.len(), 2, "--check sparse array log: {log:?}");
+        }
+        fs::remove_file(repo.join("staged.config.mjs")).unwrap();
+    }
+    // U+0085 (NEL) is NOT JavaScript whitespace, so it is treated as a command name (not blank),
+    // never silently skipped to `check`.
+    fs::write(
+        repo.join("staged.config.mjs"),
+        "export default { lint: { files: '*.ts', fix: '\\u0085', check: './tool.sh nel' } };",
+    )
+    .unwrap();
+    let (code, _) = run_staged(&repo, &[]);
+    assert_eq!(
+        code,
+        Some(1),
+        "U+0085 fix must fail to spawn rather than skip to check"
+    );
+    assert_eq!(take_log(&repo), Vec::<String>::new());
+    fs::remove_file(repo.join("staged.config.mjs")).unwrap();
+
     let _ = fs::remove_dir_all(&repo);
 }
 
@@ -1332,6 +1376,7 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","fix":[],"check":"lint"}}"#,
         r#"{"lint":{"files":"*","fix":"fmt","inputs":[]}}"#,
         r#"{"lint":{"files":"*","check":[["","lint"]]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!(a|b)"]}}"#,
         r#"{"files":{"files":"*.ts","fix":"fmt"},"fix":{"files":"*.rs","fix":"rustfmt"}}"#,
     ] {
         let (code, err) = parse_with_cli(valid);
@@ -1348,6 +1393,8 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","fix":"fmt","check":[],"inputs":["*"]}}"#,
         r#"{"lint":{"files":"*","check":"lint","inputs":"   "}}"#,
         r#"{"lint":{"files":"*","check":"lint","inputs":["   "]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!"]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!   "]}}"#,
     ] {
         let (code, err) = parse_with_cli(invalid);
         assert_ne!(code, Some(0), "expected CLI to reject {invalid}: {err}");

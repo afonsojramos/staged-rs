@@ -211,7 +211,7 @@ impl std::error::Error for GitError {
             | Self::UntrackedNotRestored { source, .. } => Some(source),
             Self::IndexNotRestored { source, .. }
             | Self::FilesNotRestored { source, .. }
-            | Self::ChangesUnknown { source, .. } => Some(source.as_ref()),
+            | Self::ChangesUnknown { source, .. } => Some(source),
             Self::InvalidUtf8(err) => Some(err),
             Self::NotARepo
             | Self::AlreadyLocked(_)

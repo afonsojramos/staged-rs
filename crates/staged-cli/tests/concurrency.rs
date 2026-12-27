@@ -520,13 +520,24 @@ fn killed_run_keeps_its_backup_when_the_file_changed_since() {
                 &see.iter().map(String::as_str).collect::<Vec<_>>(),
             );
             assert!(diff.contains("+unstaged main"), "{name}: {diff}");
+            let commit = git(&fx.root, &["rev-parse", &refs[0]]).trim().to_owned();
             assert_eq!(
                 command("Delete the backup:"),
-                ["update-ref", "-d", refs[0].as_str()]
+                [
+                    "update-ref",
+                    "--no-deref",
+                    "-d",
+                    refs[0].as_str(),
+                    commit.as_str()
+                ]
             );
         }
 
-        git(&fx.root, &["update-ref", "-d", &refs[0]]);
+        let commit = git(&fx.root, &["rev-parse", &refs[0]]).trim().to_owned();
+        git(
+            &fx.root,
+            &["update-ref", "--no-deref", "-d", &refs[0], &commit],
+        );
         let out = run_staged(&fx.root, &noop);
         assert_success(&out);
         assert!(!stderr(&out).contains("earlier run"), "{}", stderr(&out));
@@ -2170,8 +2181,12 @@ fn conflict_hints_never_build_shell_commands_from_paths() {
         } else {
             let refs = fx.backup_refs();
             assert_eq!(refs.len(), 1, "{refs:?}");
+            let commit = git(&fx.root, &["rev-parse", &refs[0]]).trim().to_owned();
             assert!(
-                stderr.contains(&format!("git update-ref -d {}", refs[0])),
+                stderr.contains(&format!(
+                    "git update-ref --no-deref -d {} {commit}",
+                    refs[0]
+                )),
                 "{stderr}"
             );
             let mut lines = stderr.lines().map(str::trim);

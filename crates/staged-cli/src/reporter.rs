@@ -194,17 +194,24 @@ impl EventSink for TerminalReporter {
                 if !backup.untracked_files.is_empty()
                     && let Some(vault_dir) = &backup.vault_dir
                 {
-                    let manifest_name = backup
+                    if let Some(manifest_name) = backup
                         .vault_manifest
                         .as_deref()
                         .and_then(|p| p.file_name())
                         .and_then(|n| n.to_str())
-                        .unwrap_or("manifest.txt");
-                    say!(
-                        "  Untracked files:   {}\n  Their content:     {} (names in {manifest_name})",
-                        shorten(&backup.untracked_files),
-                        vault_dir.display()
-                    );
+                    {
+                        say!(
+                            "  Untracked files:   {}\n  Their content:     {} (names in {manifest_name})",
+                            shorten(&backup.untracked_files),
+                            vault_dir.display()
+                        );
+                    } else {
+                        say!(
+                            "  Untracked files:   {}\n  Their content:     {}",
+                            shorten(&backup.untracked_files),
+                            vault_dir.display()
+                        );
+                    }
                 }
                 if let Some(delete_cmd) = backup.delete_ref_command() {
                     say!("  Delete the backup: {delete_cmd}");

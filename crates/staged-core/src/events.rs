@@ -27,8 +27,11 @@ pub struct InterruptedBackup {
     pub vault_manifest: Option<PathBuf>,
     /// Backup ref name (`refs/staged-backup/<id>`), or `None` for `--no-stash` runs.
     pub backup_ref: Option<String>,
-    /// Pre-run index tree OID (`O`).
-    pub index_tree: Option<String>,
+    /// Commit OID observed at [`Self::backup_ref`] during recovery, used to guard ref deletion.
+    pub backup_commit: Option<String>,
+    /// Git object (pre-run index tree `O`, or parent commit in `git commit -a`) to diff
+    /// [`Self::backup_ref`] against.
+    pub diff_base: Option<String>,
     /// Tracked files that differ from the backup. Empty when unknown.
     pub files: Vec<String>,
     /// Hidden untracked files still stored in [`Self::vault_dir`].
@@ -39,16 +42,19 @@ impl InterruptedBackup {
     /// Suggested Git command to inspect tracked differences against this backup, when available.
     pub fn diff_command(&self) -> Option<String> {
         let backup_ref = self.backup_ref.as_deref()?;
-        let index_tree = self.index_tree.as_deref()?;
+        let diff_base = self.diff_base.as_deref()?;
         (!self.files.is_empty() || self.untracked_files.is_empty())
-            .then(|| format!("git diff {index_tree} {backup_ref}"))
+            .then(|| format!("git diff {diff_base} {backup_ref}"))
     }
 
-    /// Suggested Git command to dismiss this backup ref once recovery is complete.
+    /// Suggested Git command to dismiss this backup ref once recovery is complete, pinned to the
+    /// observed commit OID so a repointed ref is never deleted.
     pub fn delete_ref_command(&self) -> Option<String> {
-        self.backup_ref
-            .as_deref()
-            .map(|backup_ref| format!("git update-ref -d {backup_ref}"))
+        let backup_ref = self.backup_ref.as_deref()?;
+        let backup_commit = self.backup_commit.as_deref()?;
+        Some(format!(
+            "git update-ref --no-deref -d {backup_ref} {backup_commit}"
+        ))
     }
 }
 

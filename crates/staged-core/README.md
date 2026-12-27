@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Type | Purpose |
 | --- | --- |
-| `run` / `plan` / `clear_cache` | Entry points to execute tasks safely inside a worktree lock, preview matched files and task order without touching Git, or delete the worktree's cache file. |
+| `run` / `plan` / `clear_cache` | Entry points to execute tasks safely inside a worktree lock, preview matched files and task order without running tasks or modifying the index or working tree, or delete the worktree's cache file. |
 | `RunOptions` | Configures `cwd`, `repo_root`, `selection` (`FileSelection`), `backup` (`BackupMode`), `hide` (`HideMode`), `change_policy` (`ChangePolicy`), `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `cache`, `max_arg_length`, and `task_env`. Construct with `RunOptions::new` and chain `with_*` builders. |
 | `RunPlan` / `PlannedTask` / `CacheStatus` | Non-destructive dry-run output returned by `plan()`, including matched files, dependency indices, commands, and per-task cache status. |
 | `CommandResolver` | Extension point that maps staged files to `ResolvedTask` values. Override `is_pure()` or `is_pure_for()` to return `false` for side-effecting resolvers so they run only after unstaged edits are hidden. `started()` is for resolvers that begin to read files early, and `finished()` for resolvers that run code of the user. `ResolveContext::new` builds a test context, including a `CancelToken`. |

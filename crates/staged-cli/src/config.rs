@@ -730,7 +730,13 @@ impl RawCommandValue {
     fn is_empty_side(&self) -> bool {
         match self {
             Self::NullOrUndefined => true,
-            Self::Commands(steps) => steps.iter().flatten().all(|cmd| cmd.text.trim().is_empty()),
+            // Match `CommandSpec::parse_command_string` (JavaScript whitespace rules, including
+            // U+FEFF and excluding U+0085) so a side that parses to zero executable commands never
+            // suppresses a usable sibling side.
+            Self::Commands(steps) => steps
+                .iter()
+                .flatten()
+                .all(|cmd| CommandSpec::parse_command_string(&cmd.text).is_none()),
             _ => false,
         }
     }
@@ -765,6 +771,7 @@ pub(crate) enum RawJsEntry {
 #[derive(Debug, Clone)]
 pub(crate) struct RawJsConfig {
     pub root_lists_files: bool,
+    pub root_has_rule_option: bool,
     pub entries: Vec<(String, RawJsEntry)>,
 }
 
@@ -813,12 +820,7 @@ pub(crate) fn validate_raw_js_config(
         });
     }
 
-    if raw.root_lists_files
-        && raw
-            .entries
-            .iter()
-            .any(|(key, _)| matches!(key.as_str(), "fix" | "check" | "task"))
-    {
+    if raw.root_lists_files && raw.root_has_rule_option {
         return Err(fail(RULE_WITHOUT_NAME.to_owned()));
     }
 
@@ -1055,6 +1057,9 @@ fn js_data_to_raw(entries: &[(String, js_text::JsValue)]) -> RawJsConfig {
                 js_text::JsValue::String(_) | js_text::JsValue::Array(_)
             )
     });
+    let root_has_rule_option = entries
+        .iter()
+        .any(|(key, _)| matches!(key.as_str(), "fix" | "check" | "task"));
     let converted = entries
         .iter()
         .map(|(key, value)| {
@@ -1097,6 +1102,7 @@ fn js_data_to_raw(entries: &[(String, js_text::JsValue)]) -> RawJsConfig {
         .collect();
     RawJsConfig {
         root_lists_files,
+        root_has_rule_option,
         entries: converted,
     }
 }

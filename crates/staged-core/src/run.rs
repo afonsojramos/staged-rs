@@ -380,7 +380,14 @@ impl Run<'_> {
         let mut prepared = None;
         let ctx = self.context(session, &hidden);
         if self.resolver.is_pure_for(&ctx) {
-            let tasks = self.resolver.resolve(&ctx)?;
+            let tasks = match self.resolver.resolve(&ctx) {
+                Ok(tasks) => tasks,
+                Err(_) if self.cancel.is_cancelled() => {
+                    let _ = self.resolver.finished(false);
+                    return Ok(Stop::Cancelled.without_tasks());
+                }
+                Err(error) => return Err(error.into()),
+            };
             if tasks.is_empty() {
                 self.resolver.finished(true)?;
                 return Ok(Stop::Idle(RunStatus::NoMatchingTasks).without_tasks());
@@ -409,6 +416,9 @@ impl Run<'_> {
                 Ok(tasks) => {
                     let plan = CachePlan::new(options, session, &tasks, self.max_arg_length, sink);
                     (tasks, plan)
+                }
+                Err(_) if self.cancel.is_cancelled() => {
+                    return Ok(Stop::Cancelled.without_tasks());
                 }
                 Err(error) => return Ok(Stop::Unresolved(error).without_tasks()),
             },
@@ -757,14 +767,16 @@ fn report_interrupted_runs(
                 } else {
                     let dir = kept.run_dir.join(UNTRACKED_VAULT_DIR_NAME);
                     let manifest = dir.join("manifest.txt");
-                    (Some(dir), Some(manifest))
+                    let vault_manifest = manifest.is_file().then_some(manifest);
+                    (Some(dir), vault_manifest)
                 };
                 let backup = InterruptedBackup {
                     run_dir: kept.run_dir.clone(),
                     vault_dir,
                     vault_manifest,
                     backup_ref: kept.backup_ref.clone(),
-                    index_tree: kept.index_tree.clone(),
+                    backup_commit: kept.backup_commit.clone(),
+                    diff_base: kept.diff_base.clone(),
                     files: kept.files.clone(),
                     untracked_files: kept.untracked.clone(),
                 };

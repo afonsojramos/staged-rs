@@ -55,11 +55,14 @@ impl RecoveryInfo {
             .map(|commit| format!("git stash apply --index {commit}"))
     }
 
-    /// Suggested Git command to remove the preserved backup ref after recovery.
+    /// Suggested Git command to remove the preserved backup ref after recovery, pinned to the
+    /// original backup commit so a repointed ref is never deleted.
     pub fn delete_ref_command(&self) -> Option<String> {
-        self.backup_ref
-            .as_deref()
-            .map(|backup_ref| format!("git update-ref -d {backup_ref}"))
+        let backup_ref = self.backup_ref.as_deref()?;
+        let backup_commit = self.backup_commit.as_deref()?;
+        Some(format!(
+            "git update-ref --no-deref -d {backup_ref} {backup_commit}"
+        ))
     }
 }
 

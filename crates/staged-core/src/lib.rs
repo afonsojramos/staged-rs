@@ -46,7 +46,10 @@ pub use crate::scheduler::TaskResult;
 /// Cancels a run. The CLI does this on SIGINT, SIGTERM, or SIGHUP, and an embedding host does it from
 /// its own signal handling.
 #[derive(Debug, Clone, Default)]
-pub struct CancelToken(Arc<AtomicU32>);
+pub struct CancelToken {
+    signals: Arc<AtomicU32>,
+    parent: Option<Box<Self>>,
+}
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -56,7 +59,7 @@ impl CancelToken {
     /// Call this once for every signal. The first one ends the tasks, and then the run puts the files in
     /// order. It waits up to 30 seconds for a Git command that hangs, and less after a few more signals.
     pub fn cancel(&self) {
-        self.0.fetch_add(1, Ordering::Release);
+        self.signals.fetch_add(1, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -64,7 +67,18 @@ impl CancelToken {
     }
 
     pub(crate) fn signals(&self) -> u32 {
-        self.0.load(Ordering::Acquire)
+        self.signals
+            .load(Ordering::Acquire)
+            .saturating_add(self.parent.as_deref().map_or(0, Self::signals))
+    }
+
+    /// Create a linked token that observes both `self` and its own cancellations without mutating
+    /// `self`. Used internally to propagate fail-fast task aborts to active callbacks.
+    pub(crate) fn child(&self) -> Self {
+        Self {
+            signals: Arc::new(AtomicU32::new(0)),
+            parent: Some(Box::new(self.clone())),
+        }
     }
 }
 
@@ -412,9 +426,9 @@ impl fmt::Display for EngineError {
 impl std::error::Error for EngineError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Git(err) => Some(err),
-            Self::Resolve(err) => Some(err),
-            Self::RollbackFailed { error, .. } => Some(error.as_ref()),
+            Self::Git(err) => err.source(),
+            Self::Resolve(err) => err.source(),
+            Self::RollbackFailed { .. } => None,
         }
     }
 }
@@ -428,5 +442,64 @@ impl From<GitError> for EngineError {
 impl From<ResolveError> for EngineError {
     fn from(err: ResolveError) -> Self {
         Self::Resolve(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn chain_len(err: &dyn std::error::Error) -> usize {
+        let mut len = 1;
+        let mut cur = err.source();
+        while let Some(next) = cur {
+            len += 1;
+            cur = next.source();
+        }
+        len
+    }
+
+    #[test]
+    fn error_source_chains_and_downcasts_match_transparent_semantics() {
+        // Transparent EngineError::Git forwards GitError's source directly.
+        let spawn = EngineError::from(GitError::from(io::Error::other("boom")));
+        assert_eq!(chain_len(&spawn), 2);
+        assert!(spawn.source().unwrap().is::<io::Error>());
+
+        // Leaf GitError has no source through transparent EngineError::Git.
+        let not_repo = EngineError::from(GitError::NotARepo);
+        assert_eq!(chain_len(&not_repo), 1);
+        assert!(not_repo.source().is_none());
+
+        // Transparent EngineError::Resolve forwards ResolveError::InvalidGlob's GlobError source.
+        let invalid_glob =
+            EngineError::from(FilePatterns::glob("[unclosed").compile().unwrap_err());
+        assert_eq!(chain_len(&invalid_glob), 2);
+        assert!(invalid_glob.source().unwrap().is::<GlobError>());
+
+        // EngineError::RollbackFailed exposes no source.
+        let rollback_failed = EngineError::RollbackFailed {
+            error: Box::new(EngineError::Git(GitError::NotARepo)),
+            rollback: GitError::NotARepo,
+        };
+        assert_eq!(chain_len(&rollback_failed), 1);
+        assert!(rollback_failed.source().is_none());
+
+        // Boxed GitError sources preserve Box<GitError> downcast target.
+        let index_err = GitError::IndexNotRestored {
+            lock: PathBuf::from(".git/index.lock"),
+            index_tree: "abc123".to_owned(),
+            paths: vec!["a.ts".to_owned()],
+            source: Box::new(GitError::NotARepo),
+        };
+        assert_eq!(chain_len(&index_err), 2);
+        assert!(index_err.source().unwrap().is::<Box<GitError>>());
+        let wrapped = EngineError::from(index_err);
+        assert_eq!(chain_len(&wrapped), 2);
+        assert!(wrapped.source().unwrap().is::<Box<GitError>>());
     }
 }

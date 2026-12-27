@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 
@@ -25,12 +25,15 @@ type Listed = Result<Vec<Arc<ConfigFile>>, String>;
 pub struct Listing {
     thread: Mutex<Option<JoinHandle<Listed>>>,
     files: OnceLock<Listed>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Listing {
     /// `dir` has to be in the working tree with this `root`.
     pub fn start(&self, root: PathBuf, dir: PathBuf, options: LoadOptions) {
-        let thread = thread::spawn(move || list(&root, &dir, &options));
+        self.stop.store(false, Ordering::Release);
+        let stop = Arc::clone(&self.stop);
+        let thread = thread::spawn(move || list(&root, &dir, &options, &stop));
         *self.thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(thread);
     }
 
@@ -49,16 +52,42 @@ impl Listing {
                     .take();
                 match thread.map(JoinHandle::join) {
                     Some(Ok(files)) => files,
-                    _ => list(root, dir, options),
+                    _ => list(root, dir, options, &AtomicBool::new(false)),
                 }
             })
             .as_deref()
             .map_err(Clone::clone)
     }
+
+    /// Stop any background listing thread and wait for it to finish before releasing the repo lock.
+    pub fn stop_and_join(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self
+            .thread
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn is_stopped(stop: &AtomicBool, options: &LoadOptions) -> bool {
+    stop.load(Ordering::Acquire) || options.cancel.is_cancelled()
 }
 
 /// Git runs in `root`, because a hook can get paths in its environment that are relative to it.
-fn list(root: &Path, dir: &Path, options: &LoadOptions) -> Listed {
+fn list(root: &Path, dir: &Path, options: &LoadOptions, stop: &AtomicBool) -> Listed {
+    if is_stopped(stop, options) {
+        return Ok(Vec::new());
+    }
     // Without a name in UTF-8, look everywhere.
     let within = match dir.strip_prefix(root).ok().and_then(Path::to_str) {
         None | Some("") => String::new(),
@@ -66,19 +95,33 @@ fn list(root: &Path, dir: &Path, options: &LoadOptions) -> Listed {
     };
     let only_within: &[&str] = if within.is_empty() { &[] } else { &[&within] };
     let args = [&["ls-files", "-z", "-t", "--cached", "--"], only_within].concat();
-    let output = git::run(root, &args)?;
+    let output = match git::run_cancellable(root, &args, stop, &options.cancel) {
+        Ok(output) => output,
+        Err(_) if is_stopped(stop, options) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    if is_stopped(stop, options) {
+        return Ok(Vec::new());
+    }
     let output = String::from_utf8_lossy(&output);
     let tracked = Tracked::new(&output, &within);
     let Found {
         mut files,
         mut unknown,
         mut is_complete,
-    } = tracked.read(root, options);
+    } = tracked.read(root, options, stop);
+    if is_stopped(stop, options) {
+        return Ok(Vec::new());
+    }
     // Most of them, such as `node_modules`.
-    match git::ignored(root, &unknown) {
+    match git::ignored_cancellable(root, &unknown, stop, &options.cancel) {
         Ok(ignored) => unknown.retain(|path| !ignored.contains(path)),
+        Err(_) if is_stopped(stop, options) => return Ok(Vec::new()),
         // For example when a link replaced a directory.
         Err(_) => is_complete = false,
+    }
+    if is_stopped(stop, options) {
+        return Ok(Vec::new());
     }
     // The length of a command line has a limit.
     is_complete &= unknown.len() <= 100;
@@ -91,10 +134,18 @@ fn list(root: &Path, dir: &Path, options: &LoadOptions) -> Listed {
     } else {
         args.extend(only_within);
     }
-    let output = git::run(root, &args)?;
+    let output = match git::run_cancellable(root, &args, stop, &options.cancel) {
+        Ok(output) => output,
+        Err(_) if is_stopped(stop, options) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
     let output = String::from_utf8_lossy(&output);
-    let untracked = entries(&output).filter(|path| is_candidate(split(path).1));
-    files.extend(untracked.filter_map(|path| read_file(root, path, options)));
+    for path in entries(&output).filter(|path| is_candidate(split(path).1)) {
+        if is_stopped(stop, options) {
+            return Ok(Vec::new());
+        }
+        files.extend(read_file(root, path, options));
+    }
     Ok(files)
 }
 
@@ -183,7 +234,7 @@ impl<'a> Tracked<'a> {
     }
 
     /// Reads the tracked configs, and looks for other files in the directories.
-    fn read(&self, root: &Path, options: &LoadOptions) -> Found {
+    fn read(&self, root: &Path, options: &LoadOptions, stop: &AtomicBool) -> Found {
         const AT_ONCE: usize = 32;
         let directories: Vec<&str> = self.directories.iter().copied().collect();
         let work = directories.len() + self.configs.len();
@@ -199,11 +250,17 @@ impl<'a> Tracked<'a> {
                 is_complete: true,
             };
             loop {
+                if is_stopped(stop, options) {
+                    return found;
+                }
                 let start = next.fetch_add(AT_ONCE, Ordering::Relaxed);
                 if start >= work {
                     return found;
                 }
                 for at in start..work.min(start + AT_ONCE) {
+                    if is_stopped(stop, options) {
+                        return found;
+                    }
                     if let Some(directory) = directories.get(at) {
                         self.read_directory(root, directory, &mut found);
                     } else {
@@ -321,7 +378,7 @@ mod tests {
                 check: false,
                 package_types: crate::js_text::PackageTypeCache::default(),
             };
-            let ours = list(&self.0, &dir, &options)
+            let ours = list(&self.0, &dir, &options, &AtomicBool::new(false))
                 .unwrap()
                 .iter()
                 .map(|file| {

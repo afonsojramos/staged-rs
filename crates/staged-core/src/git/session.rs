@@ -42,11 +42,46 @@ pub(super) struct CommitIndexes {
 /// State of unstaged tracked and untracked files hidden during task execution.
 #[derive(Default)]
 pub(super) struct HiddenState {
-    pub(super) active: bool,
     /// Exact tracked repo-relative paths hidden during `hide_unstaged()`, which restoring follows.
     pub(super) paths: Vec<String>,
     /// Untracked files actually moved into `<run_dir>/untracked-vault/` during `--hide-all`.
     pub(super) untracked: Vec<VaultedFile>,
+}
+
+/// How far a backed-up session has mutated the working tree.
+///
+/// Distinguishes hiding from task execution so rollback during `hide_unstaged` restores vaulted
+/// untracked files without overwriting a newer file that appeared at the original path, while
+/// post-task rollback force-restores to clear task-created files or obstructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorktreeTouch {
+    /// Backup exists, but neither hiding nor tasks have modified the working tree.
+    Untouched,
+    /// `hide_unstaged` moved or checked out files; no task has started yet.
+    Hiding,
+    /// Task execution has started.
+    Tasks,
+}
+
+/// Lifecycle phase of a [`GitSession`].
+///
+/// Encoding the phase as an enum ensures hidden edits cannot exist without a backup and lets
+/// settle, rollback, and abandon finalize the session in a single state transition.
+pub(super) enum SessionPhase {
+    /// No backup or hidden edits exist yet.
+    Clean,
+    /// A backup exists (either pinned or an unpinned scratch snapshot for hiding).
+    BackedUp {
+        backup: Box<BackupState>,
+        /// Present while unstaged edits are hidden on disk and await merge or rollback.
+        hidden: Option<HiddenState>,
+        /// How far hiding or task execution has touched the working tree; prevents `Drop` from
+        /// running a destructive rollback when `hide_unstaged` refused before touching disk, and
+        /// keeps mid-hiding rollbacks non-overwriting for untracked vault restores.
+        worktree_touch: WorktreeTouch,
+    },
+    /// Settled, rolled back, or abandoned; `Drop` is a no-op.
+    Finalized,
 }
 
 /// Pre-task working-tree and index snapshots used to classify task mutations afterward.
@@ -78,14 +113,8 @@ pub(crate) struct GitSession {
     pub(super) lock: RepoLock,
     pub(super) policy: SessionPolicy,
     pub(super) commit_indexes: CommitIndexes,
-    pub(super) backup: Option<BackupState>,
-    pub(super) hidden: HiddenState,
+    pub(super) phase: SessionPhase,
     pub(super) baseline: PreTaskBaseline,
-    /// True once this session has mutated the working tree or entered task execution; prevents
-    /// `Drop` from running a destructive rollback when `hide_unstaged` refused before touching
-    /// disk.
-    pub(super) worktree_touched: bool,
-    pub(super) finalized: bool,
 }
 
 impl GitSession {
@@ -99,29 +128,6 @@ impl GitSession {
         if let Some(ref idx) = snapshot.explicit_index_env {
             git = git.with_index(idx);
         }
-        Self::with_git(git, snapshot, lock, options, cancel)
-    }
-
-    pub(crate) fn begin_read_only(
-        snapshot: RepoSnapshot,
-        lock: RepoLock,
-        options: &RunOptions,
-        cancel: &CancelToken,
-    ) -> Self {
-        let mut git = Git::new(&snapshot.repo_root).with_no_optional_locks();
-        if let Some(ref idx) = snapshot.explicit_index_env {
-            git = git.with_index(idx);
-        }
-        Self::with_git(git, snapshot, lock, options, cancel)
-    }
-
-    fn with_git(
-        git: Git,
-        snapshot: RepoSnapshot,
-        lock: RepoLock,
-        options: &RunOptions,
-        cancel: &CancelToken,
-    ) -> Self {
         let commit_indexes = CommitIndexes {
             default_index: find_default_index(&git, &snapshot.git_dir),
             #[cfg(unix)]
@@ -140,12 +146,14 @@ impl GitSession {
             lock,
             policy,
             commit_indexes,
-            backup: None,
-            hidden: HiddenState::default(),
+            phase: SessionPhase::Clean,
             baseline: PreTaskBaseline::default(),
-            worktree_touched: false,
-            finalized: false,
         }
+    }
+
+    /// Whether this session created a backup that requires cleanup or rollback.
+    pub(crate) fn needs_cleanup(&self) -> bool {
+        matches!(self.phase, SessionPhase::BackedUp { .. })
     }
 
     pub(crate) fn snapshot(&self) -> &RepoSnapshot {
@@ -153,7 +161,113 @@ impl GitSession {
     }
 
     pub(crate) fn is_hidden(&self) -> bool {
-        self.hidden.active
+        self.hidden().is_some()
+    }
+
+    pub(super) fn backup(&self) -> Option<&BackupState> {
+        match &self.phase {
+            SessionPhase::BackedUp { backup, .. } => Some(backup),
+            SessionPhase::Clean | SessionPhase::Finalized => None,
+        }
+    }
+
+    pub(super) fn hidden(&self) -> Option<&HiddenState> {
+        match &self.phase {
+            SessionPhase::BackedUp { hidden, .. } => hidden.as_ref(),
+            SessionPhase::Clean | SessionPhase::Finalized => None,
+        }
+    }
+
+    pub(super) fn hidden_mut(&mut self) -> Option<&mut HiddenState> {
+        match &mut self.phase {
+            SessionPhase::BackedUp { hidden, .. } => hidden.as_mut(),
+            SessionPhase::Clean | SessionPhase::Finalized => None,
+        }
+    }
+
+    pub(super) fn hidden_paths(&self) -> &[String] {
+        self.hidden().map_or(&[], |hidden| hidden.paths.as_slice())
+    }
+
+    pub(crate) fn mark_tasks_started(&mut self) {
+        if let SessionPhase::BackedUp { worktree_touch, .. } = &mut self.phase {
+            *worktree_touch = WorktreeTouch::Tasks;
+        }
+    }
+
+    pub(super) fn tasks_started(&self) -> bool {
+        matches!(
+            self.phase,
+            SessionPhase::BackedUp {
+                worktree_touch: WorktreeTouch::Tasks,
+                ..
+            }
+        )
+    }
+
+    pub(super) fn clear_hidden(&mut self) {
+        if let SessionPhase::BackedUp { hidden, .. } = &mut self.phase {
+            *hidden = None;
+        }
+    }
+
+    pub(super) fn set_hidden_tracked(&mut self, paths: Vec<String>) {
+        if let SessionPhase::BackedUp {
+            hidden,
+            worktree_touch,
+            ..
+        } = &mut self.phase
+        {
+            if *worktree_touch == WorktreeTouch::Untouched {
+                *worktree_touch = WorktreeTouch::Hiding;
+            }
+            hidden.get_or_insert_with(HiddenState::default).paths = paths;
+        }
+    }
+
+    pub(super) fn push_hidden_untracked(&mut self, file: VaultedFile) {
+        if let SessionPhase::BackedUp {
+            hidden,
+            worktree_touch,
+            ..
+        } = &mut self.phase
+        {
+            if *worktree_touch == WorktreeTouch::Untouched {
+                *worktree_touch = WorktreeTouch::Hiding;
+            }
+            hidden
+                .get_or_insert_with(HiddenState::default)
+                .untracked
+                .push(file);
+        }
+    }
+
+    /// Undo the most recent [`Self::push_hidden_untracked`] after a moved file was successfully
+    /// restored to its original path. If no other files remain hidden, also clears the hidden
+    /// phase and resets `worktree_touch` so an untouched backup can be discarded cleanly.
+    pub(super) fn pop_last_hidden_untracked(&mut self) {
+        if let SessionPhase::BackedUp {
+            hidden,
+            worktree_touch,
+            ..
+        } = &mut self.phase
+            && let Some(state) = hidden.as_mut()
+        {
+            state.untracked.pop();
+            if state.paths.is_empty() && state.untracked.is_empty() {
+                *hidden = None;
+                if *worktree_touch == WorktreeTouch::Hiding {
+                    *worktree_touch = WorktreeTouch::Untouched;
+                }
+            }
+        }
+    }
+
+    pub(super) fn take_backup_and_finalize(&mut self) -> Option<Box<BackupState>> {
+        match std::mem::replace(&mut self.phase, SessionPhase::Finalized) {
+            SessionPhase::BackedUp { backup, .. } => Some(backup),
+            SessionPhase::Clean | SessionPhase::Finalized => None,
+        }
     }
 
     /// An index file that Git made for its commit, usually the one in `GIT_INDEX_FILE`, if Git has
@@ -239,11 +353,16 @@ impl GitSession {
     }
 
     pub(crate) fn has_hidden_untracked(&self) -> bool {
-        !self.hidden.untracked.is_empty()
+        self.hidden()
+            .is_some_and(|hidden| !hidden.untracked.is_empty())
     }
 
     pub(crate) fn git(&self) -> &Git {
         &self.git
+    }
+
+    pub(crate) fn cancel(&self) -> &CancelToken {
+        &self.cancel
     }
 
     /// The file that exists while a Git command writes the index of this run.
@@ -285,16 +404,27 @@ impl GitSession {
 
     /// Restore what is not restored yet, after an error or a panic.
     pub(crate) fn abandon(&mut self) -> Result<(), GitError> {
-        if self.finalized {
-            return Ok(());
-        }
+        let needs_restore = match &self.phase {
+            SessionPhase::Finalized => return Ok(()),
+            SessionPhase::Clean => {
+                self.phase = SessionPhase::Finalized;
+                return Ok(());
+            }
+            SessionPhase::BackedUp {
+                hidden,
+                worktree_touch,
+                ..
+            } => {
+                hidden.is_some()
+                    || (*worktree_touch != WorktreeTouch::Untouched
+                        && self.policy.backup.creates_backup())
+            }
+        };
         self.start_to_end();
-        if self.hidden.active
-            || (self.worktree_touched
-                && self.policy.backup.creates_backup()
-                && self.backup.is_some())
-        {
-            return self.restore_backup(self.policy.backup.reverts());
+        if needs_restore {
+            let undo_tasks = self.policy.backup.reverts()
+                && (self.tasks_started() || self.baseline.resolver.is_some());
+            return self.restore_backup(undo_tasks);
         }
         self.discard_backup();
         Ok(())

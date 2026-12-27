@@ -246,9 +246,11 @@ impl CommandSpec {
         }
     }
 
-    /// Parse a command string (such as `"vp check --fix"` or `"eslint --max-warnings=0"`)
-    /// into a `CommandSpec` using POSIX shell-word splitting (quotes and backslash escapes).
-    /// Returns `None` if the command string is empty or whitespace-only.
+    /// Parse a command string (such as `"vp check --fix"` or `"eslint --max-warnings=0"`) into a
+    /// `CommandSpec` matching `lint-staged` 17's word splitting: JavaScript whitespace separates
+    /// tokens, matching `'` or `"` quotes group characters (including whitespace) and are stripped,
+    /// and backslashes stay literal so Windows paths such as `.\scripts\check.js` keep their
+    /// separators. Returns `None` if the command string is empty or whitespace-only.
     pub fn parse_command_string(input: &str) -> Option<Self> {
         let words = split_shell_words(input);
         let mut iter = words.into_iter();

@@ -50,10 +50,8 @@ struct CompiledBranch {
     match_base: bool,
     /// How many `../` the pattern starts with. No wildcard matches `..`, so a path needs as many.
     parents: usize,
-    /// Allocation-free fast path classified at compile time.
+    /// Allocation-free fast path classified at compile time, owning tokens only for fallback paths.
     fast: FastMatcher,
-    /// The rest of the pattern.
-    tokens: Vec<Token>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,13 +67,13 @@ enum FastMatcher {
     /// `<prefix>/**` matching `<prefix>` itself or anything below `<prefix>/`.
     PrefixItselfOrBelow(String),
     /// Any other pattern without `ExtGlob` or `Group`: matched iteratively with zero allocations.
-    Simple,
+    Simple(Vec<Token>),
     /// Contains `ExtGlob` or `Group`: falls back to the memoized DP matcher.
-    Complex,
+    Complex(Vec<Token>),
 }
 
 impl FastMatcher {
-    fn classify(tokens: &[Token]) -> Self {
+    fn classify(tokens: Vec<Token>) -> Self {
         let has_complex = tokens.iter().enumerate().any(|(i, t)| match t {
             Token::ExtGlob { .. } | Token::Group(_) => true,
             Token::GlobStar => {
@@ -85,7 +83,7 @@ impl FastMatcher {
             _ => false,
         });
         if has_complex {
-            return Self::Complex;
+            return Self::Complex(tokens);
         }
 
         // Prefix of pure literals at the start of `tokens`.
@@ -105,7 +103,7 @@ impl FastMatcher {
         };
 
         if prefix_len == tokens.len() {
-            return Self::Literal(collect_literals(tokens).unwrap());
+            return Self::Literal(collect_literals(&tokens).unwrap());
         }
 
         let rest = &tokens[prefix_len..];
@@ -135,10 +133,10 @@ impl FastMatcher {
             _ => {}
         }
 
-        Self::Simple
+        Self::Simple(tokens)
     }
 
-    fn is_match(&self, tokens: &[Token], text: &str) -> bool {
+    fn is_match(&self, text: &str) -> bool {
         match self {
             Self::Literal(expected) => text == expected,
             Self::SingleStar { prefix, suffix } => {
@@ -162,8 +160,8 @@ impl FastMatcher {
             Self::PrefixItselfOrBelow(prefix) => text
                 .strip_prefix(prefix.as_str())
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
-            Self::Simple => match_simple(tokens, text),
-            Self::Complex => match_tokens(tokens, text),
+            Self::Simple(tokens) => match_simple(tokens, text),
+            Self::Complex(tokens) => match_tokens(tokens, text),
         }
     }
 }
@@ -295,25 +293,12 @@ impl GlobPattern {
         let expanded = expand_top_level_braces(rest)?;
         let mut branches = Vec::with_capacity(expanded.len());
         for raw_branch in expanded {
-            let normalized = raw_branch.strip_prefix("./").unwrap_or(&raw_branch);
-            let (parents, normalized) = split_parents(normalized);
-            // As in picomatch, `src/**` matches `src` itself, which can be a file, and `s*/**` does not.
-            let itself = strip_globstar_end(normalized)
-                .filter(|start| ends_in_braces || !ends_in_star(start));
-            let tokens = match itself {
-                Some(start) => {
-                    let mut tokens = parse_tokens(start, &raw_branch)?;
-                    tokens.push(Token::ItselfOrBelow);
-                    tokens
-                }
-                None => parse_tokens(normalized, &raw_branch)?,
-            };
-            let fast = FastMatcher::classify(&tokens);
+            let (parents, tokens) = parse_branch_tokens(&raw_branch, ends_in_braces)?;
+            let fast = FastMatcher::classify(tokens);
             branches.push(CompiledBranch {
                 match_base,
                 parents,
                 fast,
-                tokens,
             });
         }
 
@@ -328,9 +313,9 @@ impl GlobPattern {
 
         let matched = self.branches.iter().any(|branch| {
             if branch.match_base {
-                branch.fast.is_match(&branch.tokens, basename)
+                branch.fast.is_match(basename)
             } else {
-                branch.parents == parents && branch.fast.is_match(&branch.tokens, below)
+                branch.parents == parents && branch.fast.is_match(below)
             }
         });
 
@@ -345,6 +330,26 @@ fn split_parents(path: &str) -> (usize, &str) {
         below = rest;
     }
     ((path.len() - below.len()) / "../".len(), below)
+}
+
+fn parse_branch_tokens(
+    raw_branch: &str,
+    ends_in_braces: bool,
+) -> Result<(usize, Vec<Token>), GlobError> {
+    let normalized = raw_branch.strip_prefix("./").unwrap_or(raw_branch);
+    let (parents, normalized) = split_parents(normalized);
+    // As in picomatch, `src/**` matches `src` itself, which can be a file, and `s*/**` does not.
+    let itself =
+        strip_globstar_end(normalized).filter(|start| ends_in_braces || !ends_in_star(start));
+    let tokens = match itself {
+        Some(start) => {
+            let mut tokens = parse_tokens(start, raw_branch)?;
+            tokens.push(Token::ItselfOrBelow);
+            tokens
+        }
+        None => parse_tokens(normalized, raw_branch)?,
+    };
+    Ok((parents, tokens))
 }
 
 /// What comes before `/**` at the end of the pattern. More of them mean the same as one.
@@ -1487,11 +1492,18 @@ mod tests {
                 .chain([&"{**,src}/**", &"{a/**,b}/**", &"{**,a}/c", &"a/{**,b}/**"])
         {
             let compiled = GlobPattern::compile(pattern).unwrap();
+            let rest = pattern.trim_start_matches('!');
+            let ends_in_braces = strip_globstar_end(rest).is_some_and(|start| start.ends_with('}'));
+            let branch_tokens: Vec<Vec<Token>> = expand_top_level_braces(rest)
+                .unwrap()
+                .into_iter()
+                .map(|raw| parse_branch_tokens(&raw, ends_in_braces).unwrap().1)
+                .collect();
             for path in paths {
                 let normalized = path.strip_prefix("./").unwrap_or(path);
                 let basename = normalized.rsplit('/').next().unwrap_or(normalized);
                 let (parents, below) = split_parents(normalized);
-                for branch in &compiled.branches {
+                for (branch, tokens) in compiled.branches.iter().zip(&branch_tokens) {
                     let text = if branch.match_base {
                         basename
                     } else if branch.parents == parents {
@@ -1499,15 +1511,15 @@ mod tests {
                     } else {
                         continue;
                     };
-                    let expected = match_tokens(&branch.tokens, text);
+                    let expected = match_tokens(tokens, text);
                     assert_eq!(
-                        branch.fast.is_match(&branch.tokens, text),
+                        branch.fast.is_match(text),
                         expected,
                         "FastMatcher mismatch for pattern={pattern:?} path={path:?}"
                     );
-                    if !matches!(branch.fast, FastMatcher::Complex) {
+                    if !matches!(branch.fast, FastMatcher::Complex(_)) {
                         assert_eq!(
-                            match_simple(&branch.tokens, text),
+                            match_simple(tokens, text),
                             expected,
                             "match_simple mismatch for pattern={pattern:?} path={path:?}"
                         );

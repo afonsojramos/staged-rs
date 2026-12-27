@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use super::{
     ContentDigest, Digest, RepoListing, Store, add_commands, in_chunks, parse_listed_file,
 };
+use crate::CancelToken;
 use crate::git::Git;
 use crate::inputs::{InputPattern, Inputs, Kind, below, repo_path};
 use crate::resolver::{ResolvedTask, TaskAction};
@@ -81,8 +82,12 @@ pub(crate) struct InputsCache<'a> {
     /// only in runs with the same settings: a less strict run accepts a check that changes files.
     pub fails_on: [bool; 2],
     pub store: &'a Store,
+    pub cancel: Option<&'a CancelToken>,
     pub results: Mutex<Results>,
     shared: RwLock<SharedSlot>,
+    /// Serializes concurrent `RepoListing::capture` calls on a cold shared slot so a parallel
+    /// wave of `Reads` tasks spawns one listing instead of N. Never acquired by `invalidate()`.
+    capture_lock: Mutex<()>,
 }
 
 /// Digests of the tasks that ran.
@@ -102,6 +107,8 @@ pub(crate) enum NoDigest {
     BlockedByHidden,
     /// The user expects the task to be skipped, and should know why it never is.
     Because(String),
+    /// The run or dry-run plan was cancelled mid-scan.
+    Cancelled,
 }
 
 type Digested<T> = Result<T, NoDigest>;
@@ -122,6 +129,7 @@ impl<'a> InputsCache<'a> {
         fails_on: [bool; 2],
         store: &'a Store,
         initial: Option<Arc<InputsSnapshot>>,
+        cancel: Option<&'a CancelToken>,
     ) -> Self {
         Self {
             git,
@@ -132,11 +140,13 @@ impl<'a> InputsCache<'a> {
             task_env,
             fails_on,
             store,
+            cancel,
             results: Mutex::default(),
             shared: RwLock::new(SharedSlot {
                 epoch: 0,
                 snapshot: initial,
             }),
+            capture_lock: Mutex::new(()),
         }
     }
 
@@ -177,6 +187,9 @@ impl<'a> InputsCache<'a> {
         let Some(inputs) = task.skippable_by() else {
             return Err(NoDigest::NotRemembered);
         };
+        if self.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(NoDigest::Cancelled);
+        }
         let snapshot = self.shared_snapshot()?;
         self.key_with_snapshot(task, inputs, hidden, Some(&snapshot))
     }
@@ -194,6 +207,19 @@ impl<'a> InputsCache<'a> {
     }
 
     fn shared_snapshot(&self) -> Digested<Arc<InputsSnapshot>> {
+        {
+            let slot = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = &slot.snapshot {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        // Single-flight capture: one worker lists the repository while peer readers wait for the
+        // populated snapshot instead of each spawning duplicate `git ls-files` processes.
+        // `invalidate()` only touches `self.shared`, so starting a writer never blocks on this lock.
+        let _capture = self
+            .capture_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let captured_epoch = {
             let slot = self.shared.read().unwrap_or_else(PoisonError::into_inner);
             if let Some(existing) = &slot.snapshot {
@@ -201,7 +227,13 @@ impl<'a> InputsCache<'a> {
             }
             slot.epoch
         };
-        let Some(listing) = RepoListing::capture(self.git) else {
+        if self.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(NoDigest::Cancelled);
+        }
+        let Some(listing) = RepoListing::capture(self.git, self.cancel) else {
+            if self.cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(NoDigest::Cancelled);
+            }
             return because("Git could not list the files");
         };
         let fresh = Arc::new(InputsSnapshot::from_listing(listing));
@@ -265,6 +297,9 @@ impl<'a> InputsCache<'a> {
         let parts = in_chunks(&files, 64, |chunk| {
             let mut part = Digest::new();
             for file in chunk {
+                if self.cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(NoDigest::Cancelled);
+                }
                 part.field(file);
                 let full_path = self.repo_root.join(file);
                 let content = match snapshot {
@@ -295,12 +330,16 @@ impl<'a> InputsCache<'a> {
             repo_root: self.repo_root,
             inputs,
             hidden,
+            cancel: self.cancel,
             files: BTreeSet::new(),
             matched: vec![false; inputs.include.len()],
             links: Vec::new(),
             searched: 0,
         };
         for (index, pattern) in inputs.include.iter().enumerate() {
+            if selection.is_cancelled() {
+                return Err(NoDigest::Cancelled);
+            }
             let text = &pattern.text;
             match &pattern.kind {
                 // Any directory on the way can be a link that leads back to a hidden file.
@@ -325,7 +364,10 @@ impl<'a> InputsCache<'a> {
         let listing = if let Some(snap) = snapshot {
             &snap.listing
         } else {
-            let Some(captured) = RepoListing::capture(self.git) else {
+            let Some(captured) = RepoListing::capture(self.git, self.cancel) else {
+                if self.cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(NoDigest::Cancelled);
+                }
                 return because("Git could not list the files");
             };
             owned_listing = captured;
@@ -335,6 +377,9 @@ impl<'a> InputsCache<'a> {
         for part in in_chunks(&entries, 1024, |chunk| {
             let mut part = selection.empty();
             for entry in chunk {
+                if part.is_cancelled() {
+                    return Err(NoDigest::Cancelled);
+                }
                 part.add_listed(entry)?;
             }
             Ok(part)
@@ -342,9 +387,15 @@ impl<'a> InputsCache<'a> {
             selection.merge(part?);
         }
         for entry in listing.ignored.split(|&byte| byte == 0) {
+            if selection.is_cancelled() {
+                return Err(NoDigest::Cancelled);
+            }
             selection.add_ignored(entry)?;
         }
         selection.check_links(&entries)?;
+        if selection.is_cancelled() {
+            return Err(NoDigest::Cancelled);
+        }
         selection.finish()
     }
 
@@ -362,6 +413,7 @@ struct Selection<'a> {
     repo_root: &'a Path,
     inputs: &'a Inputs,
     hidden: &'a HashSet<&'a str>,
+    cancel: Option<&'a CancelToken>,
     files: BTreeSet<String>,
     matched: Vec<bool>,
     /// Links to directories that an entry without a slash does not look into.
@@ -374,6 +426,10 @@ struct Selection<'a> {
 const MAX_SEARCHED: usize = 20_000;
 
 impl Selection<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(CancelToken::is_cancelled)
+    }
+
     /// The selected files. Every pattern has to select one: otherwise a typo would mean "never
     /// changes".
     fn finish(self) -> Digested<BTreeSet<String>> {
@@ -477,6 +533,9 @@ impl Selection<'_> {
             return because(format!("`{dir}` cannot be read"));
         };
         for entry in entries.flatten() {
+            if self.is_cancelled() {
+                return Err(NoDigest::Cancelled);
+            }
             self.searched += 1;
             if self.searched > MAX_SEARCHED {
                 let text = &pattern.text;
@@ -559,6 +618,9 @@ impl Selection<'_> {
             repo_path(&target, &root)
         };
         for link in &self.links {
+            if self.is_cancelled() {
+                return Err(NoDigest::Cancelled);
+            }
             let counts = target_of(link).is_some_and(|target| {
                 let mut files = listed
                     .iter()

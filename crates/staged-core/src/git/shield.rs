@@ -15,13 +15,15 @@ use std::io::{self, Read, Write as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use super::join_scoped;
 use crate::CancelToken;
-use crate::exec::{has_stopped, own_group, signal_group};
+use crate::platform::unix::{
+    SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGTERM, has_stopped, own_group, signal_group,
+};
 
 /// How long a command can still take after a signal. Only a command that hangs needs that long. It
 /// cannot depend on more signals: the first Ctrl+C ends `git commit`, and then the shell gets the
@@ -39,16 +41,6 @@ const GRACE: Duration = Duration::from_secs(1);
 /// How long the signal that ended a command can take to reach this process.
 const DELAY: Duration = Duration::from_secs(1);
 
-const SIGHUP: i32 = 1;
-const SIGINT: i32 = 2;
-const SIGKILL: i32 = 9;
-const SIGTERM: i32 = 15;
-const SIGCONT: i32 = if cfg!(any(target_os = "linux", target_os = "android")) {
-    18
-} else {
-    19
-};
-
 #[derive(Debug)]
 pub(crate) struct Shield {
     cancel: CancelToken,
@@ -62,6 +54,10 @@ pub(crate) struct Shield {
     /// A command needed the terminal. The next ones probably do too, so they all get it, and Ctrl+C
     /// reaches them.
     shares_terminal: AtomicBool,
+    /// Lazily starts the watcher thread on the first shielded command execution so fast exits and
+    /// no-op cleanups never spawn an OS thread. Uses [`Once`] so concurrent first callers wait
+    /// until either the watcher is running or the terminal fallback is published.
+    watcher_started: Once,
     /// Signals the watcher thread to exit immediately when the last `Arc<Shield>` drops.
     shutdown: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -95,7 +91,7 @@ impl Shield {
 
     fn with_patience(cancel: &CancelToken, patience: Duration) -> Arc<Self> {
         let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
-        let shield = Arc::new(Self {
+        Arc::new(Self {
             cancel: cancel.clone(),
             earlier: cancel.signals(),
             signalled: OnceLock::new(),
@@ -103,40 +99,58 @@ impl Shield {
             running: Mutex::default(),
             gave_up: AtomicBool::new(false),
             shares_terminal: AtomicBool::new(false),
-            shutdown: Arc::clone(&shutdown),
-        });
-        let weak = Arc::downgrade(&shield);
-        let watch = move || {
-            let (stopped, wake) = &*shutdown;
-            let mut guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
-            while !*guard {
-                let Some(shield) = weak.upgrade() else {
-                    break;
-                };
-                drop(guard);
-                shield.look();
-                drop(shield);
-                guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
-                if *guard {
-                    break;
+            watcher_started: Once::new(),
+            shutdown,
+        })
+    }
+
+    fn ensure_watcher_with(
+        self: &Arc<Self>,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    ) {
+        self.watcher_started.call_once(|| {
+            let weak = Arc::downgrade(self);
+            let shutdown = Arc::clone(&self.shutdown);
+            let watch = Box::new(move || {
+                let (stopped, wake) = &*shutdown;
+                let mut guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*guard {
+                    let Some(shield) = weak.upgrade() else {
+                        break;
+                    };
+                    drop(guard);
+                    shield.look();
+                    drop(shield);
+                    guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *guard {
+                        break;
+                    }
+                    guard = wake
+                        .wait_timeout(guard, Duration::from_millis(100))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
                 }
-                guard = wake
-                    .wait_timeout(guard, Duration::from_millis(100))
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
+            });
+            if spawn(watch).is_err() {
+                // Nothing would end a command that hangs, except the terminal.
+                self.shares_terminal.store(true, Ordering::Release);
             }
-        };
-        if thread::Builder::new().spawn(watch).is_err() {
-            // Nothing would end a command that hangs, except the terminal.
-            shield.shares_terminal.store(true, Ordering::Relaxed);
-        }
-        shield
+        });
+    }
+
+    fn ensure_watcher(self: &Arc<Self>) {
+        self.ensure_watcher_with(|watch| thread::Builder::new().spawn(watch).map(|_| ()));
     }
 
     /// Like [`Command::output`], with something to write to stdin. The caller sets up the pipes.
-    pub fn output(&self, mut command: Command, stdin: Option<&[u8]>) -> io::Result<Output> {
+    pub fn output(
+        self: &Arc<Self>,
+        mut command: Command,
+        stdin: Option<&[u8]>,
+    ) -> io::Result<Output> {
+        self.ensure_watcher();
         loop {
-            let is_shielded = !self.shares_terminal.load(Ordering::Relaxed);
+            let is_shielded = !self.shares_terminal.load(Ordering::Acquire);
             command.process_group(if is_shielded { 0 } else { own_group() });
             let signals = self.cancel.signals();
             let (output, ended) = self.output_once(&mut command, stdin, is_shielded)?;
@@ -333,5 +347,64 @@ mod tests {
         assert_eq!(output.stdout, b"cleaned\n");
         assert!(start.elapsed() < Duration::from_secs(20));
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn concurrent_first_callers_wait_for_watcher_fallback_before_running() {
+        use std::sync::mpsc;
+
+        let cancel = CancelToken::new();
+        let shield = Shield::raise(&cancel);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t2_starting = Arc::new(AtomicBool::new(false));
+        let t2_done = Arc::new(AtomicBool::new(false));
+
+        let (first_shares, second_shares) = thread::scope(|scope| {
+            let s1 = Arc::clone(&shield);
+            let t1 = scope.spawn(move || {
+                s1.ensure_watcher_with(|_| {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Err(io::Error::other("simulated thread spawn failure"))
+                });
+                s1.shares_terminal.load(Ordering::Acquire)
+            });
+
+            // Wait until t1 is inside `Once::call_once`, before fallback is published.
+            entered_rx.recv().unwrap();
+
+            let s2 = Arc::clone(&shield);
+            let t2_starting_clone = Arc::clone(&t2_starting);
+            let t2_done_clone = Arc::clone(&t2_done);
+            let t2 = scope.spawn(move || {
+                t2_starting_clone.store(true, Ordering::Release);
+                s2.ensure_watcher_with(|_| {
+                    panic!("second caller must wait on Once rather than running its own spawn")
+                });
+                let shares = s2.shares_terminal.load(Ordering::Acquire);
+                t2_done_clone.store(true, Ordering::Release);
+                shares
+            });
+
+            while !t2_starting.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(20));
+            assert!(
+                !t2_done.load(Ordering::Acquire),
+                "second caller must stay blocked until first caller publishes fallback"
+            );
+
+            // Release t1 so it returns Err and publishes `shares_terminal = true`.
+            release_tx.send(()).unwrap();
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+
+        assert!(first_shares, "first caller must observe terminal fallback");
+        assert!(
+            second_shares,
+            "second concurrent caller must observe terminal fallback after Once completes"
+        );
     }
 }

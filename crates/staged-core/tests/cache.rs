@@ -1892,3 +1892,543 @@ fn random_histories_end_like_runs_without_the_cache() {
     assert!(skipped >= enough, "only {skipped} skips");
     assert!(failed >= enough, "only {failed} failures");
 }
+
+/// Concurrent multi-rule DAG + `inputs` stress test: mixes overlapping fixers (which must serialize
+/// in declaration order), dependent `Reads` checks, independent `Reads` checks, undeclared side
+/// effects, and failing tasks under `concurrency = 4` + `CacheMode::Inputs`, comparing every step
+/// against a serial `CacheMode::Off` reference copy.
+#[test]
+fn concurrent_dag_and_inputs_stress_matches_serial_no_cache() {
+    let fx = Fixture::new("dag-inputs-stress");
+    fx.write("a.ts", "clean\n");
+    fx.write("b.ts", "clean\n");
+    fx.write("shared.cfg", "ok\n");
+    fx.write("trigger.log", "idle\n");
+    fx.commit(&["a.ts", "b.ts", "shared.cfg", "trigger.log"]);
+
+    let scratch1 = shell_path(&fx.outside.join("s1"));
+    let scratch2 = shell_path(&fx.outside.join("s2"));
+    let fix1 = fx.tool(
+        "fix1",
+        &format!(
+            r#"for f in "$@"; do sed 's/STAGE1/STAGE2/g' "$f" > '{scratch1}' && cat '{scratch1}' > "$f"; done"#
+        ),
+    );
+    let fix2 = fx.tool(
+        "fix2",
+        &format!(
+            r#"for f in "$@"; do sed 's/STAGE2/DONE/g' "$f" > '{scratch2}' && cat '{scratch2}' > "$f"; done"#
+        ),
+    );
+    let check_ts = fx.tool(
+        "check_ts",
+        r"if grep -qE 'BAD|STAGE1|STAGE2' a.ts b.ts || grep -q BROKEN shared.cfg; then exit 1; fi",
+    );
+    let check_cfg = fx.tool(
+        "check_cfg",
+        r"if grep -q BROKEN shared.cfg; then exit 1; fi",
+    );
+    let side_effect = fx.tool("side_effect", r"echo BROKEN > shared.cfg");
+
+    let make_rules = |with_side_effect: bool| {
+        let mut rules = Vec::new();
+        if with_side_effect {
+            // Declared first with no declared file overlap with `check_ts` / `check_cfg`: serial
+            // runs execute it before the checks, while cached concurrent runs rely on
+            // `is_last_round` deferral to re-verify `shared.cfg` after it finishes.
+            rules.push(fix_rule("*.log", &side_effect));
+        }
+        rules.extend([
+            fix_rule("*.ts", &fix1),
+            fix_rule("*.ts", &fix2),
+            check_rule("*.ts", &check_ts, &["*.ts", "shared.cfg"]),
+            check_rule("*.cfg", &check_cfg, &["shared.cfg"]),
+        ]);
+        rules
+    };
+
+    let run_and_compare = |step_name: &str, with_side_effect: bool, hide: HideMode| {
+        let copy = fx.root.with_file_name("dag-copy");
+        let _ = fs::remove_dir_all(&copy);
+        let status = Command::new("cp")
+            .arg("-Rp")
+            .args([&fx.root, &copy])
+            .status()
+            .unwrap();
+        assert!(status.success(), "{step_name}: cp failed");
+
+        let cached_opts = RunOptions::new(&fx.root)
+            .with_cache(CacheMode::Inputs)
+            .with_concurrency(4)
+            .with_hide(hide);
+        let serial_opts = RunOptions::new(&copy)
+            .with_cache(CacheMode::Off)
+            .with_concurrency(1)
+            .with_hide(hide);
+
+        let with_cache = run_rules(&cached_opts, make_rules(with_side_effect));
+        let without_cache = run_rules(&serial_opts, make_rules(with_side_effect));
+        assert_eq!(with_cache.status, without_cache.status, "{step_name}");
+        assert_eq!(
+            fx.git(&["ls-files", "-s"]),
+            git(&copy, &["ls-files", "-s"]),
+            "{step_name}: index mismatch"
+        );
+        assert_eq!(
+            worktree(&fx.root),
+            worktree(&copy),
+            "{step_name}: worktree mismatch"
+        );
+        with_cache
+    };
+
+    // 1. Cold run: two chained fixers transform STAGE1 -> STAGE2 -> DONE before `check_ts` runs,
+    //    while `check_cfg` checks the staged `shared.cfg` concurrently.
+    fx.write("a.ts", "STAGE1\n");
+    fx.write("b.ts", "STAGE1\n");
+    fx.write("shared.cfg", "ok-v1\n");
+    fx.git(&["add", "a.ts", "b.ts", "shared.cfg"]);
+    let out = run_and_compare("cold-chain", false, HideMode::PartiallyStaged);
+    assert_eq!(out.status, RunStatus::Success);
+    assert_eq!(fx.git(&["show", ":a.ts"]), "DONE\n");
+    assert_eq!(fx.git(&["show", ":b.ts"]), "DONE\n");
+    assert_eq!(cached(&out), [false, false, false, false]);
+
+    // 2. Warm retry with no edits: both `Reads` checks skip via the shared inputs snapshot
+    //    (`fix1` and `fix2` still run because fixers are never skipped under `CacheMode::Inputs`).
+    let out = run_and_compare("warm-retry", false, HideMode::PartiallyStaged);
+    assert_eq!(out.status, RunStatus::Success);
+    assert_eq!(
+        cached(&out),
+        [false, false, true, true],
+        "warm retry should skip both checks while running fixers"
+    );
+
+    // 3. Partially staged edit on `a.ts` plus unstaged edit: fixers & checks see staged only.
+    fx.write("a.ts", "STAGE1\nline2\nline3\nline4\n");
+    fx.git(&["add", "a.ts"]);
+    fx.write("a.ts", "STAGE1\nline2\nline3\nline4\nunstaged\n");
+    let out = run_and_compare("partial-hide", false, HideMode::PartiallyStaged);
+    assert_eq!(out.status, RunStatus::Success);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("a.ts")).unwrap(),
+        "DONE\nline2\nline3\nline4\nunstaged\n"
+    );
+
+    // 4. Re-warm clean state, then trigger an undeclared side effect writing `BROKEN` to
+    //    `shared.cfg`: deferred `is_last_round` recheck must NOT skip `check_cfg` or `check_ts`.
+    fx.write("a.ts", "DONE\n");
+    fx.write("shared.cfg", "ok-v2\n");
+    fx.write("trigger.log", "go\n");
+    fx.git(&["add", "a.ts", "shared.cfg", "trigger.log"]);
+    let out = run_and_compare("pre-side-effect-warm", false, HideMode::PartiallyStaged);
+    assert_eq!(out.status, RunStatus::Success);
+
+    let out = run_and_compare("undeclared-side-effect", true, HideMode::PartiallyStaged);
+    assert_eq!(
+        out.status,
+        RunStatus::TaskFailed,
+        "deferred recheck must detect undeclared mutation to shared.cfg"
+    );
+    // Rollback restored `shared.cfg`.
+    assert_eq!(
+        fs::read_to_string(fx.root.join("shared.cfg")).unwrap(),
+        "ok-v2\n"
+    );
+
+    // 5. Failing check on `BAD` content rolls back and does not poison subsequent clean pass.
+    fx.write("b.ts", "BAD\n");
+    fx.git(&["add", "b.ts"]);
+    let out = run_and_compare("bad-content-fail", false, HideMode::All);
+    assert_eq!(out.status, RunStatus::TaskFailed);
+
+    fx.write("b.ts", "STAGE1\n");
+    fx.git(&["add", "b.ts"]);
+    let out = run_and_compare("recover-clean", false, HideMode::All);
+    assert_eq!(out.status, RunStatus::Success);
+    assert_eq!(fx.git(&["show", ":b.ts"]), "DONE\n");
+}
+
+/// Regression test: an impure resolver whose resolved tasks all hit the cache must preserve
+/// concurrent saves to unrelated tracked files AND merge concurrent saves to hidden files without
+/// staging edits no task made (for both disjoint and full-buffer saves).
+#[test]
+fn impure_cache_hit_preserves_concurrent_save_and_merges_hidden_edit() {
+    struct ImpureCheckResolver {
+        cmd: String,
+    }
+
+    impl CommandResolver for ImpureCheckResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut task = ResolvedTask::new(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+            );
+            task.access = Access::Reads;
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    struct ConcurrentSaveSink {
+        root: PathBuf,
+        partial_save: &'static str,
+    }
+
+    impl EventSink for ConcurrentSaveSink {
+        fn on_event(&self, event: Event<'_>) {
+            match event {
+                Event::BackupCreated { .. } => {
+                    fs::write(self.root.join("notes.md"), "fresh unsaved note\n").unwrap();
+                }
+                Event::UnstagedHidden { .. } => {
+                    fs::write(self.root.join("partial.ts"), self.partial_save).unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (label, partial_save) in [
+        ("disjoint-edit", "concurrent-l1\nl2\nl3\nl4\nl5\n"),
+        (
+            "full-buffer-with-unstaged-l5",
+            "concurrent-l1\nl2\nl3\nl4\nunstaged-l5\n",
+        ),
+    ] {
+        let fx = Fixture::new(&format!("impure-all-cached-save-{label}"));
+        fx.write("a.ts", "v1\n");
+        fx.write("notes.md", "original note\n");
+        fx.write("partial.ts", "l1\nl2\nl3\nl4\nl5\n");
+        fx.commit(&["a.ts", "notes.md", "partial.ts"]);
+
+        fx.write("a.ts", "v2\n");
+        fx.write("partial.ts", "staged-l1\nl2\nl3\nl4\nl5\n");
+        fx.git(&["add", "a.ts", "partial.ts"]);
+        fx.write("partial.ts", "staged-l1\nl2\nl3\nl4\nunstaged-l5\n");
+
+        let check = fx.tool("impure_chk", "true");
+        let resolver = ImpureCheckResolver { cmd: check };
+        let options = RunOptions::new(&fx.root).with_cache(CacheMode::Inputs);
+
+        // Run 1 warms the `inputs` cache.
+        let first =
+            staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+        assert_eq!(first.status, RunStatus::Success, "{label}");
+        assert_eq!(fx.runs("impure_chk"), 1, "{label}");
+
+        // Run 2 hits the cache while an unrelated clean file (`notes.md`) and a hidden file
+        // (`partial.ts`) are edited concurrently during pre-task callbacks.
+        let sink = ConcurrentSaveSink {
+            root: fx.root.clone(),
+            partial_save,
+        };
+        let second = staged_core::run(&options, &resolver, &sink, &CancelToken::new()).unwrap();
+        assert_eq!(second.status, RunStatus::Success, "{label}");
+        assert!(
+            second.modified_files.is_empty(),
+            "{label}: no task ran so modified_files must be empty"
+        );
+        assert_eq!(cached(&second), [true], "{label}: check should stay cached");
+        assert_eq!(fx.runs("impure_chk"), 1, "{label}: check must not re-run");
+
+        // Concurrent save to `notes.md` MUST survive unstaged and NOT be wiped or staged.
+        assert_eq!(
+            fs::read_to_string(fx.root.join("notes.md")).unwrap(),
+            "fresh unsaved note\n",
+            "{label}"
+        );
+        assert_eq!(fx.git(&["show", ":notes.md"]), "original note\n", "{label}");
+
+        // Concurrent edit to `partial.ts` MUST merge cleanly on disk WITHOUT staging anything
+        // into `:partial.ts`.
+        assert_eq!(
+            fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+            "concurrent-l1\nl2\nl3\nl4\nunstaged-l5\n",
+            "{label}"
+        );
+        assert_eq!(
+            fx.git(&["show", ":partial.ts"]),
+            "staged-l1\nl2\nl3\nl4\nl5\n",
+            "{label}: all-cached run must never stage concurrent or hidden edits"
+        );
+    }
+}
+
+/// Regression test: a conflicting concurrent save on an impure all-cached hit must keep both the
+/// newer worktree saves AND recovery info (patch + backup ref) for the hidden edit instead of
+/// rolling back and wiping the newer saves.
+#[test]
+fn impure_cache_hit_conflict_preserves_newer_saves_and_reports_recovery() {
+    struct ImpureCheckResolver {
+        cmd: String,
+    }
+
+    impl CommandResolver for ImpureCheckResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut task = ResolvedTask::new(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+            );
+            task.access = Access::Reads;
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    struct ConflictingSaveSink {
+        root: PathBuf,
+    }
+
+    impl EventSink for ConflictingSaveSink {
+        fn on_event(&self, event: Event<'_>) {
+            match event {
+                Event::BackupCreated { .. } => {
+                    fs::write(self.root.join("notes.md"), "fresh unsaved note\n").unwrap();
+                }
+                Event::UnstagedHidden { .. } => {
+                    // Overlaps line 5 where the hidden edit wrote `unstaged-l5`.
+                    fs::write(
+                        self.root.join("partial.ts"),
+                        "staged-l1\nl2\nl3\nl4\nconcurrent-l5\n",
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fx = Fixture::new("impure-all-cached-conflict");
+    fx.write("a.ts", "v1\n");
+    fx.write("notes.md", "original note\n");
+    fx.write("partial.ts", "l1\nl2\nl3\nl4\nl5\n");
+    fx.commit(&["a.ts", "notes.md", "partial.ts"]);
+
+    fx.write("a.ts", "v2\n");
+    fx.write("partial.ts", "staged-l1\nl2\nl3\nl4\nl5\n");
+    fx.git(&["add", "a.ts", "partial.ts"]);
+    fx.write("partial.ts", "staged-l1\nl2\nl3\nl4\nunstaged-l5\n");
+
+    let check = fx.tool("impure_chk", "true");
+    let resolver = ImpureCheckResolver { cmd: check };
+    // Default rollback policy (`BackupMode::StashAndRevert`).
+    let options = RunOptions::new(&fx.root).with_cache(CacheMode::Inputs);
+
+    let first = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(first.status, RunStatus::Success);
+    assert_eq!(fx.runs("impure_chk"), 1);
+
+    let second = staged_core::run(
+        &options,
+        &resolver,
+        &ConflictingSaveSink {
+            root: fx.root.clone(),
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(second.status, RunStatus::MergeConflict);
+    assert_eq!(fx.runs("impure_chk"), 1, "check must not re-run");
+
+    // Both concurrent saves stay intact on disk, and nothing was staged.
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "staged-l1\nl2\nl3\nl4\nconcurrent-l5\n"
+    );
+    assert_eq!(
+        fx.git(&["show", ":partial.ts"]),
+        "staged-l1\nl2\nl3\nl4\nl5\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("notes.md")).unwrap(),
+        "fresh unsaved note\n"
+    );
+    assert_eq!(fx.git(&["show", ":notes.md"]), "original note\n");
+
+    // Hidden edit (`unstaged-l5`) is preserved in the conflict patch AND backup ref.
+    let recovery = second.recovery.expect("conflict must report recovery");
+    assert!(!recovery.restored, "newer saves must not be rolled back");
+    assert_eq!(recovery.conflicted_files, ["partial.ts"]);
+    let patch_path = recovery.patch_path.expect("patch path");
+    let patch = fs::read_to_string(&patch_path).unwrap();
+    assert!(
+        patch.contains("unstaged-l5"),
+        "conflict patch must preserve hidden unstaged edit: {patch}"
+    );
+    let backup = recovery.backup.expect("preserved backup");
+    assert!(backup.dir.is_dir());
+    let backup_ref = backup.backup_ref.expect("pinned backup ref");
+    assert_eq!(
+        fx.git(&["for-each-ref", "--format=%(refname)", "refs/staged-backup/"])
+            .trim(),
+        backup_ref.name
+    );
+}
+
+/// Regression test: if `CommandResolver::finished(true)` cancels the token and returns `Ok(())` on
+/// an impure all-cached run, cancellation is NOT swallowed and restores the backup even under
+/// `BackupMode::StashOnly`.
+#[test]
+fn impure_cache_hit_cancellation_during_finished_respects_pre_task_rollback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancelInFinishedImpure {
+        cmd: String,
+        cancel: CancelToken,
+        arm_cancel: AtomicBool,
+    }
+
+    impl CommandResolver for CancelInFinishedImpure {
+        fn is_pure(&self) -> bool {
+            false
+        }
+
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut task = ResolvedTask::new(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+            );
+            task.access = Access::Reads;
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+
+        fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+            if self.arm_cancel.load(Ordering::Acquire) {
+                assert!(succeeded);
+                self.cancel.cancel();
+            }
+            Ok(())
+        }
+    }
+
+    for backup_mode in [BackupMode::StashAndRevert, BackupMode::StashOnly] {
+        let fx = Fixture::new(&format!("impure-cached-cancel-finished-{backup_mode:?}"));
+        fx.write("a.ts", "v1\n");
+        fx.write("partial.ts", "base\n");
+        fx.commit(&["a.ts", "partial.ts"]);
+
+        fx.write("a.ts", "v2\n");
+        fx.write("partial.ts", "staged\n");
+        fx.git(&["add", "a.ts", "partial.ts"]);
+        fx.write("partial.ts", "staged\nunstaged\n");
+
+        let check = fx.tool("impure_fin_chk", "true");
+        let cancel = CancelToken::new();
+        let resolver = CancelInFinishedImpure {
+            cmd: check,
+            cancel: cancel.clone(),
+            arm_cancel: AtomicBool::new(false),
+        };
+        let options = RunOptions::new(&fx.root)
+            .with_cache(CacheMode::Inputs)
+            .with_backup(backup_mode);
+
+        let first = staged_core::run(&options, &resolver, &NoopEventSink, &cancel).unwrap();
+        assert_eq!(first.status, RunStatus::Success, "{backup_mode:?}");
+        assert_eq!(fx.runs("impure_fin_chk"), 1);
+
+        resolver.arm_cancel.store(true, Ordering::Release);
+        let second = staged_core::run(&options, &resolver, &NoopEventSink, &cancel).unwrap();
+        assert_eq!(
+            second.status,
+            RunStatus::Cancelled,
+            "{backup_mode:?}: cancel during finished(true) must not be swallowed"
+        );
+        assert_eq!(fx.runs("impure_fin_chk"), 1);
+        assert_eq!(
+            fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+            "staged\nunstaged\n",
+            "{backup_mode:?}: pre-task cancellation must restore hidden edits"
+        );
+        assert_eq!(
+            fx.git(&["for-each-ref", "refs/staged-backup/"]).trim(),
+            "",
+            "{backup_mode:?}: backup ref must be cleaned up"
+        );
+    }
+}
+
+/// Regression test: edits made during `BackupCreated` and reverted during `CommandFinished` must
+/// not allow a stale planning-phase snapshot hash to remember a pass for invalid content.
+#[test]
+fn backup_created_and_command_finished_edits_cannot_poison_inputs_cache() {
+    struct FlipSink {
+        root: PathBuf,
+    }
+
+    impl EventSink for FlipSink {
+        fn on_event(&self, event: Event<'_>) {
+            match event {
+                Event::BackupCreated { .. } => {
+                    fs::write(self.root.join("a.txt"), "GOOD\n").unwrap();
+                }
+                Event::CommandFinished { .. } => {
+                    fs::write(self.root.join("a.txt"), "BAD\n").unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fx = Fixture::new("no-stale-plan-hash");
+    fx.write("a.txt", "BAD\n");
+    fx.git(&["add", "a.txt"]);
+    let check = fx.tool("validate", "grep -q GOOD a.txt");
+    let rules = StaticRules::new(vec![check_rule("*.txt", &check, &["a.txt"])]);
+    let options = RunOptions::new(&fx.root).with_cache(CacheMode::Inputs);
+
+    // Run 1: planning sees BAD, BackupCreated flips to GOOD (so check passes), CommandFinished
+    // flips back to BAD. Because execution captures a fresh pre-task digest (GOOD) != post-task
+    // digest (BAD), the pass for BAD must NOT be cached.
+    let first = staged_core::run(
+        &options,
+        &rules,
+        &FlipSink {
+            root: fx.root.clone(),
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(first.status, RunStatus::Success);
+    assert_eq!(fx.runs("validate"), 1);
+
+    // Run 2: a.txt is still BAD; it must NOT skip and MUST fail.
+    let second = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(
+        second.status,
+        RunStatus::TaskFailed,
+        "stale planning hash must not cache a pass for BAD content"
+    );
+    assert_eq!(fx.runs("validate"), 2);
+}

@@ -92,3 +92,9 @@ jobs:
         run: cargo test --workspace
       - name: Build release CLI
         run: cargo build --release -p staged-cli
+      - name: Test npm package (Unix)
+        if: runner.os != 'Windows'
+        run: node npm/test.mjs target/release/staged
+      - name: Test npm package (Windows)
+        if: runner.os == 'Windows'
+        run: node npm/test.mjs target/release/staged.exe

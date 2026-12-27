@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::interrupted::{AtRisk, Progress, Vaulted, delete_run_dir, now_nanos};
-use super::session::GitSession;
+use super::session::{GitSession, SessionPhase, WorktreeTouch};
 use super::vault::{
     RawEntryFingerprint, UNTRACKED_VAULT_DIR_NAME, VaultedFile, copy_entry_exact,
     raw_entry_fingerprint, remove_path_if_exists,
@@ -67,21 +67,34 @@ impl GitSession {
     /// With `--no-stash` there is no ref. Then the backup only serves to hide unstaged edits before
     /// the tasks, and to merge them back afterwards, as in `lint-staged` 17.
     pub(crate) fn create_backup(&mut self) -> Result<Option<String>, GitError> {
-        if let Some(backup) = &self.backup {
-            return Ok(backup.backup_ref.clone());
-        }
-        let (run_id, run_dir) = create_run_dir(&self.snapshot.git_dir)?;
-        match self.write_backup(&run_id, &run_dir) {
-            Ok(backup) => {
-                let backup_ref = backup.backup_ref.clone();
-                self.backup = Some(backup);
-                self.record_edits_at_risk(Vec::new(), Vec::new())?;
-                Ok(backup_ref)
+        Ok(self.ensure_backup()?.backup_ref.clone())
+    }
+
+    /// Ensure a [`BackupState`] exists for this session and return a reference to it.
+    pub(super) fn ensure_backup(&mut self) -> Result<&BackupState, GitError> {
+        if matches!(self.phase, SessionPhase::Clean) {
+            let (run_id, run_dir) = create_run_dir(&self.snapshot.git_dir)?;
+            match self.write_backup(&run_id, &run_dir) {
+                Ok(backup) => {
+                    self.phase = SessionPhase::BackedUp {
+                        backup: Box::new(backup),
+                        hidden: None,
+                        worktree_touch: WorktreeTouch::Untouched,
+                    };
+                    self.record_edits_at_risk(Vec::new(), Vec::new())?;
+                }
+                Err(err) => {
+                    // Nothing is hidden yet, so the scratch directory holds no user data.
+                    delete_run_dir(&run_dir);
+                    return Err(err);
+                }
             }
-            Err(err) => {
-                // Nothing is hidden yet, so the scratch directory holds no user data.
-                delete_run_dir(&run_dir);
-                Err(err)
+        }
+        match &self.phase {
+            SessionPhase::BackedUp { backup, .. } => Ok(backup),
+            SessionPhase::Clean => unreachable!("backup initialized above"),
+            SessionPhase::Finalized => {
+                unreachable!("cannot create a backup on a finalized GitSession")
             }
         }
     }
@@ -365,7 +378,7 @@ impl GitSession {
         hidden: Vec<String>,
         untracked: Vec<String>,
     ) -> Result<(), GitError> {
-        let Some(backup) = &self.backup else {
+        let Some(backup) = self.backup() else {
             return Ok(());
         };
         // Git throws the index of `git commit -a` or `git commit <paths>` away when the run fails.
@@ -410,18 +423,17 @@ impl GitSession {
 
     /// End the session, and keep the backup because the user needs it.
     pub(super) fn keep_backup(&mut self) {
-        if let Some(backup) = self.backup.take() {
+        if let Some(backup) = self.take_backup_and_finalize() {
             let progress = Progress::Reported {
                 backup_ref: backup.backup_ref,
             };
             let _ = progress.write(&backup.run_dir);
         }
-        self.finalized = true;
     }
 
     /// End the session, and delete the backup because everything is where it belongs.
     pub(super) fn discard_backup(&mut self) {
-        if let Some(backup) = self.backup.take() {
+        if let Some(backup) = self.take_backup_and_finalize() {
             let _ = Progress::NothingAtRisk.write(&backup.run_dir);
             // Compare-and-delete: once something else repoints the ref, it no longer holds this
             // run's backup, so leave it to whoever owns it now.
@@ -435,7 +447,6 @@ impl GitSession {
             }
             delete_run_dir(&backup.run_dir);
         }
-        self.finalized = true;
     }
 }
 

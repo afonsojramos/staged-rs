@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::RunStatus;
-use crate::git::settle::RecoveryInfo;
+use crate::git::settle::{BackupRef, RecoveryInfo};
 use crate::resolver::ResolveError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,10 +25,9 @@ pub struct InterruptedBackup {
     pub vault_dir: Option<PathBuf>,
     /// Manifest file mapping vault entry numbers to repo-relative paths, when present.
     pub vault_manifest: Option<PathBuf>,
-    /// Backup ref name (`refs/staged-backup/<id>`), or `None` for `--no-stash` runs.
-    pub backup_ref: Option<String>,
-    /// Commit OID observed at [`Self::backup_ref`] during recovery, used to guard ref deletion.
-    pub backup_commit: Option<String>,
+    /// Pinned backup ref (`refs/staged-backup/<id>`) and its observed commit OID, or `None` for
+    /// `--no-stash` runs or missing refs.
+    pub backup_ref: Option<BackupRef>,
     /// Git object (pre-run index tree `O`, or parent commit in `git commit -a`) to diff
     /// [`Self::backup_ref`] against.
     pub diff_base: Option<String>,
@@ -41,20 +40,16 @@ pub struct InterruptedBackup {
 impl InterruptedBackup {
     /// Suggested Git command to inspect tracked differences against this backup, when available.
     pub fn diff_command(&self) -> Option<String> {
-        let backup_ref = self.backup_ref.as_deref()?;
+        let backup_ref = self.backup_ref.as_ref()?;
         let diff_base = self.diff_base.as_deref()?;
         (!self.files.is_empty() || self.untracked_files.is_empty())
-            .then(|| format!("git diff {diff_base} {backup_ref}"))
+            .then(|| format!("git diff {diff_base} {}", backup_ref.name))
     }
 
     /// Suggested Git command to dismiss this backup ref once recovery is complete, pinned to the
     /// observed commit OID so a repointed ref is never deleted.
     pub fn delete_ref_command(&self) -> Option<String> {
-        let backup_ref = self.backup_ref.as_deref()?;
-        let backup_commit = self.backup_commit.as_deref()?;
-        Some(format!(
-            "git update-ref --no-deref -d {backup_ref} {backup_commit}"
-        ))
+        self.backup_ref.as_ref().map(BackupRef::delete_command)
     }
 }
 

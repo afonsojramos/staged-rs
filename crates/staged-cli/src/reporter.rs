@@ -1,10 +1,17 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use staged_core::{
     Access, CacheStatus, Event, EventSink, RecoveryInfo, ResolveError, RollbackReason, RunPlan,
 };
+
+/// Emit a non-fatal CLI warning or notice unless `--quiet` is active.
+pub fn warn(quiet: bool, message: impl fmt::Display) {
+    if !quiet {
+        say!("{message}");
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionKind {
@@ -448,6 +455,10 @@ pub fn print_plan(plan: &RunPlan, selection: SelectionKind, verbose: bool, color
         );
         return;
     }
+    if let Some(ref reason) = plan.cache_unavailable {
+        let mark = style("⚠", "33", colors);
+        say!("{mark} `--cache` is off for this run because {reason}.");
+    }
     say!(
         "staged: dry run ({} {kind} file(s), {} task(s)):",
         plan.staged_files.len(),
@@ -459,10 +470,13 @@ pub fn print_plan(plan: &RunPlan, selection: SelectionKind, verbose: bool, color
             Access::Reads => "check",
             Access::Unknown => "unknown",
         };
-        let badge = match task.cache_status {
+        let badge = match &task.cache_status {
             CacheStatus::Hit => style(" [cached]", "32", colors),
             CacheStatus::Recheck => style(" [cached unless inputs change]", "33", colors),
             CacheStatus::PendingHide => style(" [cache checked after hiding]", "2", colors),
+            CacheStatus::Unusable(reason) => {
+                style(&format!(" [not cached: {reason}]"), "33", colors)
+            }
             CacheStatus::Miss | _ => String::new(),
         };
         let label = style(&task.label, "1", colors);
@@ -507,35 +521,32 @@ fn print_recovery(recovery: &RecoveryInfo) {
         say!("  Saved the conflicting unstaged changes as a patch:");
         say!("    {}", patch.display());
     }
-    if let Some(ref backup_ref) = recovery.backup_ref {
+    if let Some(ref backup) = recovery.backup {
         if !recovery.restored {
             say!(
                 "  Unstaged changes to {} were not restored.",
                 recovery.conflicted_files.join(", ")
             );
         }
-        say!("  The original index and working tree are backed up in {backup_ref}.");
-        if let Some(apply_cmd) = recovery.stash_apply_command() {
-            say!("  To restore them, create a worktree at HEAD and run there: {apply_cmd}");
-        }
-        if let Some(delete_cmd) = recovery.delete_ref_command() {
-            say!("  After recovering, delete the backup with: {delete_cmd}");
-        }
-        if let Some(ref dir) = recovery.backup_dir {
+        if let Some(ref backup_ref) = backup.backup_ref {
+            say!(
+                "  The original index and working tree are backed up in {}.",
+                backup_ref.name
+            );
+            if let Some(apply_cmd) = recovery.stash_apply_command() {
+                say!("  To restore them, create a worktree at HEAD and run there: {apply_cmd}");
+            }
+            if let Some(delete_cmd) = recovery.delete_ref_command() {
+                say!("  After recovering, delete the backup with: {delete_cmd}");
+            }
             // Printed as data on its own line, never inside a shell command: the path may
             // contain spaces or shell metacharacters.
             say!("  and delete this directory:");
-            say!("    {}", dir.display());
+            say!("    {}", backup.dir.display());
+        } else {
+            say!("  After recovering, delete this directory:");
+            say!("    {}", backup.dir.display());
         }
-    } else if let Some(ref dir) = recovery.backup_dir {
-        if !recovery.restored {
-            say!(
-                "  Unstaged changes to {} were not restored.",
-                recovery.conflicted_files.join(", ")
-            );
-        }
-        say!("  After recovering, delete this directory:");
-        say!("    {}", dir.display());
     }
 }
 

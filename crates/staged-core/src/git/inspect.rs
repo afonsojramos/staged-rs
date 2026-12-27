@@ -452,6 +452,7 @@ pub(crate) fn inspect_all(
     repo_root: PathBuf,
     git_dir: PathBuf,
     cwd: &Path,
+    include_untracked: bool,
     no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let list = ["ls-files", "--full-name", "--stage", "-z"];
@@ -461,6 +462,7 @@ pub(crate) fn inspect_all(
         cwd,
         &list,
         parse_ls_files_regular_stage_z,
+        include_untracked,
         no_optional_locks,
     )?;
     snapshot.status = snapshot.status.merged()?;
@@ -479,6 +481,7 @@ pub(crate) fn inspect_diff(
     cwd: &Path,
     diff_args: &[String],
     diff_filter: &str,
+    include_untracked: bool,
     no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let filter_flag = format!("--diff-filter={}", diff_filter.trim());
@@ -490,6 +493,7 @@ pub(crate) fn inspect_diff(
         cwd,
         &args,
         parse_git_diff_raw_z,
+        include_untracked,
         no_optional_locks,
     )
 }
@@ -501,6 +505,7 @@ fn inspect_listed(
     cwd: &Path,
     list: &[&str],
     parse: impl Fn(&[u8]) -> Result<Vec<String>, GitError>,
+    include_untracked: bool,
     no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
@@ -515,7 +520,7 @@ fn inspect_listed(
     let (head_oid, raw_status, raw_files) = thread::scope(|scope| {
         let head = scope.spawn(|| resolve_head(&git));
         let files = scope.spawn(|| git.run(list));
-        let status = read_status(&git, false);
+        let status = read_status(&git, include_untracked);
         (join_scoped(head), status, join_scoped(files))
     });
     let head_oid = head_oid?;
@@ -722,23 +727,6 @@ fn parse_porcelain_z(
     }
 
     Ok(status)
-}
-
-/// Untracked files that Git does not ignore, for a snapshot that has none yet.
-pub(crate) fn list_untracked(
-    snapshot: &RepoSnapshot,
-    no_optional_locks: bool,
-) -> Result<Vec<String>, GitError> {
-    let mut git = Git::new(&snapshot.repo_root);
-    if let Some(ref index) = snapshot.explicit_index_env {
-        git = git.with_index(index);
-    }
-    if no_optional_locks {
-        git = git.with_no_optional_locks();
-    }
-    let status = read_status(&git, true)?;
-    let paths = Paths::new(&snapshot.repo_root, &snapshot.repo_root);
-    Ok(parse_porcelain_z(&status, &paths, false)?.untracked_files)
 }
 
 /// Compute a forward-slash relative path from `base` to `target`.

@@ -27,15 +27,16 @@
 pub(crate) mod inputs;
 pub(crate) mod plan;
 
+use crate::parallel;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::CancelToken;
 use crate::exec::{command_cwd, program_file};
 use crate::git::backup::BACKUP_REF_PREFIX;
 use crate::git::inspect::RepoSnapshot;
@@ -102,10 +103,16 @@ pub(crate) struct RepoListing {
 }
 
 impl RepoListing {
-    pub(crate) fn capture(git: &Git) -> Option<Self> {
+    pub(crate) fn capture(git: &Git, cancel: Option<&CancelToken>) -> Option<Self> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return None;
+        }
         let (listed, ignored) = thread::scope(|scope| {
-            let ignored = scope.spawn(|| git.run(LIST_IGNORED));
-            (git.run(LIST_FILES), join_scoped(ignored))
+            let ignored = scope.spawn(|| git.run_cancellable(LIST_IGNORED, cancel));
+            (
+                git.run_cancellable(LIST_FILES, cancel),
+                join_scoped(ignored),
+            )
         });
         let (Ok(listed), Ok(ignored)) = (listed, ignored) else {
             return None;
@@ -410,20 +417,34 @@ impl RunState {
         visibility: Visibility<'_>,
         task_env: &[(OsString, OsString)],
         prelisted_files: Option<&[u8]>,
+        cancel: Option<&CancelToken>,
     ) -> Result<Self, &'static str> {
-        let list_refs = || git.run(&["for-each-ref", "--format=%(refname) %(objectname)"]);
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err("cancelled");
+        }
+        let list_refs = || {
+            git.run_cancellable(
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+                cancel,
+            )
+        };
         let (owned_files, refs, config, head) = thread::scope(|scope| {
             let refs = scope.spawn(list_refs);
-            let config = scope.spawn(|| git.run(&["config", "--list", "-z"]));
+            let config = scope.spawn(|| git.run_cancellable(&["config", "--list", "-z"], cancel));
             // The refs show the commit of a branch, but not the commit of a detached `HEAD`.
             let head = scope.spawn(|| {
-                git.run(&["symbolic-ref", "-q", "HEAD"])
-                    .or_else(|_| git.run(&["rev-parse", "HEAD"]))
+                git.run_cancellable(&["symbolic-ref", "-q", "HEAD"], cancel)
+                    .or_else(|err| {
+                        if cancel.is_some_and(CancelToken::is_cancelled) {
+                            return Err(err);
+                        }
+                        git.run_cancellable(&["rev-parse", "HEAD"], cancel)
+                    })
             });
             let files = if prelisted_files.is_some() {
                 Ok(Vec::new())
             } else {
-                git.run(LIST_FILES)
+                git.run_cancellable(LIST_FILES, cancel)
             };
             (
                 files,
@@ -432,6 +453,9 @@ impl RunState {
                 join_scoped(head),
             )
         });
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err("cancelled");
+        }
         let (Ok(owned_files), Ok(refs), Ok(config), Ok(head)) = (owned_files, refs, config, head)
         else {
             return Err("Git could not list the files and refs");
@@ -467,7 +491,7 @@ impl RunState {
             state.base.field(path);
         }
         state.base.installation(&snapshot.repo_root);
-        state.add_files(files, &snapshot.repo_root, visibility)?;
+        state.add_files(files, &snapshot.repo_root, visibility, cancel)?;
         Ok(state)
     }
 
@@ -477,6 +501,7 @@ impl RunState {
         files: &[u8],
         repo_root: &Path,
         visibility: Visibility<'_>,
+        cancel: Option<&CancelToken>,
     ) -> Result<(), &'static str> {
         let entries: Vec<&[u8]> = files.split(|&byte| byte == 0).collect();
         let set =
@@ -485,10 +510,13 @@ impl RunState {
         let hidden_untracked = set(visibility.hidden_untracked);
         let parts = in_chunks(&entries, 1024, |chunk| {
             let mut part = Files::new();
-            chunk
-                .iter()
-                .try_for_each(|entry| part.add(entry, repo_root, &hidden, &hidden_untracked))
-                .map(|()| part)
+            for entry in chunk {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err("cancelled");
+                }
+                part.add(entry, repo_root, &hidden, &hidden_untracked)?;
+            }
+            Ok(part)
         });
         for part in parts {
             let part = part?;
@@ -512,7 +540,7 @@ impl RunState {
         {
             thread::sleep(rest);
         }
-        Self::capture(git, snapshot, visibility, task_env, None)
+        Self::capture(git, snapshot, visibility, task_env, None, None)
             .is_ok_and(|now| now.base.finish() == self.base.finish())
     }
 
@@ -578,29 +606,7 @@ fn in_chunks<T: Sync, R: Send>(
     work: impl Fn(&[T]) -> R + Sync,
 ) -> Vec<R> {
     let chunks: Vec<&[T]> = items.chunks(size).collect();
-    let next = AtomicUsize::new(0);
-    let run = || {
-        let mut done = Vec::new();
-        loop {
-            let index = next.fetch_add(1, Ordering::Relaxed);
-            let Some(chunk) = chunks.get(index) else {
-                return done;
-            };
-            done.push((index, work(chunk)));
-        }
-    };
-    let threads = thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .min(8)
-        .min(chunks.len());
-    let mut results = thread::scope(|scope| {
-        let others: Vec<_> = (1..threads).map(|_| scope.spawn(run)).collect();
-        let mut results = run();
-        results.extend(others.into_iter().flat_map(join_scoped));
-        results
-    });
-    results.sort_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
+    parallel::map(&chunks, parallel::DEFAULT_MAX_WORKERS, |chunk| work(chunk))
 }
 
 /// What a task runs, and how. `None` when it runs host code, which cannot be compared.

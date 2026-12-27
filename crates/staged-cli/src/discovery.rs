@@ -33,6 +33,7 @@ use crate::config::{
 };
 use crate::js_config::{Programs, canonicalize_clean, js_path};
 use crate::listing::Listing;
+use crate::reporter;
 
 /// Resolver for discovered configs.
 pub struct DiscoveredConfigResolver {
@@ -181,7 +182,9 @@ impl DiscoveredConfigResolver {
             if !own.is_empty() && usable.is_empty() {
                 return Err(unreadable.swap_remove(0));
             }
-            unreadable.iter().for_each(warn_about_broken);
+            for error in &unreadable {
+                warn_about_broken(self.load.quiet, error);
+            }
             // The ones that can be the first one that works, up to the last that matters.
             let certain = usable.iter().position(|config| config.rules().is_some());
             let mut choices = certain.map_or(usable.len(), |at| at + 1);
@@ -268,7 +271,7 @@ impl DiscoveredConfigResolver {
             if !found.own.is_empty() && !usable.iter().any(works) {
                 return Err(error);
             }
-            warn_about_broken(&error);
+            warn_about_broken(self.load.quiet, &error);
         }
 
         let is_open = match &usable[..] {
@@ -348,8 +351,15 @@ impl DiscoveredConfigResolver {
         programs: &[Arc<ConfigFile>],
         ctx: &ResolveContext<'_>,
     ) -> Result<bool, ConfigError> {
+        let ts_hint = programs
+            .iter()
+            .any(|program| crate::js_config::is_ts_config_path(&program.path));
         for program in programs {
-            match self.programs.load(&[&program.path], ctx)?.remove(0) {
+            match self
+                .programs
+                .load_with_ts_hint(&[&program.path], ts_hint, ctx)?
+                .remove(0)
+            {
                 Ok(_) => return Ok(true),
                 Err(error) if error.is_unreadable() => {}
                 Err(error) => return Err(error),
@@ -359,8 +369,11 @@ impl DiscoveredConfigResolver {
     }
 }
 
-fn warn_about_broken(error: &ConfigError) {
-    say!("⚠ Ignoring a config that does not work: {error}");
+fn warn_about_broken(quiet: bool, error: &ConfigError) {
+    reporter::warn(
+        quiet,
+        format_args!("⚠ Ignoring a config that does not work: {error}"),
+    );
 }
 
 /// The directories of a run.
@@ -412,16 +425,15 @@ impl CommandResolver for DiscoveredConfigResolver {
     }
 
     fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+        self.listing.stop_and_join();
         self.programs.finished(succeeded)
     }
 
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
         let mut tasks = Vec::new();
         for scope in self.scopes(ctx).map_err(ResolveError::Custom)? {
-            if !self.load.quiet {
-                for warning in &scope.config.warnings {
-                    say!("{warning}");
-                }
+            for warning in &scope.config.warnings {
+                reporter::warn(self.load.quiet, warning);
             }
             let mut push = |mut task: ResolvedTask| {
                 task.label.insert_str(0, &scope.label);
@@ -603,10 +615,13 @@ impl<'a> Finder<'a> {
         if self.has_config(dir) {
             return Some(dir.to_path_buf());
         }
-        if !is_trusted(&file, root) && !self.options.quiet {
-            say!(
-                "⚠ Ignoring {}, because it belongs to another user.",
-                file.display()
+        if !is_trusted(&file, root) {
+            reporter::warn(
+                self.options.quiet,
+                format_args!(
+                    "⚠ Ignoring {}, because it belongs to another user.",
+                    file.display()
+                ),
             );
         }
         None

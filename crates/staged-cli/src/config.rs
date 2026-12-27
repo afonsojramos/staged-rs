@@ -428,6 +428,63 @@ fn fix_braces(pattern: &str, warnings: &mut Vec<String>) -> String {
     fixed
 }
 
+struct SelectedNamedRule<T> {
+    files: Vec<String>,
+    inputs: Vec<String>,
+    access: Access,
+    chosen: T,
+}
+
+/// Shared named-rule semantic validation across JSON/YAML/TOML/manifests and static/dynamic JS:
+/// selects `fix` vs `check`, validates `inputs` requires a usable `check`, normalizes single-value
+/// braces, and emits `--check` fallback warnings.
+fn select_named_rule<T>(
+    name: &str,
+    files: Vec<String>,
+    inputs: Vec<String>,
+    fix: Option<T>,
+    check: Option<T>,
+    check_mode: bool,
+    warnings: &mut Vec<String>,
+) -> Result<SelectedNamedRule<T>, String> {
+    let has_fix = fix.is_some();
+    let has_check = check.is_some();
+    if !has_fix && !has_check {
+        return Err(format!("rule `{name}` needs a `fix` or a `check` command"));
+    }
+    if !inputs.is_empty() && !has_check {
+        return Err(inputs_without_check(name));
+    }
+    let files = files
+        .into_iter()
+        .map(|pattern| fix_braces(&pattern, warnings))
+        .collect();
+    if check_mode && !has_check && has_fix {
+        warnings.push(no_check_warning(name));
+    }
+    let inputs = inputs
+        .into_iter()
+        .map(|pattern| fix_braces(&pattern, warnings))
+        .collect();
+    let (access, chosen) = if check_mode {
+        match check {
+            Some(c) => (Access::Reads, c),
+            None => (Access::Writes, fix.expect("checked non-empty above")),
+        }
+    } else {
+        match fix {
+            Some(f) => (Access::Writes, f),
+            None => (Access::Reads, check.expect("checked non-empty above")),
+        }
+    };
+    Ok(SelectedNamedRule {
+        files,
+        inputs,
+        access,
+        chosen,
+    })
+}
+
 impl NamedRule {
     /// `Err` says what is wrong with the rule.
     fn into_static(
@@ -436,12 +493,7 @@ impl NamedRule {
         check: bool,
         warnings: &mut Vec<String>,
     ) -> Result<StaticRule, String> {
-        let files: Vec<String> = self
-            .files
-            .into_vec()
-            .into_iter()
-            .map(|pattern| fix_braces(&pattern, warnings))
-            .collect();
+        let files = self.files.into_vec();
         if files.is_empty() {
             return Err(format!("rule `{name}` has an empty `files` list"));
         }
@@ -450,35 +502,26 @@ impl NamedRule {
                 .map(CommandList::into_steps)
                 .filter(|steps| !steps.is_empty())
         };
-        let (fix, verify) = (steps(self.fix), steps(self.check));
-        if check && verify.is_none() && fix.is_some() {
-            warnings.push(no_check_warning(name));
-        }
         let inputs = self.inputs.map(OneOrMany::into_vec).unwrap_or_default();
-        if !inputs.is_empty() && verify.is_none() {
-            return Err(inputs_without_check(name));
-        }
-        let fix = fix.map(|steps| (Access::Writes, steps));
-        let verify = verify.map(|steps| (Access::Reads, steps));
-        let Some((access, mut steps)) = (if check {
-            verify.or(fix)
-        } else {
-            fix.or(verify)
-        }) else {
-            return Err(format!("rule `{name}` needs a `fix` or a `check` command"));
-        };
-        for command in steps.iter_mut().flatten() {
+        let selected = select_named_rule(
+            name,
+            files,
+            inputs,
+            steps(self.fix),
+            steps(self.check),
+            check,
+            warnings,
+        )?;
+        let mut chosen = selected.chosen;
+        for command in chosen.iter_mut().flatten() {
             command.append_files &= self.pass_files;
         }
         Ok(StaticRule {
             label: name.to_owned(),
-            files: FilePatterns::list(files),
-            steps,
-            access: Some(access),
-            inputs: inputs
-                .iter()
-                .map(|pattern| fix_braces(pattern, warnings))
-                .collect(),
+            files: FilePatterns::list(selected.files),
+            steps: chosen,
+            access: Some(selected.access),
+            inputs: selected.inputs,
         })
     }
 }
@@ -707,6 +750,26 @@ fn parse_file(path: &Path, options: &LoadOptions) -> Result<StaticConfig, Config
 /// Valid option keys for a named rule (`{ files, fix, check, passFiles, inputs }`).
 const NAMED_RULE_OPTIONS: &[&str] = &["files", "fix", "check", "passFiles", "inputs"];
 
+/// Deserialize static command steps emitted by the Node.js bridge (`Vec<Vec<String>>`), where
+/// each string command still accepts appended file arguments unless `passFiles: false`.
+fn deserialize_wire_commands<'de, D>(deserializer: D) -> Result<Vec<Vec<RawCommand>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let steps = Vec::<Vec<String>>::deserialize(deserializer)?;
+    Ok(steps
+        .into_iter()
+        .map(|step| {
+            step.into_iter()
+                .map(|text| RawCommand {
+                    text,
+                    append_files: true,
+                })
+                .collect()
+        })
+        .collect())
+}
+
 /// A single static command from a JS config (either a string literal or a constant-function return
 /// value whose file arguments are already baked in).
 #[derive(Debug, Clone)]
@@ -716,14 +779,23 @@ pub(crate) struct RawCommand {
 }
 
 /// A command or task value extracted from a JavaScript config (either static AST or Node.js bridge).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RawCommandValue {
     NullOrUndefined,
     Invalid,
     InvalidObject,
-    Commands(Vec<Vec<RawCommand>>),
-    Function { value_id: usize },
-    Task { task_id: usize, title: String },
+    Commands {
+        #[serde(deserialize_with = "deserialize_wire_commands")]
+        steps: Vec<Vec<RawCommand>>,
+    },
+    Function {
+        value_id: usize,
+    },
+    Task {
+        task_id: usize,
+        title: String,
+    },
 }
 
 impl RawCommandValue {
@@ -733,7 +805,7 @@ impl RawCommandValue {
             // Match `CommandSpec::parse_command_string` (JavaScript whitespace rules, including
             // U+FEFF and excluding U+0085) so a side that parses to zero executable commands never
             // suppresses a usable sibling side.
-            Self::Commands(steps) => steps
+            Self::Commands { steps } => steps
                 .iter()
                 .flatten()
                 .all(|cmd| CommandSpec::parse_command_string(&cmd.text).is_none()),
@@ -747,7 +819,7 @@ impl RawCommandValue {
 }
 
 /// Raw fields of a JS named-rule candidate (a plain object containing `files`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RawNamedRule {
     pub keys: Vec<String>,
     pub has_task: bool,
@@ -758,21 +830,33 @@ pub(crate) struct RawNamedRule {
     pub check: RawCommandValue,
 }
 
-/// One top-level entry extracted from a JavaScript config.
-#[derive(Debug, Clone)]
+/// One top-level entry extracted from a JavaScript config (deserialized directly from the Node.js
+/// bridge or constructed from static `js_text` parsing).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum RawJsEntry {
     Ignored,
-    Named(RawNamedRule),
-    Value(RawCommandValue),
+    Named {
+        key: String,
+        #[serde(flatten)]
+        rule: RawNamedRule,
+    },
+    Value {
+        key: String,
+        value: RawCommandValue,
+    },
 }
 
 /// Raw, unvalidated structure of a JavaScript config (shared by static `js_text` parsing and the
 /// Node.js bridge so every validation rule, brace fix, and warning lives in one place).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct RawJsConfig {
+    #[serde(default)]
     pub root_lists_files: bool,
+    #[serde(default)]
     pub root_has_rule_option: bool,
-    pub entries: Vec<(String, RawJsEntry)>,
+    #[serde(default)]
+    pub entries: Vec<RawJsEntry>,
 }
 
 /// Validated action within a JS rule step.
@@ -792,6 +876,16 @@ pub(crate) struct ValidatedJsRule {
     pub pass_files: bool,
     pub dynamic_value_id: Option<usize>,
     pub steps: Vec<Vec<ValidatedJsAction>>,
+}
+
+impl ValidatedJsRule {
+    pub fn patterns(&self) -> FilePatterns {
+        if self.files.is_empty() {
+            FilePatterns::glob(&self.label)
+        } else {
+            FilePatterns::list(&self.files)
+        }
+    }
 }
 
 /// Result of validating a [`RawJsConfig`] in Rust.
@@ -829,14 +923,13 @@ pub(crate) fn validate_raw_js_config(
     let mut uses_git_add = false;
     let mut needs_node = false;
 
-    for (key, entry) in raw.entries {
-        if key == SCHEMA_KEY || matches!(entry, RawJsEntry::Ignored) {
-            continue;
-        }
-
+    for entry in raw.entries {
         let (label, files, access, inputs, pass_files, value) = match entry {
             RawJsEntry::Ignored => continue,
-            RawJsEntry::Named(named) => {
+            RawJsEntry::Named { key, .. } | RawJsEntry::Value { key, .. } if key == SCHEMA_KEY => {
+                continue;
+            }
+            RawJsEntry::Named { key, rule: named } => {
                 if named.has_task {
                     return Err(fail(format!(
                         "rule `{key}` has `files`, so its `task` belongs in `fix` or `check`"
@@ -871,45 +964,38 @@ pub(crate) fn validate_raw_js_config(
                         "`passFiles` in rule `{key}` must be true or false"
                     )));
                 };
-                let has_fix = !named.fix.is_empty_side();
-                let has_check = !named.check.is_empty_side();
-                if has_fix && named.fix.is_invalid() {
+                if named.fix.is_invalid() {
                     return Err(fail(format!(
                         "`fix` in rule `{key}` must be a command, a list of commands, a function, or {{ title, task }}"
                     )));
                 }
-                if has_check && named.check.is_invalid() {
+                if named.check.is_invalid() {
                     return Err(fail(format!(
                         "`check` in rule `{key}` must be a command, a list of commands, a function, or {{ title, task }}"
                     )));
                 }
-                if !has_fix && !has_check {
-                    return Err(fail(format!(
-                        "rule `{key}` needs a `fix` or a `check` command"
-                    )));
-                }
-                if !inputs.is_empty() && !has_check {
-                    return Err(fail(inputs_without_check(&key)));
-                }
-                if options.check && !has_check {
-                    warnings.push(no_check_warning(&key));
-                }
-                let (access, chosen) = if (options.check && has_check) || !has_fix {
-                    (Access::Reads, named.check)
-                } else {
-                    (Access::Writes, named.fix)
-                };
-                let files = files
-                    .into_iter()
-                    .map(|pattern| fix_braces(&pattern, &mut warnings))
-                    .collect();
-                let inputs = inputs
-                    .into_iter()
-                    .map(|pattern| fix_braces(&pattern, &mut warnings))
-                    .collect();
-                (key, files, Some(access), inputs, pass_files, chosen)
+                let fix = (!named.fix.is_empty_side()).then_some(named.fix);
+                let check = (!named.check.is_empty_side()).then_some(named.check);
+                let selected = select_named_rule(
+                    &key,
+                    files,
+                    inputs,
+                    fix,
+                    check,
+                    options.check,
+                    &mut warnings,
+                )
+                .map_err(fail)?;
+                (
+                    key,
+                    selected.files,
+                    Some(selected.access),
+                    selected.inputs,
+                    pass_files,
+                    selected.chosen,
+                )
             }
-            RawJsEntry::Value(value) => {
+            RawJsEntry::Value { key, value } => {
                 match &value {
                     RawCommandValue::InvalidObject => {
                         return Err(fail(format!(
@@ -935,7 +1021,7 @@ pub(crate) fn validate_raw_js_config(
                 needs_node = true;
                 (None, vec![vec![ValidatedJsAction::Task { task_id, title }]])
             }
-            RawCommandValue::Commands(raw_steps) => {
+            RawCommandValue::Commands { steps: raw_steps } => {
                 let steps: Vec<Vec<ValidatedJsAction>> = raw_steps
                     .into_iter()
                     .map(|step| {
@@ -1024,7 +1110,9 @@ fn js_value_commands(value: &js_text::JsValue) -> RawCommandValue {
         js_text::JsValue::Bool(_) => RawCommandValue::Invalid,
         js_text::JsValue::String(_) | js_text::JsValue::ReturnedCommand(_) => {
             let cmd = js_value_command_atom(value).expect("string or returned command");
-            RawCommandValue::Commands(vec![vec![cmd]])
+            RawCommandValue::Commands {
+                steps: vec![vec![cmd]],
+            }
         }
         js_text::JsValue::Array(items) => {
             let mut steps = Vec::with_capacity(items.len());
@@ -1044,7 +1132,7 @@ fn js_value_commands(value: &js_text::JsValue) -> RawCommandValue {
                     return RawCommandValue::Invalid;
                 }
             }
-            RawCommandValue::Commands(steps)
+            RawCommandValue::Commands { steps }
         }
     }
 }
@@ -1064,9 +1152,9 @@ fn js_data_to_raw(entries: &[(String, js_text::JsValue)]) -> RawJsConfig {
         .iter()
         .map(|(key, value)| {
             if key == SCHEMA_KEY {
-                return (key.clone(), RawJsEntry::Ignored);
+                return RawJsEntry::Ignored;
             }
-            let entry = match value {
+            match value {
                 js_text::JsValue::Object(fields) if fields.iter().any(|(k, _)| k == "files") => {
                     let keys = fields.iter().map(|(k, _)| k.clone()).collect();
                     let has_task = fields.iter().any(|(k, _)| k == "task");
@@ -1085,19 +1173,24 @@ fn js_data_to_raw(entries: &[(String, js_text::JsValue)]) -> RawJsConfig {
                         field("fix").map_or(RawCommandValue::NullOrUndefined, js_value_commands);
                     let check =
                         field("check").map_or(RawCommandValue::NullOrUndefined, js_value_commands);
-                    RawJsEntry::Named(RawNamedRule {
-                        keys,
-                        has_task,
-                        files,
-                        inputs,
-                        pass_files,
-                        fix,
-                        check,
-                    })
+                    RawJsEntry::Named {
+                        key: key.clone(),
+                        rule: RawNamedRule {
+                            keys,
+                            has_task,
+                            files,
+                            inputs,
+                            pass_files,
+                            fix,
+                            check,
+                        },
+                    }
                 }
-                other => RawJsEntry::Value(js_value_commands(other)),
-            };
-            (key.clone(), entry)
+                other => RawJsEntry::Value {
+                    key: key.clone(),
+                    value: js_value_commands(other),
+                },
+            }
         })
         .collect();
     RawJsConfig {

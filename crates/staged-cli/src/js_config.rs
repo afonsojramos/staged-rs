@@ -11,15 +11,15 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use staged_core::{
-    Access, CallbackResult, CancelToken, CommandResolver, CommandSpec, FilePatterns, Inputs,
-    ProcessTree, ResolveContext, ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
+    CallbackResult, CancelToken, CommandResolver, CommandSpec, Inputs, ProcessTree, ResolveContext,
+    ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
 };
 
 use crate::config::{
-    ConfigError, ConfigRules, GIT_ADD_WARNING, LoadOptions, LoadedConfig, RawCommand,
-    RawCommandValue, RawJsConfig, RawJsEntry, RawNamedRule, ValidatedJsAction, ValidatedJsRule,
-    validate_raw_js_config,
+    ConfigError, ConfigRules, GIT_ADD_WARNING, LoadOptions, LoadedConfig, RawJsConfig,
+    ValidatedJsAction, ValidatedJsRule, validate_raw_js_config,
 };
+use crate::reporter;
 
 /// File extensions evaluated via the on-demand Node.js bridge.
 pub fn is_js_config_path(path: &Path) -> bool {
@@ -407,174 +407,11 @@ rl.on('close', () => {
 });
 ";
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct JsActionSpec {
-    pub command: Option<String>,
-    pub append_files: Option<bool>,
-    pub task_id: Option<usize>,
-    pub title: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct JsRuleSpec {
-    /// The name of the rule, or the glob of a lint-staged rule.
-    label: String,
-    /// Globs of a named rule, or empty for a lint-staged rule.
-    files: Vec<String>,
-    access: Option<Access>,
-    inputs: Vec<String>,
-    pass_files: bool,
-    dynamic_value_id: Option<usize>,
-    steps: Vec<Vec<JsActionSpec>>,
-}
-
-impl From<ValidatedJsRule> for JsRuleSpec {
-    fn from(rule: ValidatedJsRule) -> Self {
-        let steps = rule
-            .steps
-            .into_iter()
-            .map(|step| {
-                step.into_iter()
-                    .map(|action| match action {
-                        ValidatedJsAction::Command { text, append_files } => JsActionSpec {
-                            command: Some(text),
-                            append_files: Some(append_files),
-                            task_id: None,
-                            title: None,
-                        },
-                        ValidatedJsAction::Task { task_id, title } => JsActionSpec {
-                            command: None,
-                            append_files: None,
-                            task_id: Some(task_id),
-                            title: Some(title),
-                        },
-                    })
-                    .collect()
-            })
-            .collect();
-        Self {
-            label: rule.label,
-            files: rule.files,
-            access: rule.access,
-            inputs: rule.inputs,
-            pass_files: rule.pass_files,
-            dynamic_value_id: rule.dynamic_value_id,
-            steps,
-        }
-    }
-}
-
-impl JsRuleSpec {
-    pub fn patterns(&self) -> FilePatterns {
-        if self.files.is_empty() {
-            FilePatterns::glob(&self.label)
-        } else {
-            FilePatterns::list(&self.files)
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum WireCommandValue {
-    NullOrUndefined,
-    Invalid,
-    InvalidObject,
-    Commands { steps: Vec<Vec<String>> },
-    Function { value_id: usize },
-    Task { task_id: usize, title: String },
-}
-
-impl From<WireCommandValue> for RawCommandValue {
-    fn from(wire: WireCommandValue) -> Self {
-        match wire {
-            WireCommandValue::NullOrUndefined => Self::NullOrUndefined,
-            WireCommandValue::Invalid => Self::Invalid,
-            WireCommandValue::InvalidObject => Self::InvalidObject,
-            WireCommandValue::Commands { steps } => Self::Commands(
-                steps
-                    .into_iter()
-                    .map(|step| {
-                        step.into_iter()
-                            .map(|text| RawCommand {
-                                text,
-                                append_files: true,
-                            })
-                            .collect()
-                    })
-                    .collect(),
-            ),
-            WireCommandValue::Function { value_id } => Self::Function { value_id },
-            WireCommandValue::Task { task_id, title } => Self::Task { task_id, title },
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum WireEntry {
-    Ignored {
-        key: String,
-    },
-    Named {
-        key: String,
-        keys: Vec<String>,
-        has_task: bool,
-        files: Option<Vec<String>>,
-        inputs: Option<Vec<String>>,
-        pass_files: Option<bool>,
-        fix: WireCommandValue,
-        check: WireCommandValue,
-    },
-    Value {
-        key: String,
-        value: WireCommandValue,
-    },
-}
-
-impl From<WireEntry> for (String, RawJsEntry) {
-    fn from(wire: WireEntry) -> Self {
-        match wire {
-            WireEntry::Ignored { key } => (key, RawJsEntry::Ignored),
-            WireEntry::Named {
-                key,
-                keys,
-                has_task,
-                files,
-                inputs,
-                pass_files,
-                fix,
-                check,
-            } => (
-                key,
-                RawJsEntry::Named(RawNamedRule {
-                    keys,
-                    has_task,
-                    files,
-                    inputs,
-                    pass_files,
-                    fix: fix.into(),
-                    check: check.into(),
-                }),
-            ),
-            WireEntry::Value { key, value } => (key, RawJsEntry::Value(value.into())),
-        }
-    }
-}
-
 #[derive(Serialize)]
 struct LoadRequest<'a> {
     req_id: u64,
     op: &'static str,
     path: &'a Path,
-}
-
-#[derive(Default, Deserialize)]
-struct WireRootFlags {
-    #[serde(default)]
-    root_lists_files: bool,
-    #[serde(default)]
-    root_has_rule_option: bool,
 }
 
 #[derive(Deserialize)]
@@ -585,9 +422,7 @@ struct LoadResponse {
     #[serde(default)]
     error: String,
     #[serde(flatten)]
-    root: WireRootFlags,
-    #[serde(default)]
-    entries: Vec<WireEntry>,
+    raw: RawJsConfig,
 }
 
 #[derive(Serialize)]
@@ -602,13 +437,24 @@ struct ResolveRuleRequest<'a> {
     max_arg_length: usize,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct ResolvedJsCommand {
+    command: String,
+    #[serde(default = "default_true")]
+    append_files: bool,
+}
+
 #[derive(Deserialize)]
 struct ResolveRuleResponse {
     ok: bool,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
-    steps: Vec<Vec<JsActionSpec>>,
+    steps: Vec<Vec<ResolvedJsCommand>>,
 }
 
 #[derive(Serialize)]
@@ -668,6 +514,24 @@ struct Node {
     quiet: bool,
 }
 
+/// TypeScript stripping support recorded when starting the shared Node.js process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TsSupport {
+    Enabled,
+    Unsupported { major: u32, minor: u32 },
+    NotProbed,
+}
+
+fn ts_unsupported_error(path: &Path, major: u32, minor: u32) -> ConfigError {
+    ConfigError::Parse {
+        path: path.to_path_buf(),
+        message: format!(
+            "loading a dynamic TypeScript config requires Node.js >= 22.6 \
+             (found v{major}.{minor}); upgrade Node.js or use a data-only config"
+        ),
+    }
+}
+
 impl Node {
     /// Starts Node.js, which `config` needs. When `require_ts` is set, TypeScript stripping must
     /// be available; when only `hint_ts` is set, enable `--experimental-strip-types` proactively if
@@ -677,35 +541,29 @@ impl Node {
         require_ts: bool,
         hint_ts: bool,
         options: &LoadOptions,
-    ) -> Result<(Arc<Self>, bool), ConfigError> {
+    ) -> Result<(Arc<Self>, TsSupport), ConfigError> {
         let mut command = Command::new("node");
-        let mut ts_enabled = false;
+        let mut ts_support = TsSupport::NotProbed;
         if require_ts || hint_ts {
             let version =
                 probe_node_version(&options.cancel).map_err(|message| ConfigError::Parse {
                     path: config.to_path_buf(),
                     message,
                 })?;
-            if let Some(version) = version {
-                match ts_node_mode(version) {
+            if let Some((major, minor)) = version {
+                match ts_node_mode((major, minor)) {
                     TsNodeMode::Native => {
-                        ts_enabled = true;
+                        ts_support = TsSupport::Enabled;
                     }
                     TsNodeMode::ExperimentalFlag => {
                         command.arg("--experimental-strip-types");
-                        ts_enabled = true;
+                        ts_support = TsSupport::Enabled;
                     }
                     TsNodeMode::Unsupported => {
                         if require_ts {
-                            return Err(ConfigError::Parse {
-                                path: config.to_path_buf(),
-                                message: format!(
-                                    "loading a dynamic TypeScript config requires Node.js >= 22.6 \
-                                     (found v{}.{}); upgrade Node.js or use a data-only config",
-                                    version.0, version.1
-                                ),
-                            });
+                            return Err(ts_unsupported_error(config, major, minor));
                         }
+                        ts_support = TsSupport::Unsupported { major, minor };
                     }
                 }
             }
@@ -810,7 +668,7 @@ impl Node {
                 cancel: options.cancel.clone(),
                 quiet: options.quiet,
             }),
-            ts_enabled,
+            ts_support,
         ))
     }
 
@@ -856,15 +714,10 @@ impl Node {
             .into_iter()
             .map(|(path, response)| match response {
                 Ok((id, loaded)) if loaded.ok => {
-                    let raw = RawJsConfig {
-                        root_lists_files: loaded.root.root_lists_files,
-                        root_has_rule_option: loaded.root.root_has_rule_option,
-                        entries: loaded.entries.into_iter().map(Into::into).collect(),
-                    };
-                    let validated = validate_raw_js_config(&path, raw, options)?;
+                    let validated = validate_raw_js_config(&path, loaded.raw, options)?;
                     Ok(LoadedJsConfig {
                         id,
-                        rules: validated.rules.into_iter().map(Into::into).collect(),
+                        rules: validated.rules,
                         warnings: validated.warnings,
                         needs_node: validated.needs_node,
                         node: Arc::clone(self),
@@ -911,7 +764,10 @@ impl Node {
                 return Err("cancelled".to_owned());
             }
             if !has_told && started.elapsed() > Duration::from_secs(2) {
-                say!("Waiting for code of a JavaScript config that still runs...");
+                reporter::warn(
+                    self.quiet,
+                    "Waiting for code of a JavaScript config that still runs...",
+                );
                 has_told = true;
             }
             thread::sleep(
@@ -1035,7 +891,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct StartedNode {
     node: Arc<Node>,
-    ts_enabled: bool,
+    ts_support: TsSupport,
 }
 
 /// Runs the JavaScript configs of a run. Like lint-staged, this uses one process, whose working
@@ -1043,7 +899,6 @@ struct StartedNode {
 pub struct Programs {
     options: LoadOptions,
     node: OnceLock<StartedNode>,
-    ts_node: OnceLock<Arc<Node>>,
 }
 
 impl Programs {
@@ -1051,7 +906,6 @@ impl Programs {
         Self {
             options,
             node: OnceLock::new(),
-            ts_node: OnceLock::new(),
         }
     }
 
@@ -1083,24 +937,18 @@ impl Programs {
         let ts_config = paths.iter().copied().find(|path| is_ts_config_path(path));
         let node: &Arc<Node> = if let Some(started) = self.node.get() {
             if let Some(ts_path) = ts_config
-                && !started.ts_enabled
+                && let TsSupport::Unsupported { major, minor } = started.ts_support
             {
-                if let Some(ts_node) = self.ts_node.get() {
-                    ts_node
-                } else {
-                    let (ts_node, _) = Node::start(ts_path, true, true, &self.options)?;
-                    self.ts_node.get_or_init(|| ts_node)
-                }
-            } else {
-                &started.node
+                return Err(ts_unsupported_error(ts_path, major, minor));
             }
+            &started.node
         } else {
             let start_for = ts_config.unwrap_or(first);
-            let (node, ts_enabled) =
+            let (node, ts_support) =
                 Node::start(start_for, ts_config.is_some(), ts_hint, &self.options)?;
             &self
                 .node
-                .get_or_init(|| StartedNode { node, ts_enabled })
+                .get_or_init(|| StartedNode { node, ts_support })
                 .node
         };
         let loaded = node.load(paths, &self.options, ctx.cancel).into_iter().map(|config| match config {
@@ -1125,34 +973,18 @@ impl Programs {
         if let Some(started) = self.node.get() {
             started.node.end();
         }
-        if let Some(ts_node) = self.ts_node.get() {
-            ts_node.end();
-        }
     }
 
     /// See [`CommandResolver::finished`].
     pub fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
-        let mut first_err = None;
-        for node in self
-            .node
-            .get()
-            .map(|started| &started.node)
-            .into_iter()
-            .chain(self.ts_node.get())
-        {
-            if succeeded {
-                if let Err(err) = node.finish()
-                    && first_err.is_none()
-                {
-                    first_err = Some(ResolveError::Custom(err));
-                }
-            } else {
-                node.kill();
-            }
-        }
-        match first_err {
-            Some(err) => Err(err),
-            None => Ok(()),
+        let Some(started) = self.node.get() else {
+            return Ok(());
+        };
+        if succeeded {
+            started.node.finish().map_err(ResolveError::Custom)
+        } else {
+            started.node.kill();
+            Ok(())
         }
     }
 }
@@ -1160,7 +992,7 @@ impl Programs {
 pub struct LoadedJsConfig {
     /// How Node.js knows this config.
     id: u64,
-    pub rules: Vec<JsRuleSpec>,
+    pub(crate) rules: Vec<ValidatedJsRule>,
     pub warnings: Vec<String>,
     /// Whether it has functions, which Node.js calls later.
     pub needs_node: bool,
@@ -1225,17 +1057,25 @@ impl LoadedJsConfig {
                         .unwrap_or_else(|| "JS command function failed".to_owned()),
                 ));
             }
-            let has_git_add = resp.steps.iter().flatten().any(|action| {
-                action
-                    .command
-                    .as_deref()
-                    .is_some_and(|command| command.contains("git add"))
-            });
-            if has_git_add && !self.node.quiet && !self.warned_git_add.swap(true, Ordering::AcqRel)
-            {
-                say!("{GIT_ADD_WARNING}");
+            let has_git_add = resp
+                .steps
+                .iter()
+                .flatten()
+                .any(|action| action.command.contains("git add"));
+            if has_git_add && !self.warned_git_add.swap(true, Ordering::AcqRel) {
+                reporter::warn(self.node.quiet, GIT_ADD_WARNING);
             }
             resp.steps
+                .into_iter()
+                .map(|step| {
+                    step.into_iter()
+                        .map(|cmd| ValidatedJsAction::Command {
+                            text: cmd.command,
+                            append_files: cmd.append_files,
+                        })
+                        .collect()
+                })
+                .collect()
         } else {
             rule.steps.clone()
         };
@@ -1251,23 +1091,25 @@ impl LoadedJsConfig {
             .collect())
     }
 
-    fn to_action(&self, action: JsActionSpec, dir: Option<&Path>) -> Option<TaskAction> {
+    fn to_action(&self, action: ValidatedJsAction, dir: Option<&Path>) -> Option<TaskAction> {
         let cwd = dir.map(Path::to_path_buf);
-        if let Some(id) = action.task_id {
-            return Some(TaskAction::Callback {
-                title: action.title.unwrap_or_default(),
+        match action {
+            ValidatedJsAction::Task { task_id, title } => Some(TaskAction::Callback {
+                title,
                 callback: Arc::new(JsTaskCallback {
                     config: self.id,
-                    id,
+                    id: task_id,
                     node: Arc::clone(&self.node),
                 }),
                 cwd,
-            });
+            }),
+            ValidatedJsAction::Command { text, append_files } => {
+                let mut spec = CommandSpec::parse_command_string(&text)?;
+                spec.append_files = append_files;
+                spec.cwd = cwd;
+                Some(TaskAction::Command(spec))
+            }
         }
-        let mut spec = CommandSpec::parse_command_string(&action.command?)?;
-        spec.append_files = action.append_files.unwrap_or(true);
-        spec.cwd = cwd;
-        Some(TaskAction::Command(spec))
     }
 }
 
@@ -1344,10 +1186,8 @@ impl ExplicitProgramResolver {
         if !config.needs_node() {
             self.programs.end();
         }
-        if !self.programs.options.quiet {
-            for warning in &config.warnings {
-                say!("{warning}");
-            }
+        for warning in &config.warnings {
+            reporter::warn(self.programs.options.quiet, warning);
         }
         Ok(config)
     }

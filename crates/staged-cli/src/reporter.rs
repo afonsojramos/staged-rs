@@ -1,10 +1,17 @@
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use staged_core::{
     Access, CacheStatus, Event, EventSink, RecoveryInfo, ResolveError, RollbackReason, RunPlan,
 };
+
+/// Emit a non-fatal CLI warning or notice unless `--quiet` is active.
+pub fn warn(quiet: bool, message: impl fmt::Display) {
+    if !quiet {
+        say!("{message}");
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionKind {

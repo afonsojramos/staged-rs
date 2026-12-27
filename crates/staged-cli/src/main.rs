@@ -142,7 +142,8 @@ struct Cli {
         long = "concurrent",
         alias = "concurrency",
         value_parser = parse_concurrent,
-        value_name = "NUMBER|BOOL"
+        value_name = "NUMBER|BOOL",
+        overrides_with = "no_concurrent"
     )]
     concurrent: Option<ConcurrentArg>,
 
@@ -152,7 +153,7 @@ struct Cli {
 
     /// Only verify: run the `check` command of each rule instead of `fix`, and fail if a rule
     /// changes a file. Combine it with `--all` or `--diff` in CI.
-    #[arg(long = "check")]
+    #[arg(long = "check", overrides_with = "no_check")]
     check: bool,
 
     /// Also skip rules without `inputs` that already passed, when nothing in the repository changed
@@ -171,7 +172,12 @@ struct Cli {
     clear_cache: bool,
 
     /// Print the matched files, task order, and cache status without running tasks or modifying Git.
-    #[arg(long = "dry-run", alias = "explain", conflicts_with = "clear_cache")]
+    #[arg(
+        long = "dry-run",
+        alias = "explain",
+        conflicts_with = "clear_cache",
+        overrides_with = "no_dry_run"
+    )]
     dry_run: bool,
 
     /// Run all tasks to completion even if one fails before rolling back.
@@ -263,9 +269,13 @@ struct Negated {
     #[arg(long, hide = true)]
     no_allow_empty: bool,
     #[arg(long, hide = true)]
+    no_check: bool,
+    #[arg(long, hide = true)]
     no_continue_on_error: bool,
     #[arg(long, hide = true)]
     no_debug: bool,
+    #[arg(long, hide = true)]
+    no_dry_run: bool,
     #[arg(long, hide = true)]
     no_fail_on_changes: bool,
     #[arg(long, hide = true)]
@@ -289,9 +299,7 @@ fn main() -> ExitCode {
         None => match std::env::current_dir() {
             Ok(dir) => dir,
             Err(err) => {
-                if !cli.quiet && !cli.dry_run {
-                    say!("staged: failed to determine current directory: {err}");
-                }
+                say!("staged: failed to determine current directory: {err}");
                 return ExitCode::from(1);
             }
         },
@@ -348,10 +356,8 @@ fn main() -> ExitCode {
     let program = cli.config.clone().filter(|_| explicit.is_none());
     let explicit_rules = explicit.map(|mut config| {
         config.rules.rules.retain(|rule| !rule.steps.is_empty());
-        if !cli.quiet && !cli.dry_run {
-            for warning in &config.warnings {
-                say!("{warning}");
-            }
+        for warning in &config.warnings {
+            reporter::warn(cli.quiet, warning);
         }
         config.rules
     });
@@ -388,7 +394,7 @@ fn main() -> ExitCode {
         colors_enabled()
     };
 
-    if !cli.quiet && !cli.dry_run {
+    if !cli.dry_run {
         if !stash {
             let reason = if has_diff {
                 "--diff"
@@ -397,16 +403,23 @@ fn main() -> ExitCode {
             } else {
                 "--no-stash"
             };
-            say!("⚠ Skipping backup because `{reason}` was used. This might result in data loss.");
+            reporter::warn(
+                cli.quiet,
+                format_args!(
+                    "⚠ Skipping backup because `{reason}` was used. This might result in data loss."
+                ),
+            );
         }
         if cli.cache && (cli.all || has_diff) {
-            say!(
-                "⚠ With `--all` or `--diff`, only rules with `inputs` are skipped, also with `--cache`."
+            reporter::warn(
+                cli.quiet,
+                "⚠ With `--all` or `--diff`, only rules with `inputs` are skipped, also with `--cache`.",
             );
         }
         if cli.no_hide_partially_staged && !cli.hide_unstaged && !cli.hide_all {
-            say!(
-                "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used."
+            reporter::warn(
+                cli.quiet,
+                "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used.",
             );
         }
     }

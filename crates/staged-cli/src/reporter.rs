@@ -36,19 +36,28 @@ struct ReporterState {
     buffered: Vec<BufferedOutput>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    Plain,
+    Ansi,
+}
+
+impl ColorMode {
+    fn enabled(self) -> bool {
+        matches!(self, Self::Ansi)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ReporterOptions {
     pub verbose: bool,
     pub quiet: bool,
     pub debug: bool,
-    pub colors: bool,
+    pub color: ColorMode,
 }
 
 pub struct TerminalReporter {
-    verbose: bool,
-    quiet: bool,
-    debug: bool,
-    colors: bool,
+    options: ReporterOptions,
     started_at: Instant,
     state: Mutex<ReporterState>,
 }
@@ -56,22 +65,19 @@ pub struct TerminalReporter {
 impl TerminalReporter {
     pub fn new(options: ReporterOptions) -> Self {
         Self {
-            verbose: options.verbose,
-            quiet: options.quiet,
-            debug: options.debug,
-            colors: options.colors,
+            options,
             started_at: Instant::now(),
             state: Mutex::new(ReporterState::default()),
         }
     }
 
     fn debug_prefix(&self) -> String {
-        if self.debug {
+        if self.options.debug {
             let text = format!(
                 "[+{:.1}ms] ",
                 self.started_at.elapsed().as_secs_f64() * 1000.0
             );
-            style(&text, "2", self.colors)
+            style(&text, "2", self.options.color.enabled())
         } else {
             String::new()
         }
@@ -83,7 +89,11 @@ impl TerminalReporter {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        flush_buffered(&mut state.buffered, self.quiet && !self.debug, self.colors);
+        flush_buffered(
+            &mut state.buffered,
+            self.options.quiet && !self.options.debug,
+            self.options.color.enabled(),
+        );
     }
 }
 
@@ -130,15 +140,18 @@ impl EventSink for TerminalReporter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pfx = self.debug_prefix();
-        let show_info = !self.quiet || self.debug;
-        let c = self.colors;
+        let show_info = !self.options.quiet || self.options.debug;
+        let c = self.options.color.enabled();
+        let verbose = self.options.verbose;
+        let debug = self.options.debug;
+        let quiet = self.options.quiet;
 
         match event {
             Event::RepoInspected {
                 staged_count,
                 partial_count,
             } => {
-                if show_info && (self.verbose || self.debug) {
+                if show_info && (verbose || debug) {
                     say!(
                         "{pfx}staged: found {staged_count} staged file(s) ({partial_count} partially staged)"
                     );
@@ -161,15 +174,9 @@ impl EventSink for TerminalReporter {
                     shorten(files)
                 );
             }
-            Event::InterruptedRunFound {
-                run_dir,
-                backup_ref,
-                index_tree,
-                files,
-                untracked_files,
-            } => {
+            Event::InterruptedRunFound { backup } => {
                 let mark = style("⚠", "33", c);
-                if files.is_empty() && untracked_files.is_empty() {
+                if backup.files.is_empty() && backup.untracked_files.is_empty() {
                     say!(
                         "{pfx}{mark} An earlier run did not finish. Its backup may have changes that your files lack."
                     );
@@ -178,27 +185,40 @@ impl EventSink for TerminalReporter {
                         "{pfx}{mark} An earlier run did not finish. Its backup has changes that differ from your files."
                     );
                 }
-                if !files.is_empty() {
-                    say!("  Changed files:     {}", shorten(files));
+                if !backup.files.is_empty() {
+                    say!("  Changed files:     {}", shorten(&backup.files));
                 }
-                if let (Some(backup_ref), Some(index_tree)) = (backup_ref, index_tree)
-                    && (!files.is_empty() || untracked_files.is_empty())
+                if let Some(diff_cmd) = backup.diff_command() {
+                    say!("  See the changes:   {diff_cmd}");
+                }
+                if !backup.untracked_files.is_empty()
+                    && let Some(vault_dir) = &backup.vault_dir
                 {
-                    say!("  See the changes:   git diff {index_tree} {backup_ref}");
+                    if let Some(manifest_name) = backup
+                        .vault_manifest
+                        .as_deref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                    {
+                        say!(
+                            "  Untracked files:   {}\n  Their content:     {} (names in {manifest_name})",
+                            shorten(&backup.untracked_files),
+                            vault_dir.display()
+                        );
+                    } else {
+                        say!(
+                            "  Untracked files:   {}\n  Their content:     {}",
+                            shorten(&backup.untracked_files),
+                            vault_dir.display()
+                        );
+                    }
                 }
-                if !untracked_files.is_empty() {
-                    say!(
-                        "  Untracked files:   {}\n  Their content:     {} (names in manifest.txt)",
-                        shorten(untracked_files),
-                        run_dir.join("untracked-vault").display()
-                    );
-                }
-                if let Some(backup_ref) = backup_ref {
-                    say!("  Delete the backup: git update-ref -d {backup_ref}");
+                if let Some(delete_cmd) = backup.delete_ref_command() {
+                    say!("  Delete the backup: {delete_cmd}");
                 } else {
                     say!(
                         "  To delete the backup, delete this directory: {}",
-                        run_dir.display()
+                        backup.run_dir.display()
                     );
                 }
             }
@@ -224,12 +244,12 @@ impl EventSink for TerminalReporter {
                 }
             }
             Event::BackupCreated { backup_ref } => {
-                if show_info && (self.verbose || self.debug) {
+                if show_info && (verbose || debug) {
                     say!("{pfx}staged: backup pinned at {backup_ref}");
                 }
             }
             Event::UnstagedHidden { file_count } => {
-                if show_info && (self.debug || (self.verbose && file_count > 0)) {
+                if show_info && (debug || (verbose && file_count > 0)) {
                     say!("{pfx}staged: hid unstaged changes for {file_count} file(s)");
                 }
             }
@@ -238,7 +258,7 @@ impl EventSink for TerminalReporter {
                 label,
                 file_count,
             } => {
-                if self.debug {
+                if debug {
                     say!("{pfx}staged: queued task #{task_index} `{label}` ({file_count} file(s))");
                 }
             }
@@ -257,7 +277,7 @@ impl EventSink for TerminalReporter {
                 chunk_total,
                 ..
             } => {
-                if show_info && (self.verbose || self.debug) {
+                if show_info && (verbose || debug) {
                     if chunk_total > 1 {
                         say!(
                             "{pfx}  $ {command} [chunk {}/{chunk_total}]",
@@ -279,7 +299,7 @@ impl EventSink for TerminalReporter {
                 let failed = exit_code != Some(0);
                 // Like lint-staged, `--quiet` suppresses runner chrome, never task failure output
                 // or explicit `--verbose` task output.
-                if failed || self.verbose || self.debug {
+                if failed || verbose || debug {
                     let ms = duration.as_millis();
                     if failed {
                         if show_info {
@@ -297,7 +317,7 @@ impl EventSink for TerminalReporter {
                         say!("{pfx}  {mark} `{command}` ({ms}ms)");
                     }
                     if !stdout.is_empty() || !stderr.is_empty() {
-                        if self.debug {
+                        if debug {
                             if !stdout.is_empty() {
                                 say!("{}", String::from_utf8_lossy(stdout).trim_end());
                             }
@@ -355,7 +375,7 @@ impl EventSink for TerminalReporter {
                 }
             }
             Event::ApplyingChanges { targeted_count } => {
-                if show_info && (self.verbose || self.debug) {
+                if show_info && (verbose || debug) {
                     say!("{pfx}staged: applying modifications across {targeted_count} file(s)");
                 }
             }
@@ -393,8 +413,8 @@ impl EventSink for TerminalReporter {
                 }
             }
             Event::Completed { status, duration } => {
-                flush_buffered(&mut state.buffered, self.quiet && !self.debug, c);
-                if show_info && (self.verbose || self.debug) {
+                flush_buffered(&mut state.buffered, quiet && !debug, c);
+                if show_info && (verbose || debug) {
                     say!(
                         "{pfx}staged: completed with {status:?} in {}ms",
                         duration.as_millis()
@@ -482,12 +502,12 @@ pub fn print_plan(plan: &RunPlan, selection: SelectionKind, verbose: bool, color
 }
 
 /// Tell the user where unstaged edits that the run could not put back are kept.
-pub fn print_recovery(recovery: &RecoveryInfo) {
+fn print_recovery(recovery: &RecoveryInfo) {
     if let Some(ref patch) = recovery.patch_path {
         say!("  Saved the conflicting unstaged changes as a patch:");
         say!("    {}", patch.display());
     }
-    if let (Some(backup_ref), Some(commit)) = (&recovery.backup_ref, &recovery.backup_commit) {
+    if let Some(ref backup_ref) = recovery.backup_ref {
         if !recovery.restored {
             say!(
                 "  Unstaged changes to {} were not restored.",
@@ -495,12 +515,12 @@ pub fn print_recovery(recovery: &RecoveryInfo) {
             );
         }
         say!("  The original index and working tree are backed up in {backup_ref}.");
-        if recovery.stash_compatible {
-            say!(
-                "  To restore them, create a worktree at HEAD and run there: git stash apply --index {commit}"
-            );
+        if let Some(apply_cmd) = recovery.stash_apply_command() {
+            say!("  To restore them, create a worktree at HEAD and run there: {apply_cmd}");
         }
-        say!("  After recovering, delete the backup with: git update-ref -d {backup_ref}");
+        if let Some(delete_cmd) = recovery.delete_ref_command() {
+            say!("  After recovering, delete the backup with: {delete_cmd}");
+        }
         if let Some(ref dir) = recovery.backup_dir {
             // Printed as data on its own line, never inside a shell command: the path may
             // contain spaces or shell metacharacters.

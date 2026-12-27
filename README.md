@@ -12,7 +12,7 @@ Runs your `lint-staged` 17 config as it is, and adds a config format that knows 
   <a href="https://docs.rs/staged-core"><img src="https://img.shields.io/docsrs/staged-core" alt="staged-core docs" /></a>
   <a href="https://github.com/afonsojramos/staged-rs/actions/workflows/ci.yml"><img src="https://github.com/afonsojramos/staged-rs/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/afonsojramos/staged-rs/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/staged--core%20deps-thiserror%20only-brightgreen.svg" alt="staged-core dependencies: thiserror only" />
+  <img src="https://img.shields.io/badge/staged--core%20deps-0%20external-brightgreen.svg" alt="staged-core dependencies: zero external crates" />
 </p>
 
 <p>
@@ -37,7 +37,7 @@ Runs your `lint-staged` 17 config as it is, and adds a config format that knows 
 
 `staged-rs` splits staged-file task execution into two crates:
 
-- **[`staged-core`](crates/staged-core/README.md)** is a pure-Rust library crate with a single dependency (`thiserror`). It has no async runtime, no `libgit2`, no C toolchain, and no config parser. A host can link it directly into an existing binary or N-API addon.
+- **[`staged-core`](crates/staged-core/README.md)** is a pure-Rust library crate with zero external dependencies. It has no async runtime, no `libgit2`, no C toolchain, and no config parser. A host can link it directly into an existing binary or N-API addon.
 - **[`staged-cli`](crates/staged-cli/README.md)** is the standalone `staged` binary. It reads existing `lint-staged` and `staged` configs (JSON, TOML, YAML, `package.json`, `package.yaml`, and JS/TS modules on demand), discovers per-package configs in monorepos, and runs hooks without starting Node.js unless a JS or TS config has code.
 
 ## Quick start
@@ -405,10 +405,7 @@ let rules = StaticRules::new(vec![StaticRule::new(
 	vec![CommandSpec::parse_command_string("rustfmt").unwrap()],
 )]);
 
-let options = RunOptions {
-	cwd: std::env::current_dir()?,
-	..RunOptions::default()
-};
+let options = RunOptions::new(std::env::current_dir()?);
 
 let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())?;
 ```
@@ -453,7 +450,7 @@ See [`docs/architecture.md`](docs/architecture.md) for a full walkthrough of the
 ```text
 staged-rs/
 ├── crates/
-│   ├── staged-core/     # Embeddable library (thiserror only, zero C deps)
+│   ├── staged-core/     # Embeddable library (zero external deps, zero C deps)
 │   └── staged-cli/      # Standalone `staged` CLI binary
 ├── docs/
 │   └── architecture.md  # State machine, merge, and concurrency design

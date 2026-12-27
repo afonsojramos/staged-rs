@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::io::{BufReader, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -219,13 +219,7 @@ impl CommandList {
                 };
                 commands
                     .iter()
-                    .filter_map(|command| {
-                        let returned = command.strip_prefix(js_text::RETURNED);
-                        let mut spec =
-                            CommandSpec::parse_command_string(returned.unwrap_or(command))?;
-                        spec.append_files = returned.is_none();
-                        Some(spec)
-                    })
+                    .filter_map(|command| CommandSpec::parse_command_string(command))
                     .collect::<Vec<_>>()
             })
             .filter(|step| !step.is_empty())
@@ -710,6 +704,409 @@ fn parse_file(path: &Path, options: &LoadOptions) -> Result<StaticConfig, Config
     finalize_loaded_config(path, ordered, options)
 }
 
+/// Valid option keys for a named rule (`{ files, fix, check, passFiles, inputs }`).
+const NAMED_RULE_OPTIONS: &[&str] = &["files", "fix", "check", "passFiles", "inputs"];
+
+/// A single static command from a JS config (either a string literal or a constant-function return
+/// value whose file arguments are already baked in).
+#[derive(Debug, Clone)]
+pub(crate) struct RawCommand {
+    pub text: String,
+    pub append_files: bool,
+}
+
+/// A command or task value extracted from a JavaScript config (either static AST or Node.js bridge).
+#[derive(Debug, Clone)]
+pub(crate) enum RawCommandValue {
+    NullOrUndefined,
+    Invalid,
+    InvalidObject,
+    Commands(Vec<Vec<RawCommand>>),
+    Function { value_id: usize },
+    Task { task_id: usize, title: String },
+}
+
+impl RawCommandValue {
+    fn is_empty_side(&self) -> bool {
+        match self {
+            Self::NullOrUndefined => true,
+            // Match `CommandSpec::parse_command_string` (JavaScript whitespace rules, including
+            // U+FEFF and excluding U+0085) so a side that parses to zero executable commands never
+            // suppresses a usable sibling side.
+            Self::Commands(steps) => steps
+                .iter()
+                .flatten()
+                .all(|cmd| CommandSpec::parse_command_string(&cmd.text).is_none()),
+            _ => false,
+        }
+    }
+
+    fn is_invalid(&self) -> bool {
+        matches!(self, Self::Invalid | Self::InvalidObject)
+    }
+}
+
+/// Raw fields of a JS named-rule candidate (a plain object containing `files`).
+#[derive(Debug, Clone)]
+pub(crate) struct RawNamedRule {
+    pub keys: Vec<String>,
+    pub has_task: bool,
+    pub files: Option<Vec<String>>,
+    pub inputs: Option<Vec<String>>,
+    pub pass_files: Option<bool>,
+    pub fix: RawCommandValue,
+    pub check: RawCommandValue,
+}
+
+/// One top-level entry extracted from a JavaScript config.
+#[derive(Debug, Clone)]
+pub(crate) enum RawJsEntry {
+    Ignored,
+    Named(RawNamedRule),
+    Value(RawCommandValue),
+}
+
+/// Raw, unvalidated structure of a JavaScript config (shared by static `js_text` parsing and the
+/// Node.js bridge so every validation rule, brace fix, and warning lives in one place).
+#[derive(Debug, Clone)]
+pub(crate) struct RawJsConfig {
+    pub root_lists_files: bool,
+    pub root_has_rule_option: bool,
+    pub entries: Vec<(String, RawJsEntry)>,
+}
+
+/// Validated action within a JS rule step.
+#[derive(Debug, Clone)]
+pub(crate) enum ValidatedJsAction {
+    Command { text: String, append_files: bool },
+    Task { task_id: usize, title: String },
+}
+
+/// Validated rule produced by [`validate_raw_js_config`].
+#[derive(Debug, Clone)]
+pub(crate) struct ValidatedJsRule {
+    pub label: String,
+    pub files: Vec<String>,
+    pub access: Option<Access>,
+    pub inputs: Vec<String>,
+    pub pass_files: bool,
+    pub dynamic_value_id: Option<usize>,
+    pub steps: Vec<Vec<ValidatedJsAction>>,
+}
+
+/// Result of validating a [`RawJsConfig`] in Rust.
+pub(crate) struct ValidatedJsConfig {
+    pub rules: Vec<ValidatedJsRule>,
+    pub warnings: Vec<String>,
+    pub needs_node: bool,
+}
+
+/// Validate a JS config extracted either statically by `js_text` or dynamically by the Node.js
+/// bridge. Owns `$schema` filtering, unnamed-rule detection, named-rule option validation, brace
+/// fixing, `--check` selection, and warnings.
+pub(crate) fn validate_raw_js_config(
+    path: &Path,
+    raw: RawJsConfig,
+    options: &LoadOptions,
+) -> Result<ValidatedJsConfig, ConfigError> {
+    let fail = |message: String| ConfigError::Parse {
+        path: path.to_path_buf(),
+        message,
+    };
+
+    if raw.entries.is_empty() {
+        return Err(ConfigError::Empty {
+            path: path.to_path_buf(),
+        });
+    }
+
+    if raw.root_lists_files && raw.root_has_rule_option {
+        return Err(fail(RULE_WITHOUT_NAME.to_owned()));
+    }
+
+    let mut rules = Vec::with_capacity(raw.entries.len());
+    let mut warnings = Vec::new();
+    let mut uses_git_add = false;
+    let mut needs_node = false;
+
+    for (key, entry) in raw.entries {
+        if key == SCHEMA_KEY || matches!(entry, RawJsEntry::Ignored) {
+            continue;
+        }
+
+        let (label, files, access, inputs, pass_files, value) = match entry {
+            RawJsEntry::Ignored => continue,
+            RawJsEntry::Named(named) => {
+                if named.has_task {
+                    return Err(fail(format!(
+                        "rule `{key}` has `files`, so its `task` belongs in `fix` or `check`"
+                    )));
+                }
+                if let Some(unknown) = named
+                    .keys
+                    .iter()
+                    .find(|k| !NAMED_RULE_OPTIONS.contains(&k.as_str()))
+                {
+                    let expected = NAMED_RULE_OPTIONS
+                        .iter()
+                        .map(|opt| format!("`{opt}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(fail(format!(
+                        "unknown option `{unknown}` in rule `{key}`, expected one of {expected}"
+                    )));
+                }
+                let Some(files) = named.files.filter(|list| !list.is_empty()) else {
+                    return Err(fail(format!(
+                        "`files` in rule `{key}` must be a glob or a list of globs"
+                    )));
+                };
+                let Some(inputs) = named.inputs else {
+                    return Err(fail(format!(
+                        "`inputs` in rule `{key}` must be a glob or a list of globs"
+                    )));
+                };
+                let Some(pass_files) = named.pass_files else {
+                    return Err(fail(format!(
+                        "`passFiles` in rule `{key}` must be true or false"
+                    )));
+                };
+                let has_fix = !named.fix.is_empty_side();
+                let has_check = !named.check.is_empty_side();
+                if has_fix && named.fix.is_invalid() {
+                    return Err(fail(format!(
+                        "`fix` in rule `{key}` must be a command, a list of commands, a function, or {{ title, task }}"
+                    )));
+                }
+                if has_check && named.check.is_invalid() {
+                    return Err(fail(format!(
+                        "`check` in rule `{key}` must be a command, a list of commands, a function, or {{ title, task }}"
+                    )));
+                }
+                if !has_fix && !has_check {
+                    return Err(fail(format!(
+                        "rule `{key}` needs a `fix` or a `check` command"
+                    )));
+                }
+                if !inputs.is_empty() && !has_check {
+                    return Err(fail(inputs_without_check(&key)));
+                }
+                if options.check && !has_check {
+                    warnings.push(no_check_warning(&key));
+                }
+                let (access, chosen) = if (options.check && has_check) || !has_fix {
+                    (Access::Reads, named.check)
+                } else {
+                    (Access::Writes, named.fix)
+                };
+                let files = files
+                    .into_iter()
+                    .map(|pattern| fix_braces(&pattern, &mut warnings))
+                    .collect();
+                let inputs = inputs
+                    .into_iter()
+                    .map(|pattern| fix_braces(&pattern, &mut warnings))
+                    .collect();
+                (key, files, Some(access), inputs, pass_files, chosen)
+            }
+            RawJsEntry::Value(value) => {
+                match &value {
+                    RawCommandValue::InvalidObject => {
+                        return Err(fail(format!(
+                            "the value for '{key}' must be a rule with `files`, or a function task with string 'title' and function 'task'"
+                        )));
+                    }
+                    RawCommandValue::NullOrUndefined | RawCommandValue::Invalid => {
+                        return Err(fail(format!("invalid value for pattern '{key}'")));
+                    }
+                    _ => {}
+                }
+                let label = fix_braces(&key, &mut warnings);
+                (label, Vec::new(), None, Vec::new(), true, value)
+            }
+        };
+
+        let (dynamic_value_id, steps) = match value {
+            RawCommandValue::Function { value_id } => {
+                needs_node = true;
+                (Some(value_id), Vec::new())
+            }
+            RawCommandValue::Task { task_id, title } => {
+                needs_node = true;
+                (None, vec![vec![ValidatedJsAction::Task { task_id, title }]])
+            }
+            RawCommandValue::Commands(raw_steps) => {
+                let steps: Vec<Vec<ValidatedJsAction>> = raw_steps
+                    .into_iter()
+                    .map(|step| {
+                        step.into_iter()
+                            .map(|cmd| {
+                                if cmd.text.contains("git add") {
+                                    uses_git_add = true;
+                                }
+                                ValidatedJsAction::Command {
+                                    text: cmd.text,
+                                    append_files: cmd.append_files && pass_files,
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                (None, steps)
+            }
+            RawCommandValue::NullOrUndefined
+            | RawCommandValue::Invalid
+            | RawCommandValue::InvalidObject => {
+                return Err(fail(format!("invalid value for pattern '{label}'")));
+            }
+        };
+
+        rules.push(ValidatedJsRule {
+            label,
+            files,
+            access,
+            inputs,
+            pass_files,
+            dynamic_value_id,
+            steps,
+        });
+    }
+
+    if rules.is_empty() {
+        return Err(ConfigError::Empty {
+            path: path.to_path_buf(),
+        });
+    }
+
+    if uses_git_add {
+        warnings.push(GIT_ADD_WARNING.to_owned());
+    }
+
+    Ok(ValidatedJsConfig {
+        rules,
+        warnings,
+        needs_node,
+    })
+}
+
+fn js_value_strings(value: &js_text::JsValue) -> Option<Vec<String>> {
+    match value {
+        js_text::JsValue::String(s) => Some(vec![s.clone()]),
+        js_text::JsValue::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                js_text::JsValue::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+fn js_value_command_atom(value: &js_text::JsValue) -> Option<RawCommand> {
+    match value {
+        js_text::JsValue::String(text) => Some(RawCommand {
+            text: text.clone(),
+            append_files: true,
+        }),
+        js_text::JsValue::ReturnedCommand(text) => Some(RawCommand {
+            text: text.clone(),
+            append_files: false,
+        }),
+        _ => None,
+    }
+}
+
+fn js_value_commands(value: &js_text::JsValue) -> RawCommandValue {
+    match value {
+        js_text::JsValue::Null => RawCommandValue::NullOrUndefined,
+        js_text::JsValue::Object(_) => RawCommandValue::InvalidObject,
+        js_text::JsValue::Bool(_) => RawCommandValue::Invalid,
+        js_text::JsValue::String(_) | js_text::JsValue::ReturnedCommand(_) => {
+            let cmd = js_value_command_atom(value).expect("string or returned command");
+            RawCommandValue::Commands(vec![vec![cmd]])
+        }
+        js_text::JsValue::Array(items) => {
+            let mut steps = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(cmd) = js_value_command_atom(item) {
+                    steps.push(vec![cmd]);
+                } else if let js_text::JsValue::Array(parallel) = item {
+                    let mut group = Vec::with_capacity(parallel.len());
+                    for entry in parallel {
+                        let Some(cmd) = js_value_command_atom(entry) else {
+                            return RawCommandValue::Invalid;
+                        };
+                        group.push(cmd);
+                    }
+                    steps.push(group);
+                } else {
+                    return RawCommandValue::Invalid;
+                }
+            }
+            RawCommandValue::Commands(steps)
+        }
+    }
+}
+
+fn js_data_to_raw(entries: &[(String, js_text::JsValue)]) -> RawJsConfig {
+    let root_lists_files = entries.iter().any(|(key, value)| {
+        key == "files"
+            && matches!(
+                value,
+                js_text::JsValue::String(_) | js_text::JsValue::Array(_)
+            )
+    });
+    let root_has_rule_option = entries
+        .iter()
+        .any(|(key, _)| matches!(key.as_str(), "fix" | "check" | "task"));
+    let converted = entries
+        .iter()
+        .map(|(key, value)| {
+            if key == SCHEMA_KEY {
+                return (key.clone(), RawJsEntry::Ignored);
+            }
+            let entry = match value {
+                js_text::JsValue::Object(fields) if fields.iter().any(|(k, _)| k == "files") => {
+                    let keys = fields.iter().map(|(k, _)| k.clone()).collect();
+                    let has_task = fields.iter().any(|(k, _)| k == "task");
+                    let field = |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+                    let files = field("files").and_then(js_value_strings);
+                    let inputs = match field("inputs") {
+                        None | Some(js_text::JsValue::Null) => Some(Vec::new()),
+                        Some(other) => js_value_strings(other),
+                    };
+                    let pass_files = match field("passFiles") {
+                        None => Some(true),
+                        Some(js_text::JsValue::Bool(b)) => Some(*b),
+                        Some(_) => None,
+                    };
+                    let fix =
+                        field("fix").map_or(RawCommandValue::NullOrUndefined, js_value_commands);
+                    let check =
+                        field("check").map_or(RawCommandValue::NullOrUndefined, js_value_commands);
+                    RawJsEntry::Named(RawNamedRule {
+                        keys,
+                        has_task,
+                        files,
+                        inputs,
+                        pass_files,
+                        fix,
+                        check,
+                    })
+                }
+                other => RawJsEntry::Value(js_value_commands(other)),
+            };
+            (key.clone(), entry)
+        })
+        .collect();
+    RawJsConfig {
+        root_lists_files,
+        root_has_rule_option,
+        entries: converted,
+    }
+}
+
 /// Load a JavaScript config that is only data. `None` when it is a program, or when Node.js cannot
 /// load it.
 fn parse_javascript(
@@ -719,15 +1116,48 @@ fn parse_javascript(
 ) -> Option<Result<StaticConfig, ConfigError>> {
     let data = js_text::data(text)
         .filter(|data| js_text::node_accepts(path, data, &options.package_types))?;
-    let ordered = serde_json::from_str(&data.json).map_err(|error| {
-        // It is about the JSON, which nobody has seen.
-        let position = format!(" at line {} column {}", error.line(), error.column());
-        ConfigError::Parse {
-            path: path.to_path_buf(),
-            message: error.to_string().replace(&position, ""),
+    let raw = js_data_to_raw(&data.entries);
+    Some(validate_raw_js_config(path, raw, options).map(|validated| {
+        let rules = validated
+            .rules
+            .into_iter()
+            .map(|rule| {
+                let files = if rule.files.is_empty() {
+                    FilePatterns::glob(&rule.label)
+                } else {
+                    FilePatterns::list(rule.files)
+                };
+                let steps = rule
+                    .steps
+                    .into_iter()
+                    .map(|step| {
+                        step.into_iter()
+                            .filter_map(|action| match action {
+                                ValidatedJsAction::Command { text, append_files } => {
+                                    let mut spec = CommandSpec::parse_command_string(&text)?;
+                                    spec.append_files = append_files;
+                                    Some(spec)
+                                }
+                                ValidatedJsAction::Task { .. } => None,
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|step| !step.is_empty())
+                    .collect();
+                StaticRule {
+                    label: rule.label,
+                    files,
+                    steps,
+                    access: rule.access,
+                    inputs: rule.inputs,
+                }
+            })
+            .collect();
+        StaticConfig {
+            rules: StaticRules::new(rules),
+            warnings: validated.warnings,
         }
-    });
-    Some(ordered.and_then(|ordered| finalize_loaded_config(path, ordered, options)))
+    }))
 }
 
 /// What is wrong with the text of a config.
@@ -946,39 +1376,6 @@ fn parse_package_manifest(
         (None, None) => return Ok(None),
     };
     Ok(Some((finalize_loaded_config(path, ordered, options)?, key)))
-}
-
-pub fn relative_slash_path(target: &Path, base: &Path) -> String {
-    let target_comps: Vec<Component<'_>> = target.components().collect();
-    let base_comps: Vec<Component<'_>> = base.components().collect();
-
-    let mut common = 0;
-    while common < target_comps.len()
-        && common < base_comps.len()
-        && target_comps[common] == base_comps[common]
-    {
-        common += 1;
-    }
-
-    let mut parts: Vec<String> = Vec::new();
-    for comp in &base_comps[common..] {
-        if matches!(comp, Component::Normal(_)) {
-            parts.push("..".to_owned());
-        }
-    }
-    for comp in &target_comps[common..] {
-        match comp {
-            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
-            Component::ParentDir => parts.push("..".to_owned()),
-            _ => {}
-        }
-    }
-
-    if parts.is_empty() {
-        ".".to_owned()
-    } else {
-        parts.join("/")
-    }
 }
 
 #[cfg(test)]
@@ -1352,5 +1749,24 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn static_javascript_parser_treats_literal_bom_as_blank_command() {
+        let dir = std::env::temp_dir().join(format!("staged-js-bom-static-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("staged.config.mjs");
+        let text = "export default { lint: { files: '*.ts', fix: '\u{feff}', check: 'lint' } };";
+        fs::write(&path, text).unwrap();
+
+        let parsed = parse_javascript(&path, text, &options(false))
+            .expect("literal U+FEFF must be parsed statically without Node.js")
+            .expect("valid static config");
+        assert_eq!(parsed.rules.rules.len(), 1);
+        assert_eq!(parsed.rules.rules[0].access, Some(Access::Reads));
+        assert_eq!(parsed.rules.rules[0].steps[0][0].title, "lint");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

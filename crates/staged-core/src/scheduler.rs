@@ -1,10 +1,11 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::CancelToken;
 use crate::access::Access;
 use crate::cache::inputs::{InputsCache, NoDigest};
 use crate::events::Event;
@@ -218,6 +219,13 @@ pub(crate) fn run_tasks(
     let workers = concurrency.max(1).min(total);
     // The caller's abort flag stops every action once one fails; see `run_action`.
     let internal_abort = exec.abort;
+    // Token passed into host callbacks: observes fail-fast aborts (unless `continue_on_error`)
+    // while forwarding `cancel()` directly to the shared caller `CancelToken`.
+    let callback_cancel = if continue_on_error {
+        cancel.clone()
+    } else {
+        cancel.with_abort(Arc::clone(exec.abort))
+    };
     let state = Mutex::new(SchedulerState {
         ready,
         late: (0..total).filter(|&idx| is_late(idx)).collect(),
@@ -241,6 +249,7 @@ pub(crate) fn run_tasks(
             let state_ref = &state;
             let cv_ref = &cv;
             let abort_ref = internal_abort;
+            let callback_cancel_ref = &callback_cancel;
 
             scope.spawn(move || {
                 loop {
@@ -308,6 +317,7 @@ pub(crate) fn run_tasks(
                         relative_paths,
                         continue_on_error,
                         exec,
+                        callback_cancel: callback_cancel_ref,
                     };
                     let result = run.run_unless_passed(inputs, decides_now, can_share_snapshot);
 
@@ -385,6 +395,7 @@ struct TaskRun<'a> {
     relative_paths: bool,
     continue_on_error: bool,
     exec: &'a ExecContext<'a>,
+    callback_cancel: &'a CancelToken,
 }
 
 impl TaskRun<'_> {
@@ -455,6 +466,7 @@ impl TaskRun<'_> {
             relative_paths,
             continue_on_error,
             exec,
+            callback_cancel,
         } = *self;
         let ExecContext { cancel, sink, .. } = *exec;
         let mut seen_files = BTreeSet::new();
@@ -484,6 +496,7 @@ impl TaskRun<'_> {
             relative_paths,
             continue_on_error,
             exec,
+            callback_cancel,
         };
         for (step_idx, step) in task.steps.iter().enumerate() {
             let outcomes: Vec<ExecOutcome> = if let [action] = step.as_slice() {
@@ -591,11 +604,12 @@ struct StepContext<'a> {
     relative_paths: bool,
     continue_on_error: bool,
     exec: &'a ExecContext<'a>,
+    callback_cancel: &'a CancelToken,
 }
 
 /// Run one action of a step. A failure stops the rest of the run (unless `continue_on_error`)
-/// by raising the shared abort flag at once, so parallel siblings are killed like lint-staged's
-/// `SIGKILL` on abort.
+/// by raising the shared abort flag at once, which both kills sibling commands and is observed by
+/// active callbacks via `callback_cancel`.
 fn run_action(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
     // A panic (in a host callback or event sink) fails this action like an error would, so it
     // also stops its parallel siblings instead of leaving them to run to completion.
@@ -638,7 +652,7 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
             callback,
             cwd,
         } => {
-            if exec.cancel.is_cancelled() || exec.abort.load(Ordering::Acquire) {
+            if ctx.callback_cancel.is_cancelled() {
                 exec.sink.on_event(Event::CommandSkipped {
                     task_index: ctx.task_index,
                     command: title,
@@ -661,14 +675,22 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
                 chunk_total: 1,
             });
             let started = Instant::now();
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.run(&files)))
-                    .unwrap_or_else(|_| CallbackResult {
-                        success: false,
-                        output: format!("task `{title}` panicked"),
-                    });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                callback.run(&files, ctx.callback_cancel)
+            }))
+            .unwrap_or_else(|_| CallbackResult {
+                success: false,
+                output: format!("task `{title}` panicked"),
+            });
             let duration = started.elapsed();
-            let exit_code = Some(i32::from(!result.success));
+            let caller_cancelled = exec.cancel.is_cancelled();
+            let aborted = !ctx.continue_on_error && exec.abort.load(Ordering::Acquire);
+            let cancelled = caller_cancelled || (!result.success && aborted);
+            let exit_code = if cancelled {
+                None
+            } else {
+                Some(i32::from(!result.success))
+            };
             let stdout = result.output.into_bytes();
             exec.sink.on_event(Event::CommandFinished {
                 task_index: ctx.task_index,
@@ -685,8 +707,12 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
                 stderr: Vec::new(),
                 duration,
             };
-            if result.success {
+            if caller_cancelled {
+                ExecOutcome::Cancelled(vec![output])
+            } else if result.success {
                 ExecOutcome::Success(vec![output])
+            } else if aborted {
+                ExecOutcome::Cancelled(vec![output])
             } else {
                 ExecOutcome::Failed(vec![output])
             }

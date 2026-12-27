@@ -203,7 +203,8 @@ pub(crate) enum Interrupted {
 pub(crate) struct Kept {
     pub run_dir: PathBuf,
     pub backup_ref: Option<String>,
-    pub index_tree: Option<String>,
+    pub backup_commit: Option<String>,
+    pub diff_base: Option<String>,
     /// Tracked files whose content differs from the backup. Empty when that is unknown.
     pub files: Vec<String>,
     /// Untracked files whose content differs from the vault.
@@ -287,10 +288,15 @@ impl Recovery<'_> {
     fn recover(&self, progress: Option<Progress>, found: &mut Vec<Interrupted>) {
         let (name, backup_ref) = self.backup_ref();
         let kept = |index_tree: &str, files: Vec<String>, untracked: Vec<String>| {
+            let backup_commit = match &backup_ref {
+                BackupRef::At(commit) => Some(commit.clone()),
+                BackupRef::Missing | BackupRef::Unknown => None,
+            };
             Interrupted::Kept(Kept {
                 run_dir: self.run_dir.to_path_buf(),
-                backup_ref: matches!(backup_ref, BackupRef::At(_)).then(|| name.clone()),
-                index_tree: self.base_of_edits(&name, index_tree),
+                backup_ref: backup_commit.is_some().then(|| name.clone()),
+                backup_commit,
+                diff_base: self.base_of_edits(&name, index_tree),
                 files,
                 untracked,
             })

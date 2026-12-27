@@ -1161,74 +1161,52 @@ fn mistakes_in_a_javascript_rule_are_explained() {
     let repo = named_rules_repo("js-mistakes");
     fs::write(repo.join("a.ts"), "good\n").unwrap();
     run_git(&repo, &["add", "a.ts"]);
-    // Each rule, and what Node.js and `staged` itself say. The last ones always need Node.js.
-    for (rule, by_node, by_staged) in [
+    // Every JS mistake produces the exact same Rust-validated message whether parsed statically
+    // (`js_text`) or via the Node.js bridge.
+    for (rule, message) in [
         (
             "{ files: '*.ts' }",
-            "rule `lint` needs a `fix` or a `check` command",
             "rule `lint` needs a `fix` or a `check` command",
         ),
         (
             "{ files: [], fix: 'x' }",
             "`files` in rule `lint` must be a glob or a list of globs",
-            "rule `lint` has an empty `files` list",
         ),
         (
             "{ files: true, fix: 'x' }",
             "`files` in rule `lint` must be a glob or a list of globs",
-            "in rule `lint`: expected a glob, or a list of globs\n",
         ),
         (
             "{ files: '*', fix: 'x', input: 'a' }",
             "unknown option `input` in rule `lint`",
-            "in rule `lint`: unknown field `input`, expected one of",
         ),
-        (
-            "['a', ['b', ['c']]]",
-            "invalid value for pattern 'lint'",
-            "in rule `lint`: expected a command, or a list of commands to run in parallel\n",
-        ),
+        ("['a', ['b', ['c']]]", "invalid value for pattern 'lint'"),
         (
             "{ fix: 'x' }",
             "must be a rule with `files`, or a function task",
-            "in rule `lint`: missing field `files`\n",
         ),
-        (
-            "null",
-            "invalid value for pattern 'lint'",
-            "in rule `lint`: invalid type: null, expected a command",
-        ),
+        ("null", "invalid value for pattern 'lint'"),
         (
             "{ files: '*.ts', fix: 3 }",
-            "`fix` in rule `lint` must be a command",
             "`fix` in rule `lint` must be a command",
         ),
         (
             "{ files: '*', title: 'x', task() {} }",
             "rule `lint` has `files`, so its `task` belongs in `fix` or `check`",
-            "rule `lint` has `files`, so its `task` belongs in `fix` or `check`",
         ),
         (
             "{ files: ['*.ts', , '*.md'], fix: 'x' }",
             "`files` in rule `lint` must be a glob or a list of globs",
-            "`files` in rule `lint` must be a glob or a list of globs",
         ),
     ] {
-        for (text, message) in [
-            (
-                format!("const lint = {rule};\nexport default {{ lint }};\n"),
-                by_node,
-            ),
-            (
-                format!("export default {{\n  lint: {rule},\n}};\n"),
-                by_staged,
-            ),
+        for text in [
+            format!("const lint = {rule};\nexport default {{ lint }};\n"),
+            format!("export default {{\n  lint: {rule},\n}};\n"),
         ] {
             fs::write(repo.join("staged.config.mjs"), &text).unwrap();
             let (code, stderr) = run_staged(&repo, &[]);
             assert_eq!(code, Some(1), "{text}: {stderr}");
             assert!(stderr.contains(message), "{text}: {stderr}");
-            // The JSON that `staged` makes of the text has other lines.
             assert!(!stderr.contains("line 1"), "{text}: {stderr}");
         }
     }
@@ -1246,6 +1224,10 @@ fn mistakes_in_a_javascript_rule_are_explained() {
         (
             "staged.config.mjs",
             "export default { files: ['*.ts'], title: 'x', task() { throw 'x'; } };",
+        ),
+        (
+            "staged.config.mjs",
+            "export default Object.assign(Object.create({ fix: 'false' }), { files: '*.ts' });",
         ),
     ] {
         fs::write(repo.join(name), text).unwrap();
@@ -1282,6 +1264,47 @@ fn mistakes_in_a_javascript_rule_are_explained() {
         assert_eq!(code, Some(0), "{name}: {stderr}");
         fs::remove_file(repo.join(name)).unwrap();
     }
+
+    // JavaScript whitespace (literal U+FEFF for static `js_text`, escaped `\uFEFF` for Node)
+    // counts as blank when choosing between `fix` and `check`, whereas non-JS whitespace
+    // (`\u0085`) does not; sparse command arrays never break transport.
+    for text in [
+        "export default { lint: { files: '*.ts', fix: '\u{feff}', check: './tool.sh bom-static' } };",
+        "export default { lint: { files: '*.ts', fix: '\\uFEFF', check: './tool.sh bom-node' } };",
+        "export default { lint: { files: '*.ts', fix: Array(1), check: './tool.sh sparse-empty' } };",
+        "export default { lint: { files: '*.ts', fix: './tool.sh sparse-fix', check: ['./tool.sh sparse-chk', , './tool.sh sparse-chk2'] } };",
+    ] {
+        fs::write(repo.join("staged.config.mjs"), text).unwrap();
+        let (code, stderr) = run_staged(&repo, &[]);
+        assert_eq!(code, Some(0), "{text}: {stderr}");
+        assert!(
+            !take_log(&repo).is_empty(),
+            "expected rule to execute: {text}"
+        );
+        if text.contains("sparse-chk") {
+            let (code, stderr) = run_staged(&repo, &["--check"]);
+            assert_eq!(code, Some(0), "--check {text}: {stderr}");
+            let log = take_log(&repo);
+            assert_eq!(log.len(), 2, "--check sparse array log: {log:?}");
+        }
+        fs::remove_file(repo.join("staged.config.mjs")).unwrap();
+    }
+    // U+0085 (NEL) is NOT JavaScript whitespace, so it is treated as a command name (not blank),
+    // never silently skipped to `check`.
+    fs::write(
+        repo.join("staged.config.mjs"),
+        "export default { lint: { files: '*.ts', fix: '\\u0085', check: './tool.sh nel' } };",
+    )
+    .unwrap();
+    let (code, _) = run_staged(&repo, &[]);
+    assert_eq!(
+        code,
+        Some(1),
+        "U+0085 fix must fail to spawn rather than skip to check"
+    );
+    assert_eq!(take_log(&repo), Vec::<String>::new());
+    fs::remove_file(repo.join("staged.config.mjs")).unwrap();
+
     let _ = fs::remove_dir_all(&repo);
 }
 
@@ -1354,6 +1377,7 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","fix":[],"check":"lint"}}"#,
         r#"{"lint":{"files":"*","fix":"fmt","inputs":[]}}"#,
         r#"{"lint":{"files":"*","check":[["","lint"]]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!(a|b)"," !","!\uFEFF"]}}"#,
         r#"{"files":{"files":"*.ts","fix":"fmt"},"fix":{"files":"*.rs","fix":"rustfmt"}}"#,
     ] {
         let (code, err) = parse_with_cli(valid);
@@ -1368,6 +1392,12 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","check":[]}}"#,
         r#"{"lint":{"files":"*","check":"   "}}"#,
         r#"{"lint":{"files":"*","fix":"fmt","check":[],"inputs":["*"]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":"   "}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["   "]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!"]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!   "]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!\u0085"]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","\u0085"]}}"#,
     ] {
         let (code, err) = parse_with_cli(invalid);
         assert_ne!(code, Some(0), "expected CLI to reject {invalid}: {err}");
@@ -1636,7 +1666,9 @@ fn reporter_color_and_buffered_output_behavior() {
     assert_eq!(plain_err.matches("ERR_FAIL").count(), 1, "{plain_err}");
 
     // `--quiet` suppresses runner chrome AND buffered command headers, printing only failure body.
-    let (code, quiet_err) = run_staged(&repo, &["--quiet", "--no-color"]);
+    // Pass `--continue-on-error` so the passing `ok` task completes cleanly rather than being
+    // aborted mid-stdout by `bad` (which would flush a killed command's output).
+    let (code, quiet_err) = run_staged(&repo, &["--quiet", "--continue-on-error", "--no-color"]);
     assert_eq!(code, Some(1), "{quiet_err}");
     let quiet_lines: Vec<&str> = quiet_err.lines().collect();
     assert_eq!(

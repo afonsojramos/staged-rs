@@ -21,10 +21,10 @@ impl GitSession {
     /// or obstructing non-directory ancestors along the way.
     fn restore_hidden_untracked_force(&mut self, keep_vault_copy: bool) -> std::io::Result<()> {
         let mut result = Ok(());
-        for entry in std::mem::take(&mut self.hidden_untracked) {
+        for entry in std::mem::take(&mut self.hidden.untracked) {
             let restored = restore_vaulted_force(&self.snapshot.repo_root, &entry, keep_vault_copy);
             if restored.is_err() {
-                self.hidden_untracked.push(entry);
+                self.hidden.untracked.push(entry);
             }
             result = result.and(restored);
         }
@@ -39,7 +39,7 @@ impl GitSession {
     ///
     /// Restores as much as it can. An error says what is not back. Then the backup stays, unless only
     /// the index is not back.
-    pub fn undo(&mut self) -> Result<(), GitError> {
+    pub(crate) fn undo(&mut self) -> Result<(), GitError> {
         self.restore_backup(true)
     }
 
@@ -53,7 +53,7 @@ impl GitSession {
             // before resetting the index. The backup index holds B, so this needs no real index,
             // which may be gone (below).
             let restore = self.restore(backup);
-            let mut to_restore: BTreeSet<String> = self.hidden_paths.iter().cloned().collect();
+            let mut to_restore: BTreeSet<String> = self.hidden.paths.iter().cloned().collect();
             let mut unsure = Vec::new();
             if undo_tasks {
                 match restore.changed() {
@@ -137,8 +137,8 @@ impl GitSession {
             }
         }
 
-        self.hidden = false;
-        self.hidden_paths.clear();
+        self.hidden.active = false;
+        self.hidden.paths.clear();
         if errors.is_empty() {
             self.discard_backup();
         } else {
@@ -183,7 +183,7 @@ impl GitSession {
     }
 
     fn untracked_not_restored(&self, source: std::io::Error) -> GitError {
-        let hidden = self.hidden_untracked.iter();
+        let hidden = self.hidden.untracked.iter();
         let copies = self.backup.iter().flat_map(|backup| &backup.kept_copies);
         let copies = copies.filter(|copy| !copy.is_in_place(&self.snapshot.repo_root));
         let run_dir = self.backup.as_ref().map(|backup| &backup.run_dir);

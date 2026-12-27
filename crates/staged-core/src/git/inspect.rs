@@ -742,7 +742,7 @@ pub(crate) fn list_untracked(
 }
 
 /// Compute a forward-slash relative path from `base` to `target`.
-pub(crate) fn relative_slash_path(target: &Path, base: &Path) -> String {
+pub fn relative_slash_path(target: &Path, base: &Path) -> String {
     let target_comps: Vec<Component<'_>> = target.components().collect();
     let base_comps: Vec<Component<'_>> = base.components().collect();
 

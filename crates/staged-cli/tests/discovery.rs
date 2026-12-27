@@ -1164,6 +1164,84 @@ fn a_config_cannot_overwrite_unstaged_changes() {
         let ran = repo.run("", &[]).unwrap();
         assert!(ran[0].starts_with('a'), "{ran:?}");
     }
+
+    // Cancelling after a JS rule generator overwrites a visible draft under `--no-revert` must
+    // still roll back the backup and exit 130 instead of keeping the overwritten file.
+    #[cfg(unix)]
+    {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let repo = Repo::with(&[("draft.md", "old\n"), ("x.ts", "")]);
+        let marker = repo.root.join(".git/wrote-draft");
+        repo.write(
+            "staged.config.mjs",
+            &format!(
+                "import fs from 'node:fs';\n\
+                 export default {{\n\
+                   '*.ts': async () => {{\n\
+                     fs.writeFileSync('draft.md', 'generated\\n');\n\
+                     fs.writeFileSync({marker:?}, '1');\n\
+                     await new Promise((r) => setTimeout(r, 30000));\n\
+                     return 'echo ran';\n\
+                   }}\n\
+                 }};\n"
+            ),
+        );
+        repo.change_only("x.ts");
+        repo.write("draft.md", "draft\n");
+        let staged_before = Command::new("git")
+            .current_dir(&repo.root)
+            .args(["show", ":x.ts"])
+            .output()
+            .unwrap();
+        assert!(staged_before.status.success());
+
+        let child = Command::new(env!("CARGO_BIN_EXE_staged"))
+            .current_dir(&repo.root)
+            .args(["--no-revert"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "JS resolver did not write draft in time");
+        let pid = child.id().to_string();
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &pid])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(130),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(repo.root.join("draft.md")).unwrap(),
+            "draft\n"
+        );
+        let staged_after = Command::new("git")
+            .current_dir(&repo.root)
+            .args(["show", ":x.ts"])
+            .output()
+            .unwrap();
+        assert!(staged_after.status.success());
+        assert_eq!(staged_after.stdout, staged_before.stdout);
+        let staged_names = Command::new("git")
+            .current_dir(&repo.root)
+            .args(["diff", "--cached", "--name-only"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&staged_names.stdout).trim(), "x.ts");
+    }
 }
 
 /// A hook can get paths that are relative to the root of the repository.

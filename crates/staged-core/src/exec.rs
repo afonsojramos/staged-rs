@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -120,7 +121,7 @@ pub(crate) struct ExecContext<'a> {
     pub task_env: &'a [(OsString, OsString)],
     pub cancel: &'a CancelToken,
     /// Set when another action failed and the run is stopping.
-    pub abort: &'a AtomicBool,
+    pub abort: &'a Arc<AtomicBool>,
     /// Exists while a Git command writes the index.
     pub index_lock: &'a Path,
     pub sink: &'a dyn EventSink,

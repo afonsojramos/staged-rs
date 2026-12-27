@@ -64,18 +64,24 @@ impl GitSession {
     ///
     /// `git diff` does not show what a task stages itself. The backup has the index to compare
     /// with. Without a backup, `record_index` stores it. `git commit <paths>` always needs it.
-    pub fn snapshot_pre_task_worktree(&mut self, record_index: bool) -> Result<(), GitError> {
-        self.pre_task_index_tree = match &self.backup {
+    pub(crate) fn snapshot_pre_task_worktree(
+        &mut self,
+        record_index: bool,
+    ) -> Result<(), GitError> {
+        self.baseline.index_tree = match &self.backup {
             Some(backup) => Some(backup.orig_index_tree.clone()),
             // Fails for an index with conflicts, which only `--diff` accepts.
-            None if record_index || self.default_index.is_some() || !self.drafts().is_empty() => {
+            None if record_index
+                || self.commit_indexes.default_index.is_some()
+                || !self.drafts().is_empty() =>
+            {
                 self.write_tree().ok()
             }
             None => None,
         };
         let before = self.worktree_changes()?;
         let mut map = HashMap::with_capacity(before.len());
-        let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
+        let hidden: HashSet<&str> = self.hidden.paths.iter().map(String::as_str).collect();
         for path in before {
             // A hidden file normally equals the index now. When the user saved it since, leave it
             // out: then it counts as changed by the tasks, and is merged with the hidden edits
@@ -83,16 +89,20 @@ impl GitSession {
             if hidden.contains(path.as_str()) && !self.is_checked_out(&path) {
                 continue;
             }
-            let is_watched = self.resolver.as_ref().is_some_and(|it| it.changes_count);
+            let is_watched = self
+                .baseline
+                .resolver
+                .as_ref()
+                .is_some_and(|it| it.changes_count);
             if is_watched && !self.had_edits(&path) {
                 continue;
             }
             let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(&path));
             map.insert(path, fingerprint);
         }
-        self.pre_task_fingerprints = Some(map);
+        self.baseline.fingerprints = Some(map);
         // Last, because `git diff` can write the index to remember what it found on disk.
-        self.pre_task_index_checksum = index_checksum(&self.snapshot.index_file);
+        self.baseline.index_checksum = index_checksum(&self.snapshot.index_file);
         self.worktree_touched = true;
         Ok(())
     }
@@ -113,14 +123,14 @@ impl GitSession {
     /// Remember the unstaged edits that are not hidden, before code of a resolver runs. With
     /// `changes_count`, the files that it changes count as changed by the tasks.
     pub(crate) fn watch_resolver(&mut self, changes_count: bool) {
-        let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
+        let hidden: HashSet<&str> = self.hidden.paths.iter().map(String::as_str).collect();
         let edits = self.snapshot.status.unstaged_tracked.iter();
         let edits = edits.filter(|path| !hidden.contains(path.as_str()));
         let edits = edits.map(|path| {
             let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(path));
             (path.clone(), fingerprint)
         });
-        self.resolver = Some(ResolverWatch {
+        self.baseline.resolver = Some(ResolverWatch {
             edits: edits.collect(),
             changes_count,
         });
@@ -128,7 +138,7 @@ impl GitSession {
 
     /// Files with unstaged edits that changed since [`Self::watch_resolver`].
     pub(crate) fn edits_changed_by_resolver(&self) -> Vec<String> {
-        let edits = self.resolver.iter().flat_map(|it| &it.edits);
+        let edits = self.baseline.resolver.iter().flat_map(|it| &it.edits);
         edits
             .filter(|(path, before)| {
                 *before != file_fingerprint(&self.snapshot.repo_root.join(path))
@@ -172,14 +182,14 @@ impl GitSession {
     }
 
     /// What the tasks changed, anywhere in the repository. Empty when no tasks ran.
-    pub fn task_changes(&mut self) -> Result<TaskChanges, GitError> {
+    pub(crate) fn task_changes(&mut self) -> Result<TaskChanges, GitError> {
         let changes = self.compare()?;
-        self.tasks_changed_nothing = Some(changes.is_empty());
+        self.baseline.tasks_changed_nothing = Some(changes.is_empty());
         Ok(changes)
     }
 
     fn compare(&self) -> Result<TaskChanges, GitError> {
-        let Some(before) = self.pre_task_fingerprints.as_ref() else {
+        let Some(before) = self.baseline.fingerprints.as_ref() else {
             return Ok(TaskChanges::default());
         };
         let (differ_from_index, index_changes) = thread::scope(|scope| {
@@ -217,12 +227,12 @@ impl GitSession {
 
     /// Entries of the index that changed since [`Self::snapshot_pre_task_worktree`].
     fn index_changes(&self) -> Result<Vec<IndexChange>, GitError> {
-        let Some(tree) = &self.pre_task_index_tree else {
+        let Some(tree) = &self.baseline.index_tree else {
             return Ok(Vec::new());
         };
         // When Git dropped the file with its commit, nothing counts.
         let checksum = index_checksum(&self.snapshot.index_file);
-        let is_unchanged = checksum.is_some() && checksum == self.pre_task_index_checksum;
+        let is_unchanged = checksum.is_some() && checksum == self.baseline.index_checksum;
         if is_unchanged || self.discarded_index().is_some() {
             return Ok(Vec::new());
         }
@@ -251,7 +261,8 @@ impl GitSession {
     /// Whether the tasks left every tracked file and the index as they were. After staging, only
     /// [`Self::task_changes`] from before knows that.
     pub(crate) fn tasks_changed_nothing(&self) -> bool {
-        self.tasks_changed_nothing
+        self.baseline
+            .tasks_changed_nothing
             .unwrap_or_else(|| self.compare().is_ok_and(|changes| changes.is_empty()))
     }
 }

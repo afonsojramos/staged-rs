@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,11 @@ use staged_core::{
     ProcessTree, ResolveContext, ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
 };
 
-use crate::config::{ConfigError, ConfigRules, GIT_ADD_WARNING, LoadOptions, LoadedConfig};
+use crate::config::{
+    ConfigError, ConfigRules, GIT_ADD_WARNING, LoadOptions, LoadedConfig, RawCommand,
+    RawCommandValue, RawJsConfig, RawJsEntry, RawNamedRule, ValidatedJsAction, ValidatedJsRule,
+    validate_raw_js_config,
+};
 
 /// File extensions evaluated via the on-demand Node.js bridge.
 pub fn is_js_config_path(path: &Path) -> bool {
@@ -179,39 +183,32 @@ function send(msg) {
   protoWrite('\n' + JSON.stringify(msg) + '\n');
 }
 
-const preferCheck = process.argv[1] === 'check';
-const INCORRECT_BRACES = /(?<![\\$])(\{)(?:(?!(?<!\\),|\.\.|\{|\}).)*?(?<!\\)(\})/g;
-const DOUBLE_BRACES = /(?<![\\$])\{\{[^}{]*\}\}/g;
-
-function fixBraces(pattern) {
-  let output = `${pattern}`;
-  let match = INCORRECT_BRACES.exec(output);
-  while (match) {
-    output = output.replace(match[0], match[0].replace('{', '').replace('}', ''));
-    INCORRECT_BRACES.lastIndex = 0;
-    match = INCORRECT_BRACES.exec(output);
-  }
-  output = output.replace(DOUBLE_BRACES, (m) => m.slice(1, -1));
-  return output;
-}
-
 function isTaskObject(v) {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+// Materialize dense elements without turning sparse array holes into `undefined` or JSON `null`.
+function dense(arr) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += 1) {
+    if (i in arr) out.push(arr[i]);
+  }
+  return out;
+}
+
 function isSequentialTasks(commands, depth = 0, allowFunctions = true) {
   if (Array.isArray(commands)) {
-    return depth < 2 && commands.every((c) => isSequentialTasks(c, depth + 1, allowFunctions));
+    return depth < 2 && dense(commands).every((c) => isSequentialTasks(c, depth + 1, allowFunctions));
   }
   return typeof commands === 'string' || (allowFunctions && typeof commands === 'function');
 }
 
 function containsFunction(v) {
-  return Array.isArray(v) ? v.some(containsFunction) : typeof v === 'function';
+  return Array.isArray(v) ? dense(v).some(containsFunction) : typeof v === 'function';
 }
 
 function actionsOf(entry) {
-  return Array.isArray(entry) ? entry.flatMap(actionsOf) : [entry];
+  return Array.isArray(entry) ? dense(entry).flatMap(actionsOf) : [entry];
 }
 
 async function prepare(commands, files, maxArgLength, passFiles, depth = 0) {
@@ -224,12 +221,12 @@ async function prepare(commands, files, maxArgLength, passFiles, depth = 0) {
   }
   if (Array.isArray(commands)) {
     const children = await Promise.all(
-      commands.map((c) => prepare(c, files, maxArgLength, passFiles, depth + 1))
+      dense(commands).map((c) => prepare(c, files, maxArgLength, passFiles, depth + 1))
     );
     return [children.flat()];
   }
   const toAction = (cmd) =>
-    Array.isArray(cmd) ? cmd.map(toAction) : { command: String(cmd), append_files: !isFn && passFiles };
+    Array.isArray(cmd) ? dense(cmd).map(toAction) : { command: String(cmd), append_files: !isFn && passFiles };
   const prepared = toAction(resolved);
   const fits = (entry) =>
     Array.isArray(entry) ? entry.every(fits) : (entry.command?.length ?? 0) <= maxArgLength;
@@ -252,6 +249,86 @@ const messageOf = (err) => (err instanceof Error ? err.message : String(err));
 
 const configs = new Map();
 
+function extractStrings(value) {
+  // `Array.from` turns holes into `undefined`, which `every` would skip.
+  const list = Array.isArray(value) ? Array.from(value) : [value];
+  return list.every((entry) => typeof entry === 'string') ? list : null;
+}
+
+function extractCommandValue(value, values, tasks) {
+  if (value === undefined || value === null) {
+    return { kind: 'null_or_undefined' };
+  }
+  if (isTaskObject(value)) {
+    if (typeof value.title === 'string' && typeof value.task === 'function') {
+      const id = tasks.length;
+      tasks.push(value);
+      return { kind: 'task', task_id: id, title: value.title };
+    }
+    return { kind: 'invalid_object' };
+  }
+  if (!isSequentialTasks(value)) {
+    return { kind: 'invalid' };
+  }
+  if (containsFunction(value)) {
+    const id = values.length;
+    values.push(value);
+    return { kind: 'function', value_id: id };
+  }
+  const list = Array.isArray(value) ? dense(value) : [value];
+  const steps = list.map((commands) =>
+    (Array.isArray(commands) ? dense(commands) : [commands]).map((cmd) => String(cmd))
+  );
+  return { kind: 'commands', steps };
+}
+
+// Extract raw runtime structure; Rust validates options, fixes braces, selects fix/check, and emits warnings.
+function extractConfig(raw) {
+  if (typeof raw !== 'object' && typeof raw !== 'function') {
+    fail('configuration should be an object or a function');
+  }
+  const rawEntries = typeof raw === 'function' ? [['*', raw]] : Object.entries(raw);
+  const root_lists_files =
+    typeof raw === 'object' && (typeof raw.files === 'string' || Array.isArray(raw.files));
+  const root_has_rule_option =
+    typeof raw === 'object' && ['fix', 'check', 'task'].some((option) => option in raw);
+  const values = [];
+  const tasks = [];
+  const entries = [];
+
+  for (const [key, entry] of rawEntries) {
+    if (key === '$schema') {
+      entries.push({ key, kind: 'ignored' });
+      continue;
+    }
+    if (isTaskObject(entry) && 'files' in entry) {
+      entries.push({
+        key,
+        kind: 'named',
+        keys: Object.keys(entry),
+        has_task: 'task' in entry,
+        files: extractStrings(entry.files),
+        inputs: entry.inputs == null ? [] : extractStrings(entry.inputs),
+        pass_files:
+          entry.passFiles === undefined
+            ? true
+            : typeof entry.passFiles === 'boolean'
+              ? entry.passFiles
+              : null,
+        fix: extractCommandValue(entry.fix, values, tasks),
+        check: extractCommandValue(entry.check, values, tasks),
+      });
+    } else {
+      entries.push({
+        key,
+        kind: 'value',
+        value: extractCommandValue(entry, values, tasks),
+      });
+    }
+  }
+  return { root_lists_files, root_has_rule_option, entries, values, tasks };
+}
+
 // lint-staged ignores a config that is `unreadable`, and fails when another one is wrong.
 async function load({ req_id, path }) {
   let unreadable = true;
@@ -268,161 +345,23 @@ async function load({ req_id, path }) {
     const raw = await exported;
     if (!raw) fail('it has no default export');
     unreadable = false;
-    const config = describe(raw);
-    configs.set(req_id, config);
-    const { rules, tasks, warnings } = config;
-    return { ok: true, rules, warnings, needs_worker: rules.some((r) => r.dynamic) || tasks.length > 0 };
+    const { root_lists_files, root_has_rule_option, entries, values, tasks } = extractConfig(raw);
+    configs.set(req_id, { values, tasks });
+    return { ok: true, root_lists_files, root_has_rule_option, entries };
   } catch (err) {
     return { ok: false, unreadable, error: messageOf(err) };
   }
 }
 
-function describe(raw) {
-  if (typeof raw !== 'object' && typeof raw !== 'function') {
-    fail('configuration should be an object or a function');
-  }
-
-  const entries = typeof raw === 'function' ? [['*', raw]] : Object.entries(raw);
-  if (entries.length === 0) {
-    fail('configuration is empty');
-  }
-
-  const listsFiles = typeof raw.files === 'string' || Array.isArray(raw.files);
-  if (listsFiles && ['fix', 'check', 'task'].some((option) => option in raw)) {
-    fail('a rule with `files` needs a name, for example `lint: { files, fix }`');
-  }
-
-  const rules = [];
-  const values = [];
-  const tasks = [];
-  const warnings = [];
-  let usesGitAdd = false;
-
-  function checked(pattern) {
-    const fixed = fixBraces(pattern);
-    if (fixed !== pattern) {
-      warnings.push(`⚠ Detected incorrect braces with only single value: \`${pattern}\`. Reformatted as: \`${fixed}\``);
-    }
-    return fixed;
-  }
-
-  function strings(value) {
-    // `Array.from` turns holes into `undefined`, which `every` would skip.
-    const list = Array.isArray(value) ? Array.from(value) : [value];
-    return list.every((entry) => typeof entry === 'string') ? list : null;
-  }
-
-  const NAMED_RULE_OPTIONS = ['files', 'fix', 'check', 'passFiles', 'inputs'];
-
-  // `null` when the value is not something to run.
-  function kindOf(value) {
-    if (isTaskObject(value)) {
-      return typeof value.title === 'string' && typeof value.task === 'function' ? 'task' : null;
-    }
-    if (!isSequentialTasks(value)) return null;
-    return containsFunction(value) ? 'function' : 'command';
-  }
-
-  function isEmpty(value) {
-    const isBlank = (entry) =>
-      Array.isArray(entry) ? entry.every(isBlank) : typeof entry === 'string' && !entry.trim();
-    return value === undefined || value === null || (isSequentialTasks(value) && isBlank(value));
-  }
-
-  // `{ files, fix, check, passFiles, inputs }`: the key is a name, and the rule says what it does.
-  function namedRule(name, rule) {
-    if ('task' in rule) {
-      fail(`rule \`${name}\` has \`files\`, so its \`task\` belongs in \`fix\` or \`check\``);
-    }
-    const unknown = Object.keys(rule).find((key) => !NAMED_RULE_OPTIONS.includes(key));
-    if (unknown !== undefined) {
-      fail(`unknown option \`${unknown}\` in rule \`${name}\`, expected one of ${NAMED_RULE_OPTIONS.map((key) => `\`${key}\``).join(', ')}`);
-    }
-    const files = strings(rule.files);
-    if (!files || files.length === 0) {
-      fail(`\`files\` in rule \`${name}\` must be a glob or a list of globs`);
-    }
-    const inputs = strings(rule.inputs ?? []);
-    if (!inputs) fail(`\`inputs\` in rule \`${name}\` must be a glob or a list of globs`);
-    if (rule.passFiles !== undefined && typeof rule.passFiles !== 'boolean') {
-      fail(`\`passFiles\` in rule \`${name}\` must be true or false`);
-    }
-    const sides = ['fix', 'check'].filter((side) => !isEmpty(rule[side]));
-    const wrong = sides.find((side) => kindOf(rule[side]) === null);
-    if (wrong) {
-      fail(`\`${wrong}\` in rule \`${name}\` must be a command, a list of commands, a function, or { title, task }`);
-    }
-    if (sides.length === 0) fail(`rule \`${name}\` needs a \`fix\` or a \`check\` command`);
-    if (inputs.length > 0 && !sides.includes('check')) {
-      fail(`rule \`${name}\` has \`inputs\`, but no \`check\` command to skip. A fixer always runs`);
-    }
-    if (preferCheck && !sides.includes('check')) {
-      warnings.push(`⚠ Rule \`${name}\` has no \`check\` command, so \`--check\` runs its \`fix\` command.`);
-    }
-    const access = preferCheck ? sides.at(-1) : sides[0];
-    return {
-      value: rule[access],
-      about: {
-        label: name,
-        files: files.map(checked),
-        access,
-        inputs: inputs.map(checked),
-        pass_files: rule.passFiles ?? true,
-      },
-    };
-  }
-
-  for (const [key, entry] of entries) {
-    if (key === '$schema') continue;
-    const isNamed = isTaskObject(entry) && 'files' in entry;
-    const { value, about } = isNamed
-      ? namedRule(key, entry)
-      : { value: entry, about: { label: checked(key), files: [], access: null, inputs: [], pass_files: true } };
-    const kind = kindOf(value);
-    if (kind === null) {
-      fail(isTaskObject(value)
-        ? `the value for '${key}' must be a rule with \`files\`, or a function task with string 'title' and function 'task'`
-        : `invalid value for pattern '${key}'`);
-    }
-    values.push(value);
-    if (kind === 'function') {
-      rules.push({ ...about, dynamic: true, steps: [] });
-    } else if (kind === 'task') {
-      const id = tasks.length;
-      tasks.push(value);
-      rules.push({ ...about, dynamic: false, steps: [[{ task_id: id, title: value.title }]] });
-    } else {
-      const list = Array.isArray(value) ? value : [value];
-      const append_files = about.pass_files;
-      const steps = list.map((commands) =>
-        (Array.isArray(commands) ? commands : [commands]).map((cmd) => ({ command: String(cmd), append_files }))
-      );
-      if (steps.some((step) => step.some((a) => a.command?.includes('git add')))) {
-        usesGitAdd = true;
-      }
-      rules.push({ ...about, dynamic: false, steps });
-    }
-  }
-  if (rules.length === 0) {
-    fail('configuration is empty');
-  }
-
-  if (usesGitAdd) {
-    warnings.push('⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index.');
-  }
-  return { rules, values, tasks, warnings };
-}
-
-async function resolveRule({ config, index, files, max_arg_length }) {
-  const { rules, values } = configs.get(config);
+async function resolveRule({ config, value_id, label, pass_files, files, max_arg_length }) {
+  const { values } = configs.get(config);
   try {
-    const prepared = await prepare(values[index], files, max_arg_length, rules[index].pass_files);
+    const prepared = await prepare(values[value_id], files, max_arg_length, pass_files);
     const steps = prepared.flatMap((e) => (Array.isArray(e) ? e : [e])).map(actionsOf);
-    const has_git_add = steps.some((step) => step.some((a) => a.command?.includes('git add')));
-    return { ok: true, steps, has_git_add };
+    return { ok: true, steps };
   } catch (err) {
     const reason = err instanceof Error ? err.message : inspect(err);
-    return { ok: false, error: `function for '${rules[index].label}' failed: ${reason}` };
+    return { ok: false, error: `function for '${label}' failed: ${reason}` };
   }
 }
 
@@ -476,24 +415,53 @@ pub struct JsActionSpec {
     pub title: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct JsRuleSpec {
     /// The name of the rule, or the glob of a lint-staged rule.
     label: String,
     /// Globs of a named rule, or empty for a lint-staged rule.
     files: Vec<String>,
-    access: Option<JsAccess>,
+    access: Option<Access>,
     inputs: Vec<String>,
-    dynamic: bool,
+    pass_files: bool,
+    dynamic_value_id: Option<usize>,
     steps: Vec<Vec<JsActionSpec>>,
 }
 
-/// Which command of a named rule was chosen.
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum JsAccess {
-    Fix,
-    Check,
+impl From<ValidatedJsRule> for JsRuleSpec {
+    fn from(rule: ValidatedJsRule) -> Self {
+        let steps = rule
+            .steps
+            .into_iter()
+            .map(|step| {
+                step.into_iter()
+                    .map(|action| match action {
+                        ValidatedJsAction::Command { text, append_files } => JsActionSpec {
+                            command: Some(text),
+                            append_files: Some(append_files),
+                            task_id: None,
+                            title: None,
+                        },
+                        ValidatedJsAction::Task { task_id, title } => JsActionSpec {
+                            command: None,
+                            append_files: None,
+                            task_id: Some(task_id),
+                            title: Some(title),
+                        },
+                    })
+                    .collect()
+            })
+            .collect();
+        Self {
+            label: rule.label,
+            files: rule.files,
+            access: rule.access,
+            inputs: rule.inputs,
+            pass_files: rule.pass_files,
+            dynamic_value_id: rule.dynamic_value_id,
+            steps,
+        }
+    }
 }
 
 impl JsRuleSpec {
@@ -506,11 +474,107 @@ impl JsRuleSpec {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WireCommandValue {
+    NullOrUndefined,
+    Invalid,
+    InvalidObject,
+    Commands { steps: Vec<Vec<String>> },
+    Function { value_id: usize },
+    Task { task_id: usize, title: String },
+}
+
+impl From<WireCommandValue> for RawCommandValue {
+    fn from(wire: WireCommandValue) -> Self {
+        match wire {
+            WireCommandValue::NullOrUndefined => Self::NullOrUndefined,
+            WireCommandValue::Invalid => Self::Invalid,
+            WireCommandValue::InvalidObject => Self::InvalidObject,
+            WireCommandValue::Commands { steps } => Self::Commands(
+                steps
+                    .into_iter()
+                    .map(|step| {
+                        step.into_iter()
+                            .map(|text| RawCommand {
+                                text,
+                                append_files: true,
+                            })
+                            .collect()
+                    })
+                    .collect(),
+            ),
+            WireCommandValue::Function { value_id } => Self::Function { value_id },
+            WireCommandValue::Task { task_id, title } => Self::Task { task_id, title },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WireEntry {
+    Ignored {
+        key: String,
+    },
+    Named {
+        key: String,
+        keys: Vec<String>,
+        has_task: bool,
+        files: Option<Vec<String>>,
+        inputs: Option<Vec<String>>,
+        pass_files: Option<bool>,
+        fix: WireCommandValue,
+        check: WireCommandValue,
+    },
+    Value {
+        key: String,
+        value: WireCommandValue,
+    },
+}
+
+impl From<WireEntry> for (String, RawJsEntry) {
+    fn from(wire: WireEntry) -> Self {
+        match wire {
+            WireEntry::Ignored { key } => (key, RawJsEntry::Ignored),
+            WireEntry::Named {
+                key,
+                keys,
+                has_task,
+                files,
+                inputs,
+                pass_files,
+                fix,
+                check,
+            } => (
+                key,
+                RawJsEntry::Named(RawNamedRule {
+                    keys,
+                    has_task,
+                    files,
+                    inputs,
+                    pass_files,
+                    fix: fix.into(),
+                    check: check.into(),
+                }),
+            ),
+            WireEntry::Value { key, value } => (key, RawJsEntry::Value(value.into())),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct LoadRequest<'a> {
     req_id: u64,
     op: &'static str,
     path: &'a Path,
+}
+
+#[derive(Default, Deserialize)]
+struct WireRootFlags {
+    #[serde(default)]
+    root_lists_files: bool,
+    #[serde(default)]
+    root_has_rule_option: bool,
 }
 
 #[derive(Deserialize)]
@@ -520,12 +584,10 @@ struct LoadResponse {
     unreadable: bool,
     #[serde(default)]
     error: String,
+    #[serde(flatten)]
+    root: WireRootFlags,
     #[serde(default)]
-    rules: Vec<JsRuleSpec>,
-    #[serde(default)]
-    warnings: Vec<String>,
-    #[serde(default)]
-    needs_worker: bool,
+    entries: Vec<WireEntry>,
 }
 
 #[derive(Serialize)]
@@ -533,7 +595,9 @@ struct ResolveRuleRequest<'a> {
     req_id: u64,
     op: &'static str,
     config: u64,
-    index: usize,
+    value_id: usize,
+    label: &'a str,
+    pass_files: bool,
     files: &'a [String],
     max_arg_length: usize,
 }
@@ -545,8 +609,6 @@ struct ResolveRuleResponse {
     error: Option<String>,
     #[serde(default)]
     steps: Vec<Vec<JsActionSpec>>,
-    #[serde(default)]
-    has_git_add: bool,
 }
 
 #[derive(Serialize)]
@@ -586,12 +648,18 @@ struct Printed {
     is_kept: bool,
 }
 
+enum WriterMsg {
+    Line(Vec<u8>),
+    End,
+}
+
 /// A Node.js process that loads configs and calls their functions.
 struct Node {
     /// `None` when it was killed.
     tree: Mutex<Option<ProcessTree>>,
-    /// `None` when it has nothing left to do.
-    stdin: Mutex<Option<ChildStdin>>,
+    /// Non-blocking channel feeding a dedicated stdin writer thread so large requests never block
+    /// cancellation when Node's event loop stalls. `None` once closed or killed.
+    stdin: Mutex<Option<mpsc::Sender<WriterMsg>>>,
     pending: Arc<(Mutex<PendingState>, Condvar)>,
     next_req_id: AtomicU64,
     printed: Arc<Mutex<Printed>>,
@@ -643,8 +711,7 @@ impl Node {
             }
         }
         command
-            .args(["--input-type=module", "-e", JS_BRIDGE_SCRIPT, "--"])
-            .arg(if options.check { "check" } else { "fix" })
+            .args(["--input-type=module", "-e", JS_BRIDGE_SCRIPT])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -708,9 +775,33 @@ impl Node {
             }
         });
 
+        let mut stdin = tree.child().stdin.take().expect("piped stdin");
+        let (stdin_tx, stdin_rx) = mpsc::channel::<WriterMsg>();
+        thread::spawn(move || {
+            for msg in stdin_rx {
+                match msg {
+                    WriterMsg::Line(bytes) => {
+                        if stdin
+                            .write_all(&bytes)
+                            .and_then(|()| stdin.flush())
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    WriterMsg::End => {
+                        let _ = stdin
+                            .write_all(b"{\"op\":\"end\"}\n")
+                            .and_then(|()| stdin.flush());
+                        break;
+                    }
+                }
+            }
+        });
+
         Ok((
             Arc::new(Self {
-                stdin: Mutex::new(tree.child().stdin.take()),
+                stdin: Mutex::new(Some(stdin_tx)),
                 tree: Mutex::new(Some(tree)),
                 pending,
                 next_req_id: AtomicU64::new(1),
@@ -724,12 +815,17 @@ impl Node {
     }
 
     /// Loads configs, all at the same time.
-    fn load(self: &Arc<Self>, paths: &[&Path]) -> Vec<Result<LoadedJsConfig, ConfigError>> {
+    fn load(
+        self: &Arc<Self>,
+        paths: &[&Path],
+        options: &LoadOptions,
+        cancel: &CancelToken,
+    ) -> Vec<Result<LoadedJsConfig, ConfigError>> {
         let sent: Vec<(PathBuf, Result<u64, String>)> = paths
             .iter()
             .map(|path| {
                 let target = canonicalize_clean(path);
-                let id = self.send(|req_id| LoadRequest {
+                let id = self.send_cancellable(Some(cancel), |req_id| LoadRequest {
                     req_id,
                     op: "load",
                     path: &target,
@@ -741,7 +837,12 @@ impl Node {
         let responses: Vec<_> = sent
             .into_iter()
             .map(|(path, id)| {
-                let response = id.and_then(|id| Ok((id, self.receive::<LoadResponse>(id)?)));
+                let response = id.and_then(|id| {
+                    Ok((
+                        id,
+                        self.receive_with_cancel::<LoadResponse>(id, Some(cancel))?,
+                    ))
+                });
                 (path, response)
             })
             .collect();
@@ -754,14 +855,22 @@ impl Node {
         responses
             .into_iter()
             .map(|(path, response)| match response {
-                Ok((id, loaded)) if loaded.ok => Ok(LoadedJsConfig {
-                    id,
-                    rules: loaded.rules,
-                    warnings: loaded.warnings,
-                    needs_node: loaded.needs_worker,
-                    node: Arc::clone(self),
-                    warned_git_add: AtomicBool::new(false),
-                }),
+                Ok((id, loaded)) if loaded.ok => {
+                    let raw = RawJsConfig {
+                        root_lists_files: loaded.root.root_lists_files,
+                        root_has_rule_option: loaded.root.root_has_rule_option,
+                        entries: loaded.entries.into_iter().map(Into::into).collect(),
+                    };
+                    let validated = validate_raw_js_config(&path, raw, options)?;
+                    Ok(LoadedJsConfig {
+                        id,
+                        rules: validated.rules.into_iter().map(Into::into).collect(),
+                        warnings: validated.warnings,
+                        needs_node: validated.needs_node,
+                        node: Arc::clone(self),
+                        warned_git_add: AtomicBool::new(false),
+                    })
+                }
                 Ok((_, failed)) if failed.unreadable => Err(ConfigError::Unreadable {
                     path,
                     message: failed.error,
@@ -777,8 +886,8 @@ impl Node {
 
     /// Tells Node.js that there are no more requests. It ends when no code runs any more.
     fn end(&self) {
-        if let Some(mut stdin) = lock(&self.stdin).take() {
-            let _ = stdin.write_all(b"{\"op\":\"end\"}\n");
+        if let Some(stdin) = lock(&self.stdin).take() {
+            let _ = stdin.send(WriterMsg::End);
         }
     }
 
@@ -834,6 +943,7 @@ impl Node {
 
     /// Ends Node.js and everything that it started.
     fn kill(&self) {
+        let _ = lock(&self.stdin).take();
         if let Some(mut tree) = lock(&self.tree).take() {
             let _ = tree.kill();
         }
@@ -846,21 +956,31 @@ impl Node {
         }
     }
 
-    /// Sends a request, and returns the ID of its response.
-    fn send<Request: Serialize>(&self, request: impl Fn(u64) -> Request) -> Result<u64, String> {
+    /// Queues a request onto the non-blocking stdin writer thread and returns its response ID.
+    fn send_cancellable<Request: Serialize>(
+        &self,
+        extra_cancel: Option<&CancelToken>,
+        request: impl Fn(u64) -> Request,
+    ) -> Result<u64, String> {
+        if self.cancel.is_cancelled() || extra_cancel.is_some_and(CancelToken::is_cancelled) {
+            self.kill();
+            return Err("cancelled".to_owned());
+        }
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let mut line = serde_json::to_string(&request(req_id)).map_err(|err| err.to_string())?;
         line.push('\n');
-        // When Node.js ended, `receive` knows more about it.
-        if let Some(stdin) = &mut *lock(&self.stdin) {
-            let _ = stdin
-                .write_all(line.as_bytes())
-                .and_then(|()| stdin.flush());
+        // When Node.js ended, `receive_with_cancel` knows more about it.
+        if let Some(stdin) = &*lock(&self.stdin) {
+            let _ = stdin.send(WriterMsg::Line(line.into_bytes()));
         }
         Ok(req_id)
     }
 
-    fn receive<Response: DeserializeOwned>(&self, req_id: u64) -> Result<Response, String> {
+    fn receive_with_cancel<Response: DeserializeOwned>(
+        &self,
+        req_id: u64,
+        extra_cancel: Option<&CancelToken>,
+    ) -> Result<Response, String> {
         const TICK: Duration = Duration::from_millis(20);
         let (state, changed) = &*self.pending;
         let mut ticks_after_end = 0;
@@ -870,7 +990,7 @@ impl Node {
                 return serde_json::from_slice(&response)
                     .map_err(|err| format!("invalid response from Node.js: {err}"));
             }
-            if self.cancel.is_cancelled() {
+            if self.cancel.is_cancelled() || extra_cancel.is_some_and(CancelToken::is_cancelled) {
                 drop(guard);
                 self.kill();
                 return Err("cancelled".to_owned());
@@ -893,11 +1013,13 @@ impl Node {
         }
     }
 
-    fn request<Request: Serialize, Response: DeserializeOwned>(
+    fn request_cancellable<Request: Serialize, Response: DeserializeOwned>(
         &self,
+        cancel: &CancelToken,
         request: impl Fn(u64) -> Request,
     ) -> Result<Response, String> {
-        self.receive(self.send(request)?)
+        let req_id = self.send_cancellable(Some(cancel), request)?;
+        self.receive_with_cancel(req_id, Some(cancel))
     }
 }
 
@@ -981,7 +1103,7 @@ impl Programs {
                 .get_or_init(|| StartedNode { node, ts_enabled })
                 .node
         };
-        let loaded = node.load(paths).into_iter().map(|config| match config {
+        let loaded = node.load(paths, &self.options, ctx.cancel).into_iter().map(|config| match config {
             Ok(config) => Ok(LoadedConfig::from(config)),
             // lint-staged loads configs before it hides anything.
             Err(ConfigError::Unreadable { path, message }) if ctx.hides_untracked => {
@@ -1058,16 +1180,14 @@ impl LoadedJsConfig {
         dir: Option<&Path>,
         ctx: &ResolveContext<'_>,
     ) -> Result<Option<ResolvedTask>, ResolveError> {
-        let steps = self.resolve_rule(index, arguments, dir, ctx.max_arg_length)?;
+        let steps = self.resolve_rule(index, arguments, dir, ctx.max_arg_length, ctx.cancel)?;
         if steps.is_empty() {
             return Ok(None);
         }
         let rule = &self.rules[index];
         let mut task = ResolvedTask::new(rule.label.clone(), steps, files);
-        match rule.access {
-            Some(JsAccess::Fix) => task.access = Access::Writes,
-            Some(JsAccess::Check) => task.access = Access::Reads,
-            None => {}
+        if let Some(access) = rule.access {
+            task.access = access;
         }
         if !rule.inputs.is_empty() {
             let dir = dir.unwrap_or(ctx.cwd);
@@ -1082,15 +1202,19 @@ impl LoadedJsConfig {
         files: &[String],
         dir: Option<&Path>,
         max_arg_length: usize,
+        cancel: &CancelToken,
     ) -> Result<Vec<Vec<TaskAction>>, ResolveError> {
-        let raw_steps = if self.rules[index].dynamic {
+        let rule = &self.rules[index];
+        let raw_steps = if let Some(value_id) = rule.dynamic_value_id {
             let resp: ResolveRuleResponse = self
                 .node
-                .request(|req_id| ResolveRuleRequest {
+                .request_cancellable(cancel, |req_id| ResolveRuleRequest {
                     req_id,
                     op: "resolveRule",
                     config: self.id,
-                    index,
+                    value_id,
+                    label: &rule.label,
+                    pass_files: rule.pass_files,
                     files,
                     max_arg_length,
                 })
@@ -1101,15 +1225,19 @@ impl LoadedJsConfig {
                         .unwrap_or_else(|| "JS command function failed".to_owned()),
                 ));
             }
-            if resp.has_git_add
-                && !self.node.quiet
-                && !self.warned_git_add.swap(true, Ordering::AcqRel)
+            let has_git_add = resp.steps.iter().flatten().any(|action| {
+                action
+                    .command
+                    .as_deref()
+                    .is_some_and(|command| command.contains("git add"))
+            });
+            if has_git_add && !self.node.quiet && !self.warned_git_add.swap(true, Ordering::AcqRel)
             {
                 say!("{GIT_ADD_WARNING}");
             }
             resp.steps
         } else {
-            self.rules[index].steps.clone()
+            rule.steps.clone()
         };
 
         Ok(raw_steps
@@ -1150,7 +1278,13 @@ struct JsTaskCallback {
 }
 
 impl TaskCallback for JsTaskCallback {
-    fn run(&self, files: &[String]) -> CallbackResult {
+    fn run(&self, files: &[String], cancel: &CancelToken) -> CallbackResult {
+        if cancel.is_cancelled() {
+            return CallbackResult {
+                success: false,
+                output: "cancelled".to_owned(),
+            };
+        }
         let normalized: Vec<String> = files
             .iter()
             .map(|f| {
@@ -1161,13 +1295,15 @@ impl TaskCallback for JsTaskCallback {
                 }
             })
             .collect();
-        let res: Result<RunTaskResponse, String> = self.node.request(|req_id| RunTaskRequest {
-            req_id,
-            op: "runTask",
-            config: self.config,
-            id: self.id,
-            files: &normalized,
-        });
+        let res: Result<RunTaskResponse, String> =
+            self.node
+                .request_cancellable(cancel, |req_id| RunTaskRequest {
+                    req_id,
+                    op: "runTask",
+                    config: self.config,
+                    id: self.id,
+                    files: &normalized,
+                });
         match res {
             Ok(resp) if resp.ok => CallbackResult {
                 success: resp.success,
@@ -1337,6 +1473,80 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(3),
             "timed-out probe took too long: {:?}",
+            started.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelling_a_large_request_to_a_stalled_node_worker_returns_promptly() {
+        if Command::new("node").arg("--version").output().is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "staged-node-stalled-write-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("staged.config.mjs");
+        // Rule 1 responds immediately then blocks the Node event loop synchronously on the next
+        // turn so stdin fills up when Rule 2 sends >256 KiB of paths.
+        std::fs::write(
+            &cfg,
+            r"
+export default {
+  'a.ts': () => {
+    setTimeout(() => {
+      const end = Date.now() + 15000;
+      while (Date.now() < end) {}
+    }, 0);
+    return 'echo first';
+  },
+  'b.ts': (files) => 'echo ' + files.length,
+};
+",
+        )
+        .unwrap();
+
+        let cancel = CancelToken::new();
+        let options = LoadOptions {
+            cancel: cancel.clone(),
+            quiet: true,
+            check: false,
+            package_types: crate::js_text::PackageTypeCache::default(),
+        };
+        let (node, _) = Node::start(&cfg, false, false, &options).expect("start node");
+        let loaded = node
+            .load(&[cfg.as_path()], &options, &cancel)
+            .remove(0)
+            .expect("load config");
+
+        // Trigger the event-loop stall after Rule 1 responds.
+        let _ = loaded
+            .resolve_rule(0, &["a.ts".to_owned()], None, 128 * 1024, &cancel)
+            .expect("first rule resolves");
+        thread::sleep(Duration::from_millis(50));
+
+        // Build a payload well above OS pipe capacity (>256 KiB).
+        let huge_files: Vec<String> = (0..12_000)
+            .map(|i| format!("packages/deeply/nested/path/file_{i:05}.ts"))
+            .collect();
+        let trigger = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let err = loaded
+            .resolve_rule(1, &huge_files, None, 128 * 1024, &cancel)
+            .expect_err("large request to stalled worker must cancel");
+        assert!(err.to_string().contains("cancelled"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancellation blocked on full stdin pipe: {:?}",
             started.elapsed()
         );
 

@@ -7,9 +7,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use staged_core::{
-    Access, CallbackResult, CancelToken, CommandResolver, CommandSpec, EngineError, Event,
-    EventSink, FilePatterns, GitError, NoopEventSink, ResolveContext, ResolveError, ResolvedTask,
-    RunOptions, RunOutcome, RunStatus, StaticRule, StaticRules, TaskAction, TaskCallback,
+    Access, BackupMode, CallbackResult, CancelToken, ChangePolicy, CommandResolver, CommandSpec,
+    EngineError, Event, EventSink, FilePatterns, FileSelection, GitError, HideMode, NoopEventSink,
+    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunOutcome, RunStatus, StaticRule,
+    StaticRules, TaskAction, TaskCallback,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -132,10 +133,7 @@ impl TempRepo {
     }
 
     fn options(&self) -> RunOptions {
-        RunOptions {
-            cwd: self.dir.clone(),
-            ..RunOptions::default()
-        }
+        RunOptions::new(&self.dir)
     }
 
     fn assert_no_leftover_artifacts(&self) {
@@ -173,7 +171,7 @@ struct ReplaceTextCallback {
 }
 
 impl TaskCallback for ReplaceTextCallback {
-    fn run(&self, files: &[String]) -> CallbackResult {
+    fn run(&self, files: &[String], _cancel: &CancelToken) -> CallbackResult {
         for f in files {
             let bytes = fs::read(f).expect("read file");
             let text = String::from_utf8(bytes).expect("utf8");
@@ -848,10 +846,7 @@ fn worktree_and_detached_head_support() {
         )],
     )]);
 
-    let opts = RunOptions {
-        cwd: wt_path.clone(),
-        ..RunOptions::default()
-    };
+    let opts = RunOptions::new(&wt_path);
     let outcome = staged_core::run(&opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
 
@@ -894,8 +889,9 @@ fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
         "a.ts",
         vec![sh_cmd(r#"echo "formatted" > a.ts"#)],
     )]);
-    let mut foc = repo.options();
-    foc.fail_on_changes = true;
+    let foc = repo
+        .options()
+        .with_change_policy(ChangePolicy::FailOnUnstaged);
     let res = staged_core::run(&foc, &mutate_a, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(res.status, RunStatus::FailedOnChanges);
     assert_eq!(res.modified_files, vec!["a.ts"]);
@@ -913,8 +909,7 @@ fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
             r#"echo "formatted-a" > a.ts; echo "sneaky-b" > b.ts; echo "tmp" > temp.log"#,
         )],
     )]);
-    let mut hide_all = repo.options();
-    hide_all.hide_unstaged = true;
+    let hide_all = repo.options().with_hide(HideMode::Unstaged);
     let res = staged_core::run(&hide_all, &sneaky, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(res.status, RunStatus::MergeConflict);
     assert_eq!(res.recovery.unwrap().conflicted_files, ["b.ts"]);
@@ -963,8 +958,7 @@ fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
     // With allow_empty: true, re-stage a change and verify reverting it succeeds.
     repo.write("a.ts", "formatted-a\n");
     repo.git(&["add", "a.ts"]);
-    let mut allow_empty_opts = repo.options();
-    allow_empty_opts.allow_empty = true;
+    let allow_empty_opts = repo.options().with_allow_empty(true);
     let ok_empty = staged_core::run(
         &allow_empty_opts,
         &revert_to_head,
@@ -978,8 +972,7 @@ fn fail_on_changes_no_stash_empty_commit_and_scoped_restaging() {
     // 4. --no-stash mode: re-stages targeted edits directly.
     repo.write("a.ts", "v2\n");
     repo.git(&["add", "a.ts"]);
-    let mut no_stash = repo.options();
-    no_stash.stash = false;
+    let no_stash = repo.options().with_backup(BackupMode::None);
     let ns_res =
         staged_core::run(&no_stash, &mutate_a, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(ns_res.status, RunStatus::Success);
@@ -1099,8 +1092,7 @@ fn review_regressions_no_revert_literal_pathspecs_no_stash_and_binary() {
         "a.ts",
         vec![sh_cmd(r#"echo "task-edit" > a.ts; exit 1"#)],
     )]);
-    let mut opts = repo.options();
-    opts.revert = false;
+    let opts = repo.options().with_backup(BackupMode::StashOnly);
     let res = staged_core::run(&opts, &fail_rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(res.status, RunStatus::TaskFailed);
     // Task edit kept and staged on a.ts because revert=false (matching lint-staged), AND
@@ -1158,9 +1150,10 @@ fn review_regressions_no_revert_literal_pathspecs_no_stash_and_binary() {
     ns_repo.write("p.ts", "staged-hunk\nunstaged-hunk\n");
 
     let noop = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd("true")])]);
-    let mut ns_opts = ns_repo.options();
-    ns_opts.stash = false;
-    ns_opts.fail_on_changes = true;
+    let ns_opts = ns_repo
+        .options()
+        .with_backup(BackupMode::None)
+        .with_change_policy(ChangePolicy::FailOnUnstaged);
     let ns_res = staged_core::run(&ns_opts, &noop, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(ns_res.status, RunStatus::Success);
     assert_eq!(ns_res.modified_files, Vec::<String>::new());
@@ -1320,9 +1313,13 @@ fn diff_mode_continue_on_error_and_hide_partially_staged_parity() {
             sh_path(&diff_log)
         ))],
     )]);
-    let mut diff_opts = repo.options();
-    diff_opts.diff = Some("HEAD~1..HEAD".to_owned());
-    diff_opts.relative = true;
+    let diff_opts = repo
+        .options()
+        .with_selection(FileSelection::Diff {
+            range: "HEAD~1..HEAD".to_owned(),
+            diff_filter: None,
+        })
+        .with_relative(true);
     let diff_res =
         staged_core::run(&diff_opts, &diff_rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(diff_res.status, RunStatus::Success);
@@ -1368,9 +1365,10 @@ fn diff_mode_continue_on_error_and_hide_partially_staged_parity() {
         "one.ts",
         vec![sh_cmd(r#"grep -q "unstaged-extra" one.ts"#)],
     )]);
-    let mut no_hide = repo.options();
-    no_hide.hide_partially_staged = false;
-    no_hide.fail_on_changes = true;
+    let no_hide = repo
+        .options()
+        .with_hide(HideMode::None)
+        .with_change_policy(ChangePolicy::FailOnUnstaged);
     let nh_res = staged_core::run(
         &no_hide,
         &seen_unstaged,
@@ -1471,8 +1469,7 @@ fn batched_parallel_partial_merge_preserves_contents_exec_bits_and_conflicts() {
             r#"for f in "$@"; do sed '1s/STAGED_/FMT_/' "$f" > "$f.tmp" && mv "$f.tmp" "$f"; done"#,
         )],
     )]);
-    let mut no_revert = repo.options();
-    no_revert.revert = false;
+    let no_revert = repo.options().with_backup(BackupMode::StashOnly);
     let res = staged_core::run(
         &no_revert,
         &conflict_rules,
@@ -1499,7 +1496,7 @@ fn hide_all_hides_and_restores_untracked_files_and_handles_collisions() {
         recreate_collision: bool,
     }
     impl TaskCallback for CheckUntrackedHiddenCallback {
-        fn run(&self, files: &[String]) -> CallbackResult {
+        fn run(&self, files: &[String], _cancel: &CancelToken) -> CallbackResult {
             assert!(
                 !self.untracked_abs.exists(),
                 "untracked file should be hidden during --hide-all: {}",
@@ -1534,9 +1531,7 @@ fn hide_all_hides_and_restores_untracked_files_and_handles_collisions() {
     repo.write("scratch/draft.ts", "untracked-precious\n");
 
     // 1. Success path: untracked file is hidden while task runs, then restored cleanly.
-    let mut opts = repo.options();
-    opts.hide_all = true;
-    opts.hide_partially_staged = false;
+    let opts = repo.options().with_hide(HideMode::All);
     let res = staged_core::run(
         &opts,
         &CallbackResolver {
@@ -1620,7 +1615,7 @@ fn hide_all_preserves_raw_crlf_permissions_and_symlinks_under_filters_and_config
 
     struct NoopOrFail(bool);
     impl TaskCallback for NoopOrFail {
-        fn run(&self, _files: &[String]) -> CallbackResult {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             CallbackResult {
                 success: !self.0,
                 output: String::new(),
@@ -1653,9 +1648,7 @@ fn hide_all_preserves_raw_crlf_permissions_and_symlinks_under_filters_and_config
     let link_path = repo.path().join("alias.link");
     std::os::unix::fs::symlink("a.ts", &link_path).unwrap();
 
-    let mut opts = repo.options();
-    opts.hide_all = true;
-    opts.hide_partially_staged = false;
+    let opts = repo.options().with_hide(HideMode::All);
 
     for fail in [false, true] {
         let outcome = staged_core::run(
@@ -1704,7 +1697,7 @@ fn hide_all_preserves_raw_crlf_permissions_and_symlinks_under_filters_and_config
 fn hide_refuses_tracked_deletion_obstructed_by_directory_with_ignored_files() {
     struct NoopCb;
     impl TaskCallback for NoopCb {
-        fn run(&self, _files: &[String]) -> CallbackResult {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             CallbackResult {
                 success: true,
                 output: String::new(),
@@ -1739,9 +1732,7 @@ fn hide_refuses_tracked_deletion_obstructed_by_directory_with_ignored_files() {
             fs::write(repo.path().join("thing/sibling.txt"), "precious-sibling\n").unwrap();
         }
 
-        let mut opts = repo.options();
-        opts.hide_all = true;
-        opts.hide_partially_staged = false;
+        let opts = repo.options().with_hide(HideMode::All);
 
         let err = staged_core::run(
             &opts,
@@ -1780,7 +1771,7 @@ fn hide_all_preserves_untracked_save_between_backup_and_hide_and_partial_hide_fa
     }
     struct ShouldNotRunCb;
     impl TaskCallback for ShouldNotRunCb {
-        fn run(&self, _files: &[String]) -> CallbackResult {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             panic!("tasks must not run after concurrent modification during hide");
         }
     }
@@ -1793,9 +1784,7 @@ fn hide_all_preserves_untracked_save_between_backup_and_hide_and_partial_hide_fa
     repo.git(&["add", "a.ts"]);
     repo.write("draft", "original\n");
 
-    let mut opts = repo.options();
-    opts.hide_all = true;
-    opts.hide_partially_staged = false;
+    let opts = repo.options().with_hide(HideMode::All);
     let sink = SaveOnBackupSink {
         draft_path: repo.path().join("draft"),
     };
@@ -1841,9 +1830,7 @@ fn hide_all_preserves_untracked_save_between_backup_and_hide_and_partial_hide_fa
         if can_unlink_in_readonly {
             fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
         } else {
-            let mut opts = repo2.options();
-            opts.hide_all = true;
-            opts.hide_partially_staged = false;
+            let opts = repo2.options().with_hide(HideMode::All);
             staged_core::run(
                 &opts,
                 &CallbackResolver {
@@ -1871,7 +1858,7 @@ fn hide_all_detects_post_index_change_hook_collision_without_losing_original() {
         marker: PathBuf,
     }
     impl TaskCallback for EditAndMarkCb {
-        fn run(&self, files: &[String]) -> CallbackResult {
+        fn run(&self, files: &[String], _cancel: &CancelToken) -> CallbackResult {
             for f in files {
                 let text = fs::read_to_string(f).unwrap();
                 fs::write(f, text.replace("staged", "FORMATTED")).unwrap();
@@ -1912,10 +1899,14 @@ fn hide_all_detects_post_index_change_hook_collision_without_losing_original() {
         repo.git(&["add", "a.ts"]);
         repo.write("draft", "user\n");
 
-        let mut opts = repo.options();
-        opts.hide_all = true;
-        opts.hide_partially_staged = false;
-        opts.revert = revert;
+        let opts = repo
+            .options()
+            .with_hide(HideMode::All)
+            .with_backup(if revert {
+                BackupMode::StashAndRevert
+            } else {
+                BackupMode::StashOnly
+            });
 
         let outcome = staged_core::run(
             &opts,
@@ -1956,7 +1947,7 @@ fn conflict_patch_ignores_textconv_and_applies_cleanly_including_binary() {
         repo_root: PathBuf,
     }
     impl TaskCallback for RecreateFilesCb {
-        fn run(&self, _files: &[String]) -> CallbackResult {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             fs::write(self.repo_root.join("draft.txt"), "task-text\n").unwrap();
             fs::write(self.repo_root.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
             CallbackResult {
@@ -1980,10 +1971,10 @@ fn conflict_patch_ignores_textconv_and_applies_cleanly_including_binary() {
     fs::write(repo.path().join("draft.txt"), orig_txt).unwrap();
     fs::write(repo.path().join("blob.bin"), &orig_bin).unwrap();
 
-    let mut opts = repo.options();
-    opts.hide_all = true;
-    opts.hide_partially_staged = false;
-    opts.stash = false;
+    let opts = repo
+        .options()
+        .with_hide(HideMode::All)
+        .with_backup(BackupMode::None);
 
     let outcome = staged_core::run(
         &opts,
@@ -2016,7 +2007,7 @@ fn repeated_no_stash_collisions_preserve_each_unique_recovery_patch() {
         content: &'static str,
     }
     impl TaskCallback for WriteDraftCb {
-        fn run(&self, _files: &[String]) -> CallbackResult {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             fs::write(&self.path, self.content).unwrap();
             CallbackResult {
                 success: true,
@@ -2032,10 +2023,10 @@ fn repeated_no_stash_collisions_preserve_each_unique_recovery_patch() {
     repo.git(&["add", "a.ts"]);
     repo.write("draft", "precious1\n");
 
-    let mut opts = repo.options();
-    opts.hide_all = true;
-    opts.hide_partially_staged = false;
-    opts.stash = false;
+    let opts = repo
+        .options()
+        .with_hide(HideMode::All)
+        .with_backup(BackupMode::None);
 
     let run1 = staged_core::run(
         &opts,
@@ -2110,8 +2101,7 @@ fn a_panic_in_the_event_sink_brings_hidden_edits_back() {
     repo.git(&["add", "a.ts"]);
     repo.write("a.ts", "staged\nunstaged\n");
     repo.write("draft", "precious\n");
-    let mut options = repo.options();
-    options.hide_all = true;
+    let options = repo.options().with_hide(HideMode::All);
     let rules = StaticRules::new(vec![writer("*.ts", "true")]);
 
     let run = || staged_core::run(&options, &rules, &PanicWhenHidden, &CancelToken::new());
@@ -2137,7 +2127,7 @@ fn no_revert_detects_obstructing_parent_file_symlink_and_inaccessible_dir() {
         kind: Obstruction,
     }
     impl TaskCallback for ObstructParentCb {
-        fn run(&self, _files: &[String]) -> CallbackResult {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             match self.kind {
                 Obstruction::RegularFile => {
                     fs::write(&self.data_path, "task-file\n").unwrap();
@@ -2194,10 +2184,10 @@ fn no_revert_detects_obstructing_parent_file_symlink_and_inaccessible_dir() {
             }
         }
 
-        let mut opts = repo.options();
-        opts.hide_all = true;
-        opts.hide_partially_staged = false;
-        opts.revert = false;
+        let opts = repo
+            .options()
+            .with_hide(HideMode::All)
+            .with_backup(BackupMode::StashOnly);
 
         let is_file = matches!(kind, Obstruction::RegularFile);
         #[cfg(unix)]
@@ -2254,7 +2244,7 @@ fn no_revert_detects_obstructing_parent_file_symlink_and_inaccessible_dir() {
 fn unix_batched_partial_merge_handles_overlong_prefixed_paths() {
     struct FormatTwoCb;
     impl TaskCallback for FormatTwoCb {
-        fn run(&self, files: &[String]) -> CallbackResult {
+        fn run(&self, files: &[String], _cancel: &CancelToken) -> CallbackResult {
             for f in files {
                 let text = fs::read_to_string(f).unwrap();
                 fs::write(f, text.replace("STAGED", "FORMATTED")).unwrap();
@@ -2350,7 +2340,7 @@ fn unix_batched_partial_merge_handles_overlong_prefixed_paths() {
 fn refusing_symlink_obstructed_hide_preserves_outside_file() {
     struct ShouldNotRunCb;
     impl TaskCallback for ShouldNotRunCb {
-        fn run(&self, _files: &[String]) -> CallbackResult {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             panic!("tasks must not run when tracked hide is obstructed by a symlink");
         }
     }
@@ -2392,13 +2382,9 @@ fn refusing_symlink_obstructed_hide_preserves_outside_file() {
     fs::remove_dir_all(repo_dir.join("sub")).unwrap();
     std::os::unix::fs::symlink("../outside", repo_dir.join("sub")).unwrap();
 
-    let mut opts = RunOptions {
-        cwd: repo_dir.clone(),
-        hide_all: true,
-        hide_partially_staged: false,
-        ..RunOptions::default()
-    };
-    opts.stash = true;
+    let opts = RunOptions::new(&repo_dir)
+        .with_hide(HideMode::All)
+        .with_backup(BackupMode::StashAndRevert);
 
     let err = staged_core::run(
         &opts,
@@ -2433,7 +2419,7 @@ fn hide_all_rejects_unreadable_untracked_file_and_cross_device_remove_failure() 
 
     struct ShouldNotRunCb;
     impl TaskCallback for ShouldNotRunCb {
-        fn run(&self, _files: &[String]) -> CallbackResult {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             panic!("tasks must not run when hiding an untracked file fails");
         }
     }
@@ -2450,9 +2436,7 @@ fn hide_all_rejects_unreadable_untracked_file_and_cross_device_remove_failure() 
 
     let root_can_read = fs::read(&secret).is_ok();
     if !root_can_read {
-        let mut opts = repo.options();
-        opts.hide_all = true;
-        opts.hide_partially_staged = false;
+        let opts = repo.options().with_hide(HideMode::All);
         let err = staged_core::run(
             &opts,
             &CallbackResolver {
@@ -2539,12 +2523,7 @@ fn hide_all_rejects_unreadable_untracked_file_and_cross_device_remove_failure() 
             fs::write(work.join("sub/draft"), "precious\n").unwrap();
             fs::set_permissions(work.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
 
-            let opts = RunOptions {
-                cwd: work.clone(),
-                hide_all: true,
-                hide_partially_staged: false,
-                ..RunOptions::default()
-            };
+            let opts = RunOptions::new(&work).with_hide(HideMode::All);
             let err = staged_core::run(
                 &opts,
                 &CallbackResolver {
@@ -2864,7 +2843,17 @@ fn fail_on_changes_sees_what_a_task_stages() {
         "git rm -q other.md",
         "echo new > new.md && git add new.md",
     ] {
-        for (stash, all) in [(true, false), (false, false), (false, true)] {
+        for (backup, selection) in [
+            (
+                BackupMode::StashAndRevert,
+                FileSelection::Staged { diff_filter: None },
+            ),
+            (
+                BackupMode::None,
+                FileSelection::Staged { diff_filter: None },
+            ),
+            (BackupMode::None, FileSelection::All),
+        ] {
             let repo = TempRepo::new("staged-change");
             repo.write("a.txt", "a\n");
             repo.write("other.md", "other\n");
@@ -2875,26 +2864,21 @@ fn fail_on_changes_sees_what_a_task_stages() {
             let mut command = sh_cmd(script);
             command.append_files = false;
             let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![command])]);
-            let options = RunOptions {
-                fail_on_changes: true,
-                fail_on_staged_changes: true,
-                stash,
-                all,
-                ..repo.options()
-            };
+            let options = repo
+                .options()
+                .with_change_policy(ChangePolicy::FailOnAny)
+                .with_backup(backup)
+                .with_selection(selection.clone());
             let outcome =
                 staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
-            let context = format!("{script}, stash: {stash}, all: {all}");
+            let context = format!("{script}, backup: {backup:?}, selection: {selection:?}");
             assert_eq!(outcome.status, RunStatus::FailedOnChanges, "{context}");
             assert_eq!(outcome.modified_files.len(), 1, "{context}");
-            if stash {
+            if backup == BackupMode::StashAndRevert {
                 assert_eq!(repo.git(&["ls-files", "--stage"]), index, "{context}");
                 assert_eq!(repo.read("other.md"), "other\n", "{context}");
                 // lint-staged accepts what a task stages with `--fail-on-changes`.
-                let lenient = RunOptions {
-                    fail_on_staged_changes: false,
-                    ..options
-                };
+                let lenient = options.with_change_policy(ChangePolicy::FailOnUnstaged);
                 let outcome =
                     staged_core::run(&lenient, &rules, &NoopEventSink, &CancelToken::new())
                         .unwrap();
@@ -2940,11 +2924,7 @@ fn staged_changes_are_noticed_without_a_checksum_in_the_index() {
     let mut command = sh_cmd("echo new > other.md && git add other.md");
     command.append_files = false;
     let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![command])]);
-    let options = RunOptions {
-        fail_on_changes: true,
-        fail_on_staged_changes: true,
-        ..repo.options()
-    };
+    let options = repo.options().with_change_policy(ChangePolicy::FailOnAny);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::FailedOnChanges);
     assert_eq!(repo.git_index_content("other.md"), "old\n");
@@ -3079,11 +3059,11 @@ fn a_run_ends_in_the_way_that_it_reports() {
         (RESETS, no_revert, allow, false, kept(&["EmptyCommit: end"]), false),
         (PASSES, revert, refuse, false, undone("FailedOnChanges", false), false),
         (PASSES, no_revert, refuse, false, kept(&["FailedOnChanges: task"]), false),
-        (OVERLAPS, no_revert, refuse, false, kept(&["FailedOnChanges: task"]), false),
+        (OVERLAPS, no_revert, refuse, false, kept(&["conflict: task", "FailedOnChanges: task"]), false),
         (FAILS, revert, allow, false, undone("TaskFailed", false), false),
         (FAILS, no_revert, allow, false, kept(&["TaskFailed: task"]), true),
         (FAILS, no_revert, refuse, false, kept(&["TaskFailed: task"]), false),
-        (FAILS_AND_OVERLAPS, no_revert, allow, false, kept(&["TaskFailed: task"]), true),
+        (FAILS_AND_OVERLAPS, no_revert, allow, false, kept(&["conflict: task", "TaskFailed: task"]), true),
         (FAILS_AND_RESETS, no_revert, allow, false, kept(&["TaskFailed: end"]), false),
         (PASSES, revert, allow, true, undone("Cancelled", false), false),
         (PASSES, no_revert, allow, true, kept(&["Cancelled: task"]), false),
@@ -3093,9 +3073,18 @@ fn a_run_ends_in_the_way_that_it_reports() {
             "{script}, revert: {reverts}, fail on changes: {fail_on_changes}, cancel: {cancels}"
         );
         let repo = repo_with_edits("ends");
-        let mut options = repo.options();
-        options.revert = reverts;
-        options.fail_on_changes = fail_on_changes;
+        let options = repo
+            .options()
+            .with_backup(if reverts {
+                BackupMode::StashAndRevert
+            } else {
+                BackupMode::StashOnly
+            })
+            .with_change_policy(if fail_on_changes {
+                ChangePolicy::FailOnUnstaged
+            } else {
+                ChangePolicy::Stage
+            });
         // The second command never starts when the run is cancelled.
         let mut rule = writer("*.ts", script);
         rule.steps.push(vec![sh_cmd("true")]);
@@ -3151,14 +3140,17 @@ fn a_run_whose_config_fails_ends_in_the_way_that_it_reports() {
             Err(ResolveError::Custom("broken".to_owned()))
         }
     }
-    for (stash, reverts) in [(true, true), (true, false), (false, false)] {
+    for backup in [
+        BackupMode::StashAndRevert,
+        BackupMode::StashOnly,
+        BackupMode::None,
+    ] {
+        let stash = backup != BackupMode::None;
         let repo = repo_with_edits("config-fails");
         repo.write("b.ts", "b\n");
         repo.git(&["add", "b.ts"]);
         repo.git(&["commit", "-q", "-m", "b", "b.ts"]);
-        let mut options = repo.options();
-        options.stash = stash;
-        options.revert = reverts;
+        let options = repo.options().with_backup(backup);
         let sink = EndReport {
             path: repo.path().join("a.ts"),
             seen: Mutex::default(),
@@ -3221,12 +3213,13 @@ fn repo_with_filter(label: &str) -> TempRepo {
     repo
 }
 
-fn run_on_a(repo: &TempRepo, script: &str, options: RunOptions) -> Result<RunOutcome, EngineError> {
+fn run_on_a(
+    repo: &TempRepo,
+    script: &str,
+    mut options: RunOptions,
+) -> Result<RunOutcome, EngineError> {
     let rules = StaticRules::new(vec![StaticRule::new("a.ts", vec![sh_cmd(script)])]);
-    let options = RunOptions {
-        cwd: repo.path().to_path_buf(),
-        ..options
-    };
+    options.cwd = repo.path().to_path_buf();
     staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
 }
 
@@ -3365,10 +3358,11 @@ fn a_rollback_tries_again_when_the_filter_is_back() {
             repo.git(&["add", "tool.sh"]);
         }
         let script = format!("rm -f tool.sh; {CHANGE_ALL}; exit 1");
-        let options = RunOptions {
-            hide_all,
-            ..RunOptions::default()
-        };
+        let options = RunOptions::default().with_hide(if hide_all {
+            HideMode::All
+        } else {
+            HideMode::PartiallyStaged
+        });
         let outcome = run_on_a(&repo, &script, options).unwrap();
         assert_eq!(outcome.status, RunStatus::TaskFailed);
         for file in ["b.ts", "c.bin", "z.ts"] {
@@ -3404,10 +3398,7 @@ fn an_error_undoes_nothing_without_revert() {
     repo.git(&["add", "z.ts"]);
     repo.write("z.ts", "staged\nunstaged\n");
     let script = "rm tool.sh; for f in a.ts b.ts c.bin; do echo task >> $f; done; exit 1";
-    let options = RunOptions {
-        revert: false,
-        ..RunOptions::default()
-    };
+    let options = RunOptions::default().with_backup(BackupMode::StashOnly);
     run_on_a(&repo, script, options).expect_err("Git cannot compare `c.bin`");
     for (file, content) in [
         ("a.ts", "staged\ntask\n"),

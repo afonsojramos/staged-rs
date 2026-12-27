@@ -12,9 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use staged_core::{
-    Access, CacheMode, CallbackResult, CancelToken, CommandResolver, CommandSpec, Event, EventSink,
-    FilePatterns, NoopEventSink, ResolveContext, ResolveError, ResolvedTask, RunOptions,
-    RunOutcome, RunStatus, StaticRule, StaticRules, TaskAction, TaskCallback,
+    Access, BackupMode, CacheMode, CallbackResult, CancelToken, ChangePolicy, CommandResolver,
+    CommandSpec, Event, EventSink, FilePatterns, HideMode, NoopEventSink, ResolveContext,
+    ResolveError, ResolvedTask, RunOptions, RunOutcome, RunStatus, StaticRule, StaticRules,
+    TaskAction, TaskCallback,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -97,11 +98,7 @@ impl Fixture {
     }
 
     fn options(&self) -> RunOptions {
-        RunOptions {
-            cwd: self.root.clone(),
-            cache: CacheMode::All,
-            ..RunOptions::default()
-        }
+        RunOptions::new(&self.root).with_cache(CacheMode::All)
     }
 
     fn run(&self, rules: &[(&str, &str)]) -> RunOutcome {
@@ -209,10 +206,7 @@ fn a_retry_of_the_same_state_skips_what_passed() {
     assert_eq!(fx.git(&["for-each-ref", "refs/staged-backup/"]), "");
 
     // By default, only rules with inputs are skipped.
-    let options = RunOptions {
-        cache: CacheMode::default(),
-        ..fx.options()
-    };
+    let options = fx.options().with_cache(CacheMode::default());
     run_with(&options, &[("*.txt", &check)]);
     assert_eq!(fx.runs("check"), 2);
 }
@@ -382,10 +376,7 @@ fn chunk_size_and_directory_run_the_task_again() {
     fx.write("b.txt", "staged\n");
     fx.git(&["add", "b.txt"]);
     let single = fx.tool("single", r#"test "$#" -eq 1"#);
-    let chunks = RunOptions {
-        max_arg_length: Some(1),
-        ..fx.options()
-    };
+    let chunks = fx.options().with_max_arg_length(1);
     let passed = run_with(&chunks, &[("*.txt", &single)]);
     assert_eq!(passed.status, RunStatus::Success);
     let together = fx.run(&[("*.txt", &single)]);
@@ -398,10 +389,11 @@ fn chunk_size_and_directory_run_the_task_again() {
 fn a_run_with_changes_from_elsewhere_is_not_remembered() {
     for hide_all in [false, true] {
         let fx = Fixture::new("generates");
-        let options = RunOptions {
-            hide_all,
-            ..fx.options()
-        };
+        let options = fx.options().with_hide(if hide_all {
+            HideMode::All
+        } else {
+            HideMode::PartiallyStaged
+        });
         let generate = fx.tool("generate", "echo x > generated.ts");
         let outcome = run_with(&options, &[("*.txt", &generate)]);
         assert_eq!(outcome.status, RunStatus::Success);
@@ -475,10 +467,7 @@ fn an_untracked_file_that_appears_with_hide_all_is_not_remembered() {
     fx.write("notes.md", "notes\n");
     let check = fx.tool("check", "test -e helper.ts");
     let list = rules(&[("*.txt", &check)]);
-    let options = RunOptions {
-        hide_all: true,
-        ..fx.options()
-    };
+    let options = fx.options().with_hide(HideMode::All);
     let sink = AfterHiding(|| fx.write("helper.ts", "x\n"));
     let first = staged_core::run(&options, &list, &sink, &CancelToken::new()).unwrap();
     assert_eq!(first.status, RunStatus::Success);
@@ -497,10 +486,7 @@ fn hide_all_remembers_checks_but_not_generators() {
         "flaky",
         &format!("sleep 0.2; test -e '{}'", shell_path(&flag)),
     );
-    let options = RunOptions {
-        hide_all: true,
-        ..fx.options()
-    };
+    let options = fx.options().with_hide(HideMode::All);
     let next_to_flaky = |command: &str| {
         let list = vec![
             lint_staged_rule("*.txt", command),
@@ -533,10 +519,7 @@ fn a_failure_counts_for_every_rule_with_the_same_command() {
         &format!("test ! -e '{0}' && touch '{0}'", shell_path(&seen)),
     );
     let list = [("*.txt", once.as_str()), ("a.*", once.as_str())];
-    let options = RunOptions {
-        concurrency: 1,
-        ..fx.options()
-    };
+    let options = fx.options().with_concurrency(1);
     assert_eq!(run_with(&options, &list).status, RunStatus::TaskFailed);
     assert_eq!(run_with(&options, &list).status, RunStatus::TaskFailed);
 }
@@ -559,10 +542,7 @@ fn a_failure_removes_an_earlier_pass() {
             StaticRules::new(vec![writer("*.txt", first), writer("a.*", &second)])
         };
         let run = |cache, list: &StaticRules| {
-            let options = RunOptions {
-                cache,
-                ..fx.options()
-            };
+            let options = fx.options().with_cache(cache);
             staged_core::run(&options, list, &NoopEventSink, &CancelToken::new()).unwrap()
         };
         let rules = list(&first);
@@ -636,10 +616,7 @@ fn edits_to_visible_files_and_options_run_the_task_again() {
     assert_eq!(fx.runs("check"), 4, "second visible edit");
 
     // The same edit is not visible once it is hidden, so it cannot matter there.
-    let hidden = RunOptions {
-        hide_all: true,
-        ..fx.options()
-    };
+    let hidden = fx.options().with_hide(HideMode::All);
     run_with(&hidden, &[("*.txt", &check)]);
     fx.write("other.md", "wip 3\n");
     fx.write("notes", "three\n");
@@ -648,23 +625,18 @@ fn edits_to_visible_files_and_options_run_the_task_again() {
 
     // Different arguments, path style, or environment.
     fx.run(&[("*.txt", &format!("{check} --strict"))]);
-    let relative = RunOptions {
-        relative: true,
-        ..fx.options()
-    };
+    let relative = fx.options().with_relative(true);
     run_with(&relative, &[("*.txt", &check)]);
-    let environment = RunOptions {
-        task_env: vec![("LINT_MODE".into(), "strict".into())],
-        ..fx.options()
-    };
+    let environment = fx
+        .options()
+        .with_task_env(vec![("LINT_MODE".into(), "strict".into())]);
     run_with(&environment, &[("*.txt", &check)]);
     assert_eq!(fx.runs("check"), 8);
 
     // Color settings differ between a terminal and an IDE, and change nothing else.
-    let colors = RunOptions {
-        task_env: vec![("FORCE_COLOR".into(), "true".into())],
-        ..fx.options()
-    };
+    let colors = fx
+        .options()
+        .with_task_env(vec![("FORCE_COLOR".into(), "true".into())]);
     fx.run(&[("*.txt", &check)]);
     let before = fx.runs("check");
     run_with(&colors, &[("*.txt", &check)]);
@@ -752,7 +724,7 @@ fn a_rule_without_inputs_is_only_skipped_when_nothing_that_runs_can_write() {
 fn host_callbacks_always_run() {
     struct Count(Arc<Mutex<usize>>);
     impl TaskCallback for Count {
-        fn run(&self, _files: &[String]) -> CallbackResult {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             *self.0.lock().unwrap() += 1;
             CallbackResult {
                 success: true,
@@ -814,10 +786,11 @@ fn unobservable_repositories_turn_the_cache_off() {
         }
         let sink = Reasons::default();
         for _ in 0..2 {
-            let options = RunOptions {
-                hide_all,
-                ..fx.options()
-            };
+            let options = fx.options().with_hide(if hide_all {
+                HideMode::All
+            } else {
+                HideMode::PartiallyStaged
+            });
             let list = rules(&[("*.txt", &check)]);
             staged_core::run(&options, &list, &sink, &CancelToken::new()).unwrap();
         }
@@ -834,10 +807,7 @@ fn run_with_inputs(fx: &Fixture, command: &str, inputs: &[&str], pass_files: boo
         ..lint_staged_rule("*.txt", command)
     };
     rule.steps[0][0].append_files = pass_files;
-    let options = RunOptions {
-        cache: CacheMode::default(),
-        ..fx.options()
-    };
+    let options = fx.options().with_cache(CacheMode::default());
     let rules = StaticRules::new(vec![rule]);
     staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap()
 }
@@ -1096,11 +1066,7 @@ fn every_file_that_a_pattern_selects_is_an_input() {
                 ..lint_staged_rule("*", &check)
             };
             rule.steps[0][0].append_files = false;
-            let options = RunOptions {
-                cwd: fx.root.join(dir),
-                cache: CacheMode::default(),
-                ..fx.options()
-            };
+            let options = RunOptions::new(fx.root.join(dir)).with_cache(CacheMode::default());
             let rules = StaticRules::new(vec![rule]);
             staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap()
         };
@@ -1168,10 +1134,7 @@ fn a_rule_that_is_never_skipped_says_why() {
             inputs: inputs.iter().map(|input| (*input).to_owned()).collect(),
             ..lint_staged_rule("*.txt", &check)
         };
-        let options = RunOptions {
-            cache: CacheMode::default(),
-            ..fx.options()
-        };
+        let options = fx.options().with_cache(CacheMode::default());
         let sink = Reasons::default();
         let rules = StaticRules::new(vec![rule]);
         for _ in 0..2 {
@@ -1235,10 +1198,7 @@ fn a_rule_that_writes_always_runs() {
         inputs: vec!["a.txt".into()],
         ..lint_staged_rule("*.txt", &generate)
     }]);
-    let options = RunOptions {
-        cache: CacheMode::default(),
-        ..fx.options()
-    };
+    let options = fx.options().with_cache(CacheMode::default());
     for _ in 0..3 {
         staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     }
@@ -1368,10 +1328,7 @@ fn a_file_that_becomes_a_link_during_the_run_or_unnoticed_counts() {
     let fx = new("link-by-fixer");
     let check_command = fx.tool("check", check);
     let link = fx.tool("link", "rm src/ext && ln -s ../../outside src/ext");
-    let options = RunOptions {
-        cache: CacheMode::default(),
-        ..fx.options()
-    };
+    let options = fx.options().with_cache(CacheMode::default());
     let checks = || check_rule("*.txt", &check_command, &["src/**/*.ts"]);
     assert_eq!(
         run_rules(&options, vec![checks()]).status,
@@ -1439,21 +1396,21 @@ fn a_check_that_changes_a_file_is_not_remembered() {
         "cat ../outside/check.runs > other.md; git add other.md",
     );
     let fails = fx.tool("fails", "sleep 0.2; exit 1");
-    let options = RunOptions {
-        cache: CacheMode::default(),
-        fail_on_changes: true,
-        fail_on_staged_changes: true,
-        ..fx.options()
-    };
+    let options = fx
+        .options()
+        .with_cache(CacheMode::default())
+        .with_change_policy(ChangePolicy::FailOnAny);
     let rule = || check_rule("*.txt", &check, &["a.txt"]);
     // Without `fail_on_changes`, it passes, and also with it alone, because it stages the change.
-    for (fail_on_changes, stash) in [(false, true), (true, true), (true, false)] {
-        let lenient = RunOptions {
-            fail_on_changes,
-            fail_on_staged_changes: false,
-            stash,
-            ..options.clone()
-        };
+    for (change_policy, backup) in [
+        (ChangePolicy::Stage, BackupMode::StashAndRevert),
+        (ChangePolicy::FailOnUnstaged, BackupMode::StashAndRevert),
+        (ChangePolicy::FailOnUnstaged, BackupMode::None),
+    ] {
+        let lenient = options
+            .clone()
+            .with_change_policy(change_policy)
+            .with_backup(backup);
         let outcome = run_rules(&lenient, vec![rule()]);
         assert_eq!(outcome.status, RunStatus::Success);
     }
@@ -1484,11 +1441,10 @@ fn a_change_to_a_hidden_file_reaches_the_rules_without_inputs() {
     );
     let check = fx.tool("check", "! grep -q BAD a.txt");
     let list = [("a.*", generate.as_str()), ("*.txt", check.as_str())];
-    let options = RunOptions {
-        concurrency: 1,
-        continue_on_error: true,
-        ..fx.options()
-    };
+    let options = fx
+        .options()
+        .with_concurrency(1)
+        .with_continue_on_error(true);
     assert_eq!(run_with(&options, &list).status, RunStatus::TaskFailed);
     fs::write(&bad, "").unwrap();
     assert_eq!(run_with(&options, &list).status, RunStatus::TaskFailed);
@@ -1516,10 +1472,7 @@ fn a_skipped_check_runs_after_all_when_a_generator_changes_its_inputs() {
             ..lint_staged_rule("*.txt", &generate)
         },
     ]);
-    let options = RunOptions {
-        cache: CacheMode::default(),
-        ..fx.options()
-    };
+    let options = fx.options().with_cache(CacheMode::default());
     let run = || staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     fx.write("x.log", "x\n");
     fx.git(&["add", "x.log"]);
@@ -1572,10 +1525,7 @@ fn inputs_that_cannot_be_trusted_run_the_rule_every_time() {
             .unwrap()
             .status
     };
-    let with = |cache| RunOptions {
-        cache,
-        ..fx.options()
-    };
+    let with = |cache| fx.options().with_cache(cache);
     assert_eq!(run(with(CacheMode::Inputs)), RunStatus::Success);
     fs::write(&broken, "").unwrap();
     assert_eq!(run(with(CacheMode::Inputs)), RunStatus::Success);
@@ -1624,10 +1574,7 @@ fn a_check_with_inputs_is_decided_after_its_fixers() {
             ..lint_staged_rule("*.txt", &fix)
         },
     ]);
-    let options = RunOptions {
-        cache: CacheMode::default(),
-        ..fx.options()
-    };
+    let options = fx.options().with_cache(CacheMode::default());
     let run = || {
         fx.write("a.txt", "raw\n");
         fx.git(&["add", "a.txt"]);
@@ -1676,10 +1623,7 @@ fn a_check_whose_turn_comes_early_is_decided_last_too() {
     fx.write("other.md", "good\n");
     let generate = fx.tool("generate", "sleep 0.2; echo BAD > other.md");
     let check = fx.tool("check", "! grep -q BAD other.md");
-    let options = RunOptions {
-        cache: CacheMode::default(),
-        ..fx.options()
-    };
+    let options = fx.options().with_cache(CacheMode::default());
     let checks = || check_rule("*.txt", &check, &["other.md"]);
     assert_eq!(
         run_rules(&options, vec![checks()]).status,
@@ -1725,10 +1669,7 @@ fn multiple_inputs_rules_share_snapshot_and_invalidate_after_writer() {
     let check1 = fx.tool("check1", "! grep -q BAD shared.json");
     let check2 = fx.tool("check2", "! grep -q BAD shared.json");
     let check3 = fx.tool("check3", "! grep -q BAD shared.json");
-    let options = RunOptions {
-        cache: CacheMode::default(),
-        ..fx.options()
-    };
+    let options = fx.options().with_cache(CacheMode::default());
     let make_checks = || {
         vec![
             check_rule("*.txt", &check1, &["shared.json", "*.txt"]),
@@ -1782,11 +1723,10 @@ fn check_without_digest_invalidates_shared_snapshot_for_following_check() {
     fx.write("src/ok.ts", "export const ok = 3;\n");
 
     let check2 = fx.tool("check2", "! test -f src/bad.ts");
-    let options = RunOptions {
-        cache: CacheMode::default(),
-        concurrency: 1,
-        ..fx.options()
-    };
+    let options = fx
+        .options()
+        .with_cache(CacheMode::default())
+        .with_concurrency(1);
 
     // Warm `check2` on the staged state (without `src/bad.ts`).
     assert_eq!(
@@ -1918,8 +1858,8 @@ fn random_histories_end_like_runs_without_the_cache() {
             }
             let mut options = fx.options();
             match random.below(4) {
-                0 => options.hide_unstaged = true,
-                1 => options.hide_all = true,
+                0 => options.hide = HideMode::Unstaged,
+                1 => options.hide = HideMode::All,
                 _ => {}
             }
 
@@ -1933,14 +1873,9 @@ fn random_histories_end_like_runs_without_the_cache() {
             assert!(status.success());
 
             let with_cache = run_with(&options, &list);
-            let without = run_with(
-                &RunOptions {
-                    cwd: copy.clone(),
-                    cache: CacheMode::default(),
-                    ..options
-                },
-                &list,
-            );
+            let mut without_opts = options.with_cache(CacheMode::default());
+            without_opts.cwd = copy.clone();
+            let without = run_with(&without_opts, &list);
             assert_eq!(with_cache.status, without.status, "{context}");
             assert_eq!(
                 fx.git(&["ls-files", "-s"]),

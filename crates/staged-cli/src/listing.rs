@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use crate::config::{
-    CANDIDATE_FILES, ConfigError, ConfigFile, Content, LoadOptions, relative_slash_path,
-};
+use staged_core::relative_slash_path;
+
+use crate::config::{CANDIDATE_FILES, ConfigError, ConfigFile, Content, LoadOptions};
 use crate::git;
 
 type Listed = Result<Vec<Arc<ConfigFile>>, String>;

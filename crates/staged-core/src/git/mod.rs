@@ -14,9 +14,9 @@ mod shield;
 #[path = "shield_windows.rs"]
 mod shield;
 mod stage;
-mod vault;
+pub(crate) mod vault;
 
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -24,52 +24,28 @@ use std::process::{Command, Output, Stdio};
 #[cfg(any(unix, windows))]
 use std::sync::Arc;
 
-use thiserror::Error;
-
 use crate::CancelToken;
 
 /// Overwrite the listed files with their content in the index.
 const CHECK_OUT: &[&str] = &["checkout-index", "-f", "-z", "--stdin"];
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum GitError {
-    #[error("failed to spawn git: {0}")]
-    Spawn(#[from] std::io::Error),
-    #[error("not inside a git working tree")]
+    Spawn(std::io::Error),
     NotARepo,
-    #[error("another staged run is already active in this worktree (lock: {0})")]
     AlreadyLocked(PathBuf),
-    #[error(
-        "another staged run holds {0}. This filesystem has no file locks, so a crashed run leaves \
-         that file behind. If no staged run is active, delete it"
-    )]
     LockMarkerExists(PathBuf),
-    #[error("cannot open the run lock {path}: {source}. Fix its permissions or delete it")]
     LockUnavailable {
         path: PathBuf,
-        #[source]
         source: std::io::Error,
     },
-    #[error(
-        "Git deleted the index it passed to this hook ({0}), so its commit was aborted. Task \
-         changes were not staged"
-    )]
     IndexDiscarded(PathBuf),
-    #[error("cannot change the index {path} that Git made for this commit: {source}")]
     IndexNotWritten {
         path: PathBuf,
-        #[source]
         source: std::io::Error,
     },
     /// A task changed the index, and something kept it locked during the rollback.
-    #[error(
-        "the index is not back as it was, because it still has what a task staged for {}: \
-         {source}\nWhen no other Git command is running, delete {lock} if it still exists, and \
-         run for each of these files in the root of the repository: git reset -q {index_tree} -- \
-         <file>",
-        shorten(.paths)
-    )]
     IndexNotRestored {
         lock: PathBuf,
         /// Tree of the index before the run.
@@ -80,12 +56,6 @@ pub enum GitError {
         source: Box<Self>,
     },
     /// Git could not write these files during the rollback, for example because of a broken filter.
-    #[error(
-        "the rollback could not restore {}: {source}\nGit still has the content from before the \
-         run. When Git can write these files again, run for each of them in the root of the \
-         repository: git restore --source={tree} -- <file>",
-        shorten(.paths)
-    )]
     FilesNotRestored {
         /// Tree of the working tree before the run.
         tree: String,
@@ -94,13 +64,6 @@ pub enum GitError {
     },
     /// Git could not tell during the rollback whether the tasks changed these files, for example
     /// because of a broken filter. They are as the tasks left them.
-    #[error(
-        "the rollback left {} as the tasks did, because Git cannot tell what changed: \
-         {source}\nWhen Git can read these files again, run for each of them in the root of the \
-         repository:\n  to see the changes: git diff {tree} -- <file>\n  to undo them: \
-         git restore --source={tree} -- <file>",
-        some_files(.paths)
-    )]
     ChangesUnknown {
         /// Tree of the working tree before the run.
         tree: String,
@@ -109,38 +72,170 @@ pub enum GitError {
         source: Box<Self>,
     },
     /// The next run tries again.
-    #[error(
-        "the rollback could not bring back the untracked files {}: {source}\nThey are in {vault} \
-         (names in manifest.txt)",
-        shorten(.paths)
-    )]
     UntrackedNotRestored {
         vault: PathBuf,
         paths: Vec<String>,
         source: std::io::Error,
     },
     /// More than one part of a rollback failed.
-    #[error("{}", lines(.0))]
     Several(Vec<Self>),
-    #[error("repository has unmerged index entries; resolve conflicts before running: {0:?}")]
     UnmergedEntries(Vec<String>),
-    #[error(
-        "cannot hide tracked path `{path}` because `{obstruction}` obstructs it on disk; \
-         move or remove the obstruction before retrying"
-    )]
-    UnsafeHideObstruction { path: String, obstruction: String },
-    #[error(
-        "untracked file `{path}` changed between backup and hiding; aborting to preserve the newer version"
-    )]
-    ConcurrentModification { path: String },
-    #[error("git command failed (`git {cmd}` {}): {stderr}", ending(*.code))]
+    UnsafeHideObstruction {
+        path: String,
+        obstruction: String,
+    },
+    ConcurrentModification {
+        path: String,
+    },
     CommandFailed {
         cmd: String,
         code: Option<i32>,
         stderr: String,
     },
-    #[error("invalid UTF-8 in git output: {0}")]
-    InvalidUtf8(#[from] std::string::FromUtf8Error),
+    InvalidUtf8(std::string::FromUtf8Error),
+}
+
+impl fmt::Display for GitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Spawn(err) => write!(f, "failed to spawn git: {err}"),
+            Self::NotARepo => f.write_str("not inside a git working tree"),
+            Self::AlreadyLocked(path) => write!(
+                f,
+                "another staged run is already active in this worktree (lock: {})",
+                path.display()
+            ),
+            Self::LockMarkerExists(path) => write!(
+                f,
+                "another staged run holds {}. This filesystem has no file locks, so a crashed run \
+                 leaves that file behind. If no staged run is active, delete it",
+                path.display()
+            ),
+            Self::LockUnavailable { path, source } => write!(
+                f,
+                "cannot open the run lock {}: {source}. Fix its permissions or delete it",
+                path.display()
+            ),
+            Self::IndexDiscarded(path) => write!(
+                f,
+                "Git deleted the index it passed to this hook ({}), so its commit was aborted. \
+                 Task changes were not staged",
+                path.display()
+            ),
+            Self::IndexNotWritten { path, source } => write!(
+                f,
+                "cannot change the index {} that Git made for this commit: {source}",
+                path.display()
+            ),
+            Self::IndexNotRestored {
+                lock,
+                index_tree,
+                paths,
+                source,
+            } => write!(
+                f,
+                "the index is not back as it was, because it still has what a task staged for {}: \
+                 {source}\nWhen no other Git command is running, delete {} if it still exists, and \
+                 run for each of these files in the root of the repository: git reset -q \
+                 {index_tree} -- <file>",
+                shorten(paths),
+                lock.display()
+            ),
+            Self::FilesNotRestored {
+                tree,
+                paths,
+                source,
+            } => write!(
+                f,
+                "the rollback could not restore {}: {source}\nGit still has the content from \
+                 before the run. When Git can write these files again, run for each of them in \
+                 the root of the repository: git restore --source={tree} -- <file>",
+                shorten(paths)
+            ),
+            Self::ChangesUnknown {
+                tree,
+                paths,
+                source,
+            } => write!(
+                f,
+                "the rollback left {} as the tasks did, because Git cannot tell what changed: \
+                 {source}\nWhen Git can read these files again, run for each of them in the root \
+                 of the repository:\n  to see the changes: git diff {tree} -- <file>\n  to undo \
+                 them: git restore --source={tree} -- <file>",
+                some_files(paths)
+            ),
+            Self::UntrackedNotRestored {
+                vault,
+                paths,
+                source,
+            } => write!(
+                f,
+                "the rollback could not bring back the untracked files {}: {source}\nThey are in \
+                 {} (names in manifest.txt)",
+                shorten(paths),
+                vault.display()
+            ),
+            Self::Several(errors) => f.write_str(&lines(errors)),
+            Self::UnmergedEntries(paths) => write!(
+                f,
+                "repository has unmerged index entries; resolve conflicts before running: {paths:?}"
+            ),
+            Self::UnsafeHideObstruction { path, obstruction } => write!(
+                f,
+                "cannot hide tracked path `{path}` because `{obstruction}` obstructs it on disk; \
+                 move or remove the obstruction before retrying"
+            ),
+            Self::ConcurrentModification { path } => write!(
+                f,
+                "untracked file `{path}` changed between backup and hiding; aborting to preserve \
+                 the newer version"
+            ),
+            Self::CommandFailed { cmd, code, stderr } => {
+                write!(
+                    f,
+                    "git command failed (`git {cmd}` {}): {stderr}",
+                    ending(*code)
+                )
+            }
+            Self::InvalidUtf8(err) => write!(f, "invalid UTF-8 in git output: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for GitError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn(err) => Some(err),
+            Self::LockUnavailable { source, .. }
+            | Self::IndexNotWritten { source, .. }
+            | Self::UntrackedNotRestored { source, .. } => Some(source),
+            Self::IndexNotRestored { source, .. }
+            | Self::FilesNotRestored { source, .. }
+            | Self::ChangesUnknown { source, .. } => Some(source),
+            Self::InvalidUtf8(err) => Some(err),
+            Self::NotARepo
+            | Self::AlreadyLocked(_)
+            | Self::LockMarkerExists(_)
+            | Self::IndexDiscarded(_)
+            | Self::Several(_)
+            | Self::UnmergedEntries(_)
+            | Self::UnsafeHideObstruction { .. }
+            | Self::ConcurrentModification { .. }
+            | Self::CommandFailed { .. } => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for GitError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Spawn(err)
+    }
+}
+
+impl From<std::string::FromUtf8Error> for GitError {
+    fn from(err: std::string::FromUtf8Error) -> Self {
+        Self::InvalidUtf8(err)
+    }
 }
 
 /// The first files of a list that can be long.
@@ -175,7 +270,7 @@ fn lines(errors: &[GitError]) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub struct Git {
+pub(crate) struct Git {
     cwd: PathBuf,
     index_file: Option<PathBuf>,
     no_optional_locks: bool,
@@ -184,7 +279,7 @@ pub struct Git {
 }
 
 impl Git {
-    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(cwd: impl Into<PathBuf>) -> Self {
         Self {
             cwd: cwd.into(),
             index_file: None,
@@ -196,7 +291,7 @@ impl Git {
 
     /// Return a clone targeting an alternate index file (`GIT_INDEX_FILE`).
     #[must_use]
-    pub fn with_index(&self, index_file: impl Into<PathBuf>) -> Self {
+    pub(crate) fn with_index(&self, index_file: impl Into<PathBuf>) -> Self {
         Self {
             index_file: Some(index_file.into()),
             ..self.clone()
@@ -250,7 +345,11 @@ impl Git {
     }
 
     /// Run a git command and return raw output without failing on non-zero exit.
-    pub fn raw(&self, args: &[&str], stdin_bytes: Option<&[u8]>) -> Result<Output, GitError> {
+    pub(crate) fn raw(
+        &self,
+        args: &[&str],
+        stdin_bytes: Option<&[u8]>,
+    ) -> Result<Output, GitError> {
         self.output(self.build_cmd(args), stdin_bytes, Stdio::piped())
     }
 
@@ -294,12 +393,12 @@ impl Git {
     }
 
     /// Run a git command and require exit code 0, returning stdout bytes.
-    pub fn run(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
+    pub(crate) fn run(&self, args: &[&str]) -> Result<Vec<u8>, GitError> {
         self.run_with_stdin(args, None)
     }
 
     /// Run a git command with optional stdin bytes and require exit code 0.
-    pub fn run_with_stdin(
+    pub(crate) fn run_with_stdin(
         &self,
         args: &[&str],
         stdin_bytes: Option<&[u8]>,
@@ -351,7 +450,7 @@ impl Git {
             .collect()
     }
 
-    pub fn run_string(&self, args: &[&str]) -> Result<String, GitError> {
+    pub(crate) fn run_string(&self, args: &[&str]) -> Result<String, GitError> {
         let bytes = self.run(args)?;
         Ok(String::from_utf8(bytes)?
             .trim_end_matches(['\r', '\n'])

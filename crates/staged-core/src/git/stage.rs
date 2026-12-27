@@ -17,12 +17,12 @@ const PATHSPEC_ADD_LIMIT: usize = 100;
 
 impl GitSession {
     /// The changed files that count. `git commit <paths>` only takes the files that rules matched.
-    pub fn part_of_commit(
+    pub(crate) fn part_of_commit(
         &self,
         changed: &[String],
         targeted_files: &BTreeSet<String>,
     ) -> Vec<String> {
-        let all = self.default_index.is_none();
+        let all = self.commit_indexes.default_index.is_none();
         changed
             .iter()
             .filter(|path| all || targeted_files.contains(*path))
@@ -46,8 +46,8 @@ impl GitSession {
             paths.retain(|path| {
                 // With `--all` or `--diff`, rules also match files outside a `git commit <paths>`,
                 // which can have something else staged for a later commit.
-                let is_outside = self.chooses_files
-                    && self.default_index.is_some()
+                let is_outside = self.policy.chooses_files
+                    && self.commit_indexes.default_index.is_some()
                     && !self.snapshot.status.staged.contains(path);
                 !is_outside && !drafts.contains(path.as_str())
             });
@@ -63,7 +63,7 @@ impl GitSession {
             })?;
         }
         let self_staged = to_stage(&by_tasks.self_staged);
-        if let Some(default_index) = &self.default_index
+        if let Some(default_index) = &self.commit_indexes.default_index
             && !(unstaged.is_empty() && self_staged.is_empty())
         {
             self.edit_index(&self.git.with_index(default_index), |git| {
@@ -143,7 +143,8 @@ impl GitSession {
     /// `git add` on a draft.
     fn unstage(&self, git: &Git, paths: &[&str]) -> Result<(), GitError> {
         let Some(tree) = self
-            .pre_task_index_tree
+            .baseline
+            .index_tree
             .as_deref()
             .filter(|_| !paths.is_empty())
         else {
@@ -178,10 +179,10 @@ impl GitSession {
     /// Files that only have unstaged changes, which the tasks saw. Staging what a task changed
     /// there would stage the changes of the user too, and the file is not part of the commit.
     pub(super) fn drafts(&self) -> HashSet<&str> {
-        if !self.chooses_files {
+        if !self.policy.chooses_files {
             return HashSet::new();
         }
-        let hidden: HashSet<&String> = self.hidden_paths.iter().collect();
+        let hidden: HashSet<&String> = self.hidden.paths.iter().collect();
         self.snapshot
             .status
             .unstaged_tracked

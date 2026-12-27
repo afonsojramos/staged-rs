@@ -18,18 +18,19 @@ impl GitSession {
     /// `hide_partially_staged` is `true`, hides only partially-staged files.
     /// Works even when `stash_enabled` is `false` (`--no-stash`), using an unpinned scratch
     /// snapshot so tasks still see only the staged hunks of partially-staged files.
-    pub fn hide_unstaged(
+    pub(crate) fn hide_unstaged(
         &mut self,
         hide_partially_staged: bool,
         hide_all_unstaged: bool,
     ) -> Result<usize, GitError> {
-        let hide_tracked = hide_partially_staged || hide_all_unstaged || self.include_untracked;
-        if self.hidden || !hide_tracked {
+        let hide_tracked =
+            hide_partially_staged || hide_all_unstaged || self.policy.include_untracked;
+        if self.hidden.active || !hide_tracked {
             return Ok(0);
         }
 
         let paths_to_hide = self.tracked_paths_to_hide(hide_partially_staged, hide_all_unstaged);
-        let untracked_to_hide: Vec<String> = if self.include_untracked {
+        let untracked_to_hide: Vec<String> = if self.policy.include_untracked {
             self.snapshot.status.untracked_files.clone()
         } else {
             Vec::new()
@@ -83,11 +84,11 @@ impl GitSession {
         }
 
         if !paths_to_hide.is_empty() {
-            self.hidden_paths.clone_from(&paths_to_hide);
+            self.hidden.paths.clone_from(&paths_to_hide);
             // Mark hidden BEFORE mutating tracked files so a midway checkout-index error still
             // triggers atomic rollback in Drop instead of deleting the backup.
             self.worktree_touched = true;
-            self.hidden = true;
+            self.hidden.active = true;
             let stdin = encode_nul_paths(paths_to_hide.iter().map(String::as_str));
             self.git.run_locked(CHECK_OUT, &stdin, &self.lock)?;
         }
@@ -127,8 +128,8 @@ impl GitSession {
                     // immediately and abort rather than discarding it.
                     if move_entry_to_vault(&vault_path, &abs).is_err() {
                         self.worktree_touched = true;
-                        self.hidden = true;
-                        self.hidden_untracked.push(VaultedFile {
+                        self.hidden.active = true;
+                        self.hidden.untracked.push(VaultedFile {
                             repo_path: rel.clone(),
                             vault_path,
                             is_symlink,
@@ -139,8 +140,8 @@ impl GitSession {
                     return Err(GitError::ConcurrentModification { path: rel });
                 }
                 self.worktree_touched = true;
-                self.hidden = true;
-                self.hidden_untracked.push(VaultedFile {
+                self.hidden.active = true;
+                self.hidden.untracked.push(VaultedFile {
                     repo_path: rel.clone(),
                     vault_path,
                     is_symlink,
@@ -151,7 +152,7 @@ impl GitSession {
             }
         }
 
-        Ok(self.hidden_paths.len() + self.hidden_untracked.len())
+        Ok(self.hidden.paths.len() + self.hidden.untracked.len())
     }
 
     /// Tracked files whose unstaged edits [`Self::hide_unstaged`] hides for the same arguments.
@@ -160,7 +161,7 @@ impl GitSession {
         hide_partially_staged: bool,
         hide_all_unstaged: bool,
     ) -> Vec<String> {
-        if hide_all_unstaged || self.include_untracked {
+        if hide_all_unstaged || self.policy.include_untracked {
             self.snapshot.status.unstaged_tracked.clone()
         } else if hide_partially_staged {
             self.snapshot.status.partially_staged.clone()

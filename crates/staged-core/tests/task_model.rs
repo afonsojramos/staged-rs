@@ -2332,3 +2332,169 @@ fn plan_respects_cancel_and_reports_unusable_inputs_and_cache_unavailable() {
         plan.cache_unavailable
     );
 }
+
+#[test]
+fn plan_cancellation_in_finished_and_during_cache_scan_reports_cancelled() {
+    use std::sync::atomic::AtomicBool;
+
+    struct CancelInFinishedResolver {
+        cancel: CancelToken,
+        emit_task: bool,
+        saw_finished: Arc<AtomicBool>,
+    }
+
+    impl CommandResolver for CancelInFinishedResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if !self.emit_task {
+                return Ok(Vec::new());
+            }
+            let files = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            Ok(vec![ResolvedTask::new(
+                "*.txt",
+                vec![vec![TaskAction::Command(sh("true"))]],
+                files,
+            )])
+        }
+
+        fn finished(&self, _succeeded: bool) -> Result<(), ResolveError> {
+            self.saw_finished.store(true, Ordering::Release);
+            self.cancel.cancel();
+            Ok(())
+        }
+    }
+
+    // 1. Empty staged repo where `finished(true)` cancels the token -> `cancelled: true`.
+    let empty_repo = Repo::new("plan-cancel-finished-empty");
+    let cancel = CancelToken::new();
+    let resolver = CancelInFinishedResolver {
+        cancel: cancel.clone(),
+        emit_task: true,
+        saw_finished: Arc::new(AtomicBool::new(false)),
+    };
+    let plan = staged_core::plan(&empty_repo.options(), &resolver, &cancel).unwrap();
+    assert!(
+        plan.cancelled,
+        "cancel in finished() must cancel empty plan"
+    );
+    assert_eq!(plan.tasks.len(), 0);
+
+    // 2. Non-empty pure plan where `finished(true)` cancels the token -> `cancelled: true`.
+    let repo = Repo::new("plan-cancel-finished-nonempty");
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+    for emit_task in [false, true] {
+        let cancel = CancelToken::new();
+        let resolver = CancelInFinishedResolver {
+            cancel: cancel.clone(),
+            emit_task,
+            saw_finished: Arc::new(AtomicBool::new(false)),
+        };
+        let plan = staged_core::plan(&repo.options(), &resolver, &cancel).unwrap();
+        assert!(
+            plan.cancelled,
+            "emit_task={emit_task}: cancel in finished() must report cancelled"
+        );
+        assert_eq!(plan.tasks.len(), 0);
+    }
+
+    // 3. Cancellation with `CacheMode::All` cancels promptly and reports `cancelled: true`.
+    let cancel = CancelToken::new();
+    let saw_finished = Arc::new(AtomicBool::new(false));
+    let resolver = CancelInFinishedResolver {
+        cancel: cancel.clone(),
+        emit_task: true,
+        saw_finished: Arc::clone(&saw_finished),
+    };
+    let plan = staged_core::plan(
+        &repo.options().with_cache(CacheMode::All),
+        &resolver,
+        &cancel,
+    )
+    .unwrap();
+    assert!(saw_finished.load(Ordering::Acquire));
+    assert!(plan.cancelled);
+    assert_eq!(plan.tasks.len(), 0);
+}
+
+#[test]
+fn panicking_impure_resolver_calls_finished_before_rollback_and_unlock() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct PanickingResolver {
+        repo_root: PathBuf,
+        finished_calls: AtomicUsize,
+        finished_with_lock_held: Mutex<Option<bool>>,
+        finished_while_hidden: Mutex<Option<bool>>,
+    }
+
+    impl CommandResolver for PanickingResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+
+        fn resolve(&self, _ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            panic!("synthetic panic inside impure resolver");
+        }
+
+        fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+            assert!(!succeeded, "panicking run must pass succeeded=false");
+            self.finished_calls.fetch_add(1, Ordering::Relaxed);
+            // Verify the unstaged edit is STILL hidden (rollback has not run yet).
+            let content = fs::read_to_string(self.repo_root.join("a.txt")).unwrap();
+            *self.finished_while_hidden.lock().unwrap() = Some(content == STAGED);
+            // Verify RepoLock is STILL held (`clear_cache` acquires the same lock and must fail
+            // with AlreadyLocked).
+            let lock_busy = matches!(
+                staged_core::clear_cache(&self.repo_root, None),
+                Err(staged_core::GitError::AlreadyLocked(_))
+            );
+            *self.finished_with_lock_held.lock().unwrap() = Some(lock_busy);
+            Ok(())
+        }
+    }
+
+    let repo = Repo::new("panic-unwind-order");
+    repo.stage_partial();
+    let resolver = PanickingResolver {
+        repo_root: repo.root.clone(),
+        finished_calls: AtomicUsize::new(0),
+        finished_with_lock_held: Mutex::new(None),
+        finished_while_hidden: Mutex::new(None),
+    };
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = staged_core::run(
+            &repo.options(),
+            &resolver,
+            &NoopEventSink,
+            &CancelToken::new(),
+        );
+    }))
+    .is_err();
+    assert!(panicked, "expected resolver panic to unwind");
+    assert_eq!(resolver.finished_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        *resolver.finished_while_hidden.lock().unwrap(),
+        Some(true),
+        "finished(false) must run BEFORE GitSession rollback restores hidden edits"
+    );
+    assert_eq!(
+        *resolver.finished_with_lock_held.lock().unwrap(),
+        Some(true),
+        "finished(false) must run BEFORE RepoLock is released"
+    );
+
+    // After unwinding finishes, rollback restored the unstaged edit and released the lock.
+    assert_eq!(
+        fs::read_to_string(repo.root.join("a.txt")).unwrap(),
+        format!("{STAGED}unstaged\n")
+    );
+    assert!(
+        staged_core::clear_cache(&repo.root, None).is_ok(),
+        "RepoLock must be released after panic unwind"
+    );
+}

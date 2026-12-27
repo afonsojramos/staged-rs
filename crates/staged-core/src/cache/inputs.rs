@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use super::{
     ContentDigest, Digest, RepoListing, Store, add_commands, in_chunks, parse_listed_file,
 };
+use crate::CancelToken;
 use crate::git::Git;
 use crate::inputs::{InputPattern, Inputs, Kind, below, repo_path};
 use crate::resolver::{ResolvedTask, TaskAction};
@@ -81,6 +82,7 @@ pub(crate) struct InputsCache<'a> {
     /// only in runs with the same settings: a less strict run accepts a check that changes files.
     pub fails_on: [bool; 2],
     pub store: &'a Store,
+    pub cancel: Option<&'a CancelToken>,
     pub results: Mutex<Results>,
     shared: RwLock<SharedSlot>,
     /// Serializes concurrent `RepoListing::capture` calls on a cold shared slot so a parallel
@@ -105,6 +107,8 @@ pub(crate) enum NoDigest {
     BlockedByHidden,
     /// The user expects the task to be skipped, and should know why it never is.
     Because(String),
+    /// The run or dry-run plan was cancelled mid-scan.
+    Cancelled,
 }
 
 type Digested<T> = Result<T, NoDigest>;
@@ -125,6 +129,7 @@ impl<'a> InputsCache<'a> {
         fails_on: [bool; 2],
         store: &'a Store,
         initial: Option<Arc<InputsSnapshot>>,
+        cancel: Option<&'a CancelToken>,
     ) -> Self {
         Self {
             git,
@@ -135,6 +140,7 @@ impl<'a> InputsCache<'a> {
             task_env,
             fails_on,
             store,
+            cancel,
             results: Mutex::default(),
             shared: RwLock::new(SharedSlot {
                 epoch: 0,
@@ -142,14 +148,6 @@ impl<'a> InputsCache<'a> {
             }),
             capture_lock: Mutex::new(()),
         }
-    }
-
-    pub(crate) fn current_snapshot(&self) -> Option<Arc<InputsSnapshot>> {
-        self.shared
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .snapshot
-            .clone()
     }
 
     pub(crate) fn passed_before(&self, key: &str) -> bool {
@@ -189,6 +187,9 @@ impl<'a> InputsCache<'a> {
         let Some(inputs) = task.skippable_by() else {
             return Err(NoDigest::NotRemembered);
         };
+        if self.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(NoDigest::Cancelled);
+        }
         let snapshot = self.shared_snapshot()?;
         self.key_with_snapshot(task, inputs, hidden, Some(&snapshot))
     }
@@ -290,6 +291,9 @@ impl<'a> InputsCache<'a> {
         let parts = in_chunks(&files, 64, |chunk| {
             let mut part = Digest::new();
             for file in chunk {
+                if self.cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(NoDigest::Cancelled);
+                }
                 part.field(file);
                 let full_path = self.repo_root.join(file);
                 let content = match snapshot {

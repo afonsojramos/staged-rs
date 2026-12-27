@@ -15,7 +15,7 @@ use std::io::{self, Read, Write as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -55,8 +55,9 @@ pub(crate) struct Shield {
     /// reaches them.
     shares_terminal: AtomicBool,
     /// Lazily starts the watcher thread on the first shielded command execution so fast exits and
-    /// no-op cleanups never spawn an OS thread.
-    watcher_started: AtomicBool,
+    /// no-op cleanups never spawn an OS thread. Uses [`Once`] so concurrent first callers wait
+    /// until either the watcher is running or the terminal fallback is published.
+    watcher_started: Once,
     /// Signals the watcher thread to exit immediately when the last `Arc<Shield>` drops.
     shutdown: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -98,41 +99,47 @@ impl Shield {
             running: Mutex::default(),
             gave_up: AtomicBool::new(false),
             shares_terminal: AtomicBool::new(false),
-            watcher_started: AtomicBool::new(false),
+            watcher_started: Once::new(),
             shutdown,
         })
     }
 
-    fn ensure_watcher(self: &Arc<Self>) {
-        if self.watcher_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let weak = Arc::downgrade(self);
-        let shutdown = Arc::clone(&self.shutdown);
-        let watch = move || {
-            let (stopped, wake) = &*shutdown;
-            let mut guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
-            while !*guard {
-                let Some(shield) = weak.upgrade() else {
-                    break;
-                };
-                drop(guard);
-                shield.look();
-                drop(shield);
-                guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
-                if *guard {
-                    break;
+    fn ensure_watcher_with(
+        self: &Arc<Self>,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    ) {
+        self.watcher_started.call_once(|| {
+            let weak = Arc::downgrade(self);
+            let shutdown = Arc::clone(&self.shutdown);
+            let watch = Box::new(move || {
+                let (stopped, wake) = &*shutdown;
+                let mut guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*guard {
+                    let Some(shield) = weak.upgrade() else {
+                        break;
+                    };
+                    drop(guard);
+                    shield.look();
+                    drop(shield);
+                    guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *guard {
+                        break;
+                    }
+                    guard = wake
+                        .wait_timeout(guard, Duration::from_millis(100))
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
                 }
-                guard = wake
-                    .wait_timeout(guard, Duration::from_millis(100))
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
+            });
+            if spawn(watch).is_err() {
+                // Nothing would end a command that hangs, except the terminal.
+                self.shares_terminal.store(true, Ordering::Release);
             }
-        };
-        if thread::Builder::new().spawn(watch).is_err() {
-            // Nothing would end a command that hangs, except the terminal.
-            self.shares_terminal.store(true, Ordering::Relaxed);
-        }
+        });
+    }
+
+    fn ensure_watcher(self: &Arc<Self>) {
+        self.ensure_watcher_with(|watch| thread::Builder::new().spawn(watch).map(|_| ()));
     }
 
     /// Like [`Command::output`], with something to write to stdin. The caller sets up the pipes.
@@ -143,7 +150,7 @@ impl Shield {
     ) -> io::Result<Output> {
         self.ensure_watcher();
         loop {
-            let is_shielded = !self.shares_terminal.load(Ordering::Relaxed);
+            let is_shielded = !self.shares_terminal.load(Ordering::Acquire);
             command.process_group(if is_shielded { 0 } else { own_group() });
             let signals = self.cancel.signals();
             let (output, ended) = self.output_once(&mut command, stdin, is_shielded)?;
@@ -340,5 +347,40 @@ mod tests {
         assert_eq!(output.stdout, b"cleaned\n");
         assert!(start.elapsed() < Duration::from_secs(20));
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn concurrent_first_callers_wait_for_watcher_fallback_before_running() {
+        let cancel = CancelToken::new();
+        let shield = Shield::raise(&cancel);
+        let entered = Arc::new(AtomicBool::new(false));
+
+        let (first_shares, second_shares) = thread::scope(|scope| {
+            let s1 = Arc::clone(&shield);
+            let entered1 = Arc::clone(&entered);
+            let t1 = scope.spawn(move || {
+                s1.ensure_watcher_with(|_| {
+                    entered1.store(true, Ordering::Release);
+                    thread::sleep(Duration::from_millis(40));
+                    Err(io::Error::other("simulated thread spawn failure"))
+                });
+                s1.shares_terminal.load(Ordering::Acquire)
+            });
+
+            while !entered.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            shield.ensure_watcher_with(|_| {
+                panic!("second caller must wait on Once rather than running its own spawn")
+            });
+            let second_shares = shield.shares_terminal.load(Ordering::Acquire);
+            (t1.join().unwrap(), second_shares)
+        });
+
+        assert!(first_shares, "first caller must observe terminal fallback");
+        assert!(
+            second_shares,
+            "second concurrent caller must block until terminal fallback is published"
+        );
     }
 }

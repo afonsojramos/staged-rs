@@ -215,6 +215,25 @@ impl GitSession {
         }
     }
 
+    /// Undo the most recent [`Self::push_hidden_untracked`] after a moved file was successfully
+    /// restored to its original path. If no other files remain hidden, also clears the hidden
+    /// phase and resets `worktree_touched` so an untouched backup can be discarded cleanly.
+    pub(super) fn pop_last_hidden_untracked(&mut self) {
+        if let SessionPhase::BackedUp {
+            hidden,
+            worktree_touched,
+            ..
+        } = &mut self.phase
+            && let Some(state) = hidden.as_mut()
+        {
+            state.untracked.pop();
+            if state.paths.is_empty() && state.untracked.is_empty() {
+                *hidden = None;
+                *worktree_touched = false;
+            }
+        }
+    }
+
     pub(super) fn take_backup_and_finalize(&mut self) -> Option<Box<BackupState>> {
         match std::mem::replace(&mut self.phase, SessionPhase::Finalized) {
             SessionPhase::BackedUp { backup, .. } => Some(backup),
@@ -311,6 +330,10 @@ impl GitSession {
 
     pub(crate) fn git(&self) -> &Git {
         &self.git
+    }
+
+    pub(crate) fn cancel(&self) -> &CancelToken {
+        &self.cancel
     }
 
     /// The file that exists while a Git command writes the index of this run.

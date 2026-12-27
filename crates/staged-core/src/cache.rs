@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::CancelToken;
 use crate::exec::{command_cwd, program_file};
 use crate::git::backup::BACKUP_REF_PREFIX;
 use crate::git::inspect::RepoSnapshot;
@@ -410,7 +411,11 @@ impl RunState {
         visibility: Visibility<'_>,
         task_env: &[(OsString, OsString)],
         prelisted_files: Option<&[u8]>,
+        cancel: Option<&CancelToken>,
     ) -> Result<Self, &'static str> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err("cancelled");
+        }
         let list_refs = || git.run(&["for-each-ref", "--format=%(refname) %(objectname)"]);
         let (owned_files, refs, config, head) = thread::scope(|scope| {
             let refs = scope.spawn(list_refs);
@@ -467,7 +472,7 @@ impl RunState {
             state.base.field(path);
         }
         state.base.installation(&snapshot.repo_root);
-        state.add_files(files, &snapshot.repo_root, visibility)?;
+        state.add_files(files, &snapshot.repo_root, visibility, cancel)?;
         Ok(state)
     }
 
@@ -477,6 +482,7 @@ impl RunState {
         files: &[u8],
         repo_root: &Path,
         visibility: Visibility<'_>,
+        cancel: Option<&CancelToken>,
     ) -> Result<(), &'static str> {
         let entries: Vec<&[u8]> = files.split(|&byte| byte == 0).collect();
         let set =
@@ -485,10 +491,13 @@ impl RunState {
         let hidden_untracked = set(visibility.hidden_untracked);
         let parts = in_chunks(&entries, 1024, |chunk| {
             let mut part = Files::new();
-            chunk
-                .iter()
-                .try_for_each(|entry| part.add(entry, repo_root, &hidden, &hidden_untracked))
-                .map(|()| part)
+            for entry in chunk {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err("cancelled");
+                }
+                part.add(entry, repo_root, &hidden, &hidden_untracked)?;
+            }
+            Ok(part)
         });
         for part in parts {
             let part = part?;
@@ -512,7 +521,7 @@ impl RunState {
         {
             thread::sleep(rest);
         }
-        Self::capture(git, snapshot, visibility, task_env, None)
+        Self::capture(git, snapshot, visibility, task_env, None, None)
             .is_ok_and(|now| now.base.finish() == self.base.finish())
     }
 

@@ -1359,7 +1359,7 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","fix":null,"check":"lint","inputs":null}}"#,
         r#"{"lint":{"files":"*","fix":"fmt","check":null}}"#,
         r#"{"lint":{"files":"*","check":[["","lint"]]}}"#,
-        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!(a|b)"," !","!\uFEFF"]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["*","!(a|b)"," !","!\uFEFF","!!(a|b)"]}}"#,
         r#"{"files":{"files":"*.ts","fix":"fmt"},"fix":{"files":"*.rs","fix":"rustfmt"}}"#,
     ];
     let invalid_cases = [
@@ -1368,6 +1368,11 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","fix":"fmt","inputs":["*"]}}"#,
         r#"{"lint":{"files":"*","fix":null,"check":null}}"#,
         r#"{"lint":{"files":"*","fix":"fmt","check":null,"inputs":["*"]}}"#,
+        r#"{"lint":{"files":"*","fix":null,"check":"lint","inputs":"/src"}}"#,
+        r#"{"lint":{"files":"*","fix":null,"check":"lint","inputs":"!docs/**"}}"#,
+        r#"{"lint":{"files":"*","fix":null,"check":"lint","inputs":["!docs/**"]}}"#,
+        r#"{"lint":{"files":"*","fix":null,"check":"lint","inputs":["*","!/src"]}}"#,
+        r#"{"lint":{"files":"*","fix":null,"check":"lint","inputs":["*","!!foo"]}}"#,
         r#"{"lint":{"files":"*","check":[[]]}}"#,
         r#"{"lint":{"files":"*","check":[]}}"#,
         r#"{"lint":{"files":"*","check":"   "}}"#,
@@ -1400,7 +1405,7 @@ const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
 const KNOWN = new Set([
   '$schema', '$id', 'title', 'description', 'default', '$defs',
   '$ref', 'type', 'minProperties', 'required', 'properties', 'additionalProperties',
-  'minItems', 'items', 'contains', 'minLength', 'pattern',
+  'minItems', 'maxItems', 'items', 'contains', 'minLength', 'pattern',
   'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else',
 ]);
 function jsonType(v) {
@@ -1426,6 +1431,7 @@ function validate(schema, v) {
   }
   if (Array.isArray(v)) {
     if ('minItems' in schema && v.length < schema.minItems) return false;
+    if ('maxItems' in schema && v.length > schema.maxItems) return false;
     if ('items' in schema && !v.every((item) => validate(schema.items, item))) return false;
     if ('contains' in schema && !v.some((item) => validate(schema.contains, item))) return false;
   }
@@ -2262,9 +2268,315 @@ fn git_subprocess_counts_stay_bounded_on_cached_and_hide_all_runs() {
             ls_files_n <= 4,
             "impure warm all-cached run used too many ls-files calls: {ls_files_n}"
         );
+        // 1 inspect diff + 1 pre-task baseline + 1 post-task change check + 1 settle empty-diff
+        // check (safe settlement preserves concurrent saves while skipping scheduler/InputsCache).
         assert!(
-            diff_n <= 2,
-            "impure warm all-cached run should skip pre/post-task diffs, got {diff_n}"
+            diff_n <= 4,
+            "impure warm all-cached run used too many diff calls: {diff_n}"
         );
     }
+}
+
+/// Regression test for discovery `any_works`: when `plan.found` has no programs and `plan.others`
+/// starts with an unreadable `.mjs` followed by a valid `.mts`, the shared Node process must still
+/// receive the TypeScript hint on Node 22.6..22.17 and report the clear unsupported-version error
+/// on Node < 22.6.
+#[cfg(unix)]
+#[test]
+fn discovery_any_works_propagates_ts_hint_across_broken_mjs_to_valid_mts() {
+    let which = Command::new("sh")
+        .args(["-c", "command -v node"])
+        .output()
+        .unwrap();
+    if !which.status.success() {
+        return;
+    }
+    let real_node = String::from_utf8_lossy(&which.stdout).trim().to_owned();
+    let supports_strip = Command::new(&real_node)
+        .args(["--experimental-strip-types", "-e", ""])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !supports_strip {
+        return;
+    }
+    let no_strip_flag = if Command::new(&real_node)
+        .args(["--no-experimental-strip-types", "-e", ""])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        "--no-experimental-strip-types"
+    } else {
+        ""
+    };
+
+    let make_repo = |label: &str, reported_version: &str| {
+        let repo = temp_repo(label);
+        fs::create_dir_all(repo.join("a")).unwrap();
+        fs::create_dir_all(repo.join("b")).unwrap();
+        fs::write(repo.join("root.txt"), "v1\n").unwrap();
+        // Both configs only have local-only patterns and no staged files inside `a/` or `b/`, so
+        // `plan.found` is empty and both land in `plan.others`.
+        fs::write(
+            repo.join("a/lint-staged.config.mjs"),
+            "import './does-not-exist.mjs';\nexport default { '*.ts': 'echo a' };\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("b/lint-staged.config.mts"),
+            "export default { '*.ts': (files: string[]) => `echo ${files.length}` };\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        fs::write(repo.join("root.txt"), "v2\n").unwrap();
+        run_git(&repo, &["add", "root.txt"]);
+
+        let fake_bin = repo.join(".git/fake-node-bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        write_executable(
+            &fake_bin.join("node"),
+            &format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"--version\" ]; then echo \"{reported_version}\"; exit 0; fi\n\
+                 has_strip=0\n\
+                 for arg in \"$@\"; do\n\
+                   if [ \"$arg\" = \"--experimental-strip-types\" ]; then has_strip=1; fi\n\
+                 done\n\
+                 if [ \"$has_strip\" = \"0\" ] && [ -n \"{no_strip_flag}\" ]; then\n\
+                   exec \"{real_node}\" {no_strip_flag} \"$@\"\n\
+                 fi\n\
+                 exec \"{real_node}\" \"$@\"\n"
+            ),
+        );
+        (repo, fake_bin)
+    };
+
+    // 1. Node 22.14.0: `any_works` starts Node with `--experimental-strip-types` despite the
+    //    first candidate being `a/lint-staged.config.mjs`, so `b/lint-staged.config.mts` loads and
+    //    the run succeeds with no matching tasks (not `no staged configuration found`).
+    let (repo_22, bin_22) = make_repo("any-works-ts-hint-22", "v22.14.0");
+    let out = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo_22)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_22.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "expected b/lint-staged.config.mts to load with TS hint on v22.14.0: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&repo_22);
+
+    // 2. Node 20.19.0: `a/lint-staged.config.mjs` starts Node without failing on version, then
+    //    `b/lint-staged.config.mts` surfaces the clear unsupported Node.js >= 22.6 diagnostic.
+    let (repo_20, bin_20) = make_repo("any-works-ts-hint-20", "v20.19.0");
+    let out = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo_20)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin_20.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "expected failure on Node v20.19.0");
+    assert!(
+        stderr.contains("requires Node.js >= 22.6 (found v20.19)"),
+        "expected unsupported Node version diagnostic, got: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&repo_20);
+}
+
+/// Regression test: if background config discovery's `git ls-files` hangs while `staged-core`'s
+/// inspection exits early (`NoStagedFiles`), `Listing::stop_and_join()` must kill and reap the
+/// hung subprocess promptly instead of blocking indefinitely under `RepoLock`.
+#[cfg(unix)]
+#[test]
+fn hung_background_discovery_git_is_killed_promptly_on_early_exit() {
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+
+    let repo = temp_repo("hung-bg-discovery");
+    fs::write(repo.join("a.txt"), "base\n").unwrap();
+    fs::write(repo.join("staged.json"), r#"{"*.txt": "true"}"#).unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let pid_file = repo.join(".git/disc.pid");
+    let shim_bin = repo.join(".git/shim-bin");
+    fs::create_dir_all(&shim_bin).unwrap();
+    write_executable(
+        &shim_bin.join("git"),
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"ls-files -z -t --cached\"*)\n\
+                 printf '%s' \"$$\" > '{pid}'\n\
+                 exec sleep 30\n\
+                 ;;\n\
+               *\"status\"*)\n\
+                 i=0\n\
+                 while [ ! -f '{pid}' ] && [ $i -lt 200 ]; do\n\
+                   i=$((i + 1))\n\
+                   sleep 0.01\n\
+                 done\n\
+                 exec '{git}' \"$@\"\n\
+                 ;;\n\
+             esac\n\
+             exec '{git}' \"$@\"\n",
+            pid = pid_file.display(),
+            git = real_git
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        shim_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let started = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .env("PATH", path_env)
+        .output()
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        out.status.success(),
+        "expected clean NoStagedFiles exit: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "early exit blocked on hung background discovery git for {elapsed:?}"
+    );
+    let disc_pid = fs::read_to_string(&pid_file)
+        .expect("discovery ls-files shim must have started before status completed");
+    let alive = Command::new("kill")
+        .args(["-0", disc_pid.trim()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(
+        !alive,
+        "hung discovery git subprocess (pid {disc_pid}) survived teardown"
+    );
+
+    // Next run acquires the repo lock immediately.
+    let (code, stderr) = run_staged(&repo, &[]);
+    assert_eq!(
+        code,
+        Some(0),
+        "follow-up run failed to acquire lock: {stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+/// Regression test: Ctrl+C / SIGINT during a `--dry-run --cache` repository scan exits with code
+/// 130 and prints no plan output.
+#[cfg(unix)]
+#[test]
+fn dry_run_signal_during_cache_scan_exits_130_without_plan() {
+    use std::process::Stdio;
+
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+
+    let repo = temp_repo("dry-run-sigint");
+    fs::write(repo.join("a.txt"), "v1\n").unwrap();
+    fs::write(repo.join("staged.json"), r#"{"*.txt": "true"}"#).unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+    fs::write(repo.join("a.txt"), "v2\n").unwrap();
+    run_git(&repo, &["add", "a.txt"]);
+
+    let marker = repo.join(".git/cache-scan.started");
+    let shim_bin = repo.join(".git/shim-bin");
+    fs::create_dir_all(&shim_bin).unwrap();
+    write_executable(
+        &shim_bin.join("git"),
+        &format!(
+            "#!/bin/sh\n\
+             case \"$*\" in\n\
+               *\"for-each-ref\"*)\n\
+                 touch '{marker}'\n\
+                 sleep 0.25\n\
+                 ;;\n\
+             esac\n\
+             exec '{git}' \"$@\"\n",
+            marker = marker.display(),
+            git = real_git
+        ),
+    );
+
+    let path_env = format!(
+        "{}:{}",
+        shim_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let child = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .env("PATH", path_env)
+        .args(["--config", "staged.json", "--dry-run", "--cache"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cache scan shim never started"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "cancelled --dry-run must exit 130: {stderr}"
+    );
+    assert!(
+        !stderr.contains("dry run"),
+        "cancelled --dry-run must not print a plan: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&repo);
 }

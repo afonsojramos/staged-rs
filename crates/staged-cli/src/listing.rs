@@ -79,9 +79,13 @@ impl Drop for Listing {
     }
 }
 
+fn is_stopped(stop: &AtomicBool, options: &LoadOptions) -> bool {
+    stop.load(Ordering::Acquire) || options.cancel.is_cancelled()
+}
+
 /// Git runs in `root`, because a hook can get paths in its environment that are relative to it.
 fn list(root: &Path, dir: &Path, options: &LoadOptions, stop: &AtomicBool) -> Listed {
-    if stop.load(Ordering::Acquire) {
+    if is_stopped(stop, options) {
         return Ok(Vec::new());
     }
     // Without a name in UTF-8, look everywhere.
@@ -91,8 +95,12 @@ fn list(root: &Path, dir: &Path, options: &LoadOptions, stop: &AtomicBool) -> Li
     };
     let only_within: &[&str] = if within.is_empty() { &[] } else { &[&within] };
     let args = [&["ls-files", "-z", "-t", "--cached", "--"], only_within].concat();
-    let output = git::run(root, &args)?;
-    if stop.load(Ordering::Acquire) {
+    let output = match git::run_cancellable(root, &args, stop, &options.cancel) {
+        Ok(output) => output,
+        Err(_) if is_stopped(stop, options) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    if is_stopped(stop, options) {
         return Ok(Vec::new());
     }
     let output = String::from_utf8_lossy(&output);
@@ -102,16 +110,17 @@ fn list(root: &Path, dir: &Path, options: &LoadOptions, stop: &AtomicBool) -> Li
         mut unknown,
         mut is_complete,
     } = tracked.read(root, options, stop);
-    if stop.load(Ordering::Acquire) {
+    if is_stopped(stop, options) {
         return Ok(Vec::new());
     }
     // Most of them, such as `node_modules`.
-    match git::ignored(root, &unknown) {
+    match git::ignored_cancellable(root, &unknown, stop, &options.cancel) {
         Ok(ignored) => unknown.retain(|path| !ignored.contains(path)),
+        Err(_) if is_stopped(stop, options) => return Ok(Vec::new()),
         // For example when a link replaced a directory.
         Err(_) => is_complete = false,
     }
-    if stop.load(Ordering::Acquire) {
+    if is_stopped(stop, options) {
         return Ok(Vec::new());
     }
     // The length of a command line has a limit.
@@ -125,10 +134,18 @@ fn list(root: &Path, dir: &Path, options: &LoadOptions, stop: &AtomicBool) -> Li
     } else {
         args.extend(only_within);
     }
-    let output = git::run(root, &args)?;
+    let output = match git::run_cancellable(root, &args, stop, &options.cancel) {
+        Ok(output) => output,
+        Err(_) if is_stopped(stop, options) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
     let output = String::from_utf8_lossy(&output);
-    let untracked = entries(&output).filter(|path| is_candidate(split(path).1));
-    files.extend(untracked.filter_map(|path| read_file(root, path, options)));
+    for path in entries(&output).filter(|path| is_candidate(split(path).1)) {
+        if is_stopped(stop, options) {
+            return Ok(Vec::new());
+        }
+        files.extend(read_file(root, path, options));
+    }
     Ok(files)
 }
 
@@ -233,7 +250,7 @@ impl<'a> Tracked<'a> {
                 is_complete: true,
             };
             loop {
-                if stop.load(Ordering::Acquire) {
+                if is_stopped(stop, options) {
                     return found;
                 }
                 let start = next.fetch_add(AT_ONCE, Ordering::Relaxed);
@@ -241,7 +258,7 @@ impl<'a> Tracked<'a> {
                     return found;
                 }
                 for at in start..work.min(start + AT_ONCE) {
-                    if stop.load(Ordering::Acquire) {
+                    if is_stopped(stop, options) {
                         return found;
                     }
                     if let Some(directory) = directories.get(at) {

@@ -63,14 +63,26 @@ pub(crate) mod unix {
         }
     };
 
-    /// Platform `id_t` passed to `waitid(2)`: 64-bit signed on FreeBSD/DragonFly, 32-bit unsigned
-    /// elsewhere.
+    /// Platform `id_t` passed to `waitid(2)`: 64-bit signed on FreeBSD/DragonFly, 32-bit signed
+    /// on Solaris/illumos, and 32-bit unsigned elsewhere.
     #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
     type WaitId = i64;
-    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))]
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    type WaitId = i32;
+    #[cfg(not(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos"
+    )))]
     type WaitId = u32;
 
-    const P_PID: i32 = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
+    const P_PID: i32 = if cfg!(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos"
+    )) {
         0
     } else if cfg!(target_os = "openbsd") {
         2
@@ -116,10 +128,20 @@ pub(crate) mod unix {
         0x0100_0000
     };
 
-    /// Storage for `siginfo_t` (256 bytes, 8-byte aligned; exceeds Linux's 128 bytes and 64-bit
-    /// OpenBSD's 136 bytes). `0[0]` is always `si_signo`.
+    /// Storage for `siginfo_t` (256 bytes, 8-byte aligned; at least as large as `siginfo_t` on
+    /// every supported Unix system, including 128-byte Linux, 136-byte 64-bit OpenBSD, and
+    /// 256-byte 64-bit Solaris/illumos). `0[0]` is always `si_signo`.
     #[repr(C, align(8))]
     struct SignalInfo([i32; 64]);
+
+    fn wait_id(child: u32) -> io::Result<WaitId> {
+        WaitId::try_from(child).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "child PID exceeds platform id_t",
+            )
+        })
+    }
 
     unsafe extern "C" {
         #[link_name = "kill"]
@@ -158,19 +180,14 @@ pub(crate) mod unix {
     /// Whether `child` has exited and is waiting to be reaped (`WNOWAIT`), leaving its PID
     /// reserved.
     pub(crate) fn has_exited_unreaped(child: u32) -> io::Result<bool> {
+        let id = wait_id(child)?;
         let mut info = SignalInfo([0; 64]);
         loop {
-            // SAFETY: `info` is 256 bytes and 8-byte aligned, which exceeds `siginfo_t` on every
-            // supported Unix system (including 136-byte 64-bit OpenBSD). `WNOWAIT` leaves the
-            // child unreaped so `Child::wait` still collects its exit status.
-            let result = unsafe {
-                waitid(
-                    P_PID,
-                    WaitId::from(child),
-                    &raw mut info,
-                    WEXITED | WNOHANG | WNOWAIT,
-                )
-            };
+            // SAFETY: `info` is 256 bytes and 8-byte aligned, which is at least as large as
+            // `siginfo_t` on every supported Unix system (including 256-byte 64-bit
+            // Solaris/illumos and 136-byte 64-bit OpenBSD). `WNOWAIT` leaves the child unreaped
+            // so `Child::wait` still collects its exit status.
+            let result = unsafe { waitid(P_PID, id, &raw mut info, WEXITED | WNOHANG | WNOWAIT) };
             if result == 0 {
                 return Ok(info.0[0] != 0);
             }
@@ -202,18 +219,15 @@ pub(crate) mod unix {
     pub(crate) fn has_stopped(child: u32) -> bool {
         // `CLD_STOPPED` in DragonFly BSD `<sys/_siginfo.h>`.
         const DRAGONFLY_CLD_STOPPED: i32 = 5;
+        let Ok(id) = wait_id(child) else {
+            return false;
+        };
         let mut info = SignalInfo([0; 64]);
         loop {
-            // SAFETY: `info` is 256 bytes and 8-byte aligned, exceeding `siginfo_t` on every
-            // system. Without `WEXITED`, the child stays, so `Child::wait` still works.
-            let result = unsafe {
-                waitid(
-                    P_PID,
-                    WaitId::from(child),
-                    &raw mut info,
-                    WSTOPPED | WNOHANG,
-                )
-            };
+            // SAFETY: `info` is 256 bytes and 8-byte aligned, at least as large as `siginfo_t` on
+            // every supported Unix system (including 256-byte 64-bit Solaris/illumos). Without
+            // `WEXITED`, the child stays unreaped so `Child::wait` still works.
+            let result = unsafe { waitid(P_PID, id, &raw mut info, WSTOPPED | WNOHANG) };
             if result == 0 {
                 // The first field is `si_signo`, which stays 0 when nothing has happened.
                 // On DragonFly BSD, `waitid` for a stopped child leaves `si_signo` as 0 and sets

@@ -2048,3 +2048,156 @@ fn concurrent_dag_and_inputs_stress_matches_serial_no_cache() {
     assert_eq!(out.status, RunStatus::Success);
     assert_eq!(fx.git(&["show", ":b.ts"]), "DONE\n");
 }
+
+/// Regression test: an impure resolver whose resolved tasks all hit the cache must preserve
+/// concurrent saves to unrelated tracked files AND merge concurrent saves to hidden files instead
+/// of wiping them via rollback (`Stop::Idle` -> `undo()`).
+#[test]
+fn impure_cache_hit_preserves_concurrent_save_and_merges_hidden_edit() {
+    struct ImpureCheckResolver {
+        cmd: String,
+    }
+
+    impl CommandResolver for ImpureCheckResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut task = ResolvedTask::new(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+            );
+            task.access = Access::Reads;
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    struct ConcurrentSaveSink {
+        root: PathBuf,
+    }
+
+    impl EventSink for ConcurrentSaveSink {
+        fn on_event(&self, event: Event<'_>) {
+            match event {
+                Event::BackupCreated { .. } => {
+                    fs::write(self.root.join("notes.md"), "fresh unsaved note\n").unwrap();
+                }
+                Event::UnstagedHidden { .. } => {
+                    // Simulate a concurrent edit to line 1 of a hidden partially-staged file.
+                    fs::write(
+                        self.root.join("partial.ts"),
+                        "concurrent-l1\nl2\nl3\nl4\nl5\n",
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fx = Fixture::new("impure-all-cached-save");
+    fx.write("a.ts", "v1\n");
+    fx.write("notes.md", "original note\n");
+    fx.write("partial.ts", "l1\nl2\nl3\nl4\nl5\n");
+    fx.commit(&["a.ts", "notes.md", "partial.ts"]);
+
+    fx.write("a.ts", "v2\n");
+    fx.write("partial.ts", "staged-l1\nl2\nl3\nl4\nl5\n");
+    fx.git(&["add", "a.ts", "partial.ts"]);
+    fx.write("partial.ts", "staged-l1\nl2\nl3\nl4\nunstaged-l5\n");
+
+    let check = fx.tool("impure_chk", "true");
+    let resolver = ImpureCheckResolver { cmd: check };
+    let options = RunOptions::new(&fx.root).with_cache(CacheMode::Inputs);
+
+    // Run 1 warms the `inputs` cache.
+    let first = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(first.status, RunStatus::Success);
+    assert_eq!(fx.runs("impure_chk"), 1);
+
+    // Run 2 hits the cache while an unrelated clean file (`notes.md`) and a hidden file
+    // (`partial.ts`) are edited concurrently during pre-task callbacks.
+    let sink = ConcurrentSaveSink {
+        root: fx.root.clone(),
+    };
+    let second = staged_core::run(&options, &resolver, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(second.status, RunStatus::Success);
+    assert_eq!(cached(&second), [true], "check should stay cached on run 2");
+    assert_eq!(fx.runs("impure_chk"), 1, "check must not re-run");
+
+    // Concurrent save to `notes.md` MUST survive unstaged and NOT be wiped or staged.
+    assert_eq!(
+        fs::read_to_string(fx.root.join("notes.md")).unwrap(),
+        "fresh unsaved note\n"
+    );
+    assert_eq!(fx.git(&["show", ":notes.md"]), "original note\n");
+
+    // Concurrent edit to `partial.ts` MUST merge cleanly with its hidden unstaged hunk.
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "concurrent-l1\nl2\nl3\nl4\nunstaged-l5\n"
+    );
+}
+
+/// Regression test: edits made during `BackupCreated` and reverted during `CommandFinished` must
+/// not allow a stale planning-phase snapshot hash to remember a pass for invalid content.
+#[test]
+fn backup_created_and_command_finished_edits_cannot_poison_inputs_cache() {
+    struct FlipSink {
+        root: PathBuf,
+    }
+
+    impl EventSink for FlipSink {
+        fn on_event(&self, event: Event<'_>) {
+            match event {
+                Event::BackupCreated { .. } => {
+                    fs::write(self.root.join("a.txt"), "GOOD\n").unwrap();
+                }
+                Event::CommandFinished { .. } => {
+                    fs::write(self.root.join("a.txt"), "BAD\n").unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fx = Fixture::new("no-stale-plan-hash");
+    fx.write("a.txt", "BAD\n");
+    fx.git(&["add", "a.txt"]);
+    let check = fx.tool("validate", "grep -q GOOD a.txt");
+    let rules = StaticRules::new(vec![check_rule("*.txt", &check, &["a.txt"])]);
+    let options = RunOptions::new(&fx.root).with_cache(CacheMode::Inputs);
+
+    // Run 1: planning sees BAD, BackupCreated flips to GOOD (so check passes), CommandFinished
+    // flips back to BAD. Because execution captures a fresh pre-task digest (GOOD) != post-task
+    // digest (BAD), the pass for BAD must NOT be cached.
+    let first = staged_core::run(
+        &options,
+        &rules,
+        &FlipSink {
+            root: fx.root.clone(),
+        },
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(first.status, RunStatus::Success);
+    assert_eq!(fx.runs("validate"), 1);
+
+    // Run 2: a.txt is still BAD; it must NOT skip and MUST fail.
+    let second = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(
+        second.status,
+        RunStatus::TaskFailed,
+        "stale planning hash must not cache a pass for BAD content"
+    );
+    assert_eq!(fx.runs("validate"), 2);
+}

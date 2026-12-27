@@ -1,19 +1,53 @@
 //! The Git commands that find configs. `staged-core` runs all others.
 
 use std::collections::HashSet;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
+
+use staged_core::{CancelToken, ProcessTree};
 
 /// Runs Git in `root`. A path in `args` is never a pattern.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = command(root, args).stdin(Stdio::null()).output();
-    checked(args, output)
+    let stop = AtomicBool::new(false);
+    let cancel = CancelToken::new();
+    run_cancellable(root, args, &stop, &cancel)
+}
+
+/// Runs Git in `root`, killing and reaping the process tree promptly if `stop` or `cancel` fires.
+pub fn run_cancellable(
+    root: &Path,
+    args: &[&str],
+    stop: &AtomicBool,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = command(root, args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = run_tree_cancellable(cmd, None, stop, cancel)?;
+    checked(args, Ok(output))
 }
 
 /// The paths that Git ignores. This does not look at the index, so Git must not track them.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn ignored(root: &Path, paths: &[String]) -> Result<HashSet<String>, String> {
+    let stop = AtomicBool::new(false);
+    let cancel = CancelToken::new();
+    ignored_cancellable(root, paths, &stop, &cancel)
+}
+
+/// Cancellable variant of [`ignored`] used by background config discovery.
+pub fn ignored_cancellable(
+    root: &Path,
+    paths: &[String],
+    stop: &AtomicBool,
+    cancel: &CancelToken,
+) -> Result<HashSet<String>, String> {
     if paths.is_empty() {
         return Ok(HashSet::new());
     }
@@ -21,31 +55,87 @@ pub fn ignored(root: &Path, paths: &[String]) -> Result<HashSet<String>, String>
     let args = ["check-ignore", "-z", "--stdin", "--no-index"];
     // This command fails with literal pathspecs. A path that starts with `./` is always literal.
     let input = format!("./{}", paths.join("\0./"));
-    let child = command(root, &args)
-        .env("GIT_LITERAL_PATHSPECS", "0")
+    let mut cmd = command(root, &args);
+    cmd.env("GIT_LITERAL_PATHSPECS", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn();
-    let output = child.and_then(|mut child| {
-        let mut stdin = child.stdin.take().expect("piped");
-        // Git answers while it still reads, so writing everything first could wait forever.
-        thread::scope(|scope| {
-            scope.spawn(move || {
-                let _ = stdin.write_all(input.as_bytes());
-            });
-            child.wait_with_output()
-        })
-    });
+        .stderr(Stdio::piped());
+    let output = run_tree_cancellable(cmd, Some(input.as_bytes()), stop, cancel)?;
     // It ignores none of them.
-    if matches!(&output, Ok(output) if output.status.code() == Some(1)) {
+    if output.status.code() == Some(1) {
         return Ok(HashSet::new());
     }
-    let ignored = String::from_utf8(checked(&args, output)?).map_err(|error| error.to_string())?;
+    let ignored =
+        String::from_utf8(checked(&args, Ok(output))?).map_err(|error| error.to_string())?;
     let ignored = ignored
         .split('\0')
         .filter_map(|path| path.strip_prefix("./"));
     Ok(ignored.map(str::to_owned).collect())
+}
+
+fn run_tree_cancellable(
+    mut cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    stop: &AtomicBool,
+    cancel: &CancelToken,
+) -> Result<Output, String> {
+    if stop.load(Ordering::Acquire) || cancel.is_cancelled() {
+        return Err("cancelled".to_owned());
+    }
+    let mut tree =
+        ProcessTree::spawn(&mut cmd).map_err(|error| format!("cannot start Git: {error}"))?;
+    let stdin = tree.take_stdin();
+    let stdout = tree.take_stdout();
+    let stderr = tree.take_stderr();
+
+    thread::scope(|scope| {
+        if let (Some(mut pipe), Some(bytes)) = (stdin, stdin_bytes) {
+            scope.spawn(move || {
+                let _ = pipe.write_all(bytes);
+            });
+        }
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut reader) = stdout {
+                let _ = reader.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut reader) = stderr {
+                let _ = reader.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let started = Instant::now();
+        let status = loop {
+            match tree.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = tree.kill();
+                    break Err(format!("cannot start Git: {error}"));
+                }
+            }
+            if stop.load(Ordering::Acquire) || cancel.is_cancelled() {
+                let _ = tree.kill();
+                break Err("cancelled".to_owned());
+            }
+            thread::sleep(
+                (started.elapsed() / 10)
+                    .clamp(Duration::from_micros(200), Duration::from_millis(10)),
+            );
+        };
+        let stdout = out_handle.join().unwrap_or_default();
+        let stderr = err_handle.join().unwrap_or_default();
+        status.map(|status| Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
 }
 
 fn command(root: &Path, args: &[&str]) -> Command {

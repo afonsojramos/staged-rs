@@ -351,8 +351,15 @@ impl DiscoveredConfigResolver {
         programs: &[Arc<ConfigFile>],
         ctx: &ResolveContext<'_>,
     ) -> Result<bool, ConfigError> {
+        let ts_hint = programs
+            .iter()
+            .any(|program| crate::js_config::is_ts_config_path(&program.path));
         for program in programs {
-            match self.programs.load(&[&program.path], ctx)?.remove(0) {
+            match self
+                .programs
+                .load_with_ts_hint(&[&program.path], ts_hint, ctx)?
+                .remove(0)
+            {
                 Ok(_) => return Ok(true),
                 Err(error) if error.is_unreadable() => {}
                 Err(error) => return Err(error),

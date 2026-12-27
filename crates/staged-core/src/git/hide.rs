@@ -25,6 +25,19 @@ impl GitSession {
         hide_partially_staged: bool,
         hide_all_unstaged: bool,
     ) -> Result<usize, GitError> {
+        self.hide_unstaged_with_verifier(
+            hide_partially_staged,
+            hide_all_unstaged,
+            raw_entry_fingerprint,
+        )
+    }
+
+    fn hide_unstaged_with_verifier(
+        &mut self,
+        hide_partially_staged: bool,
+        hide_all_unstaged: bool,
+        mut verify_vaulted: impl FnMut(&Path) -> Result<Option<RawEntryFingerprint>, GitError>,
+    ) -> Result<usize, GitError> {
         let hide_tracked =
             hide_partially_staged || hide_all_unstaged || self.policy.include_untracked;
         if self.is_hidden() || !hide_tracked {
@@ -117,27 +130,23 @@ impl GitSession {
                 };
                 let vault_path = vault_dir.join(idx.to_string());
                 move_entry_to_vault(&abs, &vault_path)?;
-                if raw_entry_fingerprint(&vault_path)?.as_ref() != Some(&expected) {
-                    // File changed in the microsecond before rename: put the newer version back
-                    // immediately and abort rather than discarding it.
-                    if move_entry_to_vault(&vault_path, &abs).is_err() {
-                        self.push_hidden_untracked(VaultedFile {
-                            repo_path: rel.clone(),
-                            vault_path,
-                            is_symlink,
-                            #[cfg(windows)]
-                            is_symlink_dir,
-                        });
-                    }
-                    return Err(GitError::ConcurrentModification { path: rel });
-                }
+                // Register immediately after the move, before any fallible verification, so an
+                // I/O error while reading the vaulted copy never lets `abandon()` delete the vault.
                 self.push_hidden_untracked(VaultedFile {
                     repo_path: rel.clone(),
-                    vault_path,
+                    vault_path: vault_path.clone(),
                     is_symlink,
                     #[cfg(windows)]
                     is_symlink_dir,
                 });
+                if verify_vaulted(&vault_path)?.as_ref() != Some(&expected) {
+                    // File changed in the microsecond before rename: put the newer version back
+                    // immediately and abort rather than discarding it.
+                    if move_entry_to_vault(&vault_path, &abs).is_ok() {
+                        self.pop_last_hidden_untracked();
+                    }
+                    return Err(GitError::ConcurrentModification { path: rel });
+                }
                 prune_empty_parents(abs.parent(), &self.snapshot.repo_root);
             }
         }
@@ -213,4 +222,149 @@ pub(crate) fn check_tracked_hide_safe(repo_root: &Path, rel: &str) -> Result<(),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::git::Git;
+    use crate::git::inspect::{RepoLock, inspect_staged, resolve_repo_paths};
+    use crate::{BackupMode, CancelToken, HideMode, RunOptions};
+
+    #[test]
+    fn post_rename_verification_error_preserves_and_restores_vaulted_untracked_files() {
+        for backup_mode in [BackupMode::StashAndRevert, BackupMode::None] {
+            for fail_on_call in [1usize, 2usize] {
+                let dir = std::env::temp_dir().join(format!(
+                    "staged-hide-verify-err-{backup_mode:?}-{fail_on_call}-{}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).unwrap();
+                let git = Git::new(&dir);
+                git.run(&["init", "-b", "main"]).unwrap();
+                git.run(&["config", "user.name", "Test"]).unwrap();
+                git.run(&["config", "user.email", "t@e.com"]).unwrap();
+                fs::write(dir.join("a.ts"), "base\n").unwrap();
+                git.run(&["add", "a.ts"]).unwrap();
+                git.run(&["commit", "-m", "init"]).unwrap();
+
+                // Only untracked files to hide (no tracked unstaged edits): before the fix, a
+                // failure on call 1 left `hidden == None` and `abandon()` deleted the vault.
+                fs::write(dir.join("a.ts"), "staged\n").unwrap();
+                git.run(&["add", "a.ts"]).unwrap();
+                fs::write(dir.join("first.txt"), "first-secret\n").unwrap();
+                fs::write(dir.join("second.txt"), "second-secret\n").unwrap();
+
+                let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
+                let snap = inspect_staged(repo_root, git_dir, &dir, None, true, false).unwrap();
+                let lock = RepoLock::acquire(&snap.git_dir).unwrap();
+                let options = RunOptions::new(&dir)
+                    .with_backup(backup_mode)
+                    .with_hide(HideMode::All);
+                let mut session = GitSession::begin(snap, lock, &options, &CancelToken::new());
+                if backup_mode.creates_backup() {
+                    session.create_backup().unwrap();
+                }
+
+                let mut calls = 0usize;
+                let err = session
+                    .hide_unstaged_with_verifier(false, true, |vault_path| {
+                        calls += 1;
+                        if calls == fail_on_call {
+                            Err(std::io::Error::other("injected post-rename read error").into())
+                        } else {
+                            raw_entry_fingerprint(vault_path)
+                        }
+                    })
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("injected post-rename read error"),
+                    "{err}"
+                );
+                assert!(
+                    session.has_hidden_untracked(),
+                    "moved file must be recorded before fallible verification"
+                );
+
+                // Abandoning (as `run()` does on error or panic) restores every untracked file.
+                session.abandon().unwrap();
+                drop(session);
+
+                assert_eq!(
+                    fs::read_to_string(dir.join("first.txt")).unwrap(),
+                    "first-secret\n",
+                    "backup={backup_mode:?} fail_on={fail_on_call}"
+                );
+                assert_eq!(
+                    fs::read_to_string(dir.join("second.txt")).unwrap(),
+                    "second-secret\n",
+                    "backup={backup_mode:?} fail_on={fail_on_call}"
+                );
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_rename_verification_error_retains_vault_when_restore_also_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "staged-hide-verify-restore-fail-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-b", "main"]).unwrap();
+        git.run(&["config", "user.name", "Test"]).unwrap();
+        git.run(&["config", "user.email", "t@e.com"]).unwrap();
+        fs::write(dir.join("a.ts"), "base\n").unwrap();
+        git.run(&["add", "a.ts"]).unwrap();
+        git.run(&["commit", "-m", "init"]).unwrap();
+
+        fs::write(dir.join("a.ts"), "staged\n").unwrap();
+        git.run(&["add", "a.ts"]).unwrap();
+        fs::write(dir.join("sub/only.txt"), "precious\n").unwrap();
+
+        let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
+        let snap = inspect_staged(repo_root, git_dir, &dir, None, true, false).unwrap();
+        let lock = RepoLock::acquire(&snap.git_dir).unwrap();
+        let options = RunOptions::new(&dir)
+            .with_backup(BackupMode::None)
+            .with_hide(HideMode::All);
+        let mut session = GitSession::begin(snap, lock, &options, &CancelToken::new());
+
+        let err = session
+            .hide_unstaged_with_verifier(false, true, |_| {
+                Err(std::io::Error::other("injected verify error").into())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("injected verify error"));
+
+        let vault_path = session.hidden().unwrap().untracked[0].vault_path.clone();
+        // Make `sub` read-only (after ensuring it exists) so restoring `sub/only.txt` fails.
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::set_permissions(dir.join("sub"), fs::Permissions::from_mode(0o555)).unwrap();
+
+        let abandon_err = session.abandon();
+        fs::set_permissions(dir.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
+        drop(session);
+
+        // If running as non-root, restoration fails and MUST keep the vaulted copy intact.
+        if let Err(GitError::UntrackedNotRestored { vault, paths, .. }) = abandon_err {
+            assert_eq!(paths, vec!["sub/only.txt"]);
+            assert!(vault.exists(), "vault directory must remain on disk");
+            assert_eq!(fs::read_to_string(&vault_path).unwrap(), "precious\n");
+        } else {
+            // Root ignores 0o555, so restore succeeds and the file itself is back intact.
+            assert_eq!(
+                fs::read_to_string(dir.join("sub/only.txt")).unwrap(),
+                "precious\n"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

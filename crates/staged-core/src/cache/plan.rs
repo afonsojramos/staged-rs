@@ -8,7 +8,8 @@ use crate::git::hide::tracked_paths_to_hide;
 use crate::git::inspect::RepoSnapshot;
 use crate::git::session::GitSession;
 use crate::{
-    Access, CacheMode, Event, EventSink, ResolvedTask, RunOptions, TaskResult, cache, scheduler,
+    Access, CacheMode, CancelToken, Event, EventSink, ResolvedTask, RunOptions, TaskResult, cache,
+    scheduler,
 };
 
 /// Read-only view of the repository state needed to plan caching without requiring a mutable
@@ -17,6 +18,7 @@ use crate::{
 pub(crate) struct CacheEnv<'a> {
     pub git: &'a Git,
     pub snapshot: &'a RepoSnapshot,
+    pub cancel: &'a CancelToken,
     pub is_hidden: bool,
     pub has_hidden_untracked: bool,
 }
@@ -26,15 +28,21 @@ impl<'a> CacheEnv<'a> {
         Self {
             git: session.git(),
             snapshot: session.snapshot(),
+            cancel: session.cancel(),
             is_hidden: session.is_hidden(),
             has_hidden_untracked: session.has_hidden_untracked(),
         }
     }
 
-    pub(crate) fn read_only(git: &'a Git, snapshot: &'a RepoSnapshot) -> Self {
+    pub(crate) fn read_only(
+        git: &'a Git,
+        snapshot: &'a RepoSnapshot,
+        cancel: &'a CancelToken,
+    ) -> Self {
         Self {
             git,
             snapshot,
+            cancel,
             is_hidden: false,
             has_hidden_untracked: false,
         }
@@ -56,8 +64,6 @@ pub(crate) struct CachePlan {
     /// Reason why `--cache` (`CacheMode::All`) was unavailable for this run, if any.
     pub cache_unavailable: Option<String>,
     pub order: Vec<scheduler::DagNode>,
-    /// Reusable quiescent snapshot captured during planning when nothing was obscured by hiding.
-    initial_snapshot: Option<Arc<cache::inputs::InputsSnapshot>>,
 }
 
 impl CachePlan {
@@ -78,8 +84,10 @@ impl CachePlan {
             unusable_inputs: vec![None; tasks.len()],
             cache_unavailable: None,
             order: scheduler::plan_order(tasks),
-            initial_snapshot: None,
         };
+        if env.cancel.is_cancelled() {
+            return plan;
+        }
         let needs_state = tasks.iter().any(|task| task.skippable_by().is_none());
         let has_inputs = tasks.iter().any(|task| task.skippable_by().is_some());
         let capture_state =
@@ -93,6 +101,9 @@ impl CachePlan {
         } else {
             None
         };
+        if env.cancel.is_cancelled() {
+            return plan;
+        }
         if capture_state {
             match cache::RunState::capture(
                 env.git,
@@ -100,13 +111,18 @@ impl CachePlan {
                 visibility(options, env, &hidden),
                 &options.task_env,
                 shared_snapshot.as_ref().map(|snap| snap.listed_bytes()),
+                Some(env.cancel),
             ) {
                 Ok(state) => plan.state = Some(state),
+                Err(_) if env.cancel.is_cancelled() => return plan,
                 Err(reason) => {
                     plan.cache_unavailable = Some(reason.to_owned());
                     sink.on_event(Event::CacheUnavailable { reason });
                 }
             }
+        }
+        if env.cancel.is_cancelled() {
+            return plan;
         }
         // What a hidden file looks like to a task is unknown until it is hidden.
         let not_visible: HashSet<&str> = if env.is_hidden {
@@ -116,12 +132,22 @@ impl CachePlan {
             hidden.iter().chain(untracked).map(String::as_str).collect()
         };
         let inputs_check = plan
-            .inputs_cache_with_snapshot(options, env.git, snapshot, max_arg_length, shared_snapshot)
+            .inputs_cache_with_snapshot(
+                options,
+                env.git,
+                snapshot,
+                max_arg_length,
+                shared_snapshot,
+                Some(env.cancel),
+            )
             .map(|inputs| {
                 let mut cached = vec![false; tasks.len()];
                 let mut deferred = vec![false; tasks.len()];
                 let mut unusable = vec![None; tasks.len()];
                 for (index, task) in tasks.iter().enumerate() {
+                    if env.cancel.is_cancelled() {
+                        break;
+                    }
                     match inputs.key_shared(task, &not_visible) {
                         Ok(key) => cached[index] = inputs.passed_before(&key),
                         Err(cache::inputs::NoDigest::BlockedByHidden) => {
@@ -131,23 +157,24 @@ impl CachePlan {
                             unusable[index] = Some(reason);
                         }
                         Err(cache::inputs::NoDigest::NotRemembered) => {}
+                        Err(cache::inputs::NoDigest::Cancelled) => break,
                     }
                 }
-                // Reuse this quiescent snapshot in `run_tasks` when nothing still awaits hiding.
-                let initial_snapshot = not_visible
-                    .is_empty()
-                    .then(|| inputs.current_snapshot())
-                    .flatten();
-                (cached, deferred, unusable, initial_snapshot)
+                (cached, deferred, unusable)
             });
-        if let Some((cached, deferred, unusable, initial_snapshot)) = inputs_check {
+        if env.cancel.is_cancelled() {
+            return plan;
+        }
+        if let Some((cached, deferred, unusable)) = inputs_check {
             plan.cached = cached;
             plan.deferred_by_hidden = deferred;
             plan.unusable_inputs = unusable;
-            plan.initial_snapshot = initial_snapshot;
         }
         if let Some(state) = &plan.state {
             for (index, task) in tasks.iter().enumerate() {
+                if env.cancel.is_cancelled() {
+                    return plan;
+                }
                 if task.skippable_by().is_none() {
                     let key = state.task_key(
                         task,
@@ -175,24 +202,25 @@ impl CachePlan {
         plan
     }
 
-    /// Discard any pre-hide snapshot once files have been hidden on disk.
-    pub fn invalidate_snapshot(&mut self) {
-        self.initial_snapshot = None;
-    }
-
     /// Decides about tasks that declare their inputs, unless the cache is off.
+    ///
+    /// Always starts with an empty snapshot rather than reusing a planning-phase snapshot so
+    /// edits made during `BackupCreated` / `UnstagedHidden` callbacks or concurrent saves cannot
+    /// poison the starting digest of a task execution.
     pub fn inputs_cache<'a>(
         &'a self,
         options: &'a RunOptions,
         session: &'a GitSession,
         max_arg_length: usize,
+        cancel: &'a CancelToken,
     ) -> Option<cache::inputs::InputsCache<'a>> {
         self.inputs_cache_with_snapshot(
             options,
             session.git(),
             session.snapshot(),
             max_arg_length,
-            self.initial_snapshot.clone(),
+            None,
+            Some(cancel),
         )
     }
 
@@ -203,6 +231,7 @@ impl CachePlan {
         snapshot: &'a RepoSnapshot,
         max_arg_length: usize,
         initial: Option<Arc<cache::inputs::InputsSnapshot>>,
+        cancel: Option<&'a CancelToken>,
     ) -> Option<cache::inputs::InputsCache<'a>> {
         (options.cache != CacheMode::Off).then(|| {
             cache::inputs::InputsCache::new(
@@ -218,6 +247,7 @@ impl CachePlan {
                 ],
                 &self.store,
                 initial,
+                cancel,
             )
         })
     }

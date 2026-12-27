@@ -327,6 +327,7 @@ fn main() -> ExitCode {
         cancel: cancel.clone(),
         quiet: cli.quiet,
         check: cli.check,
+        package_types: js_text::PackageTypeCache::default(),
     };
     let explicit = match cli.config.as_deref() {
         Some(path) => match load_explicit_config(path, &load) {

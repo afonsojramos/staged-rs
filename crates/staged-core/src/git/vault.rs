@@ -1,10 +1,11 @@
 //! Moves and copies untracked files exactly as they are, which Git cannot do.
 
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use super::GitError;
+use crate::hash::{hash_bytes, hash_reader};
 
 /// An untracked filesystem entry moved into `<run_dir>/untracked-vault/` while hidden.
 /// Keeping the real entry in private storage preserves raw bytes (no clean/smudge filters),
@@ -88,15 +89,14 @@ pub(super) enum RestoreStatus {
     Collided,
 }
 
-/// Raw filesystem fingerprint (type, full mode, length, 128-bit dual hash) for detecting
+/// Raw filesystem fingerprint (type, full mode, length, SHA-256) for detecting
 /// concurrent saves or chmods on untracked files between `create_backup` and `hide_unstaged`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RawEntryFingerprint {
     pub(super) is_symlink: bool,
     pub(super) mode: u32,
     pub(super) len: u64,
-    hash_fwd: u64,
-    hash_rev: u64,
+    sha256: [u8; 32],
 }
 
 pub(super) fn prune_empty_parents(mut dir: Option<&Path>, stop_at: &Path) {
@@ -247,7 +247,7 @@ pub(super) fn copy_entry_exact(
             is_symlink_dir,
         );
     }
-    let bytes = fs::read(src)?;
+    let mut src_file = File::open(src)?;
     let mut opts = OpenOptions::new();
     opts.write(true);
     // Until it has the permissions of the original, which can have secrets.
@@ -258,9 +258,9 @@ pub(super) fn copy_entry_exact(
     } else {
         opts.create(true).truncate(true);
     }
-    let mut file = opts.open(dst)?;
-    std::io::Write::write_all(&mut file, &bytes)?;
-    drop(file);
+    let mut dst_file = opts.open(dst)?;
+    io::copy(&mut src_file, &mut dst_file)?;
+    drop(dst_file);
     fs::set_permissions(dst, meta.permissions())?;
     Ok(())
 }
@@ -467,19 +467,12 @@ pub(super) fn raw_entry_fingerprint(path: &Path) -> Result<Option<RawEntryFinger
         Err(err) => return Err(err.into()),
     };
     let is_symlink = meta.file_type().is_symlink();
-    let bytes = if is_symlink {
+    let (len, sha256) = if is_symlink {
         let target = fs::read_link(path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStrExt;
-            target.as_os_str().as_bytes().to_vec()
-        }
-        #[cfg(not(unix))]
-        {
-            target.to_string_lossy().into_owned().into_bytes()
-        }
+        let bytes = target.as_os_str().as_encoded_bytes();
+        (bytes.len() as u64, hash_bytes(bytes))
     } else if meta.file_type().is_file() {
-        fs::read(path)?
+        hash_reader(File::open(path)?)?
     } else {
         return Ok(None);
     };
@@ -492,22 +485,10 @@ pub(super) fn raw_entry_fingerprint(path: &Path) -> Result<Option<RawEntryFinger
     #[cfg(not(unix))]
     let mode = u32::from(meta.permissions().readonly());
 
-    let mut hash_fwd: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in &bytes {
-        hash_fwd ^= u64::from(*b);
-        hash_fwd = hash_fwd.wrapping_mul(0x0100_0000_01b3);
-    }
-    let mut hash_rev: u64 = 0x8422_2325_cbf2_9ce4;
-    for b in bytes.iter().rev() {
-        hash_rev ^= u64::from(*b);
-        hash_rev = hash_rev.wrapping_mul(0x0100_0000_01b3);
-    }
-
     Ok(Some(RawEntryFingerprint {
         is_symlink,
         mode,
-        len: bytes.len() as u64,
-        hash_fwd,
-        hash_rev,
+        len,
+        sha256,
     }))
 }

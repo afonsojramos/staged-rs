@@ -15,6 +15,7 @@ mod events;
 mod exec;
 mod git;
 mod glob;
+mod hash;
 mod inputs;
 mod resolver;
 mod run;

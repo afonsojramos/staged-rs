@@ -81,6 +81,8 @@ struct SchedulerState {
     in_degree: Vec<usize>,
     started: Vec<bool>,
     in_flight: usize,
+    /// Running tasks whose `access != Access::Reads` (they may mutate files while in flight).
+    writers_in_flight: usize,
     completed: usize,
     failed: bool,
     results: Vec<Option<TaskResult>>,
@@ -132,6 +134,7 @@ struct InFlightGuard<'a> {
     state: &'a Mutex<SchedulerState>,
     cv: &'a Condvar,
     abort: &'a AtomicBool,
+    is_writer: bool,
     armed: bool,
 }
 
@@ -144,6 +147,9 @@ impl Drop for InFlightGuard<'_> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.in_flight = guard.in_flight.saturating_sub(1);
+            if self.is_writer {
+                guard.writers_in_flight = guard.writers_in_flight.saturating_sub(1);
+            }
             guard.failed = true;
             self.cv.notify_all();
         }
@@ -219,6 +225,7 @@ pub(crate) fn run_tasks(
         in_degree,
         started: (0..total).map(is_cached).collect(),
         in_flight: 0,
+        writers_in_flight: 0,
         completed: (0..total).filter(|&idx| is_cached(idx)).count(),
         failed: false,
         results: tasks
@@ -237,7 +244,7 @@ pub(crate) fn run_tasks(
 
             scope.spawn(move || {
                 loop {
-                    let (task_index, decides_now) = {
+                    let (task_index, decides_now, is_writer, can_share_snapshot) = {
                         let mut guard = state_ref
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -251,10 +258,26 @@ pub(crate) fn run_tasks(
                             if let Some(idx) = guard.ready.pop_first() {
                                 guard.started[idx] = true;
                                 guard.in_flight += 1;
+                                let is_writer = tasks[idx].access != Access::Reads;
+                                if is_writer {
+                                    guard.writers_in_flight += 1;
+                                    if let Some(cache) = inputs {
+                                        cache.invalidate();
+                                    }
+                                }
+                                let can_share = guard.writers_in_flight == 0;
                                 let others_done = guard.completed + guard.late.len() + 1 == total;
-                                break (idx, guard.is_last_round || others_done);
+                                break (
+                                    idx,
+                                    guard.is_last_round || others_done,
+                                    is_writer,
+                                    can_share,
+                                );
                             }
                             if guard.in_flight == 0 && !guard.late.is_empty() {
+                                if let Some(cache) = inputs {
+                                    cache.invalidate();
+                                }
                                 guard.ready = std::mem::take(&mut guard.late);
                                 guard.is_last_round = true;
                                 cv_ref.notify_all();
@@ -273,6 +296,7 @@ pub(crate) fn run_tasks(
                         state: state_ref,
                         cv: cv_ref,
                         abort: abort_ref,
+                        is_writer,
                         armed: true,
                     };
 
@@ -285,13 +309,19 @@ pub(crate) fn run_tasks(
                         continue_on_error,
                         exec,
                     };
-                    let result = run.run_unless_passed(inputs, decides_now);
+                    let result = run.run_unless_passed(inputs, decides_now, can_share_snapshot);
 
                     in_flight_guard.armed = false;
+                    if is_writer && let Some(cache) = inputs {
+                        cache.invalidate();
+                    }
                     let mut guard = state_ref
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.in_flight -= 1;
+                    if is_writer {
+                        guard.writers_in_flight = guard.writers_in_flight.saturating_sub(1);
+                    }
                     let Some(result) = result else {
                         guard.started[task_index] = false;
                         guard.late.insert(task_index);
@@ -364,6 +394,7 @@ impl TaskRun<'_> {
         &self,
         inputs: Option<&InputsCache<'_>>,
         decides_now: bool,
+        can_share_snapshot: bool,
     ) -> Option<TaskResult> {
         let Self {
             task, task_index, ..
@@ -371,7 +402,12 @@ impl TaskRun<'_> {
         let Some(cache) = inputs else {
             return Some(self.run());
         };
-        Some(match cache.key(task, &HashSet::new()) {
+        let key = if can_share_snapshot {
+            cache.key_shared(task, &HashSet::new())
+        } else {
+            cache.key_fresh(task, &HashSet::new())
+        };
+        Some(match key {
             Ok(key) if cache.passed_before(&key) => {
                 if !decides_now {
                     return None;
@@ -385,7 +421,9 @@ impl TaskRun<'_> {
             }
             Ok(key) => {
                 let result = self.run();
-                if !result.cancelled {
+                if result.cancelled {
+                    cache.invalidate();
+                } else {
                     cache.finished(task, key, result.success);
                 }
                 result

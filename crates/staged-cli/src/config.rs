@@ -181,6 +181,8 @@ pub struct LoadOptions {
     pub quiet: bool,
     /// `--check`: prefer the `check` command of a rule to its `fix` command.
     pub check: bool,
+    /// Per-run cache of ancestor `package.json` module types.
+    pub package_types: js_text::PackageTypeCache,
 }
 
 #[derive(Deserialize)]
@@ -715,7 +717,8 @@ fn parse_javascript(
     text: &str,
     options: &LoadOptions,
 ) -> Option<Result<StaticConfig, ConfigError>> {
-    let data = js_text::data(text).filter(|data| js_text::node_accepts(path, data))?;
+    let data = js_text::data(text)
+        .filter(|data| js_text::node_accepts(path, data, &options.package_types))?;
     let ordered = serde_json::from_str(&data.json).map_err(|error| {
         // It is about the JSON, which nobody has seen.
         let position = format!(" at line {} column {}", error.line(), error.column());
@@ -989,6 +992,7 @@ mod tests {
             cancel: CancelToken::new(),
             quiet: true,
             check,
+            package_types: js_text::PackageTypeCache::default(),
         }
     }
 

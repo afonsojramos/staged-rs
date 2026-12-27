@@ -29,8 +29,7 @@ pub(crate) mod plan;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, Metadata};
-use std::hash::{DefaultHasher, Hasher};
+use std::fs::{self, File, Metadata};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,11 +40,14 @@ use crate::exec::{command_cwd, program_file};
 use crate::git::backup::BACKUP_REF_PREFIX;
 use crate::git::inspect::RepoSnapshot;
 use crate::git::{Git, join_scoped};
+use crate::hash::{Sha256, hash_reader};
 use crate::resolver::{CommandSpec, ResolvedTask, TaskAction};
 
 /// File name of the store inside `git_dir`.
 const STORE_FILE_NAME: &str = "staged-cache";
-const STORE_HEADER: &str = "staged-cache 2";
+const STORE_HEADER: &str = "staged-cache 3";
+/// Hex length of a SHA-256 digest stored in [`STORE_FILE_NAME`].
+const DIGEST_HEX_LEN: usize = 64;
 /// How long a recorded pass counts.
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// The same for a task that declares its inputs.
@@ -83,6 +85,34 @@ const LIST_FILES: &[&str] = &[
     "--others",
     "--exclude-standard",
 ];
+/// Lists ignored files and ignored directories without descending into ignored directories.
+const LIST_IGNORED: &[&str] = &[
+    "ls-files",
+    "-z",
+    "--others",
+    "--ignored",
+    "--exclude-standard",
+    "--directory",
+];
+
+/// Snapshot of `git ls-files` outputs shared across cache queries in one quiescent phase.
+pub(crate) struct RepoListing {
+    pub listed: Vec<u8>,
+    pub ignored: Vec<u8>,
+}
+
+impl RepoListing {
+    pub(crate) fn capture(git: &Git) -> Option<Self> {
+        let (listed, ignored) = thread::scope(|scope| {
+            let ignored = scope.spawn(|| git.run(LIST_IGNORED));
+            (git.run(LIST_FILES), join_scoped(ignored))
+        });
+        let (Ok(listed), Ok(ignored)) = (listed, ignored) else {
+            return None;
+        };
+        Some(Self { listed, ignored })
+    }
+}
 
 /// Which tasks a run may skip because they already passed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -99,25 +129,76 @@ pub enum CacheMode {
     All,
 }
 
-/// 128-bit digest from two differently seeded hash streams. Collisions matter only by
-/// accident: whoever can write this repository's files can skip its hooks anyway.
+/// Deterministic, toolchain-stable SHA-256 digest stream.
 #[derive(Clone)]
-struct Digest(DefaultHasher, DefaultHasher);
+struct Digest(Sha256);
+
+/// Streaming content identity of a file or symlink on disk.
+#[derive(Clone)]
+pub(crate) enum ContentDigest {
+    Missing,
+    File {
+        #[cfg(unix)]
+        executable: bool,
+        len: u64,
+        sha256: [u8; 32],
+    },
+    Symlink {
+        target: OsString,
+        target_file: Option<(u64, [u8; 32])>,
+    },
+}
+
+impl ContentDigest {
+    /// Read and stream-hash `path` in constant memory. Returns `None` for directories, special
+    /// files, or unreadable paths.
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Some(Self::Missing),
+            Err(_) => return None,
+        };
+        if meta.is_symlink() {
+            let target = fs::read_link(path).ok()?.into_os_string();
+            // The target can be missing, or a directory, whose content is unknown.
+            let target_file = match fs::metadata(path) {
+                Ok(target_meta) if target_meta.is_file() => {
+                    Some(hash_reader(File::open(path).ok()?).ok()?)
+                }
+                Ok(_) => return None,
+                Err(_) => None,
+            };
+            return Some(Self::Symlink {
+                target,
+                target_file,
+            });
+        }
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        };
+        let (len, sha256) = hash_reader(File::open(path).ok()?).ok()?;
+        Some(Self::File {
+            #[cfg(unix)]
+            executable,
+            len,
+            sha256,
+        })
+    }
+}
 
 impl Digest {
     fn new() -> Self {
-        let mut second = DefaultHasher::new();
-        second.write_u8(1);
-        Self(DefaultHasher::new(), second)
+        Self(Sha256::new())
     }
 
     /// Add one field. The length prefix keeps adjacent fields from running together.
     fn field(&mut self, bytes: impl AsRef<[u8]>) {
-        let bytes = bytes.as_ref();
-        for hasher in [&mut self.0, &mut self.1] {
-            hasher.write_usize(bytes.len());
-            hasher.write(bytes);
-        }
+        self.0.update_field(bytes.as_ref());
     }
 
     fn os_field(&mut self, value: Option<&OsStr>) {
@@ -182,44 +263,41 @@ impl Digest {
         }
     }
 
-    /// Type, executable bit, and content of a file. `None` for something else, such as a
-    /// directory, and for a file that cannot be read.
-    fn content(&mut self, path: &Path) -> Option<()> {
-        let meta = match fs::symlink_metadata(path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                self.field("missing");
-                return Some(());
-            }
-            Err(_) => return None,
-        };
-        self.field(if meta.is_symlink() { "link" } else { "file" });
-        if meta.is_symlink() {
-            self.os_field(Some(fs::read_link(path).ok()?.as_os_str()));
-            // The target can be missing, or a directory, whose content is unknown.
-            return match fs::metadata(path) {
-                Ok(target) if target.is_file() => {
-                    self.field(fs::read(path).ok()?);
-                    Some(())
+    /// Mix a precomputed [`ContentDigest`] into the stream.
+    fn content_digest(&mut self, content: &ContentDigest) {
+        match content {
+            ContentDigest::Missing => self.field("missing"),
+            ContentDigest::Symlink {
+                target,
+                target_file,
+            } => {
+                self.field("link");
+                self.os_field(Some(target.as_os_str()));
+                if let Some((len, sha256)) = target_file {
+                    self.field("target-file");
+                    self.field(len.to_le_bytes());
+                    self.field(sha256);
+                } else {
+                    self.field("target-missing");
                 }
-                Ok(_) => None,
-                Err(_) => Some(()),
-            };
+            }
+            ContentDigest::File {
+                #[cfg(unix)]
+                executable,
+                len,
+                sha256,
+            } => {
+                self.field("file");
+                #[cfg(unix)]
+                self.field([u8::from(*executable)]);
+                self.field(len.to_le_bytes());
+                self.field(sha256);
+            }
         }
-        if !meta.is_file() {
-            return None;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            self.field([u8::from(meta.permissions().mode() & 0o111 != 0)]);
-        }
-        self.field(fs::read(path).ok()?);
-        Some(())
     }
 
     fn finish(&self) -> String {
-        format!("{:016x}{:016x}", self.0.finish(), self.1.finish())
+        self.0.clone().finalize_hex()
     }
 }
 
@@ -331,9 +409,10 @@ impl RunState {
         snapshot: &RepoSnapshot,
         visibility: Visibility<'_>,
         task_env: &[(OsString, OsString)],
+        prelisted_files: Option<&[u8]>,
     ) -> Result<Self, &'static str> {
         let list_refs = || git.run(&["for-each-ref", "--format=%(refname) %(objectname)"]);
-        let (files, refs, config, head) = thread::scope(|scope| {
+        let (owned_files, refs, config, head) = thread::scope(|scope| {
             let refs = scope.spawn(list_refs);
             let config = scope.spawn(|| git.run(&["config", "--list", "-z"]));
             // The refs show the commit of a branch, but not the commit of a detached `HEAD`.
@@ -341,16 +420,23 @@ impl RunState {
                 git.run(&["symbolic-ref", "-q", "HEAD"])
                     .or_else(|_| git.run(&["rev-parse", "HEAD"]))
             });
+            let files = if prelisted_files.is_some() {
+                Ok(Vec::new())
+            } else {
+                git.run(LIST_FILES)
+            };
             (
-                git.run(LIST_FILES),
+                files,
                 join_scoped(refs),
                 join_scoped(config),
                 join_scoped(head),
             )
         });
-        let (Ok(files), Ok(refs), Ok(config), Ok(head)) = (files, refs, config, head) else {
+        let (Ok(owned_files), Ok(refs), Ok(config), Ok(head)) = (owned_files, refs, config, head)
+        else {
             return Err("Git could not list the files and refs");
         };
+        let files = prelisted_files.unwrap_or(&owned_files);
 
         let mut base = Digest::new();
         base.field(env!("CARGO_PKG_VERSION"));
@@ -381,7 +467,7 @@ impl RunState {
             state.base.field(path);
         }
         state.base.installation(&snapshot.repo_root);
-        state.add_files(&files, &snapshot.repo_root, visibility)?;
+        state.add_files(files, &snapshot.repo_root, visibility)?;
         Ok(state)
     }
 
@@ -426,7 +512,7 @@ impl RunState {
         {
             thread::sleep(rest);
         }
-        Self::capture(git, snapshot, visibility, task_env)
+        Self::capture(git, snapshot, visibility, task_env, None)
             .is_ok_and(|now| now.base.finish() == self.base.finish())
     }
 
@@ -610,9 +696,9 @@ impl Store {
                     // A time in the future means the clock moved back; do not trust it.
                     let age = now.checked_sub(time)?;
                     let (length, max_age) = if key.starts_with(INPUTS_KEY_PREFIX) {
-                        (33, MAX_INPUTS_AGE)
+                        (DIGEST_HEX_LEN + 1, MAX_INPUTS_AGE)
                     } else {
-                        (32, MAX_AGE)
+                        (DIGEST_HEX_LEN, MAX_AGE)
                     };
                     (key.len() == length && age < max_age.as_secs()).then(|| (key.to_owned(), time))
                 })
@@ -713,7 +799,7 @@ mod tests {
     #[test]
     fn store_round_trips_and_drops_expired_future_and_malformed_entries() {
         let dir = scratch("store");
-        let key = |c: char| c.to_string().repeat(32);
+        let key = |c: char| c.to_string().repeat(DIGEST_HEX_LEN);
         let mut store = Store::open(&dir);
         assert!(!store.contains(&key('a')));
         store.update(vec![key('a')], &[]);
@@ -742,7 +828,7 @@ mod tests {
         // Another format version is ignored rather than guessed at.
         fs::write(
             dir.join(STORE_FILE_NAME),
-            format!("staged-cache 1\n{} {now}\n", key('b')),
+            format!("staged-cache 2\n{} {now}\n", key('b')),
         )
         .unwrap();
         assert!(!Store::open(&dir).contains(&key('b')));
@@ -753,7 +839,7 @@ mod tests {
     fn store_keeps_the_newest_entries() {
         let dir = scratch("cap");
         let mut store = Store::open(&dir);
-        let keys = (0..MAX_ENTRIES + 10).map(|i| format!("{i:032x}")).collect();
+        let keys = (0..MAX_ENTRIES + 10).map(|i| format!("{i:064x}")).collect();
         store.update(keys, &[]);
         assert_eq!(Store::open(&dir).passes.len(), MAX_ENTRIES);
         let _ = fs::remove_dir_all(&dir);

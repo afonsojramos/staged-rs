@@ -32,8 +32,117 @@ struct CompiledBranch {
     match_base: bool,
     /// How many `../` the pattern starts with. No wildcard matches `..`, so a path needs as many.
     parents: usize,
+    /// Allocation-free fast path classified at compile time.
+    fast: FastMatcher,
     /// The rest of the pattern.
     tokens: Vec<Token>,
+}
+
+#[derive(Debug, Clone)]
+enum FastMatcher {
+    /// Exact string match (`package.json`, `src/index.ts`).
+    Literal(String),
+    /// `<prefix>*<suffix>` where `*` does not cross `/` (`*.ts`, `src/*.tsx`).
+    SingleStar { prefix: String, suffix: String },
+    /// `<prefix>**/<suffix>` (`**/package.json`, `src/**/index.ts`).
+    PrefixGlobStarLiteral { prefix: String, suffix: String },
+    /// `<prefix>**/*<suffix>` where `<suffix>` contains no `/` (`**/*.ts`, `src/**/*.tsx`).
+    PrefixGlobStarSingleStar { prefix: String, suffix: String },
+    /// `<prefix>/**` matching `<prefix>` itself or anything below `<prefix>/`.
+    PrefixItselfOrBelow(String),
+    /// Any other pattern without `ExtGlob` or `Group`: matched iteratively with zero allocations.
+    Simple,
+    /// Contains `ExtGlob` or `Group`: falls back to the memoized DP matcher.
+    Complex,
+}
+
+impl FastMatcher {
+    fn classify(tokens: &[Token]) -> Self {
+        if tokens
+            .iter()
+            .any(|t| matches!(t, Token::ExtGlob { .. } | Token::Group(_)))
+        {
+            return Self::Complex;
+        }
+
+        // Prefix of pure literals at the start of `tokens`.
+        let prefix_len = tokens
+            .iter()
+            .take_while(|t| matches!(t, Token::Literal(_)))
+            .count();
+        let collect_literals = |slice: &[Token]| -> Option<String> {
+            let mut s = String::with_capacity(slice.len());
+            for tok in slice {
+                match tok {
+                    Token::Literal(c) => s.push(*c),
+                    _ => return None,
+                }
+            }
+            Some(s)
+        };
+
+        if prefix_len == tokens.len() {
+            return Self::Literal(collect_literals(tokens).unwrap());
+        }
+
+        let rest = &tokens[prefix_len..];
+        let prefix = collect_literals(&tokens[..prefix_len]).unwrap();
+
+        match rest {
+            [Token::Star, tail @ ..] => {
+                if let Some(suffix) = collect_literals(tail) {
+                    return Self::SingleStar { prefix, suffix };
+                }
+            }
+            [Token::ItselfOrBelow] => {
+                return Self::PrefixItselfOrBelow(prefix);
+            }
+            [Token::GlobStarSlash, Token::Star, tail @ ..] => {
+                if let Some(suffix) = collect_literals(tail)
+                    && !suffix.contains('/')
+                {
+                    return Self::PrefixGlobStarSingleStar { prefix, suffix };
+                }
+            }
+            [Token::GlobStarSlash, tail @ ..] if !tail.is_empty() => {
+                if let Some(suffix) = collect_literals(tail) {
+                    return Self::PrefixGlobStarLiteral { prefix, suffix };
+                }
+            }
+            _ => {}
+        }
+
+        Self::Simple
+    }
+
+    fn is_match(&self, tokens: &[Token], text: &str) -> bool {
+        match self {
+            Self::Literal(expected) => text == expected,
+            Self::SingleStar { prefix, suffix } => {
+                text.len() >= prefix.len() + suffix.len()
+                    && text.starts_with(prefix.as_str())
+                    && text.ends_with(suffix.as_str())
+                    && !text[prefix.len()..text.len() - suffix.len()].contains('/')
+            }
+            Self::PrefixGlobStarLiteral { prefix, suffix } => {
+                let Some(rest) = text.strip_prefix(prefix.as_str()) else {
+                    return false;
+                };
+                rest == suffix
+                    || (rest.len() > suffix.len()
+                        && rest.ends_with(suffix.as_str())
+                        && rest.as_bytes()[rest.len() - suffix.len() - 1] == b'/')
+            }
+            Self::PrefixGlobStarSingleStar { prefix, suffix } => text
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.ends_with(suffix.as_str())),
+            Self::PrefixItselfOrBelow(prefix) => text
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/')),
+            Self::Simple => match_simple(tokens, text),
+            Self::Complex => match_tokens(tokens, text),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,9 +285,11 @@ impl GlobPattern {
                 }
                 None => parse_tokens(normalized, &raw_branch)?,
             };
+            let fast = FastMatcher::classify(&tokens);
             branches.push(CompiledBranch {
                 match_base,
                 parents,
+                fast,
                 tokens,
             });
         }
@@ -194,9 +305,9 @@ impl GlobPattern {
 
         let matched = self.branches.iter().any(|branch| {
             if branch.match_base {
-                match_tokens(&branch.tokens, basename)
+                branch.fast.is_match(&branch.tokens, basename)
             } else {
-                branch.parents == parents && match_tokens(&branch.tokens, below)
+                branch.parents == parents && branch.fast.is_match(&branch.tokens, below)
             }
         });
 
@@ -700,6 +811,117 @@ fn tokens_may_match_slash(tokens: &[Token]) -> bool {
     })
 }
 
+/// Allocation-free iterative matcher for branches without `ExtGlob` or `Group`.
+///
+/// Uses two-level backtracking: one checkpoint for the active segment's `*` (which never crosses
+/// `/`), and one checkpoint for the most recent `**/`. Because `Literal('/')` fixes the segment
+/// boundary and a later `**/` subsumes any earlier `**/`, two checkpoints are exact and run in
+/// polynomial worst-case time with zero heap allocations.
+fn match_simple(tokens: &[Token], text: &str) -> bool {
+    let mut ti = 0usize;
+    let mut bi = 0usize;
+    let mut gs: Option<(usize, usize)> = None;
+    let mut st: Option<(usize, usize)> = None;
+
+    loop {
+        if ti < tokens.len() {
+            match &tokens[ti] {
+                Token::Literal(expected) => {
+                    if let Some(ch) = text[bi..].chars().next()
+                        && ch == *expected
+                    {
+                        ti += 1;
+                        bi += ch.len_utf8();
+                        if ch == '/' {
+                            st = None;
+                        }
+                        continue;
+                    }
+                }
+                Token::AnyChar => {
+                    if let Some(ch) = text[bi..].chars().next()
+                        && ch != '/'
+                    {
+                        ti += 1;
+                        bi += ch.len_utf8();
+                        continue;
+                    }
+                }
+                Token::CharClass { negated, items } => {
+                    if let Some(ch) = text[bi..].chars().next()
+                        && ch != '/'
+                    {
+                        let in_set = items.iter().any(|item| match *item {
+                            ClassItem::Single(c) => ch == c,
+                            ClassItem::Range(a, b) => ch >= a && ch <= b,
+                            ClassItem::Posix(class) => class.matches(ch),
+                        });
+                        if *negated != in_set {
+                            ti += 1;
+                            bi += ch.len_utf8();
+                            continue;
+                        }
+                    }
+                }
+                Token::Star => {
+                    ti += 1;
+                    st = Some((ti, bi));
+                    continue;
+                }
+                Token::GlobStar => {
+                    if ti + 1 == tokens.len() {
+                        return true;
+                    }
+                    ti += 1;
+                    st = None;
+                    gs = Some((ti, bi));
+                    continue;
+                }
+                Token::ItselfOrBelow => {
+                    if bi == text.len() || text.as_bytes()[bi] == b'/' {
+                        return true;
+                    }
+                }
+                Token::GlobStarSlash => {
+                    ti += 1;
+                    st = None;
+                    gs = Some((ti, bi));
+                    continue;
+                }
+                Token::ExtGlob { .. } | Token::Group(_) => {
+                    unreachable!("match_simple only handles non-extglob branches")
+                }
+            }
+        } else if bi == text.len() {
+            return true;
+        }
+
+        if let Some((star_ti, star_bi)) = st
+            && let Some(ch) = text[star_bi..].chars().next()
+            && ch != '/'
+        {
+            let next_bi = star_bi + ch.len_utf8();
+            st = Some((star_ti, next_bi));
+            ti = star_ti;
+            bi = next_bi;
+            continue;
+        }
+
+        if let Some((gs_ti, gs_bi)) = gs
+            && let Some(rel_slash) = text.as_bytes()[gs_bi..].iter().position(|&b| b == b'/')
+        {
+            let next_bi = gs_bi + rel_slash + 1;
+            gs = Some((gs_ti, next_bi));
+            st = None;
+            ti = gs_ti;
+            bi = next_bi;
+            continue;
+        }
+
+        return false;
+    }
+}
+
 fn match_tokens(tokens: &[Token], text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     let cols = chars.len() + 1;
@@ -1178,5 +1400,93 @@ mod tests {
             GlobPattern::compile(pattern).unwrap_err(),
             GlobError::TooManyAlternatives(pattern.to_owned())
         );
+    }
+
+    #[test]
+    fn fast_and_simple_matchers_equal_dp_on_tricky_globs() {
+        let patterns = [
+            "package.json",
+            "src/index.ts",
+            "*.ts",
+            "a*b*c.ts",
+            "src/*.ts",
+            "**/*.ts",
+            "src/**/*.ts",
+            "src/**/*",
+            "**/package.json",
+            "src/**/foo/bar.ts",
+            "src/**",
+            "**/a/**",
+            "{src/*,tests}/**",
+            "**/a*b/c",
+            "**/a*b/c*d/e",
+            "**/*/x",
+            "**/a/b",
+            "**/a*b",
+            "**/*a/b",
+            "log-[[:digit:]]?.txt",
+            "**/[a-z]*/[0-9]*.rs",
+            "**/é*ö/*.ts",
+        ];
+        let paths = [
+            "",
+            "package.json",
+            "a/package.json",
+            "xpackage.json",
+            "src",
+            "src/",
+            "src/index.ts",
+            "src/.ts",
+            "src/a.ts",
+            "src/a/b.ts",
+            "src/foo/bar.ts",
+            "src/x/y/foo/bar.ts",
+            "src/xfoo/bar.ts",
+            "tests",
+            "tests/a.rs",
+            "a1b/x/a2b/c",
+            "a1b/c1d/x/a2b/c2d/e",
+            "a/b/x",
+            "a/a/b",
+            "a1/a2b",
+            "xa1a/b",
+            "axb1c2c.ts",
+            "x/ab/a/c",
+            "x/ab/a",
+            "log-0a.txt",
+            "log-0/.txt",
+            "dir/ab/99.rs",
+            "dir/éxö/file.ts",
+        ];
+        for pattern in patterns {
+            let compiled = GlobPattern::compile(pattern).unwrap();
+            for path in paths {
+                let normalized = path.strip_prefix("./").unwrap_or(path);
+                let basename = normalized.rsplit('/').next().unwrap_or(normalized);
+                let (parents, below) = split_parents(normalized);
+                for branch in &compiled.branches {
+                    let text = if branch.match_base {
+                        basename
+                    } else if branch.parents == parents {
+                        below
+                    } else {
+                        continue;
+                    };
+                    let expected = match_tokens(&branch.tokens, text);
+                    assert_eq!(
+                        branch.fast.is_match(&branch.tokens, text),
+                        expected,
+                        "FastMatcher mismatch for pattern={pattern:?} path={path:?}"
+                    );
+                    if !matches!(branch.fast, FastMatcher::Complex) {
+                        assert_eq!(
+                            match_simple(&branch.tokens, text),
+                            expected,
+                            "match_simple mismatch for pattern={pattern:?} path={path:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

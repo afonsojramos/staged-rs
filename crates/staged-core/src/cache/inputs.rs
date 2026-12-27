@@ -14,17 +14,61 @@
 //!
 //! When it is not certain which files a pattern selects, there is no digest and the task runs.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
-use std::thread;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use super::{Digest, Store, add_commands, in_chunks, parse_listed_file};
-use crate::git::{Git, join_scoped};
+use super::{
+    ContentDigest, Digest, RepoListing, Store, add_commands, in_chunks, parse_listed_file,
+};
+use crate::git::Git;
 use crate::inputs::{InputPattern, Inputs, Kind, below, repo_path};
 use crate::resolver::{ResolvedTask, TaskAction};
+
+/// Shared repository listing and per-file streaming content hashes for one quiescent phase
+/// (before any task runs, or after all writers finish).
+pub(crate) struct InputsSnapshot {
+    listing: RepoListing,
+    contents: RwLock<HashMap<PathBuf, Option<ContentDigest>>>,
+}
+
+impl InputsSnapshot {
+    pub(crate) fn from_listing(listing: RepoListing) -> Self {
+        Self {
+            listing,
+            contents: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn listed_bytes(&self) -> &[u8] {
+        &self.listing.listed
+    }
+
+    fn content_of(&self, path: &Path) -> Option<ContentDigest> {
+        if let Some(cached) = self
+            .contents
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(path)
+        {
+            return cached.clone();
+        }
+        let computed = ContentDigest::read(path);
+        self.contents
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(path.to_path_buf())
+            .or_insert_with(|| computed.clone());
+        computed
+    }
+}
+
+struct SharedSlot {
+    epoch: u64,
+    snapshot: Option<Arc<InputsSnapshot>>,
+}
 
 pub(crate) struct InputsCache<'a> {
     pub git: &'a Git,
@@ -38,6 +82,7 @@ pub(crate) struct InputsCache<'a> {
     pub fails_on: [bool; 2],
     pub store: &'a Store,
     pub results: Mutex<Results>,
+    shared: RwLock<SharedSlot>,
 }
 
 /// Digests of the tasks that ran.
@@ -65,15 +110,55 @@ fn because<T>(reason: impl Into<String>) -> Digested<T> {
     Err(NoDigest::Because(reason.into()))
 }
 
-impl InputsCache<'_> {
+impl<'a> InputsCache<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        git: &'a Git,
+        repo_root: &'a Path,
+        default_cwd: &'a Path,
+        relative: bool,
+        max_arg_length: usize,
+        task_env: &'a [(OsString, OsString)],
+        fails_on: [bool; 2],
+        store: &'a Store,
+        initial: Option<Arc<InputsSnapshot>>,
+    ) -> Self {
+        Self {
+            git,
+            repo_root,
+            default_cwd,
+            relative,
+            max_arg_length,
+            task_env,
+            fails_on,
+            store,
+            results: Mutex::default(),
+            shared: RwLock::new(SharedSlot {
+                epoch: 0,
+                snapshot: initial,
+            }),
+        }
+    }
+
     pub(crate) fn passed_before(&self, key: &str) -> bool {
         self.store.contains(key)
     }
 
+    /// Discard the cached snapshot whenever a task starts or finishes so later checks see fresh
+    /// filesystem and index state. Advancing `epoch` ensures an in-flight capture started before
+    /// the invalidation cannot republish a stale snapshot.
+    pub(crate) fn invalidate(&self) {
+        let mut slot = self.shared.write().unwrap_or_else(PoisonError::into_inner);
+        slot.epoch = slot.epoch.wrapping_add(1);
+        slot.snapshot = None;
+    }
+
     /// Note how a task ended that had this digest when it started.
     pub(crate) fn finished(&self, task: &ResolvedTask, key: String, success: bool) {
-        // Somebody can have saved a file meanwhile.
-        let unchanged = success && self.key(task, &HashSet::new()).as_ref() == Ok(&key);
+        // Always invalidate any pre-task snapshot and re-read fresh from disk so a check that
+        // secretly mutated one of its own inputs (or a concurrent save) is never remembered.
+        self.invalidate();
+        let unchanged = success && self.key_fresh(task, &HashSet::new()).as_ref() == Ok(&key);
         let mut results = self.results.lock().unwrap_or_else(PoisonError::into_inner);
         if !success {
             results.failed.push(key);
@@ -82,13 +167,63 @@ impl InputsCache<'_> {
         }
     }
 
-    /// Digest of what decides the result of `task` now. The files in `hidden` look different on
-    /// disk than the task will see them, so nothing can be said about a task that may depend on
-    /// one.
-    pub(crate) fn key(&self, task: &ResolvedTask, hidden: &HashSet<&str>) -> Digested<String> {
+    /// Digest using a shared quiescent snapshot (`git ls-files` + per-file hash cache). Safe only
+    /// when no task that may mutate files is currently running.
+    pub(crate) fn key_shared(
+        &self,
+        task: &ResolvedTask,
+        hidden: &HashSet<&str>,
+    ) -> Digested<String> {
         let Some(inputs) = task.skippable_by() else {
             return Err(NoDigest::NotRemembered);
         };
+        let snapshot = self.shared_snapshot()?;
+        self.key_with_snapshot(task, inputs, hidden, Some(&snapshot))
+    }
+
+    /// Digest reading directly from Git and disk without sharing or populating the snapshot cache.
+    pub(crate) fn key_fresh(
+        &self,
+        task: &ResolvedTask,
+        hidden: &HashSet<&str>,
+    ) -> Digested<String> {
+        let Some(inputs) = task.skippable_by() else {
+            return Err(NoDigest::NotRemembered);
+        };
+        self.key_with_snapshot(task, inputs, hidden, None)
+    }
+
+    fn shared_snapshot(&self) -> Digested<Arc<InputsSnapshot>> {
+        let captured_epoch = {
+            let slot = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = &slot.snapshot {
+                return Ok(Arc::clone(existing));
+            }
+            slot.epoch
+        };
+        let Some(listing) = RepoListing::capture(self.git) else {
+            return because("Git could not list the files");
+        };
+        let fresh = Arc::new(InputsSnapshot::from_listing(listing));
+        let mut slot = self.shared.write().unwrap_or_else(PoisonError::into_inner);
+        if slot.epoch == captured_epoch {
+            Ok(Arc::clone(slot.snapshot.get_or_insert(fresh)))
+        } else {
+            // Invalidated while capturing: return this listing to the caller without publishing.
+            Ok(fresh)
+        }
+    }
+
+    /// Digest of what decides the result of `task` now. The files in `hidden` look different on
+    /// disk than the task will see them, so nothing can be said about a task that may depend on
+    /// one.
+    fn key_with_snapshot(
+        &self,
+        task: &ResolvedTask,
+        inputs: &Inputs,
+        hidden: &HashSet<&str>,
+        snapshot: Option<&InputsSnapshot>,
+    ) -> Digested<String> {
         let mut digest = Digest::new();
         digest.field(env!("CARGO_PKG_VERSION"));
         digest.environment(self.task_env);
@@ -116,7 +251,7 @@ impl InputsCache<'_> {
         )
         .ok_or(NoDigest::NotRemembered)?;
 
-        let mut files = self.input_files(inputs, hidden)?;
+        let mut files = self.input_files(inputs, hidden, snapshot)?;
         files.extend(task.files.iter().cloned());
         if !hidden.is_empty() {
             let is_hidden = |file: &String| hidden.contains(file.as_str());
@@ -131,9 +266,15 @@ impl InputsCache<'_> {
             let mut part = Digest::new();
             for file in chunk {
                 part.field(file);
-                if part.content(&self.repo_root.join(file)).is_none() {
+                let full_path = self.repo_root.join(file);
+                let content = match snapshot {
+                    Some(snap) => snap.content_of(&full_path),
+                    None => ContentDigest::read(&full_path),
+                };
+                let Some(content) = content else {
                     return because(format!("`{file}` cannot be read as a file"));
-                }
+                };
+                part.content_digest(&content);
             }
             Ok(part.finish())
         });
@@ -144,7 +285,12 @@ impl InputsCache<'_> {
     }
 
     /// Files that the patterns select.
-    fn input_files(&self, inputs: &Inputs, hidden: &HashSet<&str>) -> Digested<BTreeSet<String>> {
+    fn input_files(
+        &self,
+        inputs: &Inputs,
+        hidden: &HashSet<&str>,
+        snapshot: Option<&InputsSnapshot>,
+    ) -> Digested<BTreeSet<String>> {
         let mut selection = Selection {
             repo_root: self.repo_root,
             inputs,
@@ -175,23 +321,17 @@ impl InputsCache<'_> {
             }
         }
 
-        // Git lists an ignored directory without looking into it.
-        let list_ignored = [
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-        ];
-        let (listed, ignored) = thread::scope(|scope| {
-            let ignored = scope.spawn(|| self.git.run(&list_ignored));
-            (self.git.run(super::LIST_FILES), join_scoped(ignored))
-        });
-        let (Ok(listed), Ok(ignored)) = (listed, ignored) else {
-            return because("Git could not list the files");
+        let owned_listing;
+        let listing = if let Some(snap) = snapshot {
+            &snap.listing
+        } else {
+            let Some(captured) = RepoListing::capture(self.git) else {
+                return because("Git could not list the files");
+            };
+            owned_listing = captured;
+            &owned_listing
         };
-        let entries: Vec<&[u8]> = listed.split(|&byte| byte == 0).collect();
+        let entries: Vec<&[u8]> = listing.listed.split(|&byte| byte == 0).collect();
         for part in in_chunks(&entries, 1024, |chunk| {
             let mut part = selection.empty();
             for entry in chunk {
@@ -201,7 +341,7 @@ impl InputsCache<'_> {
         }) {
             selection.merge(part?);
         }
-        for entry in ignored.split(|&byte| byte == 0) {
+        for entry in listing.ignored.split(|&byte| byte == 0) {
             selection.add_ignored(entry)?;
         }
         selection.check_links(&entries)?;

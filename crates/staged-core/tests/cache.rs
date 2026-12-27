@@ -1711,6 +1711,66 @@ fn a_rule_that_gets_file_names_depends_on_them() {
     }
 }
 
+/// Multiple rules declaring overlapping `inputs` share one listing/hash snapshot in quiescent
+/// phases, yet still invalidate cleanly when a writer mutates a shared input.
+#[test]
+fn multiple_inputs_rules_share_snapshot_and_invalidate_after_writer() {
+    let fx = Fixture::new("multi-inputs");
+    fx.write("shared.json", "good\n");
+    fx.write("b.txt", "ok\n");
+    fx.commit(&["shared.json", "b.txt"]);
+    fx.write("a.txt", "staged\n");
+    fx.git(&["add", "a.txt"]);
+
+    let check1 = fx.tool("check1", "! grep -q BAD shared.json");
+    let check2 = fx.tool("check2", "! grep -q BAD shared.json");
+    let check3 = fx.tool("check3", "! grep -q BAD shared.json");
+    let options = RunOptions {
+        cache: CacheMode::default(),
+        ..fx.options()
+    };
+    let make_checks = || {
+        vec![
+            check_rule("*.txt", &check1, &["shared.json", "*.txt"]),
+            check_rule("*.txt", &check2, &["shared.json", "*.txt"]),
+            check_rule("*.txt", &check3, &["shared.json", "*.txt"]),
+        ]
+    };
+
+    // First run executes all 3 checks and remembers them.
+    assert_eq!(
+        run_rules(&options, make_checks()).status,
+        RunStatus::Success
+    );
+    assert_eq!(
+        (fx.runs("check1"), fx.runs("check2"), fx.runs("check3")),
+        (1, 1, 1)
+    );
+
+    // Second run skips all 3 checks via the shared inputs snapshot.
+    assert_eq!(
+        run_rules(&options, make_checks()).status,
+        RunStatus::Success
+    );
+    assert_eq!(
+        (fx.runs("check1"), fx.runs("check2"), fx.runs("check3")),
+        (1, 1, 1)
+    );
+
+    // A writer modifying the shared input invalidates the shared snapshot so the late checks run
+    // against the updated file and catch the regression.
+    let writer = fx.tool("writer", "echo BAD > shared.json");
+    fx.write("trigger.log", "go\n");
+    fx.git(&["add", "trigger.log"]);
+    let mut rules_with_writer = make_checks();
+    rules_with_writer.push(fix_rule("*.log", &writer));
+    assert_eq!(
+        run_rules(&options, rules_with_writer).status,
+        RunStatus::TaskFailed
+    );
+    assert!(fx.runs("check1") >= 2 || fx.runs("check2") >= 2 || fx.runs("check3") >= 2);
+}
+
 /// Deterministic pseudo-random numbers (xorshift64), so a failure names a seed to replay.
 struct Random(u64);
 

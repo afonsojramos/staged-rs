@@ -48,7 +48,7 @@ pub(super) struct BackupState {
 /// Namespace for backup refs. `refs/` is shared by every worktree of a repository, so each run
 /// writes its own ref instead of pushing onto a shared list such as `refs/stash`, whose
 /// positional indexes shift under concurrent writers (lint-staged#1877).
-pub const BACKUP_REF_PREFIX: &str = "refs/staged-backup/";
+pub(crate) const BACKUP_REF_PREFIX: &str = "refs/staged-backup/";
 
 /// Name prefix of the per-run scratch directories in `git_dir`; the backup ref has the same ID.
 pub(crate) const RUN_DIR_PREFIX: &str = "staged-run-";
@@ -66,7 +66,7 @@ impl GitSession {
     ///
     /// With `--no-stash` there is no ref. Then the backup only serves to hide unstaged edits before
     /// the tasks, and to merge them back afterwards, as in `lint-staged` 17.
-    pub fn create_backup(&mut self) -> Result<Option<String>, GitError> {
+    pub(crate) fn create_backup(&mut self) -> Result<Option<String>, GitError> {
         if let Some(backup) = &self.backup {
             return Ok(backup.backup_ref.clone());
         }
@@ -123,7 +123,7 @@ impl GitSession {
             // backup commit needs nothing else, so create it here too.
             let index_tree = index_git.run_string(&["write-tree"]).and_then(|tree| {
                 let commit = match self.snapshot.head_oid.as_deref() {
-                    Some(head) if self.stash_enabled => {
+                    Some(head) if self.policy.backup.creates_backup() => {
                         Some(self.commit_tree(&tree, &[head], &index_commit_message(run_id))?)
                     }
                     _ => None,
@@ -141,14 +141,14 @@ impl GitSession {
         let UntrackedBackupSnapshot {
             tree_oid: orig_untracked_tree,
             fingerprints: untracked_fingerprints,
-        } = if self.include_untracked && !self.snapshot.status.untracked_files.is_empty() {
+        } = if self.policy.include_untracked && !self.snapshot.status.untracked_files.is_empty() {
             self.snapshot_untracked_backup(run_dir)?
         } else {
             UntrackedBackupSnapshot::default()
         };
         let kept_copies = self.copy_kept(run_dir)?;
 
-        let (backup_ref, backup_commit, stash_compatible) = if self.stash_enabled {
+        let (backup_ref, backup_commit, stash_compatible) = if self.policy.backup.creates_backup() {
             let backup_commit = self.create_backup_commit(
                 run_id,
                 &orig_index_tree,
@@ -191,7 +191,7 @@ impl GitSession {
     /// it, or fail, and the reason to take a file out is often that Git should not have it.
     fn copy_kept(&self, run_dir: &Path) -> Result<Vec<VaultedFile>, GitError> {
         // `--hide-all` moves them into the vault itself.
-        let moved: HashSet<&String> = if self.include_untracked {
+        let moved: HashSet<&String> = if self.policy.include_untracked {
             self.snapshot.status.untracked_files.iter().collect()
         } else {
             HashSet::new()

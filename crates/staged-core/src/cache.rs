@@ -125,7 +125,7 @@ pub enum CacheMode {
     /// Also the other tasks, when nothing in the repository changed since they passed, and only
     /// tasks that read have to run. A change to an ignored file, a file outside the repository,
     /// most environment variables, or the network goes unnoticed, so those passes count for one
-    /// day. Has no effect on them with [`crate::RunOptions::all`] and [`crate::RunOptions::diff`].
+    /// day. Has no effect on them with [`crate::FileSelection::All`] and [`crate::FileSelection::Diff`].
     All,
 }
 

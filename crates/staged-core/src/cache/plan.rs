@@ -40,10 +40,8 @@ impl CachePlan {
         };
         let needs_state = tasks.iter().any(|task| task.skippable_by().is_none());
         let has_inputs = tasks.iter().any(|task| task.skippable_by().is_some());
-        let capture_state = options.cache == CacheMode::All
-            && needs_state
-            && !options.all
-            && options.diff.is_none();
+        let capture_state =
+            options.cache == CacheMode::All && needs_state && !options.selection.chooses_files();
         // When both whole-repo state and `inputs` rules are checked in this plan, share one
         // `git ls-files` listing across both instead of spawning Git twice.
         let shared_snapshot = if capture_state && has_inputs {
@@ -144,7 +142,10 @@ impl CachePlan {
                 options.relative,
                 max_arg_length,
                 &options.task_env,
-                [options.fail_on_changes, options.fail_on_staged_changes],
+                [
+                    options.change_policy.fails_on_changes(),
+                    options.change_policy.fails_on_staged_changes(),
+                ],
                 &self.store,
                 initial,
             )
@@ -162,7 +163,7 @@ impl CachePlan {
         // A check that changes a file passes, and the run fails because of the change. Nothing
         // tells which task it was. Without its index, the run was for nothing.
         let counts = session.discarded_index().is_none()
-            && (!options.fail_on_changes
+            && (!options.change_policy.fails_on_changes()
                 || results.passed.is_empty()
                 || session.tasks_changed_nothing());
         let passed = if counts { results.passed } else { Vec::new() };
@@ -230,8 +231,8 @@ impl CachePlan {
 
 pub(crate) fn hidden_paths(options: &RunOptions, session: &GitSession) -> Vec<String> {
     session.tracked_paths_to_hide(
-        options.hide_partially_staged,
-        options.hide_unstaged || options.hide_all,
+        options.hide.hides_partially_staged(),
+        options.hide.hides_all_unstaged(),
     )
 }
 
@@ -243,7 +244,7 @@ fn visibility<'a>(
     cache::Visibility {
         hidden,
         // While they are hidden, Git lists only what the tasks can see.
-        hidden_untracked: if options.hide_all && !session.has_hidden_untracked() {
+        hidden_untracked: if options.hide.hides_untracked() && !session.has_hidden_untracked() {
             &session.snapshot().status.untracked_files
         } else {
             &[]

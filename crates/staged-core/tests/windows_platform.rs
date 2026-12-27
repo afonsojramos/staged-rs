@@ -155,10 +155,7 @@ impl WinRepo {
     }
 
     fn options(&self) -> RunOptions {
-        RunOptions {
-            cwd: self.dir.clone(),
-            ..RunOptions::default()
-        }
+        RunOptions::new(&self.dir)
     }
 }
 
@@ -327,7 +324,7 @@ fn windows_job_object_kills_immediate_grandchild_and_rolls_back() {
 fn windows_batched_partial_merge_handles_short_and_overlong_prefixed_paths() {
     struct ReplaceCallback;
     impl TaskCallback for ReplaceCallback {
-        fn run(&self, files: &[String]) -> CallbackResult {
+        fn run(&self, files: &[String], _cancel: &CancelToken) -> CallbackResult {
             for f in files {
                 let text = fs::read_to_string(f).expect("read file");
                 fs::write(f, text.replace("STAGED", "FORMATTED")).expect("write file");

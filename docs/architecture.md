@@ -6,7 +6,7 @@ This document explains how `staged-core` and `staged-cli` work under the hood, w
 
 `staged-rs` separates the execution engine from CLI concerns:
 
-- **`staged-core`** owns Git inspection, backup and rollback, partial-staging hiding and 3-way merging, glob matching, task scheduling, argument chunking, and process-tree cancellation. It depends only on `thiserror` and standard library threads, with no C libraries and no async runtime.
+- **`staged-core`** owns Git inspection, backup and rollback, partial-staging hiding and 3-way merging, glob matching, task scheduling, argument chunking, and process-tree cancellation. It has zero external crate dependencies and uses standard library threads, with no C libraries and no async runtime.
 - **`staged-cli`** owns argument parsing (`clap`), config discovery (JSON, YAML, TOML, `package.{json,yaml,yml}`, and an on-demand Node.js worker for JS/TS configs), signal bridging (`ctrlc`), and terminal output.
 
 An embedder depends only on `staged-core`, implements `CommandResolver` and `EventSink`, and links the engine directly into its own binary.
@@ -206,12 +206,12 @@ During `git commit -a` or `git commit --only <files>`, Git passes a temporary in
 
 To run a JavaScript config takes longer than the rest of the run. So `js_text.rs` reads the text of each one, and accepts only what it understands completely:
 
-- `data` turns a config that is only data into JSON. A function that always returns the same commands is data too, and a mark in front of these commands says that they do not get the names of the files. The config then takes the way of a JSON config: `make_plan` reads it as it is on disk, and Node.js does not start. `node_accepts` first checks that Node.js would load the file. That depends on the extension and on the `type` of the closest `package.json`. `fuzz/configs.py` compares both with Node.js.
+- `data` parses a data-only config into typed `JsValue` entries, tagging constant-function return commands (`JsValue::ReturnedCommand`) so they do not receive appended file arguments. `config.rs` validates those entries directly without serializing through JSON, and `make_plan` reads the file on disk without starting Node.js. `node_accepts` first checks that Node.js would load the file based on the extension and the `type` field of the closest `package.json`. `fuzz/configs.py` compares both with Node.js.
 - `stays_inside` looks for a proof that no pattern of a config with code starts with `../`. A config without that proof runs, also when no staged file is close to it. When hiding changes a config, the proof does not count, because another version of the config runs.
 
 ## JavaScript configs (`staged-cli`)
 
-For configs with code, `js_config.rs` starts one Node.js process, which loads all configs that a run needs and calls their functions.
+For configs with code, `js_config.rs` starts one Node.js process, which loads all configs that a run needs, sends their raw runtime entries back to `config.rs` for unified Rust validation (named-rule checks, brace normalization, `--check` selection, and warnings), and executes dynamic functions on demand.
 
 - The process keeps its protocol apart from `console.log`, `process.stdout`, and `process.stdin`. It ignores what other programs write to the same pipe.
 - A thread reads `stderr` all the time, so that large output cannot block Node.js.

@@ -16,7 +16,55 @@ use super::changes::{Fingerprint, ResolverWatch};
 use super::inspect::{RepoLock, RepoSnapshot, Status};
 use super::vault::VaultedFile;
 use super::{Git, GitError};
-use crate::{CancelToken, RunOptions};
+use crate::{BackupMode, CancelToken, RunOptions};
+
+/// Immutable run policy derived from [`RunOptions`] for the lifetime of a [`GitSession`].
+pub(super) struct SessionPolicy {
+    /// Whether `--all` or `--diff` chose the files, so tasks may also touch files that are not
+    /// staged.
+    pub(super) chooses_files: bool,
+    pub(super) backup: BackupMode,
+    pub(super) include_untracked: bool,
+}
+
+/// Temporary index files created by Git for `git commit -a`, `-i`, or `<paths>`.
+pub(super) struct CommitIndexes {
+    /// The second index of `git commit <paths>`; see [`find_default_index`]. Known from the start,
+    /// because Git can delete it at any moment, and the commit is then still one for these paths.
+    pub(super) default_index: Option<PathBuf>,
+    /// The indexes of the commit, once no task can replace them any more.
+    #[cfg(unix)]
+    open_indexes: Vec<(PathBuf, fs::File)>,
+    /// Set for good once an index of the commit is gone.
+    lost_index: OnceLock<PathBuf>,
+}
+
+/// State of unstaged tracked and untracked files hidden during task execution.
+#[derive(Default)]
+pub(super) struct HiddenState {
+    pub(super) active: bool,
+    /// Exact tracked repo-relative paths hidden during `hide_unstaged()`, which restoring follows.
+    pub(super) paths: Vec<String>,
+    /// Untracked files actually moved into `<run_dir>/untracked-vault/` during `--hide-all`.
+    pub(super) untracked: Vec<VaultedFile>,
+}
+
+/// Pre-task working-tree and index snapshots used to classify task mutations afterward.
+#[derive(Default)]
+pub(super) struct PreTaskBaseline {
+    /// Pre-task disk fingerprints so pre-existing unstaged edits on partially-staged files are not
+    /// mistaken for task mutations.
+    pub(super) fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
+    /// `None` when no code of a resolver ran.
+    pub(super) resolver: Option<ResolverWatch>,
+    /// Tree of the index right before the tasks. `None` when nothing needs the comparison.
+    pub(super) index_tree: Option<String>,
+    /// Checksum of the index file at the same moment, which usually shows that no comparison is
+    /// needed.
+    pub(super) index_checksum: Option<Vec<u8>>,
+    /// Whether the tasks left every tracked file and the index as they were, once known.
+    pub(super) tasks_changed_nothing: Option<bool>,
+}
 
 /// What one run does to the repository.
 ///
@@ -27,49 +75,21 @@ pub(crate) struct GitSession {
     pub(super) git: Git,
     cancel: CancelToken,
     pub(super) snapshot: RepoSnapshot,
-    /// The second index of `git commit <paths>`; see [`find_default_index`]. Known from the start,
-    /// because Git can delete it at any moment, and the commit is then still one for these paths.
-    pub(super) default_index: Option<PathBuf>,
-    /// The indexes of the commit, once no task can replace them any more.
-    #[cfg(unix)]
-    open_indexes: Vec<(PathBuf, fs::File)>,
-    /// Set for good once an index of the commit is gone.
-    lost_index: OnceLock<PathBuf>,
-    /// Whether `--all` or `--diff` chose the files, so that tasks also change files that are not
-    /// staged.
-    pub(super) chooses_files: bool,
     pub(super) lock: RepoLock,
-    pub(super) stash_enabled: bool,
-    /// Whether [`Self::abandon`] undoes what the tasks changed. Hidden edits always come back.
-    reverts: bool,
-    pub(super) include_untracked: bool,
+    pub(super) policy: SessionPolicy,
+    pub(super) commit_indexes: CommitIndexes,
     pub(super) backup: Option<BackupState>,
-    /// Pre-task disk fingerprints used in `--no-stash` mode so pre-existing unstaged edits on
-    /// partially-staged files are not mistaken for task mutations.
-    pub(super) pre_task_fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
-    /// `None` when no code of a resolver ran.
-    pub(super) resolver: Option<ResolverWatch>,
-    /// Tree of the index right before the tasks. `None` when nothing needs the comparison.
-    pub(super) pre_task_index_tree: Option<String>,
-    /// Checksum of the index file at the same moment, which usually shows that no comparison is
-    /// needed.
-    pub(super) pre_task_index_checksum: Option<Vec<u8>>,
-    /// Whether the tasks left every tracked file and the index as they were, once known.
-    pub(super) tasks_changed_nothing: Option<bool>,
-    /// Exact tracked repo-relative paths hidden during `hide_unstaged()`, which restoring follows.
-    pub(super) hidden_paths: Vec<String>,
-    /// Untracked files actually moved into `<run_dir>/untracked-vault/` during `--hide-all`.
-    pub(super) hidden_untracked: Vec<VaultedFile>,
+    pub(super) hidden: HiddenState,
+    pub(super) baseline: PreTaskBaseline,
     /// True once this session has mutated the working tree or entered task execution; prevents
     /// `Drop` from running a destructive rollback when `hide_unstaged` refused before touching
     /// disk.
     pub(super) worktree_touched: bool,
-    pub(super) hidden: bool,
     pub(super) finalized: bool,
 }
 
 impl GitSession {
-    pub fn begin(
+    pub(crate) fn begin(
         snapshot: RepoSnapshot,
         lock: RepoLock,
         options: &RunOptions,
@@ -82,7 +102,7 @@ impl GitSession {
         Self::with_git(git, snapshot, lock, options, cancel)
     }
 
-    pub fn begin_read_only(
+    pub(crate) fn begin_read_only(
         snapshot: RepoSnapshot,
         lock: RepoLock,
         options: &RunOptions,
@@ -102,39 +122,38 @@ impl GitSession {
         options: &RunOptions,
         cancel: &CancelToken,
     ) -> Self {
-        Self {
+        let commit_indexes = CommitIndexes {
             default_index: find_default_index(&git, &snapshot.git_dir),
             #[cfg(unix)]
             open_indexes: Vec::new(),
             lost_index: OnceLock::new(),
+        };
+        let policy = SessionPolicy {
+            chooses_files: options.selection.chooses_files(),
+            backup: options.backup,
+            include_untracked: options.hide.hides_untracked(),
+        };
+        Self {
             git,
             cancel: cancel.clone(),
             snapshot,
-            chooses_files: options.all || options.diff.is_some(),
             lock,
-            stash_enabled: options.stash,
-            reverts: options.reverts(),
-            include_untracked: options.hide_all,
+            policy,
+            commit_indexes,
             backup: None,
-            pre_task_fingerprints: None,
-            resolver: None,
-            pre_task_index_tree: None,
-            pre_task_index_checksum: None,
-            tasks_changed_nothing: None,
-            hidden_paths: Vec::new(),
-            hidden_untracked: Vec::new(),
+            hidden: HiddenState::default(),
+            baseline: PreTaskBaseline::default(),
             worktree_touched: false,
-            hidden: false,
             finalized: false,
         }
     }
 
-    pub fn snapshot(&self) -> &RepoSnapshot {
+    pub(crate) fn snapshot(&self) -> &RepoSnapshot {
         &self.snapshot
     }
 
-    pub fn is_hidden(&self) -> bool {
-        self.hidden
+    pub(crate) fn is_hidden(&self) -> bool {
+        self.hidden.active
     }
 
     /// An index file that Git made for its commit, usually the one in `GIT_INDEX_FILE`, if Git has
@@ -144,19 +163,19 @@ impl GitSession {
     /// `.git/index.lock`). Git deletes it when its commit dies, for example on a signal or an
     /// IDE's cancel. Writing to the path afterwards re-creates the lock file and blocks every
     /// later `git add`.
-    pub fn discarded_index(&self) -> Option<&Path> {
-        if self.lost_index.get().is_none()
+    pub(crate) fn discarded_index(&self) -> Option<&Path> {
+        if self.commit_indexes.lost_index.get().is_none()
             && let Some(lost) = self.commit_indexes().find(|index| !self.is_there(index))
         {
             self.lose_index(lost);
         }
-        self.lost_index.get().map(PathBuf::as_path)
+        self.commit_indexes.lost_index.get().map(PathBuf::as_path)
     }
 
     /// The files that Git made for its commit.
     fn commit_indexes(&self) -> impl Iterator<Item = &Path> {
         let active = self.snapshot.explicit_index_env.as_ref();
-        let both = active.into_iter().chain(&self.default_index);
+        let both = active.into_iter().chain(&self.commit_indexes.default_index);
         both.map(PathBuf::as_path)
     }
 
@@ -164,7 +183,12 @@ impl GitSession {
     /// one with the same name.
     fn is_there(&self, index: &Path) -> bool {
         #[cfg(unix)]
-        if let Some((path, file)) = self.open_indexes.iter().find(|(path, _)| path == index) {
+        if let Some((path, file)) = self
+            .commit_indexes
+            .open_indexes
+            .iter()
+            .find(|(path, _)| path == index)
+        {
             return is_at(file, path);
         }
         index.exists()
@@ -172,7 +196,10 @@ impl GitSession {
 
     /// Remember that Git dropped this index of its commit.
     pub(super) fn lose_index(&self, index: &Path) -> GitError {
-        let lost = self.lost_index.get_or_init(|| index.to_path_buf());
+        let lost = self
+            .commit_indexes
+            .lost_index
+            .get_or_init(|| index.to_path_buf());
         GitError::IndexDiscarded(lost.clone())
     }
 
@@ -186,10 +213,10 @@ impl GitSession {
 
     /// Call this when no task runs any more. From here on, Ctrl+C does not keep Git from putting the
     /// files in order, and nobody but Git replaces the index of its commit.
-    pub fn start_to_end(&mut self) {
+    pub(crate) fn start_to_end(&mut self) {
         self.git.finish_despite_signals(&self.cancel);
         #[cfg(unix)]
-        if self.open_indexes.is_empty() && self.git.temporary_index().is_some() {
+        if self.commit_indexes.open_indexes.is_empty() && self.git.temporary_index().is_some() {
             let mut open_indexes = Vec::new();
             for path in self.commit_indexes() {
                 match fs::File::open(path) {
@@ -197,7 +224,7 @@ impl GitSession {
                     Err(_) => drop(self.lose_index(path)),
                 }
             }
-            self.open_indexes = open_indexes;
+            self.commit_indexes.open_indexes = open_indexes;
         }
     }
 
@@ -212,7 +239,7 @@ impl GitSession {
     }
 
     pub(crate) fn has_hidden_untracked(&self) -> bool {
-        !self.hidden_untracked.is_empty()
+        !self.hidden.untracked.is_empty()
     }
 
     pub(crate) fn git(&self) -> &Git {
@@ -262,8 +289,12 @@ impl GitSession {
             return Ok(());
         }
         self.start_to_end();
-        if self.hidden || (self.worktree_touched && self.stash_enabled && self.backup.is_some()) {
-            return self.restore_backup(self.reverts);
+        if self.hidden.active
+            || (self.worktree_touched
+                && self.policy.backup.creates_backup()
+                && self.backup.is_some())
+        {
+            return self.restore_backup(self.policy.backup.reverts());
         }
         self.discard_backup();
         Ok(())

@@ -45,6 +45,24 @@ pub struct RecoveryInfo {
     pub conflicted_files: Vec<String>,
 }
 
+impl RecoveryInfo {
+    /// Suggested Git command to apply the backup stash onto a clean worktree at `HEAD`, when the
+    /// backup commit is stash-compatible.
+    pub fn stash_apply_command(&self) -> Option<String> {
+        self.stash_compatible
+            .then_some(self.backup_commit.as_deref())
+            .flatten()
+            .map(|commit| format!("git stash apply --index {commit}"))
+    }
+
+    /// Suggested Git command to remove the preserved backup ref after recovery.
+    pub fn delete_ref_command(&self) -> Option<String> {
+        self.backup_ref
+            .as_deref()
+            .map(|backup_ref| format!("git update-ref -d {backup_ref}"))
+    }
+}
+
 /// What a run stages at its end.
 pub(crate) struct Staging<'a> {
     /// The files that rules matched.
@@ -86,7 +104,7 @@ struct HiddenMerge<'a> {
 }
 
 /// Patch of the conflicting unstaged changes after a rollback, in the worktree's `git_dir`.
-pub const CONFLICT_PATCH_FILE_NAME: &str = "staged-unstaged.patch";
+pub(crate) const CONFLICT_PATCH_FILE_NAME: &str = "staged-unstaged.patch";
 
 /// Patch of conflicting unstaged changes kept inside a preserved run directory.
 const RUN_PATCH_FILE_NAME: &str = "unstaged-conflict.patch";
@@ -98,7 +116,7 @@ impl GitSession {
     /// Keep what the tasks changed: stage it, and merge the hidden edits back into the files.
     ///
     /// A conflict is a hidden edit that overlaps a change of a task. The edit is then in a patch.
-    pub fn settle(
+    pub(crate) fn settle(
         &mut self,
         changes: &TaskChanges,
         staging: Option<&Staging<'_>>,
@@ -145,7 +163,7 @@ impl GitSession {
         if let Some(patch) = patch {
             let recovery = self.recovery(patch, conflicts, on_conflict);
             if on_conflict == OnConflict::Keep {
-                self.hidden = false;
+                self.hidden.active = false;
                 self.keep_backup();
             }
             return Ok(Settled::Conflict(recovery));
@@ -157,12 +175,12 @@ impl GitSession {
         {
             if on_conflict == OnConflict::Keep {
                 // All edits are back. A second merge would find them in the files, and fail.
-                self.hidden = false;
+                self.hidden.active = false;
                 self.discard_backup();
             }
             return Err(error);
         }
-        self.hidden = false;
+        self.hidden.active = false;
         // After an error here, the backup is still needed.
         let is_empty = is_empty.transpose()?.unwrap_or(false);
         self.discard_backup();
@@ -239,7 +257,7 @@ impl GitSession {
         let Some(backup) = self.backup.as_ref() else {
             return Ok(merge);
         };
-        let hidden: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
+        let hidden: HashSet<&str> = self.hidden.paths.iter().map(String::as_str).collect();
         let deleted: HashSet<&str> = self
             .snapshot
             .status
@@ -306,7 +324,8 @@ impl GitSession {
             .map(String::as_str)
             .collect();
         let to_restore: Vec<&str> = self
-            .hidden_paths
+            .hidden
+            .paths
             .iter()
             .map(String::as_str)
             .filter(|p| !skip.contains(p) && !deleted_set.contains(p))
@@ -318,7 +337,7 @@ impl GitSession {
             backup_git.run_locked(CHECK_OUT, &stdin, &self.lock)?;
         }
 
-        let hidden_set: HashSet<&str> = self.hidden_paths.iter().map(String::as_str).collect();
+        let hidden_set: HashSet<&str> = self.hidden.paths.iter().map(String::as_str).collect();
         for del in &self.snapshot.status.worktree_deleted {
             if hidden_set.contains(del.as_str()) && !skip.contains(del.as_str()) {
                 remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
@@ -328,7 +347,8 @@ impl GitSession {
     }
 
     fn collided_hidden_untracked(&self) -> Vec<String> {
-        self.hidden_untracked
+        self.hidden
+            .untracked
             .iter()
             .filter(|entry| {
                 is_untracked_path_obstructed(&self.snapshot.repo_root, &entry.repo_path)
@@ -338,15 +358,15 @@ impl GitSession {
     }
 
     /// Restore every vaulted untracked file without overwriting any existing entry or obstructing
-    /// ancestor. Entries that could not be restored remain in `self.hidden_untracked` (and in
+    /// ancestor. Entries that could not be restored remain in `self.hidden.untracked` (and in
     /// `<run_dir>/untracked-vault/`) and their repo-relative paths are returned as collisions.
     fn restore_hidden_untracked_no_overwrite(&mut self) -> Result<Vec<String>, GitError> {
-        if self.hidden_untracked.is_empty() {
+        if self.hidden.untracked.is_empty() {
             return Ok(Vec::new());
         }
         let mut remaining = Vec::new();
         let mut collided = Vec::new();
-        let entries = std::mem::take(&mut self.hidden_untracked);
+        let entries = std::mem::take(&mut self.hidden.untracked);
         let mut iter = entries.into_iter();
         while let Some(entry) = iter.next() {
             match restore_vaulted_no_overwrite(&self.snapshot.repo_root, &entry) {
@@ -358,12 +378,12 @@ impl GitSession {
                 Err(err) => {
                     remaining.push(entry);
                     remaining.extend(iter);
-                    self.hidden_untracked = remaining;
+                    self.hidden.untracked = remaining;
                     return Err(err.into());
                 }
             }
         }
-        self.hidden_untracked = remaining;
+        self.hidden.untracked = remaining;
         Ok(collided)
     }
 }
@@ -402,7 +422,7 @@ mod tests {
     use super::*;
     use crate::git::Git;
     use crate::git::inspect::{RepoLock, inspect_staged, resolve_repo_paths};
-    use crate::{CancelToken, RunOptions};
+    use crate::{CancelToken, HideMode, RunOptions};
 
     #[test]
     fn no_overwrite_restore_error_preserves_all_subsequent_vaulted_entries() {
@@ -427,26 +447,23 @@ mod tests {
         let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
         let snap = inspect_staged(repo_root, git_dir, &dir, None, true, false).unwrap();
         let lock = RepoLock::acquire(&snap.git_dir).unwrap();
-        let options = RunOptions {
-            hide_all: true,
-            ..RunOptions::default()
-        };
+        let options = RunOptions::new(&dir).with_hide(HideMode::All);
         let mut session = GitSession::begin(snap, lock, &options, &CancelToken::new());
         session.create_backup().unwrap();
         session.hide_unstaged(false, true).unwrap();
-        assert_eq!(session.hidden_untracked.len(), 3);
+        assert_eq!(session.hidden.untracked.len(), 3);
 
         // Inject an unexpected I/O error on the first vaulted entry by pointing its vault path
         // to a missing file (NotFound is not an obstruction error, so restore returns Err).
-        let saved_vault_path = session.hidden_untracked[0].vault_path.clone();
-        session.hidden_untracked[0].vault_path = dir.join("missing-vault-entry");
+        let saved_vault_path = session.hidden.untracked[0].vault_path.clone();
+        session.hidden.untracked[0].vault_path = dir.join("missing-vault-entry");
         let err = session.restore_hidden_untracked_no_overwrite();
         assert!(err.is_err(), "expected unexpected I/O error to surface");
 
         // All 3 entries (failed entry + both subsequent unprocessed entries) MUST still be
-        // preserved in `session.hidden_untracked` so rollback restores every single one.
-        assert_eq!(session.hidden_untracked.len(), 3);
-        session.hidden_untracked[0].vault_path = saved_vault_path;
+        // preserved in `session.hidden.untracked` so rollback restores every single one.
+        assert_eq!(session.hidden.untracked.len(), 3);
+        session.hidden.untracked[0].vault_path = saved_vault_path;
         session.undo().unwrap();
         drop(session);
 

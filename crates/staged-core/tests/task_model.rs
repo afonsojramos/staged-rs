@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use staged_core::NoopEventSink;
 use staged_core::{
-    CallbackResult, CancelToken, CommandResolver, CommandSpec, Event, EventSink, ResolveContext,
-    ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRule, StaticRules, TaskAction,
-    TaskCallback,
+    BackupMode, CallbackResult, CancelToken, ChangePolicy, CommandResolver, CommandSpec, Event,
+    EventSink, FileSelection, HideMode, ResolveContext, ResolveError, ResolvedTask, RunOptions,
+    RunStatus, StaticRule, StaticRules, TaskAction, TaskCallback,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -72,10 +72,7 @@ impl Repo {
     }
 
     fn options(&self) -> RunOptions {
-        RunOptions {
-            cwd: self.root.clone(),
-            ..RunOptions::default()
-        }
+        RunOptions::new(&self.root)
     }
 }
 
@@ -189,7 +186,7 @@ struct EditCallback {
 }
 
 impl TaskCallback for EditCallback {
-    fn run(&self, files: &[String]) -> CallbackResult {
+    fn run(&self, files: &[String], _cancel: &CancelToken) -> CallbackResult {
         for file in files {
             let content = fs::read_to_string(file).unwrap();
             *self.unstaged_visible.lock().unwrap() |= content.contains("unstaged");
@@ -337,14 +334,10 @@ fn task_env_and_git_working_directory() {
         ],
     )]);
     let recorder = Recorder::default();
-    let options = RunOptions {
-        cwd: repo.root.join("pkg"),
-        task_env: vec![(
-            OsString::from("STAGED_TEST_VAR"),
-            OsString::from("from host"),
-        )],
-        ..RunOptions::default()
-    };
+    let options = RunOptions::new(repo.root.join("pkg")).with_task_env(vec![(
+        OsString::from("STAGED_TEST_VAR"),
+        OsString::from("from host"),
+    )]);
 
     let outcome = staged_core::run(&options, &rules, &recorder, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
@@ -481,10 +474,9 @@ fn task_changes_to_other_tracked_files_are_staged() {
         "a.txt",
         vec![sh("printf 'v2\\n' > generated.md")],
     )]);
-    let fail = RunOptions {
-        fail_on_changes: true,
-        ..repo.options()
-    };
+    let fail = repo
+        .options()
+        .with_change_policy(ChangePolicy::FailOnUnstaged);
     let outcome = staged_core::run(&fail, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::FailedOnChanges);
     assert_eq!(outcome.modified_files, ["generated.md"]);
@@ -566,11 +558,10 @@ fn fail_on_changes_without_revert_keeps_fixes_and_unstaged_edits() {
             r#"sed 's/^staged$/EDITED/' "$1" > "$1.tmp" && mv "$1.tmp" "$1""#,
         )],
     )]);
-    let options = RunOptions {
-        fail_on_changes: true,
-        revert: false,
-        ..repo.options()
-    };
+    let options = repo
+        .options()
+        .with_change_policy(ChangePolicy::FailOnUnstaged)
+        .with_backup(BackupMode::StashOnly);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::FailedOnChanges);
     assert_eq!(outcome.recovery, None);
@@ -593,11 +584,10 @@ fn fail_on_changes_without_revert_reports_conflicting_unstaged_edits() {
         "*.txt",
         vec![sh(r#"printf 'rewritten\n' > "$1""#)],
     )]);
-    let options = RunOptions {
-        fail_on_changes: true,
-        revert: false,
-        ..repo.options()
-    };
+    let options = repo
+        .options()
+        .with_change_policy(ChangePolicy::FailOnUnstaged)
+        .with_backup(BackupMode::StashOnly);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::FailedOnChanges);
     let recovery = outcome
@@ -680,10 +670,9 @@ fn unstaged_submodule_changes_are_not_task_changes() {
     repo.git(&["add", "a.txt"]);
 
     let rules = StaticRules::new(vec![StaticRule::new("a.txt", vec![sh("true")])]);
-    let options = RunOptions {
-        fail_on_changes: true,
-        ..repo.options()
-    };
+    let options = repo
+        .options()
+        .with_change_policy(ChangePolicy::FailOnUnstaged);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(
         outcome.status,
@@ -710,11 +699,13 @@ fn diff_mode_ignores_uncommitted_edits_made_before_the_tasks() {
     fs::write(repo.root.join("a.txt"), "committed change\nuncommitted\n").unwrap();
 
     let rules = StaticRules::new(vec![StaticRule::new("a.txt", vec![sh("true")])]);
-    let options = RunOptions {
-        diff: Some("HEAD~1".to_owned()),
-        fail_on_changes: true,
-        ..repo.options()
-    };
+    let options = repo
+        .options()
+        .with_selection(FileSelection::Diff {
+            range: "HEAD~1".to_owned(),
+            diff_filter: None,
+        })
+        .with_change_policy(ChangePolicy::FailOnUnstaged);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(
         outcome.status,
@@ -785,10 +776,10 @@ fn no_stash_hides_partial_and_stages_succeeded_fixes_on_failure() {
         ),
         StaticRule::new("*.md", vec![sh("exit 1")]),
     ]);
-    let mut opts = repo.options();
-    opts.stash = false;
-    opts.revert = false;
-    opts.concurrency = 1;
+    let opts = repo
+        .options()
+        .with_backup(BackupMode::None)
+        .with_concurrency(1);
 
     let outcome = staged_core::run(&opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::TaskFailed);
@@ -882,8 +873,9 @@ fn diff_filter_without_diff_and_all_mode() {
     )]);
 
     // `--diff-filter=A` selects only newly added files.
-    let mut opts = repo.options();
-    opts.diff_filter = Some("A".into());
+    let opts = repo.options().with_selection(FileSelection::Staged {
+        diff_filter: Some("A".into()),
+    });
     let outcome = staged_core::run(&opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
     assert_eq!(fs::read_to_string(&log_file).unwrap(), "fresh.txt\n");
@@ -891,8 +883,7 @@ fn diff_filter_without_diff_and_all_mode() {
     // Commit everything so nothing is staged, then run with `--all`.
     let _ = fs::remove_file(&log_file);
     repo.git(&["commit", "-m", "all-committed"]);
-    let mut all_opts = repo.options();
-    all_opts.all = true;
+    let all_opts = repo.options().with_selection(FileSelection::All);
     let outcome = staged_core::run(&all_opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
     let mut seen: Vec<String> = fs::read_to_string(&log_file)
@@ -945,8 +936,7 @@ fn symlink_index_mode_and_deleted_files_in_all_and_diff() {
     let _ = fs::remove_file(&log_file);
     repo.git(&["reset", "--hard", "HEAD"]);
     fs::remove_file(repo.root.join("gone.txt")).unwrap();
-    let mut all_opts = repo.options();
-    all_opts.all = true;
+    let all_opts = repo.options().with_selection(FileSelection::All);
     let outcome = staged_core::run(&all_opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
     let mut seen: Vec<String> = fs::read_to_string(&log_file)
@@ -961,9 +951,10 @@ fn symlink_index_mode_and_deleted_files_in_all_and_diff() {
     let _ = fs::remove_file(&log_file);
     repo.git(&["rm", "old-link.txt", "gone.txt"]);
     repo.git(&["commit", "-m", "delete-link-and-file"]);
-    let mut diff_opts = repo.options();
-    diff_opts.diff = Some("HEAD~1..HEAD".into());
-    diff_opts.diff_filter = Some("D".into());
+    let diff_opts = repo.options().with_selection(FileSelection::Diff {
+        range: "HEAD~1..HEAD".into(),
+        diff_filter: Some("D".into()),
+    });
     let outcome =
         staged_core::run(&diff_opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
@@ -993,10 +984,7 @@ fn overlapping_rules_that_do_not_look_like_fixers_run_in_parallel() {
         StaticRule::new("*.txt", vec![wait_for("left", "right")]),
         StaticRule::new("*", vec![wait_for("right", "left")]),
     ]);
-    let options = RunOptions {
-        concurrency: 2,
-        ..repo.options()
-    };
+    let options = repo.options().with_concurrency(2);
 
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
@@ -1049,10 +1037,7 @@ fn one_worker_runs_the_rules_in_declaration_order() {
         rule("third", "--quiet"),
         rule("fourth", "--fix"),
     ]);
-    let options = RunOptions {
-        concurrency: 1,
-        ..repo.options()
-    };
+    let options = repo.options().with_concurrency(1);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
     assert_eq!(
@@ -1128,10 +1113,9 @@ fn hidden_file_with_a_lossy_filter_is_not_a_task_change() {
     fs::write(repo.root.join("f.lossy"), "x\nunstaged\n").unwrap();
 
     let rules = StaticRules::new(vec![StaticRule::new("*.lossy", vec![sh("true")])]);
-    let options = RunOptions {
-        fail_on_changes: true,
-        ..repo.options()
-    };
+    let options = repo
+        .options()
+        .with_change_policy(ChangePolicy::FailOnUnstaged);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(
         outcome.status,
@@ -1147,9 +1131,20 @@ fn hidden_file_with_a_lossy_filter_is_not_a_task_change() {
 #[cfg(unix)]
 #[test]
 fn all_and_diff_keep_unstaged_changes_out_of_the_index() {
-    for (all, diff) in [(true, None), (false, Some("HEAD~1".to_owned()))] {
-        for (stash, fails) in [(false, false), (false, true), (true, false), (true, true)] {
-            let context = format!("all: {all}, stash: {stash}, fails: {fails}");
+    for selection in [
+        FileSelection::All,
+        FileSelection::Diff {
+            range: "HEAD~1".to_owned(),
+            diff_filter: None,
+        },
+    ] {
+        for (backup, fails) in [
+            (BackupMode::None, false),
+            (BackupMode::None, true),
+            (BackupMode::StashAndRevert, false),
+            (BackupMode::StashAndRevert, true),
+        ] {
+            let context = format!("selection: {selection:?}, backup: {backup:?}, fails: {fails}");
             let repo = Repo::new("all-and-diff");
             fs::write(repo.root.join("b.txt"), "raw\n").unwrap();
             repo.git(&["add", "b.txt"]);
@@ -1163,12 +1158,10 @@ fn all_and_diff_keep_unstaged_changes_out_of_the_index() {
                 i32::from(fails)
             );
             let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh(&script)])]);
-            let options = RunOptions {
-                all,
-                diff: diff.clone(),
-                stash,
-                ..repo.options()
-            };
+            let options = repo
+                .options()
+                .with_selection(selection.clone())
+                .with_backup(backup);
             let outcome =
                 staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
             let status = if fails {
@@ -1179,7 +1172,7 @@ fn all_and_diff_keep_unstaged_changes_out_of_the_index() {
             assert_eq!(outcome.status, status, "{context}");
 
             // Without a backup, the fixes stay, like in a run on staged files.
-            let is_restored = fails && stash;
+            let is_restored = fails && backup == BackupMode::StashAndRevert;
             let (a, b) = if is_restored {
                 (STAGED.to_owned(), "raw\n")
             } else {
@@ -1218,19 +1211,18 @@ fn diff_works_next_to_conflicts_but_not_with_a_backup() {
 
     let index = repo.git(&["ls-files", "--stage"]);
     let rules = StaticRules::new(vec![StaticRule::new("b.txt", vec![sh("echo x >> b.txt")])]);
-    let options = RunOptions {
-        diff: Some("HEAD~2..HEAD".to_owned()),
-        stash: false,
-        ..repo.options()
-    };
+    let options = repo
+        .options()
+        .with_selection(FileSelection::Diff {
+            range: "HEAD~2..HEAD".to_owned(),
+            diff_filter: None,
+        })
+        .with_backup(BackupMode::None);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
     assert_eq!(repo.git(&["ls-files", "--stage"]), index);
 
-    let options = RunOptions {
-        stash: true,
-        ..options
-    };
+    let options = options.with_backup(BackupMode::StashAndRevert);
     let error = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new());
     assert!(error.unwrap_err().to_string().contains("unmerged"));
 }
@@ -1285,10 +1277,9 @@ fn a_task_can_get_and_restore_deleted_files() {
             fs::write(repo.root.join(".git/info/exclude"), "a.txt\n").unwrap();
         }
         let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh(script)])]);
-        let options = RunOptions {
+        let options = repo.options().with_selection(FileSelection::Staged {
             diff_filter: Some("ACMRD".to_owned()),
-            ..repo.options()
-        };
+        });
         let outcome =
             staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
         assert_eq!(outcome.status, status, "{script}");
@@ -1302,7 +1293,13 @@ fn a_task_can_get_and_restore_deleted_files() {
 #[cfg(unix)]
 #[test]
 fn a_fix_in_a_file_with_only_unstaged_changes_is_not_staged() {
-    for (all, diff) in [(true, None), (false, Some("HEAD".to_owned()))] {
+    for selection in [
+        FileSelection::All,
+        FileSelection::Diff {
+            range: "HEAD".to_owned(),
+            diff_filter: None,
+        },
+    ] {
         for (fails, adds) in [(false, ""), (true, ""), (false, "git add -- \"$@\";")] {
             let repo = Repo::new("drafts");
             fs::write(repo.root.join("a.txt"), "draft\n").unwrap();
@@ -1315,16 +1312,14 @@ fn a_fix_in_a_file_with_only_unstaged_changes_is_not_staged() {
                 r#"for f; do echo fixed >> "$f"; done; {adds} exit {}"#,
                 i32::from(fails)
             );
-            let options = RunOptions {
-                all,
-                diff: diff.clone(),
-                stash: false,
-                ..repo.options()
-            };
+            let options = repo
+                .options()
+                .with_selection(selection.clone())
+                .with_backup(BackupMode::None);
             let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh(&script)])]);
             staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
 
-            let context = format!("all: {all}, {script}");
+            let context = format!("selection: {selection:?}, {script}");
             let on_disk = |name: &str| fs::read_to_string(repo.root.join(name)).unwrap();
             assert_eq!(repo.git(&["show", ":a.txt"]), "base\n", "{context}");
             assert_eq!(on_disk("a.txt"), "draft\nfixed\n", "{context}");
@@ -1343,19 +1338,23 @@ fn a_fix_in_a_file_with_only_unstaged_changes_is_not_staged() {
 #[cfg(unix)]
 #[test]
 fn all_and_diff_notice_an_empty_commit() {
-    for (all, diff) in [(true, None), (false, Some("HEAD~1".to_owned()))] {
+    for selection in [
+        FileSelection::All,
+        FileSelection::Diff {
+            range: "HEAD~1".to_owned(),
+            diff_filter: None,
+        },
+    ] {
         let repo = Repo::new("empty-commit");
         fs::write(repo.root.join("a.txt"), "second\n").unwrap();
         repo.git(&["commit", "-q", "-am", "second"]);
         let undo = sh("git show HEAD:a.txt > .git/a && cat .git/a > a.txt");
         let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![undo])]);
         let run = |allow_empty: bool| {
-            let options = RunOptions {
-                all,
-                diff: diff.clone(),
-                allow_empty,
-                ..repo.options()
-            };
+            let options = repo
+                .options()
+                .with_selection(selection.clone())
+                .with_allow_empty(allow_empty);
             staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
                 .unwrap()
                 .status
@@ -1364,7 +1363,7 @@ fn all_and_diff_notice_an_empty_commit() {
         for (allow_empty, status) in [(false, RunStatus::EmptyCommit), (true, RunStatus::Success)] {
             fs::write(repo.root.join("a.txt"), "third\n").unwrap();
             repo.git(&["add", "a.txt"]);
-            assert_eq!(run(allow_empty), status, "all: {all}");
+            assert_eq!(run(allow_empty), status, "selection: {selection:?}");
         }
     }
 }
@@ -1431,7 +1430,7 @@ fn a_resolver_is_called_at_the_right_moments() {
 fn a_resolver_hears_when_no_task_runs_any_more() {
     struct Callback(bool);
     impl TaskCallback for Callback {
-        fn run(&self, _files: &[String]) -> CallbackResult {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             CallbackResult {
                 success: self.0,
                 output: String::new(),
@@ -1595,11 +1594,16 @@ fn a_file_that_left_git_is_restored_exactly() {
 
         let context = format!("hide all: {hide_all}, ignored: {is_ignored}");
         let run = |script: &str, diff_filter: Option<&str>| {
-            let options = RunOptions {
-                hide_all,
-                diff_filter: diff_filter.map(str::to_owned),
-                ..repo.options()
-            };
+            let options = repo
+                .options()
+                .with_hide(if hide_all {
+                    HideMode::All
+                } else {
+                    HideMode::PartiallyStaged
+                })
+                .with_selection(FileSelection::Staged {
+                    diff_filter: diff_filter.map(str::to_owned),
+                });
             let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh(script)])]);
             staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
                 .unwrap()
@@ -1628,17 +1632,17 @@ fn a_task_does_not_get_a_directory_in_the_place_of_a_file() {
     fs::create_dir(repo.root.join("a.txt")).unwrap();
     fs::write(repo.root.join("a.txt/draft"), "draft\n").unwrap();
     let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh("rm -rf \"$@\"")])]);
-    for (all, diff) in [
-        (false, None),
-        (true, None),
-        (false, Some("HEAD".to_owned())),
-    ] {
-        let options = RunOptions {
-            all,
-            diff,
+    for selection in [
+        FileSelection::Staged {
             diff_filter: Some("ACMRD".to_owned()),
-            ..repo.options()
-        };
+        },
+        FileSelection::All,
+        FileSelection::Diff {
+            range: "HEAD".to_owned(),
+            diff_filter: Some("ACMRD".to_owned()),
+        },
+    ] {
+        let options = repo.options().with_selection(selection);
         staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
         let draft = fs::read_to_string(repo.root.join("a.txt/draft")).unwrap();
         assert_eq!(draft, "draft\n");
@@ -1665,4 +1669,155 @@ fn normal_exit_does_not_hang_on_grandchild_holding_stdout() {
         started.elapsed()
     );
     assert_eq!(outcome.task_results[0].outputs[0].stdout, b"ok\n");
+}
+
+/// Host callbacks receive the live `CancelToken` so long-running in-process work can stop
+/// promptly when the run is cancelled.
+#[test]
+fn task_callback_observes_live_cancel_token() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    struct CancellableCallback {
+        started: Arc<AtomicBool>,
+        saw_cancel: Arc<AtomicBool>,
+    }
+
+    impl TaskCallback for CancellableCallback {
+        fn run(&self, _files: &[String], cancel: &CancelToken) -> CallbackResult {
+            self.started.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if cancel.is_cancelled() {
+                    self.saw_cancel.store(true, Ordering::Release);
+                    return CallbackResult {
+                        success: false,
+                        output: "cancelled in callback".to_owned(),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+
+    struct SingleCallbackResolver(Arc<CancellableCallback>);
+    impl CommandResolver for SingleCallbackResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            assert!(!ctx.cancel.is_cancelled());
+            let files = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            let steps = vec![vec![TaskAction::Callback {
+                title: "cancellable".to_owned(),
+                callback: self.0.clone(),
+                cwd: None,
+            }]];
+            Ok(vec![ResolvedTask::new("*.txt", steps, files)])
+        }
+    }
+
+    let repo = Repo::new("callback-cancel");
+    repo.stage_partial();
+
+    let started = Arc::new(AtomicBool::new(false));
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let callback = Arc::new(CancellableCallback {
+        started: Arc::clone(&started),
+        saw_cancel: Arc::clone(&saw_cancel),
+    });
+
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let started_watch = Arc::clone(&started);
+    let watcher = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started_watch.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        trigger.cancel();
+    });
+
+    let started_at = Instant::now();
+    let outcome = staged_core::run(
+        &repo.options(),
+        &SingleCallbackResolver(callback),
+        &staged_core::NoopEventSink,
+        &cancel,
+    )
+    .unwrap();
+    watcher.join().unwrap();
+
+    assert_eq!(outcome.status, RunStatus::Cancelled);
+    assert!(saw_cancel.load(Ordering::Acquire));
+    assert!(started_at.elapsed() < Duration::from_secs(3));
+    assert_eq!(repo.git(&["show", ":a.txt"]), STAGED);
+}
+
+#[test]
+fn recovery_info_and_run_options_builders_cover_typed_api() {
+    use staged_core::CacheMode;
+
+    let opts = RunOptions::new("/tmp/project")
+        .with_repo_root("/tmp")
+        .with_selection(FileSelection::Diff {
+            range: "main...HEAD".to_owned(),
+            diff_filter: Some("AM".to_owned()),
+        })
+        .with_backup(BackupMode::StashOnly)
+        .with_hide(HideMode::Unstaged)
+        .with_change_policy(ChangePolicy::FailOnAny)
+        .with_allow_empty(true)
+        .with_relative(true)
+        .with_continue_on_error(true)
+        .with_concurrency(0)
+        .with_cache(CacheMode::Off)
+        .with_max_arg_length(4096);
+
+    assert_eq!(opts.cwd, PathBuf::from("/tmp/project"));
+    assert_eq!(opts.repo_root, Some(PathBuf::from("/tmp")));
+    assert_eq!(opts.backup, BackupMode::StashOnly);
+    assert_eq!(opts.hide, HideMode::Unstaged);
+    assert_eq!(opts.change_policy, ChangePolicy::FailOnAny);
+    assert!(opts.allow_empty);
+    assert!(opts.relative);
+    assert!(opts.continue_on_error);
+    assert_eq!(opts.concurrency, 1);
+    assert_eq!(opts.cache, CacheMode::Off);
+    assert_eq!(opts.max_arg_length, Some(4096));
+
+    // Also verify RecoveryInfo command helpers on a live `--no-revert` conflict.
+    let repo = Repo::new("recovery-helpers");
+    repo.stage_partial();
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.txt",
+        vec![sh(r#"printf 'rewritten\n' > "$1""#)],
+    )]);
+    let conflict_opts = repo
+        .options()
+        .with_change_policy(ChangePolicy::FailOnUnstaged)
+        .with_backup(BackupMode::StashOnly);
+    let outcome = staged_core::run(
+        &conflict_opts,
+        &rules,
+        &staged_core::NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    let recovery = outcome.recovery.expect("recovery info");
+    let backup_ref = recovery.backup_ref.as_deref().expect("backup ref");
+    let backup_commit = recovery.backup_commit.as_deref().expect("backup commit");
+    assert_eq!(
+        recovery.stash_apply_command(),
+        Some(format!("git stash apply --index {backup_commit}"))
+    );
+    assert_eq!(
+        recovery.delete_ref_command(),
+        Some(format!("git update-ref -d {backup_ref}"))
+    );
 }

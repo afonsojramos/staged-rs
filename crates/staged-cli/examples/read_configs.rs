@@ -21,7 +21,7 @@ fn main() -> io::Result<()> {
         let data = js_text::data(&text).filter(|data| {
             js_text::node_accepts(path, data, &js_text::PackageTypeCache::default())
         });
-        let json = data.map(|data| data.json).unwrap_or_default();
+        let json = data.map(|data| data.to_fuzz_json()).unwrap_or_default();
         writeln!(out, "{stays_inside}{json}")?;
     }
     out.flush()

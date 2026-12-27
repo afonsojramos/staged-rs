@@ -25,11 +25,11 @@ use std::sync::{Arc, OnceLock};
 
 use staged_core::{
     CommandResolver, FilePatterns, ResolveContext, ResolveError, ResolvedTask, TaskAction,
+    relative_slash_path,
 };
 
 use crate::config::{
     CANDIDATE_FILES, ConfigError, ConfigFile, ConfigRules, Content, LoadOptions, LoadedConfig,
-    relative_slash_path,
 };
 use crate::js_config::{Programs, canonicalize_clean, js_path};
 use crate::listing::Listing;

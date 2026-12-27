@@ -18,11 +18,12 @@ use crate::git::inspect::{self, RepoLock, RepoSnapshot};
 use crate::git::interrupted::{self, Interrupted};
 use crate::git::session::GitSession;
 use crate::git::settle::{OnConflict, Settled, Staging};
+use crate::git::vault::UNTRACKED_VAULT_DIR_NAME;
 use crate::git::{Git, GitError};
 use crate::{
-    Access, CancelToken, CommandResolver, EngineError, Event, EventSink, NoopEventSink,
-    RecoveryInfo, ResolveContext, ResolveError, ResolvedTask, RollbackReason, RunOptions,
-    RunOutcome, RunStatus, StagedFile, TaskResult, resolver, scheduler,
+    Access, CancelToken, CommandResolver, EngineError, Event, EventSink, FileSelection,
+    InterruptedBackup, NoopEventSink, RecoveryInfo, ResolveContext, ResolveError, ResolvedTask,
+    RollbackReason, RunOptions, RunOutcome, RunStatus, StagedFile, TaskResult, resolver, scheduler,
 };
 
 /// Whether a planned task will be skipped by the cache during execution.
@@ -113,7 +114,8 @@ pub fn plan(options: &RunOptions, resolver: &dyn CommandResolver) -> Result<RunP
         staged_files: &session.snapshot().status.staged_files,
         max_arg_length,
         hidden: &hidden,
-        hides_untracked: options.hide_all,
+        hides_untracked: options.hide.hides_untracked(),
+        cancel: &cancel,
     };
 
     if !resolver.is_pure_for(&ctx) {
@@ -244,34 +246,34 @@ fn inspect_repo(
     no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let cwd = &options.cwd;
-    let filter = options.diff_filter.as_deref();
-    let mut snapshot = if options.all {
-        inspect::inspect_all(repo_root, git_dir, cwd, no_optional_locks)?
-    } else if let Some(range) = &options.diff {
-        let range = resolver::split_shell_words(range);
-        inspect::inspect_diff(
+    let hide_all = options.hide.hides_untracked();
+    let mut snapshot = match &options.selection {
+        FileSelection::All => inspect::inspect_all(repo_root, git_dir, cwd, no_optional_locks)?,
+        FileSelection::Diff { range, diff_filter } => {
+            let range = resolver::split_shell_words(range);
+            inspect::inspect_diff(
+                repo_root,
+                git_dir,
+                cwd,
+                &range,
+                diff_filter.as_deref().unwrap_or("ACMR"),
+                no_optional_locks,
+            )?
+        }
+        FileSelection::Staged { diff_filter } => inspect::inspect_staged(
             repo_root,
             git_dir,
             cwd,
-            &range,
-            filter.unwrap_or("ACMR"),
+            diff_filter.as_deref(),
+            hide_all,
             no_optional_locks,
-        )?
-    } else {
-        inspect::inspect_staged(
-            repo_root,
-            git_dir,
-            cwd,
-            filter,
-            options.hide_all,
-            no_optional_locks,
-        )?
+        )?,
     };
-    if options.hide_all && (options.all || options.diff.is_some()) {
+    if hide_all && options.selection.chooses_files() {
         snapshot.status.untracked_files = inspect::list_untracked(&snapshot, no_optional_locks)?;
     }
     // Git can neither back up, hide, nor stage anything next to a file with conflicts.
-    if options.stash || options.hide_unstaged || options.hide_all {
+    if options.backup.creates_backup() || options.hide.hides_all_unstaged() {
         snapshot.status = snapshot.status.merged()?;
     }
     Ok(snapshot)
@@ -421,7 +423,8 @@ impl Run<'_> {
             staged_files: &session.snapshot().status.staged_files,
             max_arg_length: self.max_arg_length,
             hidden,
-            hides_untracked: self.options.hide_all,
+            hides_untracked: self.options.hide.hides_untracked(),
+            cancel: self.cancel,
         }
     }
 
@@ -429,19 +432,18 @@ impl Run<'_> {
     /// staged files are hidden, unless `--no-hide-partially-staged` is set, as in lint-staged 17.
     fn hide(&self, session: &mut GitSession) -> Result<(), GitError> {
         let &Self { options, sink, .. } = self;
-        if options.stash
-            && let Some(backup_ref) = session.create_backup()?
-        {
+        let creates_backup = options.backup.creates_backup();
+        if creates_backup && let Some(backup_ref) = session.create_backup()? {
             sink.on_event(Event::BackupCreated {
                 backup_ref: &backup_ref,
             });
         }
         if self.is_merged {
             let file_count = session.hide_unstaged(
-                options.hide_partially_staged,
-                options.hide_unstaged || options.hide_all,
+                options.hide.hides_partially_staged(),
+                options.hide.hides_all_unstaged(),
             )?;
-            if options.stash || file_count > 0 {
+            if creates_backup || file_count > 0 {
                 sink.on_event(Event::UnstagedHidden { file_count });
             }
         }
@@ -454,13 +456,13 @@ impl Run<'_> {
         session: &mut GitSession,
         hidden: &[String],
     ) -> Result<Vec<ResolvedTask>, ResolveError> {
-        session.watch_resolver(self.options.fail_on_changes);
+        session.watch_resolver(self.options.change_policy.fails_on_changes());
         let tasks = self
             .resolver
             .resolve(&self.context(session, hidden))
             .and_then(|tasks| {
                 // Without tasks, a rollback follows, which brings the edits back.
-                if tasks.is_empty() && self.options.stash {
+                if tasks.is_empty() && self.options.backup.creates_backup() {
                     return Ok(tasks);
                 }
                 let changed = session.edits_changed_by_resolver();
@@ -489,7 +491,9 @@ impl Run<'_> {
         mut plan: CachePlan,
     ) -> Result<Work, EngineError> {
         let &Self { options, sink, .. } = self;
-        if let Err(error) = session.snapshot_pre_task_worktree(options.fail_on_staged_changes) {
+        if let Err(error) =
+            session.snapshot_pre_task_worktree(options.change_policy.fails_on_staged_changes())
+        {
             let _ = self.resolver.finished(false);
             return Err(error.into());
         }
@@ -570,7 +574,7 @@ impl Run<'_> {
             Stop::Passed => Fate::Kept,
             // No task ran, so there is nothing to keep, also with `--no-revert`.
             Stop::Idle(_) => Fate::Undone(None),
-            Stop::Unresolved(_) if options.stash => {
+            Stop::Unresolved(_) if options.backup.creates_backup() => {
                 Fate::Undone(Some(RollbackReason::ResolveFailed))
             }
             Stop::Cancelled if reverts => Fate::Undone(Some(RollbackReason::Cancelled)),
@@ -578,7 +582,9 @@ impl Run<'_> {
             Stop::IndexDiscarded(_) if reverts => Fate::Undone(None),
             // Like lint-staged (`updateIndexSkipped`), still stage the fixes of the tasks that ran
             // before the failure.
-            Stop::TaskFailed if self.is_merged && !options.fail_on_changes => Fate::Staged,
+            Stop::TaskFailed if self.is_merged && !options.change_policy.fails_on_changes() => {
+                Fate::Staged
+            }
             Stop::Unresolved(_) | Stop::Cancelled | Stop::TaskFailed | Stop::IndexDiscarded(_) => {
                 Fate::Kept
             }
@@ -614,13 +620,7 @@ impl Run<'_> {
         let status = match status {
             Ok(status) => status,
             Err(error) => {
-                let ended = ended.map(|ended| {
-                    // Without an outcome, nothing else says which edits did not come back.
-                    if let Some(recovery) = &ended.recovery {
-                        self.sink.on_event(Event::MergeConflict { recovery });
-                    }
-                });
-                return Err(with_rollback(error, ended));
+                return Err(with_rollback(error, ended.map(|_| ())));
             }
         };
         let ended = ended?;
@@ -660,8 +660,8 @@ impl Run<'_> {
             changes = session.task_changes()?;
         }
 
-        if passed && options.fail_on_changes {
-            let refused = if options.fail_on_staged_changes {
+        if passed && options.change_policy.fails_on_changes() {
+            let refused = if options.change_policy.fails_on_staged_changes() {
                 changes.paths()
             } else {
                 session.part_of_commit(&changes.unstaged, targeted)
@@ -693,14 +693,15 @@ impl Run<'_> {
                 Settled::Done => {}
                 Settled::Empty => ended.refused = Some(RunStatus::EmptyCommit),
                 Settled::Conflict(recovery) => {
-                    // Otherwise the run already fails for another reason.
+                    // Always emit `MergeConflict` so every conflict delivers recovery through
+                    // the same event path (as well as `RunOutcome::recovery`).
                     if passed && ended.refused.is_none() {
                         ended.refused = Some(RunStatus::MergeConflict);
                         ended.modified_files = Vec::new();
-                        sink.on_event(Event::MergeConflict {
-                            recovery: &recovery,
-                        });
                     }
+                    sink.on_event(Event::MergeConflict {
+                        recovery: &recovery,
+                    });
                     if on_conflict == OnConflict::Stop {
                         fate = Fate::Undone(Some(RollbackReason::MergeConflict));
                     }
@@ -750,13 +751,25 @@ fn report_interrupted_runs(
             Interrupted::Restored { files } => {
                 sink.on_event(Event::InterruptedRunRestored { files });
             }
-            Interrupted::Kept(kept) => sink.on_event(Event::InterruptedRunFound {
-                run_dir: &kept.run_dir,
-                backup_ref: kept.backup_ref.as_deref(),
-                index_tree: kept.index_tree.as_deref(),
-                files: &kept.files,
-                untracked_files: &kept.untracked,
-            }),
+            Interrupted::Kept(kept) => {
+                let (vault_dir, vault_manifest) = if kept.untracked.is_empty() {
+                    (None, None)
+                } else {
+                    let dir = kept.run_dir.join(UNTRACKED_VAULT_DIR_NAME);
+                    let manifest = dir.join("manifest.txt");
+                    (Some(dir), Some(manifest))
+                };
+                let backup = InterruptedBackup {
+                    run_dir: kept.run_dir.clone(),
+                    vault_dir,
+                    vault_manifest,
+                    backup_ref: kept.backup_ref.clone(),
+                    index_tree: kept.index_tree.clone(),
+                    files: kept.files.clone(),
+                    untracked_files: kept.untracked.clone(),
+                };
+                sink.on_event(Event::InterruptedRunFound { backup: &backup });
+            }
         }
     }
 }

@@ -116,10 +116,7 @@ fn bench(file_count: usize) {
     let dir_zero = setup_repo("zero-match", file_count);
     write(dir_zero.join("README.md"), "# hello\n");
     git(&dir_zero, &["add", "README.md"]);
-    let opts_zero = RunOptions {
-        cwd: dir_zero.clone(),
-        ..RunOptions::default()
-    };
+    let opts_zero = RunOptions::new(&dir_zero);
     measure("0-match fast exit", 15, || {
         let out =
             staged_core::run(&opts_zero, &noop_rules, &NoopEventSink, &CancelToken::new()).unwrap();
@@ -134,10 +131,7 @@ fn bench(file_count: usize) {
         "export const line1 = 999;\nexport const line2 = 0;\nexport const line3 = 0;\n",
     );
     git(&dir_one, &["add", &source(0)]);
-    let opts_one = RunOptions {
-        cwd: dir_one.clone(),
-        ..RunOptions::default()
-    };
+    let opts_one = RunOptions::new(&dir_one);
     measure("1 fully staged file", 15, || {
         let out =
             staged_core::run(&opts_one, &noop_rules, &NoopEventSink, &CancelToken::new()).unwrap();
@@ -163,10 +157,7 @@ fn bench(file_count: usize) {
             ),
         );
     }
-    let opts_partial = RunOptions {
-        cwd: dir_partial.clone(),
-        ..RunOptions::default()
-    };
+    let opts_partial = RunOptions::new(&dir_partial);
     measure("10 partially staged files", 15, || {
         let out = staged_core::run(
             &opts_partial,

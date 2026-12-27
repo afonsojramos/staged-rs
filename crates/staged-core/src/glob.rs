@@ -1,19 +1,37 @@
-use thiserror::Error;
+use std::fmt;
 
-#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GlobError {
-    #[error("empty glob pattern")]
     EmptyPattern,
-    #[error("unclosed bracket `[` in glob pattern `{0}`")]
     UnclosedBracket(String),
-    #[error("unclosed extglob `(` in glob pattern `{0}`")]
     UnclosedParen(String),
-    #[error("unclosed brace `{{` in glob pattern `{0}`")]
     UnclosedBrace(String),
-    #[error("the braces in glob pattern `{0}` stand for more than {MAX_BRACE_EXPANSIONS} patterns")]
     TooManyAlternatives(String),
 }
+
+impl fmt::Display for GlobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyPattern => f.write_str("empty glob pattern"),
+            Self::UnclosedBracket(pattern) => {
+                write!(f, "unclosed bracket `[` in glob pattern `{pattern}`")
+            }
+            Self::UnclosedParen(pattern) => {
+                write!(f, "unclosed extglob `(` in glob pattern `{pattern}`")
+            }
+            Self::UnclosedBrace(pattern) => {
+                write!(f, "unclosed brace `{{` in glob pattern `{pattern}`")
+            }
+            Self::TooManyAlternatives(pattern) => write!(
+                f,
+                "the braces in glob pattern `{pattern}` stand for more than {MAX_BRACE_EXPANSIONS} patterns"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for GlobError {}
 
 /// A compiled picomatch-compatible glob pattern supporting:
 /// - `*`, `**`, `?`, `[abc]`, `[a-z]`, `[!a-z]`, backslash escapes

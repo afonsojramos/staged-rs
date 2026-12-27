@@ -63,12 +63,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser};
-use staged_core::{CacheMode, CancelToken, CommandResolver, RunOptions, RunStatus};
+use staged_core::{
+    BackupMode, CacheMode, CancelToken, ChangePolicy, CommandResolver, FileSelection, HideMode,
+    RunOptions, RunStatus,
+};
 
 use crate::config::{LoadOptions, load_explicit_config};
 use crate::discovery::DiscoveredConfigResolver;
 use crate::js_config::ExplicitProgramResolver;
-use crate::reporter::{ReporterOptions, TerminalReporter};
+use crate::reporter::{ColorMode, ReporterOptions, TerminalReporter};
 
 #[derive(Debug, Clone)]
 enum ConcurrentArg {
@@ -89,6 +92,7 @@ fn parse_concurrent(raw: &str) -> Result<ConcurrentArg, String> {
     }
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 #[command(
     name = "staged",
@@ -251,6 +255,7 @@ struct Cli {
 
 /// lint-staged accepts every flag with `no-`. The last one counts, so most of these only turn off
 /// what a script passes before them, and clap needs no more than to know them.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Args)]
 struct Negated {
     #[arg(long, hide = true)]
@@ -364,7 +369,8 @@ fn main() -> ExitCode {
         let _ = cli.hide_partially_staged;
         true
     };
-    let stash = cli.stash || !(cli.no_stash || cli.all || cli.diff.is_some());
+    let has_diff = cli.diff.is_some();
+    let stash = cli.stash || !(cli.no_stash || cli.all || has_diff);
     // lint-staged keeps a `--fail-on-changes` run's fixes in the working tree for review unless
     // `--revert` is passed, and disables revert whenever backup stash is disabled. `--check` never
     // leaves a change behind.
@@ -384,7 +390,7 @@ fn main() -> ExitCode {
 
     if !cli.quiet && !cli.dry_run {
         if !stash {
-            let reason = if cli.diff.is_some() {
+            let reason = if has_diff {
                 "--diff"
             } else if cli.all {
                 "--all"
@@ -393,7 +399,7 @@ fn main() -> ExitCode {
             };
             say!("⚠ Skipping backup because `{reason}` was used. This might result in data loss.");
         }
-        if cli.cache && (cli.all || cli.diff.is_some()) {
+        if cli.cache && (cli.all || has_diff) {
             say!(
                 "⚠ With `--all` or `--diff`, only rules with `inputs` are skipped, also with `--cache`."
             );
@@ -405,33 +411,60 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut options = RunOptions {
-        cwd: effective_cwd,
-        repo_root: cli.repo_root,
-        all: cli.all,
-        stash,
-        hide_partially_staged,
-        hide_unstaged: cli.hide_unstaged && !cli.hide_all,
-        hide_all: cli.hide_all,
-        revert,
-        fail_on_changes: cli.fail_on_changes || cli.check,
-        fail_on_staged_changes: cli.check,
-        allow_empty: cli.allow_empty || (cli.all && !cli.negated.no_allow_empty),
-        relative: cli.relative,
-        continue_on_error: cli.continue_on_error,
-        cache: if cli.no_cache {
+    let selection = if cli.all {
+        FileSelection::All
+    } else if let Some(range) = cli.diff {
+        FileSelection::Diff {
+            range,
+            diff_filter: cli.diff_filter,
+        }
+    } else {
+        FileSelection::Staged {
+            diff_filter: cli.diff_filter,
+        }
+    };
+    let backup = if !stash {
+        BackupMode::None
+    } else if revert {
+        BackupMode::StashAndRevert
+    } else {
+        BackupMode::StashOnly
+    };
+    let hide = if cli.hide_all {
+        HideMode::All
+    } else if cli.hide_unstaged {
+        HideMode::Unstaged
+    } else if hide_partially_staged {
+        HideMode::PartiallyStaged
+    } else {
+        HideMode::None
+    };
+    let change_policy = if cli.check {
+        ChangePolicy::FailOnAny
+    } else if cli.fail_on_changes {
+        ChangePolicy::FailOnUnstaged
+    } else {
+        ChangePolicy::Stage
+    };
+
+    let mut options = RunOptions::new(effective_cwd)
+        .with_selection(selection)
+        .with_backup(backup)
+        .with_hide(hide)
+        .with_change_policy(change_policy)
+        .with_allow_empty(cli.allow_empty || (cli.all && !cli.negated.no_allow_empty))
+        .with_relative(cli.relative)
+        .with_continue_on_error(cli.continue_on_error)
+        .with_cache(if cli.no_cache {
             CacheMode::Off
         } else if cli.cache {
             CacheMode::All
         } else {
             CacheMode::Inputs
-        },
-        diff: cli.diff,
-        diff_filter: cli.diff_filter,
-        max_arg_length: cli.max_arg_length,
+        })
         // Remove the conflicting color env var so inherited `FORCE_COLOR=1` / `NO_COLOR=1` cannot
         // override the chosen setting or trigger Node's `NO_COLOR ignored` warning.
-        task_env: if colors {
+        .with_task_env(if colors {
             vec![
                 ("FORCE_COLOR".into(), "true".into()),
                 ("NO_COLOR".into(), "".into()),
@@ -442,17 +475,21 @@ fn main() -> ExitCode {
                 ("NO_COLOR".into(), "true".into()),
                 ("FORCE_COLOR".into(), "".into()),
             ]
-        },
-        ..RunOptions::default()
-    };
+        });
+    if let Some(repo_root) = cli.repo_root {
+        options = options.with_repo_root(repo_root);
+    }
+    if let Some(max_arg_length) = cli.max_arg_length {
+        options = options.with_max_arg_length(max_arg_length);
+    }
 
     if cli.no_concurrent {
-        options.concurrency = 1;
+        options = options.with_concurrency(1);
     } else if let Some(conc) = cli.concurrent {
         match conc {
-            ConcurrentArg::Bool(false) => options.concurrency = 1,
+            ConcurrentArg::Bool(false) => options = options.with_concurrency(1),
             ConcurrentArg::Bool(true) => {}
-            ConcurrentArg::Count(n) => options.concurrency = n.max(1),
+            ConcurrentArg::Count(n) => options = options.with_concurrency(n),
         }
     }
 
@@ -460,7 +497,11 @@ fn main() -> ExitCode {
         verbose: cli.verbose,
         quiet: cli.quiet,
         debug: cli.debug,
-        colors,
+        color: if colors {
+            ColorMode::Ansi
+        } else {
+            ColorMode::Plain
+        },
     });
 
     let resolver: Box<dyn CommandResolver> = if let Some(rules) = explicit_rules {
@@ -477,12 +518,10 @@ fn main() -> ExitCode {
     };
 
     if cli.dry_run {
-        let selection = if options.all {
-            reporter::SelectionKind::All
-        } else if options.diff.is_some() {
-            reporter::SelectionKind::Diff
-        } else {
-            reporter::SelectionKind::Staged
+        let selection = match &options.selection {
+            FileSelection::All => reporter::SelectionKind::All,
+            FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
+            _ => reporter::SelectionKind::Staged,
         };
         return match staged_core::plan(&options, resolver.as_ref()) {
             Ok(plan) => {
@@ -501,34 +540,26 @@ fn main() -> ExitCode {
     let result = staged_core::run(&options, resolver.as_ref(), &reporter, &cancel);
     reporter.flush();
     match result {
-        Ok(outcome) => {
-            // Merge conflicts report recovery through their event; other failures here.
-            if outcome.status != RunStatus::MergeConflict
-                && let Some(recovery) = &outcome.recovery
-            {
-                reporter::print_recovery(recovery);
+        Ok(outcome) => match outcome.status {
+            RunStatus::Success | RunStatus::NoStagedFiles | RunStatus::NoMatchingTasks => {
+                ExitCode::SUCCESS
             }
-            match outcome.status {
-                RunStatus::Success | RunStatus::NoStagedFiles | RunStatus::NoMatchingTasks => {
-                    ExitCode::SUCCESS
-                }
-                RunStatus::FailedOnChanges => {
-                    let reason = if cli.check {
-                        "these files need fixing"
-                    } else {
-                        "tasks modified files with --fail-on-changes enabled"
-                    };
-                    say!("staged: {reason}: {}", outcome.modified_files.join(", "));
-                    ExitCode::from(1)
-                }
-                RunStatus::EmptyCommit => {
-                    say!("staged: prevented an empty git commit (pass --allow-empty to permit).");
-                    ExitCode::from(1)
-                }
-                RunStatus::TaskFailed | RunStatus::MergeConflict => ExitCode::from(1),
-                RunStatus::Cancelled => ExitCode::from(130),
+            RunStatus::FailedOnChanges => {
+                let reason = if cli.check {
+                    "these files need fixing"
+                } else {
+                    "tasks modified files with --fail-on-changes enabled"
+                };
+                say!("staged: {reason}: {}", outcome.modified_files.join(", "));
+                ExitCode::from(1)
             }
-        }
+            RunStatus::EmptyCommit => {
+                say!("staged: prevented an empty git commit (pass --allow-empty to permit).");
+                ExitCode::from(1)
+            }
+            RunStatus::TaskFailed | RunStatus::MergeConflict => ExitCode::from(1),
+            RunStatus::Cancelled => ExitCode::from(130),
+        },
         Err(err) => {
             say!("staged: {err}");
             ExitCode::from(1)

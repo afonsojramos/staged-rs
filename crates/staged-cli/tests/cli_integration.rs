@@ -1161,74 +1161,52 @@ fn mistakes_in_a_javascript_rule_are_explained() {
     let repo = named_rules_repo("js-mistakes");
     fs::write(repo.join("a.ts"), "good\n").unwrap();
     run_git(&repo, &["add", "a.ts"]);
-    // Each rule, and what Node.js and `staged` itself say. The last ones always need Node.js.
-    for (rule, by_node, by_staged) in [
+    // Every JS mistake produces the exact same Rust-validated message whether parsed statically
+    // (`js_text`) or via the Node.js bridge.
+    for (rule, message) in [
         (
             "{ files: '*.ts' }",
-            "rule `lint` needs a `fix` or a `check` command",
             "rule `lint` needs a `fix` or a `check` command",
         ),
         (
             "{ files: [], fix: 'x' }",
             "`files` in rule `lint` must be a glob or a list of globs",
-            "rule `lint` has an empty `files` list",
         ),
         (
             "{ files: true, fix: 'x' }",
             "`files` in rule `lint` must be a glob or a list of globs",
-            "in rule `lint`: expected a glob, or a list of globs\n",
         ),
         (
             "{ files: '*', fix: 'x', input: 'a' }",
             "unknown option `input` in rule `lint`",
-            "in rule `lint`: unknown field `input`, expected one of",
         ),
-        (
-            "['a', ['b', ['c']]]",
-            "invalid value for pattern 'lint'",
-            "in rule `lint`: expected a command, or a list of commands to run in parallel\n",
-        ),
+        ("['a', ['b', ['c']]]", "invalid value for pattern 'lint'"),
         (
             "{ fix: 'x' }",
             "must be a rule with `files`, or a function task",
-            "in rule `lint`: missing field `files`\n",
         ),
-        (
-            "null",
-            "invalid value for pattern 'lint'",
-            "in rule `lint`: invalid type: null, expected a command",
-        ),
+        ("null", "invalid value for pattern 'lint'"),
         (
             "{ files: '*.ts', fix: 3 }",
-            "`fix` in rule `lint` must be a command",
             "`fix` in rule `lint` must be a command",
         ),
         (
             "{ files: '*', title: 'x', task() {} }",
             "rule `lint` has `files`, so its `task` belongs in `fix` or `check`",
-            "rule `lint` has `files`, so its `task` belongs in `fix` or `check`",
         ),
         (
             "{ files: ['*.ts', , '*.md'], fix: 'x' }",
             "`files` in rule `lint` must be a glob or a list of globs",
-            "`files` in rule `lint` must be a glob or a list of globs",
         ),
     ] {
-        for (text, message) in [
-            (
-                format!("const lint = {rule};\nexport default {{ lint }};\n"),
-                by_node,
-            ),
-            (
-                format!("export default {{\n  lint: {rule},\n}};\n"),
-                by_staged,
-            ),
+        for text in [
+            format!("const lint = {rule};\nexport default {{ lint }};\n"),
+            format!("export default {{\n  lint: {rule},\n}};\n"),
         ] {
             fs::write(repo.join("staged.config.mjs"), &text).unwrap();
             let (code, stderr) = run_staged(&repo, &[]);
             assert_eq!(code, Some(1), "{text}: {stderr}");
             assert!(stderr.contains(message), "{text}: {stderr}");
-            // The JSON that `staged` makes of the text has other lines.
             assert!(!stderr.contains("line 1"), "{text}: {stderr}");
         }
     }
@@ -1368,6 +1346,8 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","check":[]}}"#,
         r#"{"lint":{"files":"*","check":"   "}}"#,
         r#"{"lint":{"files":"*","fix":"fmt","check":[],"inputs":["*"]}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":"   "}}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":["   "]}}"#,
     ] {
         let (code, err) = parse_with_cli(invalid);
         assert_ne!(code, Some(0), "expected CLI to reject {invalid}: {err}");

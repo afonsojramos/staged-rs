@@ -1,33 +1,56 @@
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use thiserror::Error;
-
+use crate::CancelToken;
 use crate::access::Access;
 use crate::exec::DEFAULT_MAX_ARG_LENGTH;
 use crate::git::inspect::StagedFile;
 use crate::glob::{GlobError, GlobPattern};
 use crate::inputs::Inputs;
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum ResolveError {
-    #[error("invalid glob pattern `{pattern}`: {source}")]
     InvalidGlob {
         pattern: String,
-        #[source]
         source: GlobError,
     },
-    #[error("invalid entry `{pattern}` in `inputs`: {reason}")]
-    InvalidInput { pattern: String, reason: String },
-    #[error("command resolution failed: {0}")]
+    InvalidInput {
+        pattern: String,
+        reason: String,
+    },
     Custom(String),
     /// Files with unstaged changes, which nobody else has a copy of.
-    #[error(
-        "code of the config changed files that have unstaged changes: {0}. Stage these changes \
-         first, or let the config leave the files alone"
-    )]
     ChangedEdits(String),
+}
+
+impl fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidGlob { pattern, source } => {
+                write!(f, "invalid glob pattern `{pattern}`: {source}")
+            }
+            Self::InvalidInput { pattern, reason } => {
+                write!(f, "invalid entry `{pattern}` in `inputs`: {reason}")
+            }
+            Self::Custom(message) => write!(f, "command resolution failed: {message}"),
+            Self::ChangedEdits(paths) => write!(
+                f,
+                "code of the config changed files that have unstaged changes: {paths}. Stage these changes \
+                 first, or let the config leave the files alone"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ResolveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidGlob { source, .. } => Some(source),
+            Self::InvalidInput { .. } | Self::Custom(_) | Self::ChangedEdits(_) => None,
+        }
+    }
 }
 
 /// Input handed to a [`CommandResolver`] after staged files are discovered.
@@ -45,6 +68,8 @@ pub struct ResolveContext<'a> {
     pub hidden: &'a [String],
     /// Whether the run also hides files that Git does not track.
     pub hides_untracked: bool,
+    /// Cancellation token for the active run so dynamic resolvers can stop promptly on SIGINT/SIGTERM.
+    pub cancel: &'a CancelToken,
 }
 
 impl<'a> ResolveContext<'a> {
@@ -54,7 +79,8 @@ impl<'a> ResolveContext<'a> {
     /// use std::path::Path;
     ///
     /// use staged_core::{
-    ///     CommandResolver, CommandSpec, ResolveContext, StagedFile, StaticRule, StaticRules,
+    ///     CancelToken, CommandResolver, CommandSpec, ResolveContext, StagedFile, StaticRule,
+    ///     StaticRules,
     /// };
     ///
     /// let (root, package) = (Path::new("/repo"), Path::new("/repo/web"));
@@ -63,12 +89,18 @@ impl<'a> ResolveContext<'a> {
     ///     "*.ts",
     ///     vec![CommandSpec::parse_command_string("eslint").unwrap()],
     /// )]);
+    /// let cancel = CancelToken::new();
     ///
-    /// let tasks = rules.resolve(&ResolveContext::new(root, package, &files))?;
+    /// let tasks = rules.resolve(&ResolveContext::new(root, package, &files, &cancel))?;
     /// assert_eq!(tasks[0].files, ["web/app.ts"]);
     /// # Ok::<(), staged_core::ResolveError>(())
     /// ```
-    pub fn new(repo_root: &'a Path, cwd: &'a Path, staged_files: &'a [StagedFile]) -> Self {
+    pub fn new(
+        repo_root: &'a Path,
+        cwd: &'a Path,
+        staged_files: &'a [StagedFile],
+        cancel: &'a CancelToken,
+    ) -> Self {
         Self {
             repo_root,
             cwd,
@@ -76,6 +108,7 @@ impl<'a> ResolveContext<'a> {
             max_arg_length: DEFAULT_MAX_ARG_LENGTH,
             hidden: &[],
             hides_untracked: false,
+            cancel,
         }
     }
 
@@ -242,11 +275,11 @@ pub struct CallbackResult {
 /// A task step that the host runs itself instead of spawning a process, such as a JavaScript
 /// `{ title, task }` object in a lint-staged config.
 ///
-/// The engine calls it on a worker thread while unstaged changes are hidden, and cannot
-/// interrupt it: cancellation takes effect when it returns.
+/// The engine calls it on a worker thread while unstaged changes are hidden, passing the run's
+/// [`CancelToken`] so long-running callbacks can stop promptly on cancellation.
 pub trait TaskCallback: Send + Sync {
     /// `files` are formatted like the arguments appended to a command.
-    fn run(&self, files: &[String]) -> CallbackResult;
+    fn run(&self, files: &[String], cancel: &CancelToken) -> CallbackResult;
 }
 
 /// One action in a task step.

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::RunStatus;
@@ -12,6 +12,44 @@ pub enum RollbackReason {
     MergeConflict,
     Cancelled,
     ResolveFailed,
+}
+
+/// Details of an interrupted or failed previous run whose backup still holds changes that differ
+/// from the current working tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InterruptedBackup {
+    /// Per-run directory holding `backup.index` and any vaulted untracked files.
+    pub run_dir: PathBuf,
+    /// Directory storing vaulted untracked files when [`Self::untracked_files`] is non-empty.
+    pub vault_dir: Option<PathBuf>,
+    /// Manifest file mapping vault entry numbers to repo-relative paths, when present.
+    pub vault_manifest: Option<PathBuf>,
+    /// Backup ref name (`refs/staged-backup/<id>`), or `None` for `--no-stash` runs.
+    pub backup_ref: Option<String>,
+    /// Pre-run index tree OID (`O`).
+    pub index_tree: Option<String>,
+    /// Tracked files that differ from the backup. Empty when unknown.
+    pub files: Vec<String>,
+    /// Hidden untracked files still stored in [`Self::vault_dir`].
+    pub untracked_files: Vec<String>,
+}
+
+impl InterruptedBackup {
+    /// Suggested Git command to inspect tracked differences against this backup, when available.
+    pub fn diff_command(&self) -> Option<String> {
+        let backup_ref = self.backup_ref.as_deref()?;
+        let index_tree = self.index_tree.as_deref()?;
+        (!self.files.is_empty() || self.untracked_files.is_empty())
+            .then(|| format!("git diff {index_tree} {backup_ref}"))
+    }
+
+    /// Suggested Git command to dismiss this backup ref once recovery is complete.
+    pub fn delete_ref_command(&self) -> Option<String> {
+        self.backup_ref
+            .as_deref()
+            .map(|backup_ref| format!("git update-ref -d {backup_ref}"))
+    }
 }
 
 /// Lifecycle events. New variants may be added in minor releases, so hosts should ignore the
@@ -33,20 +71,7 @@ pub enum Event<'a> {
     /// An earlier run was killed, or its rollback failed, and its backup has edits that are not on
     /// disk. The files changed since, so only the user can tell which version counts.
     InterruptedRunFound {
-        /// Holds `backup.index` with the working tree as it was, and hidden untracked files in
-        /// `untracked-vault`.
-        run_dir: &'a Path,
-        /// `git diff <index_tree> <backup_ref>` shows the edits. Delete the ref to stop
-        /// this event. `None` for `--no-stash` runs: delete `run_dir` instead.
-        backup_ref: Option<&'a str>,
-        /// Tree of the index before that run. In `git commit -a`, every edit was staged, so this is
-        /// the commit before.
-        index_tree: Option<&'a str>,
-        /// Tracked files that differ from the backup. Empty when that is unknown.
-        files: &'a [String],
-        /// Hidden untracked files that are still in `run_dir`, because something else is in
-        /// their place.
-        untracked_files: &'a [String],
+        backup: &'a InterruptedBackup,
     },
     /// `RunOptions::cache` has no effect on this run.
     CacheUnavailable {
@@ -118,8 +143,8 @@ pub enum Event<'a> {
     ApplyingChanges {
         targeted_count: usize,
     },
-    /// Hidden edits overlap what the tasks changed. When the run reverts, the rollback follows. When
-    /// `run` returns an error, only this event says where the edits are.
+    /// Hidden edits overlap what the tasks changed. Emitted whenever a conflict produces recovery
+    /// information, whether or not the run also failed for another reason or rolls back afterward.
     MergeConflict {
         recovery: &'a RecoveryInfo,
     },

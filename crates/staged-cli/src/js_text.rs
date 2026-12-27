@@ -23,19 +23,79 @@ type PackageTypeResult = Result<Option<bool>, ()>;
 #[derive(Clone, Default)]
 pub struct PackageTypeCache(Arc<RwLock<HashMap<PathBuf, PackageTypeResult>>>);
 
-/// Comes first in each command that a function returns, because JSON has no functions. Such a command
-/// does not get the names of the files. No other command has this character, because no program can
-/// get it.
-pub const RETURNED: char = '\0';
+/// A parsed JavaScript literal value (or constant command-returning arrow function).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsValue {
+    String(Text),
+    /// A command returned by a constant function (`() => 'tsc'`), which must not receive
+    /// appended file arguments.
+    ReturnedCommand(Text),
+    Bool(bool),
+    Null,
+    Array(Vec<JsValue>),
+    Object(Vec<(Text, JsValue)>),
+}
+
+impl JsValue {
+    fn write_fuzz_json(&self, json: &mut Text) {
+        match self {
+            Self::String(value) => push_string(value, json),
+            Self::ReturnedCommand(command) => {
+                // `fuzz/configs.mjs` marks constant-function return values with leading NUL.
+                let mut marked = Text::with_capacity(command.len() + 1);
+                marked.push('\0');
+                marked.push_str(command);
+                push_string(&marked, json);
+            }
+            Self::Bool(true) => json.push_str("true"),
+            Self::Bool(false) => json.push_str("false"),
+            Self::Null => json.push_str("null"),
+            Self::Array(items) => {
+                json.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        json.push(',');
+                    }
+                    item.write_fuzz_json(json);
+                }
+                json.push(']');
+            }
+            Self::Object(entries) => write_object_fuzz_json(entries, json),
+        }
+    }
+}
+
+fn write_object_fuzz_json(entries: &[(Text, JsValue)], json: &mut Text) {
+    json.push('{');
+    for (index, (key, value)) in entries.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        push_string(key, json);
+        json.push(':');
+        value.write_fuzz_json(json);
+    }
+    json.push('}');
+}
 
 /// A config that is only data.
 pub struct Data {
-    /// The same object as JSON. See also [`RETURNED`].
-    pub json: Text,
+    /// Top-level object entries in declaration order.
+    pub entries: Vec<(Text, JsValue)>,
     /// Whether the file is a module (`export default`), not `CommonJS` (`module.exports`).
     pub is_module: bool,
     /// Whether it has types, which only a TypeScript file can have.
     pub has_types: bool,
+}
+
+impl Data {
+    /// Serialize to the JSON representation expected by `fuzz/configs.mjs` and `read_configs`.
+    #[allow(dead_code)]
+    pub fn to_fuzz_json(&self) -> Text {
+        let mut json = Text::new();
+        write_object_fuzz_json(&self.entries, &mut json);
+        json
+    }
 }
 
 /// Reads a config without any code, except functions that always return the same commands, such as
@@ -44,7 +104,7 @@ pub struct Data {
 /// In a file, nothing except types can be next to the config. So no code can change it, and to load
 /// it has no other effect.
 pub fn data(text: &str) -> Option<Data> {
-    if has_rare_syntax(text) || text.contains(RETURNED) {
+    if has_rare_syntax(text) || text.contains('\0') {
         return None;
     }
     Scanner::new(text, &[]).data()
@@ -247,7 +307,7 @@ impl<'a> Scanner<'a> {
 
     fn data(&mut self) -> Option<Data> {
         let mut data = Data {
-            json: Text::new(),
+            entries: Vec::new(),
             is_module: true,
             has_types: false,
         };
@@ -277,7 +337,7 @@ impl<'a> Scanner<'a> {
                 return None;
             }
             let first = self.next()?;
-            self.object(first, 0, &mut data.json)?;
+            data.entries = self.object(first, 0)?;
             token = self.types(&mut data.has_types)?;
             token = self.next_statement(token)?;
         }
@@ -295,20 +355,20 @@ impl<'a> Scanner<'a> {
         match constant {
             Some(constant) if first == constant => {}
             Some(_) => return None,
-            None => self.object(first, 0, &mut data.json)?,
+            None => data.entries = self.object(first, 0)?,
         }
         token = self.types(&mut data.has_types)?;
         (self.next_statement(token)? == End).then_some(data)
     }
 
-    /// Writes an object without code, which starts with `first`, as JSON.
-    fn object(&mut self, first: Token<'a>, depth: usize, json: &mut Text) -> Option<()> {
+    /// Parses an object without code, which starts with `first`.
+    fn object(&mut self, first: Token<'a>, depth: usize) -> Option<Vec<(Text, JsValue)>> {
         if first != Mark(b'{') {
             return None;
         }
         // As in JavaScript, the last one of several equal keys counts, in the place of the first.
         // The values before it can be wrong.
-        let mut entries: Vec<(Text, Text)> = Vec::new();
+        let mut entries: Vec<(Text, JsValue)> = Vec::new();
         let mut places: HashMap<Text, usize> = HashMap::new();
         loop {
             let key = match self.next()? {
@@ -331,8 +391,7 @@ impl<'a> Scanner<'a> {
                 _ => false,
             };
             let first = self.next()?;
-            let mut value = Text::new();
-            self.value(first, depth + 1, has_commands.then_some(0), &mut value)?;
+            let value = self.value(first, depth + 1, has_commands.then_some(0))?;
             match places.entry(key) {
                 Entry::Occupied(place) => entries[*place.get()].1 = value,
                 Entry::Vacant(place) => {
@@ -346,79 +405,56 @@ impl<'a> Scanner<'a> {
                 _ => return None,
             }
         }
-        json.push('{');
-        for (index, (key, value)) in entries.iter().enumerate() {
-            if index > 0 {
-                json.push(',');
-            }
-            push_string(key, json);
-            json.push(':');
-            json.push_str(value);
-        }
-        json.push('}');
-        Some(())
+        Some(entries)
     }
 
-    /// Writes a value that starts with `first` as JSON. For commands, `lists` says how many lists
+    /// Parses a value that starts with `first`. For commands, `lists` says how many lists
     /// they are in.
-    fn value(
-        &mut self,
-        first: Token<'a>,
-        depth: usize,
-        lists: Option<usize>,
-        json: &mut Text,
-    ) -> Option<()> {
+    fn value(&mut self, first: Token<'a>, depth: usize, lists: Option<usize>) -> Option<JsValue> {
         // No config has more, for example in `{ lint: { fix: ['a', ['b']] } }`.
         const MAX_DEPTH: usize = 4;
         if depth > MAX_DEPTH {
             return None;
         }
         match first {
-            String(_) | Template(_) => push_string(&text_of(first)?, json),
-            Word(word @ ("true" | "false" | "null")) => json.push_str(word),
-            Mark(b'{') => self.object(first, depth, json)?,
+            String(_) | Template(_) => Some(JsValue::String(text_of(first)?)),
+            Word("true") => Some(JsValue::Bool(true)),
+            Word("false") => Some(JsValue::Bool(false)),
+            Word("null") => Some(JsValue::Null),
+            Mark(b'{') => self.object(first, depth).map(JsValue::Object),
             Mark(b'[') => {
                 let lists = lists.map(|lists| lists + 1);
-                self.list(json, |scanner, first, json| {
-                    scanner.value(first, depth + 1, lists, json)
-                })?;
+                self.list(|scanner, first| scanner.value(first, depth + 1, lists))
+                    .map(JsValue::Array)
             }
-            _ => self.constant_function(first, lists?, json)?,
+            _ => self.constant_function(first, lists?),
         }
-        Some(())
     }
 
-    /// Writes a list as JSON, after its opening bracket. Returns how many values it has.
+    /// Parses a list after its opening bracket.
     fn list(
         &mut self,
-        json: &mut Text,
-        mut write: impl FnMut(&mut Self, Token<'a>, &mut Text) -> Option<()>,
-    ) -> Option<usize> {
-        let mut count = 0;
-        json.push('[');
+        mut read: impl FnMut(&mut Self, Token<'a>) -> Option<JsValue>,
+    ) -> Option<Vec<JsValue>> {
+        let mut items = Vec::new();
         loop {
             let first = self.next()?;
             if first == Mark(b']') {
                 break;
             }
-            if count > 0 {
-                json.push(',');
-            }
-            count += 1;
-            write(self, first, json)?;
+            items.push(read(self, first)?);
             match self.next()? {
                 Mark(b',') => {}
                 Mark(b']') => break,
                 _ => return None,
             }
         }
-        json.push(']');
-        Some(count)
+        Some(items)
     }
 
-    /// Writes the commands of a function that starts with `first`, if it always returns the same
+    /// Parses the commands of a function that starts with `first`, if it always returns the same
     /// ones: `() => 'tsc'`, or `() => { return 'tsc'; }`.
-    fn constant_function(&mut self, first: Token<'a>, lists: usize, json: &mut Text) -> Option<()> {
+    fn constant_function(&mut self, first: Token<'a>, lists: usize) -> Option<JsValue> {
         let is_parameter = |token| matches!(token, Word(name) if is_name(name));
         let mut token = first;
         if token == Word("async") {
@@ -443,7 +479,7 @@ impl<'a> Scanner<'a> {
         }
         token = self.next()?;
         if token != Mark(b'{') {
-            return self.returned(token, lists, json);
+            return self.returned(token, lists);
         }
         if self.next()? != Word("return") {
             return None;
@@ -453,26 +489,23 @@ impl<'a> Scanner<'a> {
         if self.is_on_new_line {
             return None;
         }
-        self.returned(token, lists, json)?;
+        let value = self.returned(token, lists)?;
         token = self.next()?;
         if token == Mark(b';') {
             token = self.next()?;
         }
-        (token == Mark(b'}')).then_some(())
+        (token == Mark(b'}')).then_some(value)
     }
 
-    /// Writes commands that a function in this many `lists` returns. It only runs when files match,
+    /// Parses commands that a function in this many `lists` returns. It only runs when files match,
     /// so wrong commands do not matter before. Node.js also decides what it means to return nothing.
-    fn returned(&mut self, first: Token<'a>, lists: usize, json: &mut Text) -> Option<()> {
+    fn returned(&mut self, first: Token<'a>, lists: usize) -> Option<JsValue> {
         if first == Mark(b'[') && lists < 2 {
-            let count = self.list(json, |scanner, first, json| {
-                scanner.returned(first, lists + 1, json)
-            })?;
-            return (count > 0).then_some(());
+            let items = self.list(|scanner, first| scanner.returned(first, lists + 1))?;
+            return (!items.is_empty()).then_some(JsValue::Array(items));
         }
         let command = text_of(first).filter(|command| !command.trim().is_empty())?;
-        push_string(&format!("{RETURNED}{command}"), json);
-        Some(())
+        Some(JsValue::ReturnedCommand(command))
     }
 
     /// The first token of the next statement, when a statement can end before `token`.
@@ -1126,7 +1159,7 @@ mod tests {
             ),
         ] {
             let data = data(text).expect(text);
-            assert_eq!(data.json, json, "{text}");
+            assert_eq!(data.to_fuzz_json(), json, "{text}");
             assert_eq!(data.is_module, text.contains("export "), "{text}");
             assert!(!data.has_types, "{text}");
         }
@@ -1153,7 +1186,7 @@ mod tests {
         ] {
             let text = format!("export default {{ '*': {value} }}");
             let data = data(&text).expect(&text);
-            assert_eq!(data.json, format!(r#"{{"*":{json}}}"#), "{text}");
+            assert_eq!(data.to_fuzz_json(), format!(r#"{{"*":{json}}}"#), "{text}");
         }
         for text in [
             "import type { Configuration } from 'lint-staged'\nexport default { '*': 'x' } satisfies Configuration",
@@ -1162,7 +1195,7 @@ mod tests {
             "export default { '*': 'x' } as const satisfies LintStaged.Configuration;",
         ] {
             let data = data(text).expect(text);
-            assert_eq!(data.json, plain, "{text}");
+            assert_eq!(data.to_fuzz_json(), plain, "{text}");
             assert!(data.has_types, "{text}");
         }
     }

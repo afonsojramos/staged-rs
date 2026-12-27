@@ -661,12 +661,13 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
                 chunk_total: 1,
             });
             let started = Instant::now();
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback.run(&files)))
-                    .unwrap_or_else(|_| CallbackResult {
-                        success: false,
-                        output: format!("task `{title}` panicked"),
-                    });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                callback.run(&files, exec.cancel)
+            }))
+            .unwrap_or_else(|_| CallbackResult {
+                success: false,
+                output: format!("task `{title}` panicked"),
+            });
             let duration = started.elapsed();
             let exit_code = Some(i32::from(!result.success));
             let stdout = result.output.into_bytes();

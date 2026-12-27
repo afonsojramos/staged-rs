@@ -2,11 +2,11 @@
 
 Embeddable, zero-C Rust library for running tasks on Git staged files.
 
-`staged-core` implements the Git plumbing state machine, picomatch-compatible glob matching, parallel task scheduling, argument chunking, and process-tree cancellation behind a small library API with a single dependency (`thiserror`).
+`staged-core` implements the Git plumbing state machine, picomatch-compatible glob matching, parallel task scheduling, argument chunking, and process-tree cancellation behind a small library API with zero external crate dependencies.
 
 ## Design goals
 
-- **Minimal dependency footprint**: Only `thiserror` in `[dependencies]`. No `tokio`, no `serde`, no `clap`, no `libgit2`, and no C build toolchain.
+- **Zero external dependencies**: `[dependencies]` is empty. No `thiserror`, no `tokio`, no `serde`, no `clap`, no `libgit2`, and no C build toolchain.
 - **Config-agnostic**: Implement `CommandResolver` to feed rules from static files, Rust structs, or dynamic JavaScript functions (for example over N-API).
 - **UI-agnostic**: Structured lifecycle events stream to a caller-supplied `EventSink` with no hardcoded terminal output.
 - **Safe Git plumbing**: Uses `write-tree`, an isolated `GIT_INDEX_FILE`, `checkout-index`, batched parallel `git merge-file`, and `read-tree --reset` instead of `git stash` or `git reset --hard`.
@@ -39,10 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		vec![CommandSpec::parse_command_string("oxlint --fix").unwrap()],
 	)]);
 
-	let options = RunOptions {
-		cwd: std::env::current_dir()?,
-		..RunOptions::default()
-	};
+	let options = RunOptions::new(std::env::current_dir()?);
 
 	let outcome = staged_core::run(&options, &rules, &Printer, &CancelToken::new())?;
 	assert_eq!(outcome.status, RunStatus::Success);
@@ -54,17 +51,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Type | Purpose |
 | --- | --- |
-| `run` | Entry point that locks the worktree, backs up and hides unstaged edits, runs tasks, stages fixes, and merges unstaged edits back. |
-| `RunOptions` | Configures `cwd`, `repo_root`, `all`, `stash`, `hide_partially_staged`, `hide_unstaged`, `hide_all`, `revert`, `fail_on_changes`, `fail_on_staged_changes`, `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `cache`, `diff`, `diff_filter`, `max_arg_length`, and `task_env`. |
-| `CommandResolver` | Extension point that maps staged files to `ResolvedTask` values. Override `is_pure()` or `is_pure_for()` to return `false` for side-effecting resolvers so they run only after unstaged edits are hidden. `started()` is for resolvers that begin to read files early, and `finished()` for resolvers that run code of the user. `ResolveContext::new` makes a context to test a resolver. |
+| `run` / `plan` / `clear_cache` | Entry points to execute tasks safely inside a worktree lock, preview matched files and task order without touching Git, or delete the worktree's cache file. |
+| `RunOptions` | Configures `cwd`, `repo_root`, `selection` (`FileSelection`), `backup` (`BackupMode`), `hide` (`HideMode`), `change_policy` (`ChangePolicy`), `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `cache`, `max_arg_length`, and `task_env`. Construct with `RunOptions::new` and chain `with_*` builders. |
+| `RunPlan` / `PlannedTask` / `CacheStatus` | Non-destructive dry-run output returned by `plan()`, including matched files, dependency indices, commands, and per-task cache status. |
+| `CommandResolver` | Extension point that maps staged files to `ResolvedTask` values. Override `is_pure()` or `is_pure_for()` to return `false` for side-effecting resolvers so they run only after unstaged edits are hidden. `started()` is for resolvers that begin to read files early, and `finished()` for resolvers that run code of the user. `ResolveContext::new` builds a test context, including a `CancelToken`. |
 | `StaticRules` / `StaticRule` | Built-in pure resolver for rules with sequential steps and nested parallel steps. `StaticRule::new` makes a `lint-staged` rule. Set `access` and `inputs` for a rule that says what it does. |
 | `ResolvedTask` / `Access` / `Inputs` | A task, whether it reads or writes its files (which decides what waits for what), and the files that decide the result of one that reads. |
 | `CacheMode` | Which tasks to skip because they already passed: none, those with inputs (the default), or all. |
-| `TaskAction` | Either `TaskAction::Command(CommandSpec)` (spawned process) or `TaskAction::Callback { title, callback, cwd }` (in-process host callback). |
+| `TaskAction` / `TaskCallback` | Either `TaskAction::Command(CommandSpec)` (spawned process) or `TaskAction::Callback { title, callback, cwd }` (in-process host callback receiving the matched files and live `CancelToken`). |
 | `FilePatterns` | Globs that select files, matched like `picomatch` does in `lint-staged`: `!pattern`, extglobs, brace expansion, and dotfiles. |
-| `Event` / `EventSink` | Non-exhaustive structured lifecycle events (`RepoInspected`, `BackupCreated`, `TaskQueued`, `CommandStarted`, `CommandFinished`, `CommandSkipped`, `TaskFinished`, `MergeConflict`, `Completed`, and others). |
-| `CancelToken` | Thread-safe cancellation flag wired to process-group / Windows Job Object teardown. |
-| `RunOutcome` / `RecoveryInfo` | Final `RunStatus`, modified file list, per-task outputs, and recovery patch/backup ref paths if a merge conflict or non-reverted error occurred. |
+| `Event` / `EventSink` / `InterruptedBackup` | Non-exhaustive structured lifecycle events (`RepoInspected`, `BackupCreated`, `TaskQueued`, `CommandStarted`, `CommandFinished`, `CommandSkipped`, `TaskFinished`, `MergeConflict`, `InterruptedRunFound`, `Completed`, and others). |
+| `CancelToken` | Thread-safe cancellation flag wired to process-group / Windows Job Object teardown and passed to resolvers and callbacks. |
+| `RunOutcome` / `RecoveryInfo` | Final `RunStatus`, modified file list, per-task outputs, and recovery patch/backup ref details (with helper methods for recovery Git commands) when a merge conflict occurs. |
 
 ## Git requirements
 

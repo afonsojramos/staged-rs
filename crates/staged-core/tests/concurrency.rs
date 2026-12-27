@@ -208,10 +208,7 @@ fn concurrent_runs_in_sibling_worktrees_keep_backups_and_user_stashes_separate()
         );
         let handle = thread::spawn(move || {
             let rules = StaticRules::new(vec![StaticRule::new("README.md", vec![sh(&script)])]);
-            let options = RunOptions {
-                cwd: dir,
-                ..RunOptions::default()
-            };
+            let options = RunOptions::new(dir);
             staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
         });
         (handle, started)
@@ -278,10 +275,7 @@ fn cleanup_leaves_a_backup_ref_that_was_repointed() {
         r#"ref=$(git for-each-ref --format='%(refname)' refs/staged-backup/) && git update-ref "$ref" {foreign}"#
     );
     let rules = StaticRules::new(vec![StaticRule::new("README.md", vec![sh(&script)])]);
-    let options = RunOptions {
-        cwd: repo.root.clone(),
-        ..RunOptions::default()
-    };
+    let options = RunOptions::new(&repo.root);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
     assert_restored(&repo.root, "main");
@@ -306,10 +300,7 @@ fn run_lock_is_per_worktree_and_never_goes_stale() {
     prepare_partial(&sibling, "sibling");
 
     let rules = StaticRules::new(vec![StaticRule::new("README.md", vec![sh("true")])]);
-    let options = |cwd: &Path| RunOptions {
-        cwd: cwd.to_path_buf(),
-        ..RunOptions::default()
-    };
+    let options = RunOptions::new;
 
     {
         let _held = hold_run_lock(&git_dir(&repo.root));
@@ -417,10 +408,7 @@ fn lock_file_without_write_access_still_locks() {
     fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o444)).unwrap();
 
     let rules = StaticRules::new(vec![StaticRule::new("README.md", vec![sh("true")])]);
-    let options = RunOptions {
-        cwd: repo.root.clone(),
-        ..RunOptions::default()
-    };
+    let options = RunOptions::new(&repo.root);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
     assert_restored(&repo.root, "main");
@@ -449,11 +437,7 @@ fn run_until_ready(repo: &Repo, script: &str) -> Result<RunStatus, EngineError> 
         StaticRule::new("*.md", vec![sh(script)]),
         StaticRule::new("*", vec![sh(fails)]),
     ]);
-    let options = RunOptions {
-        cwd: repo.root.clone(),
-        concurrency: 2,
-        ..RunOptions::default()
-    };
+    let options = RunOptions::new(&repo.root).with_concurrency(2);
     staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
         .map(|outcome| outcome.status)
 }
@@ -521,10 +505,7 @@ fn a_failed_rollback_is_reported_when_staging_failed_first() {
     let script = "echo task > README.md; git add README.md; echo more >> README.md; \
                   echo other > .git/index.lock";
     let rules = StaticRules::new(vec![StaticRule::new("*.md", vec![sh(script)])]);
-    let options = RunOptions {
-        cwd: repo.root.clone(),
-        ..RunOptions::default()
-    };
+    let options = RunOptions::new(&repo.root);
     let result = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new());
     assert!(
         matches!(

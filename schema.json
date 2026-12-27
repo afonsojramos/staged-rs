@@ -52,10 +52,10 @@
     "inputsGlobOrGlobs": {
       "description": "A picomatch glob pattern or list of glob patterns (empty array disables input caching).",
       "oneOf": [
-        { "type": "string", "minLength": 1 },
+        { "type": "string", "minLength": 1, "pattern": "\\S" },
         {
           "type": "array",
-          "items": { "type": "string", "minLength": 1 }
+          "items": { "type": "string", "minLength": 1, "pattern": "\\S" }
         }
       ]
     },

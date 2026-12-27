@@ -83,7 +83,7 @@ impl VaultedFile {
 }
 
 /// Private vault directory inside `run_dir` storing exact hidden untracked entries.
-pub(super) const UNTRACKED_VAULT_DIR_NAME: &str = "untracked-vault";
+pub(crate) const UNTRACKED_VAULT_DIR_NAME: &str = "untracked-vault";
 
 pub(super) enum RestoreStatus {
     Restored,

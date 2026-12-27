@@ -10,7 +10,7 @@ Workspace rules for agents working on `staged-core` and `staged-cli`.
 
 ## Core invariants
 
-- Keep `staged-core` free of C libraries, `libgit2`, `tokio`, `serde`, and `clap`. Keep its runtime dependency footprint minimal so hosts can embed it directly.
+- Keep `staged-core` at zero external runtime dependencies (no C libraries, `libgit2`, `tokio`, `serde`, `clap`, or `thiserror`) so hosts can embed it directly.
 - Never call `git stash` or `git reset --hard`. Backups use isolated `GIT_INDEX_FILE` snapshots pinned under `refs/staged-backup/<id>`. Rollback uses `git read-tree --reset` and targeted `checkout-index` restores so `MERGE_HEAD`, `REBASE_HEAD`, `CHERRY_PICK_HEAD`, and untracked files survive.
 - Run every internal Git command with `GIT_LITERAL_PATHSPECS=1` and `-c core.quotepath=false` (except `git check-ignore`, which rejects literal pathspecs and uses `./`-prefixed paths).
 - Maintain Rust MSRV `1.89` (Edition 2024) across the workspace.

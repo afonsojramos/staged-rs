@@ -627,9 +627,12 @@ impl Store {
         self.passes.contains_key(key)
     }
 
-    /// Forget everything recorded for the worktree.
-    pub(crate) fn clear(git_dir: &Path) {
-        let _ = fs::remove_file(git_dir.join(STORE_FILE_NAME));
+    /// Forget everything recorded for the worktree. Returns whether a cache file existed.
+    pub(crate) fn clear(git_dir: &Path) -> bool {
+        let path = git_dir.join(STORE_FILE_NAME);
+        let existed = path.exists();
+        let _ = fs::remove_file(path);
+        existed
     }
 
     /// Forget the tasks that were remembered by the state of the whole repository.

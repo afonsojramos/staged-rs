@@ -1284,3 +1284,172 @@ fn mistakes_in_a_javascript_rule_are_explained() {
     }
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn schema_json_is_valid_and_covers_all_named_rule_fields() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let schema_path = manifest_dir.join("../../schema.json");
+    let raw = fs::read_to_string(&schema_path).expect("schema.json exists at repo root");
+    let schema: serde_json::Value = serde_json::from_str(&raw).expect("schema.json is valid JSON");
+
+    assert_eq!(
+        schema["$schema"].as_str(),
+        Some("https://json-schema.org/draft/2020-12/schema")
+    );
+    let props = schema["$defs"]["namedRule"]["properties"]
+        .as_object()
+        .expect("namedRule properties");
+    for key in ["files", "fix", "check", "passFiles", "inputs"] {
+        assert!(props.contains_key(key), "schema missing namedRule.{key}");
+    }
+    assert!(
+        schema["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("$schema"),
+        "schema should allow $schema key"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
+    let repo = named_rules_repo("dry-run");
+    fs::write(repo.join("a.ts"), "original\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+    fs::write(
+        repo.join("staged.json"),
+        r#"{
+            "$schema": "https://raw.githubusercontent.com/afonsojramos/staged-rs/main/schema.json",
+            "format": { "files": "*.ts", "fix": "./tool.sh fmt" },
+            "types": { "files": "*.ts", "check": "./tool.sh tsc", "inputs": ["*.ts"] }
+        }"#,
+    )
+    .unwrap();
+
+    // `--dry-run` prints files, DAG dependency (`types` waits for `format`), and commands,
+    // without running any tool or creating backup refs.
+    let (code, stderr) = run_staged(&repo, &["--dry-run"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("dry run"), "{stderr}");
+    assert!(stderr.contains("format"), "{stderr}");
+    assert!(stderr.contains("types"), "{stderr}");
+    assert!(stderr.contains("waits for: format"), "{stderr}");
+    assert!(stderr.contains("./tool.sh fmt"), "{stderr}");
+    assert!(stderr.contains("./tool.sh tsc"), "{stderr}");
+    assert!(take_log(&repo).is_empty(), "dry-run must not execute tasks");
+    let refs = run_git(&repo, &["for-each-ref", "refs/staged-backup/"]);
+    assert!(
+        refs.trim().is_empty(),
+        "dry-run must not create backup refs"
+    );
+
+    // `--explain` alias works identically.
+    let (code, explain_err) = run_staged(&repo, &["--explain"]);
+    assert_eq!(code, Some(0), "{explain_err}");
+    assert!(explain_err.contains("waits for: format"), "{explain_err}");
+
+    // Run for real once so `types` gets cached, then verify `--dry-run` shows `[cached]`.
+    assert_eq!(run_staged(&repo, &["--check"]).0, Some(0));
+    assert!(
+        !take_log(&repo).is_empty(),
+        "check run should execute tasks"
+    );
+    let (code, cached_err) = run_staged(&repo, &["--check", "--dry-run"]);
+    assert_eq!(code, Some(0), "{cached_err}");
+    assert!(cached_err.contains("[cached]"), "{cached_err}");
+    assert_eq!(take_log(&repo), Vec::<String>::new());
+
+    // Dynamic JS config functions are never executed during `--dry-run`.
+    fs::remove_file(repo.join("staged.json")).unwrap();
+    fs::write(
+        repo.join("staged.config.mjs"),
+        "import fs from 'node:fs'; fs.writeFileSync('pwned.txt', 'bad'); export default { '*.ts': (f) => './tool.sh ' + f.join(' ') };",
+    )
+    .unwrap();
+    let (code, js_err) = run_staged(&repo, &["--dry-run"]);
+    assert_eq!(code, Some(0), "{js_err}");
+    assert!(js_err.contains("dynamic JS/TS config"), "{js_err}");
+    assert!(
+        !repo.join("pwned.txt").exists(),
+        "dry-run must not execute dynamic JS config code"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[cfg(unix)]
+#[test]
+fn clear_cache_removes_worktree_cache_and_forces_rerun() {
+    let repo = named_rules_repo("clear-cache");
+    fs::write(repo.join("a.ts"), "ok\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+    fs::write(
+        repo.join("staged.json"),
+        r#"{ "check": { "files": "*.ts", "check": "./tool.sh check", "inputs": ["*.ts"] } }"#,
+    )
+    .unwrap();
+
+    // First run populates the cache; second run skips.
+    assert_eq!(run_staged(&repo, &[]).0, Some(0));
+    assert_eq!(take_log(&repo).len(), 1);
+    assert_eq!(run_staged(&repo, &[]).0, Some(0));
+    assert!(take_log(&repo).is_empty(), "second run should be cached");
+
+    // `--clear-cache` wipes the cache and exits cleanly.
+    let (code, stderr) = run_staged(&repo, &["--clear-cache"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("cleared worktree cache"), "{stderr}");
+
+    // Clearing again when empty still exits 0.
+    let (code, stderr) = run_staged(&repo, &["--clear-cache"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("no cache file"), "{stderr}");
+
+    // Next run must execute the check again.
+    assert_eq!(run_staged(&repo, &[]).0, Some(0));
+    assert_eq!(
+        take_log(&repo).len(),
+        1,
+        "check must rerun after --clear-cache"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[cfg(unix)]
+#[test]
+fn reporter_color_and_buffered_output_behavior() {
+    let repo = named_rules_repo("color-buffer");
+    fs::write(repo.join("a.ts"), "ok\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+    fs::write(
+        repo.join("staged.json"),
+        r#"{
+            "ok": { "files": "*.ts", "check": "sh -c 'echo verbose-ok'" },
+            "bad": { "files": "*.ts", "check": "sh -c 'echo failure-detail >&2; exit 1'" }
+        }"#,
+    )
+    .unwrap();
+
+    // `--color` emits ANSI escape sequences; failure output is flushed cleanly.
+    let (code, color_err) = run_staged(&repo, &["--color", "--continue-on-error", "--verbose"]);
+    assert_eq!(code, Some(1), "{color_err}");
+    assert!(
+        color_err.contains("\x1b["),
+        "expected ANSI codes: {color_err}"
+    );
+    assert!(color_err.contains("verbose-ok"), "{color_err}");
+    assert!(color_err.contains("failure-detail"), "{color_err}");
+
+    // `--no-color` emits no ANSI escape sequences.
+    let (code, plain_err) = run_staged(&repo, &["--no-color", "--continue-on-error", "--verbose"]);
+    assert_eq!(code, Some(1), "{plain_err}");
+    assert!(
+        !plain_err.contains("\x1b["),
+        "unexpected ANSI codes with --no-color: {plain_err}"
+    );
+    assert!(plain_err.contains("failure-detail"), "{plain_err}");
+
+    let _ = fs::remove_dir_all(&repo);
+}

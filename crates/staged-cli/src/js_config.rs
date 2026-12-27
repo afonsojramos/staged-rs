@@ -26,6 +26,54 @@ pub fn is_js_config_path(path: &Path) -> bool {
     })
 }
 
+/// TypeScript config extensions that require native type stripping when executed in Node.js.
+fn is_ts_config_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ts" | "mts" | "cts"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TsNodeMode {
+    Native,
+    ExperimentalFlag,
+    Unsupported,
+}
+
+fn parse_node_version(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Node.js >= 22.18 strips TypeScript types natively by default; 22.6..=22.17 needs
+/// `--experimental-strip-types`; older releases cannot import `.ts` files directly.
+fn ts_node_mode(version: (u32, u32)) -> TsNodeMode {
+    if version >= (22, 18) {
+        TsNodeMode::Native
+    } else if version >= (22, 6) {
+        TsNodeMode::ExperimentalFlag
+    } else {
+        TsNodeMode::Unsupported
+    }
+}
+
+fn probe_node_version() -> Option<(u32, u32)> {
+    let output = Command::new("node")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_node_version(&String::from_utf8_lossy(&output.stdout))
+}
+
 /// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) returned by `fs::canonicalize`
 /// so Node's `pathToFileURL`, `current_dir`, and cross-path component comparisons stay consistent.
 pub(crate) fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
@@ -493,8 +541,30 @@ struct Node {
 
 impl Node {
     /// Starts Node.js, which `config` needs.
-    fn start(config: &Path, options: &LoadOptions) -> Result<Arc<Self>, ConfigError> {
+    fn start(
+        config: &Path,
+        needs_ts: bool,
+        options: &LoadOptions,
+    ) -> Result<Arc<Self>, ConfigError> {
         let mut command = Command::new("node");
+        if needs_ts && let Some(version) = probe_node_version() {
+            match ts_node_mode(version) {
+                TsNodeMode::Native => {}
+                TsNodeMode::ExperimentalFlag => {
+                    command.arg("--experimental-strip-types");
+                }
+                TsNodeMode::Unsupported => {
+                    return Err(ConfigError::Parse {
+                        path: config.to_path_buf(),
+                        message: format!(
+                            "loading a dynamic TypeScript config requires Node.js >= 22.6 \
+                             (found v{}.{}); upgrade Node.js or use a data-only config",
+                            version.0, version.1
+                        ),
+                    });
+                }
+            }
+        }
         command
             .args(["--input-type=module", "-e", JS_BRIDGE_SCRIPT, "--"])
             .arg(if options.check { "check" } else { "fix" })
@@ -789,10 +859,12 @@ impl Programs {
         if let Some(hidden) = paths.iter().find(|path| !path.is_file()) {
             return Err(ConfigError::Hidden(hidden.to_path_buf()));
         }
+        let ts_config = paths.iter().copied().find(|path| is_ts_config_path(path));
         let node = if let Some(node) = self.node.get() {
             node
         } else {
-            let node = Node::start(first, &self.options)?;
+            let start_for = ts_config.unwrap_or(first);
+            let node = Node::start(start_for, ts_config.is_some(), &self.options)?;
             self.node.get_or_init(|| node)
         };
         let loaded = node.load(paths).into_iter().map(|config| match config {
@@ -1066,5 +1138,26 @@ pub fn js_path(path: &Path) -> String {
         path.replace('\\', "/")
     } else {
         path.into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_node_versions_and_selects_ts_strip_mode() {
+        assert_eq!(parse_node_version("v20.19.0\n"), Some((20, 19)));
+        assert_eq!(parse_node_version("v22.6.0"), Some((22, 6)));
+        assert_eq!(parse_node_version("v22.18.0"), Some((22, 18)));
+        assert_eq!(parse_node_version("v24.1.2"), Some((24, 1)));
+        assert_eq!(parse_node_version("not-a-version"), None);
+
+        assert_eq!(ts_node_mode((20, 19)), TsNodeMode::Unsupported);
+        assert_eq!(ts_node_mode((22, 5)), TsNodeMode::Unsupported);
+        assert_eq!(ts_node_mode((22, 6)), TsNodeMode::ExperimentalFlag);
+        assert_eq!(ts_node_mode((22, 17)), TsNodeMode::ExperimentalFlag);
+        assert_eq!(ts_node_mode((22, 18)), TsNodeMode::Native);
+        assert_eq!(ts_node_mode((24, 0)), TsNodeMode::Native);
     }
 }

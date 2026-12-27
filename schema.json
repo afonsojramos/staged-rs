@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/afonsojramos/staged-rs/main/schema.json",
+  "title": "staged configuration",
+  "description": "Configuration for staged-rs (named rules and lint-staged 17 glob-keyed rules).",
+  "type": "object",
+  "minProperties": 1,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "JSON Schema URI for editor validation and autocomplete."
+    }
+  },
+  "additionalProperties": {
+    "oneOf": [
+      { "$ref": "#/$defs/namedRule" },
+      { "$ref": "#/$defs/commandList" }
+    ]
+  },
+  "$defs": {
+    "globOrGlobs": {
+      "description": "A picomatch glob pattern or list of glob patterns (leading `!` excludes).",
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      ]
+    },
+    "commandList": {
+      "description": "A shell command string, a sequential list of commands, or a list with nested parallel command arrays.",
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "type": "string" },
+              {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "namedRule": {
+      "type": "object",
+      "description": "A named rule declaring matched files and separate fix/check commands.",
+      "required": ["files"],
+      "anyOf": [
+        { "required": ["fix"] },
+        { "required": ["check"] }
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "$ref": "#/$defs/globOrGlobs",
+          "description": "Glob pattern(s) relative to the config directory selecting files for this rule."
+        },
+        "fix": {
+          "$ref": "#/$defs/commandList",
+          "description": "Command(s) that may modify matched files (default mode)."
+        },
+        "check": {
+          "$ref": "#/$defs/commandList",
+          "description": "Read-only verification command(s) used by `--check` (or by default when `fix` is omitted)."
+        },
+        "passFiles": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether matched file paths are appended as arguments to commands."
+        },
+        "inputs": {
+          "$ref": "#/$defs/globOrGlobs",
+          "description": "Glob pattern(s) covering every file whose content affects `check` (enables content-addressed skipping)."
+        }
+      }
+    }
+  }
+}

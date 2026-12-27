@@ -10,6 +10,7 @@ use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use crate::cache::Store;
 use crate::cache::plan::{CachePlan, hidden_paths};
 use crate::exec::{DEFAULT_MAX_ARG_LENGTH, ExecContext};
 use crate::git::changes::TaskChanges;
@@ -19,10 +20,144 @@ use crate::git::session::GitSession;
 use crate::git::settle::{OnConflict, Settled, Staging};
 use crate::git::{Git, GitError};
 use crate::{
-    CancelToken, CommandResolver, EngineError, Event, EventSink, RecoveryInfo, ResolveContext,
-    ResolveError, ResolvedTask, RollbackReason, RunOptions, RunOutcome, RunStatus, StagedFile,
-    TaskResult, resolver, scheduler,
+    Access, CancelToken, CommandResolver, EngineError, Event, EventSink, NoopEventSink,
+    RecoveryInfo, ResolveContext, ResolveError, ResolvedTask, RollbackReason, RunOptions,
+    RunOutcome, RunStatus, StagedFile, TaskResult, resolver, scheduler,
 };
+
+/// One task in a [`RunPlan`] returned by [`plan()`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PlannedTask {
+    pub task_index: usize,
+    pub label: String,
+    pub access: Access,
+    /// Repo-relative paths (with forward slashes) matched by this rule.
+    pub files: Vec<String>,
+    /// Command titles grouped by sequential step; commands inside one step run in parallel.
+    pub commands: Vec<Vec<String>>,
+    /// Task indexes that must finish before this task starts (DAG dependency order).
+    pub waits_for: Vec<usize>,
+    /// Whether this task would be skipped because an identical pass is already cached.
+    pub cached: bool,
+}
+
+/// Non-destructive execution plan produced by [`plan()`] (`--dry-run` / `--explain`).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RunPlan {
+    pub repo_root: PathBuf,
+    pub staged_files: Vec<StagedFile>,
+    /// True when the resolver needs to execute dynamic config code (skipped during dry-run).
+    pub impure_config: bool,
+    pub tasks: Vec<PlannedTask>,
+}
+
+/// Remove the worktree's cached task results while holding the repository run lock.
+/// Returns `true` if a cache file existed and was removed.
+pub fn clear_cache(cwd: &Path, repo_root: Option<&Path>) -> Result<bool, GitError> {
+    let search_dir = repo_root.unwrap_or(cwd);
+    let (_repo_root, git_dir) = inspect::resolve_repo_paths(search_dir)?;
+    let _lock = RepoLock::acquire(&git_dir)?;
+    Ok(Store::clear(&git_dir))
+}
+
+/// Inspect the repository and compute which tasks would run, in what dependency order, and which
+/// would be skipped by the cache, without creating backups, hiding files, or running commands.
+pub fn plan(options: &RunOptions, resolver: &dyn CommandResolver) -> Result<RunPlan, EngineError> {
+    let search_dir = options.repo_root.as_deref().unwrap_or(&options.cwd);
+    let (repo_root, git_dir) = inspect::resolve_repo_paths(search_dir)?;
+    let lock = RepoLock::acquire(&git_dir)?;
+    resolver.started(&repo_root);
+
+    let snapshot = inspect_repo(options, repo_root, git_dir)?;
+    let repo_root_out = snapshot.repo_root.clone();
+    let staged_files_out = snapshot.status.staged_files.clone();
+    if staged_files_out.is_empty() {
+        return Ok(RunPlan {
+            repo_root: repo_root_out,
+            staged_files: staged_files_out,
+            impure_config: false,
+            tasks: Vec::new(),
+        });
+    }
+
+    let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
+    let cancel = CancelToken::new();
+    let is_merged = snapshot.status.unmerged.is_empty();
+    let session = GitSession::begin(snapshot, lock, options, &cancel);
+    let hidden = if is_merged {
+        hidden_paths(options, &session)
+    } else {
+        Vec::new()
+    };
+    let ctx = ResolveContext {
+        repo_root: &session.snapshot().repo_root,
+        cwd: &options.cwd,
+        staged_files: &session.snapshot().status.staged_files,
+        max_arg_length,
+        hidden: &hidden,
+        hides_untracked: options.hide_all,
+    };
+
+    if !resolver.is_pure_for(&ctx) {
+        resolver.finished(true)?;
+        return Ok(RunPlan {
+            repo_root: repo_root_out,
+            staged_files: staged_files_out,
+            impure_config: true,
+            tasks: Vec::new(),
+        });
+    }
+
+    let planned = resolver.resolve(&ctx)?;
+    resolver.finished(true)?;
+    if planned.is_empty() {
+        return Ok(RunPlan {
+            repo_root: repo_root_out,
+            staged_files: staged_files_out,
+            impure_config: false,
+            tasks: Vec::new(),
+        });
+    }
+
+    let cache_plan = CachePlan::new(options, &session, &planned, max_arg_length, &NoopEventSink);
+    let mut waits_for = vec![Vec::new(); planned.len()];
+    for (producer, node) in cache_plan.order.iter().enumerate() {
+        for &dependent in &node.dependents {
+            waits_for[dependent].push(producer);
+        }
+    }
+
+    let tasks = planned
+        .into_iter()
+        .enumerate()
+        .map(|(task_index, task)| PlannedTask {
+            task_index,
+            label: task.label,
+            access: task.access,
+            files: task.files,
+            commands: task
+                .steps
+                .iter()
+                .map(|step| {
+                    step.iter()
+                        .map(|action| action.title().to_owned())
+                        .collect()
+                })
+                .collect(),
+            waits_for: std::mem::take(&mut waits_for[task_index]),
+            cached: cache_plan.cached.get(task_index).copied().unwrap_or(false),
+        })
+        .collect();
+
+    Ok(RunPlan {
+        repo_root: repo_root_out,
+        staged_files: staged_files_out,
+        impure_config: false,
+        tasks,
+    })
+}
 
 /// Execute the full staged-file task pipeline.
 pub fn run(

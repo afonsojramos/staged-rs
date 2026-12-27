@@ -8,7 +8,7 @@
 npm install --save-dev staged-rs
 ```
 
-The binaries are for Linux, macOS, and Windows, on x64 and arm64. The package has no install script. On other systems, use `cargo install staged-cli`.
+The binaries are for Linux, macOS, and Windows, on x64 and arm64. The package has no install script and requires Node.js 20 or later (dynamic TypeScript configs with runtime code require Node.js 22.6 or later; data-only `.ts` configs run without Node.js). On other systems, use `cargo install staged-cli`.
 
 ## Use
 

@@ -23,8 +23,10 @@ pub enum Access {
 }
 
 /// Options that make a tool change files.
-const WRITE_OPTIONS: [&str; 9] = [
+const WRITE_OPTIONS: [&str; 12] = [
     "--fix",
+    "--fix-suggestions",
+    "--fix-dangerously",
     "--write",
     "--apply",
     "--apply-unsafe",
@@ -32,6 +34,7 @@ const WRITE_OPTIONS: [&str; 9] = [
     "--inplace",
     "--autofix",
     "--autocorrect",
+    "--autocorrect-all",
     "--auto-correct",
 ];
 /// Options that keep a tool from writing, whatever else it is told.
@@ -104,21 +107,71 @@ impl Access {
 
 fn looks_like_fixer(spec: &CommandSpec, file_names: &HashSet<&str>) -> bool {
     let is_file = |word: &str| !spec.append_files && file_names.contains(file_name(word));
-    // `sh -c "eslint --fix"` has the command in one argument.
-    let arguments: Vec<&str> = spec
-        .args
-        .iter()
-        .filter(|arg| !is_file(arg))
-        .flat_map(|arg| arg.split([' ', '\t', '\n', ';', '&', '|', '(', ')']))
-        .filter(|word| !word.is_empty() && !is_file(word))
-        .collect();
-    let has = |options: &[&str]| arguments.iter().any(|word| options.contains(word));
+    // Split compound shell commands (e.g. `sh -c "oxfmt && oxlint --check"`) into separate
+    // sub-commands so a `--check` or `--diff` flag in one sub-command does not mask a fixer in
+    // another, while preserving file-descriptor redirections such as `2>&1` or `&>/dev/null`.
+    let mut segments: Vec<Vec<&str>> = vec![vec![spec.program.as_str()]];
+    for arg in &spec.args {
+        if is_file(arg) {
+            continue;
+        }
+        let mut parts = split_shell_segments(arg);
+        if let Some(first) = parts.next() {
+            push_words(segments.last_mut().unwrap(), first, is_file);
+        }
+        for part in parts {
+            if !segments.last().unwrap().is_empty() {
+                segments.push(Vec::new());
+            }
+            push_words(segments.last_mut().unwrap(), part, is_file);
+        }
+    }
+    segments.iter().any(|words| segment_looks_like_fixer(words))
+}
+
+/// Split `text` on shell command separators (`;`, `|`, `\n`, `&&`, standalone `&`) while leaving
+/// descriptor redirections (`2>&1`, `>&2`, `<&0`, `&>`) inside the same segment.
+fn split_shell_segments(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut splits = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_sep = match bytes[i] {
+            b';' | b'|' | b'\n' => true,
+            b'&' => {
+                let prev = i.checked_sub(1).map(|idx| bytes[idx]);
+                let next = bytes.get(i + 1).copied();
+                !matches!(prev, Some(b'>' | b'<')) && next != Some(b'>')
+            }
+            _ => false,
+        };
+        if is_sep {
+            splits.push(&text[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    splits.push(&text[start..]);
+    splits.into_iter()
+}
+
+fn push_words<'a>(dest: &mut Vec<&'a str>, text: &'a str, is_file: impl Fn(&str) -> bool) {
+    for word in text.split([' ', '\t', '(', ')']) {
+        if !word.is_empty() && !is_file(word) {
+            dest.push(word);
+        }
+    }
+}
+
+fn segment_looks_like_fixer(words: &[&str]) -> bool {
+    let has = |options: &[&str]| words.iter().any(|word| options.contains(word));
     if has(&DRY_RUN_OPTIONS) {
         return false;
     }
     let mut tool = "";
     let mut named_like_a_fixer = false;
-    for word in std::iter::once(spec.program.as_str()).chain(arguments.iter().copied()) {
+    for &word in words {
         if word.starts_with('-') {
             let name = word.split_once('=').map_or(
                 word,
@@ -208,6 +261,13 @@ mod tests {
             "biome check --write",
             "forge fmt",
             "phpcbf --standard=phpcs.xml",
+            "oxlint --fix-suggestions",
+            "oxlint --fix-dangerously",
+            "rubocop --autocorrect-all",
+            "sh -c 'oxfmt && oxlint --check'",
+            "sh -c 'eslint --fix && prettier --diff'",
+            "oxfmt && oxlint --check",
+            "sh -c 'prettier 2>&1 -w \"$@\"' --",
         ] {
             assert_eq!(guess(command), Access::Writes, "{command}");
         }
@@ -216,6 +276,7 @@ mod tests {
     #[test]
     fn checks_are_not_taken_for_fixers() {
         for command in [
+            "sh -c 'black 2>&1 --check'",
             "eslint",
             "eslint --format stylish",
             "eslint --fix-dry-run",

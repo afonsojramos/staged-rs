@@ -757,8 +757,7 @@ fn git_commit_a_keeps_the_only_copy_of_an_edit() {
         let config = fx.config_running("break", &script);
         let hook = fx.root.join(".git/hooks/pre-commit");
         let run = format!("#!/bin/sh\nexec '{BIN}' --config '{}'\n", config.display());
-        fs::write(&hook, run).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable(&hook, &run);
         fs::write(fx.root.join("README.md"), "edited\n").unwrap();
         fs::write(fx.root.join("c.bin"), "only copy\n").unwrap();
         let commit = Command::new("git")
@@ -1363,12 +1362,10 @@ fn signals_during_a_commit_hook_leave_no_stale_index_lock() {
         let started = fx.control.join("started");
         let slow = fx.config_running("slow", &format!("touch {}\nsleep 30", started.display()));
         let hook = fx.root.join(".git/hooks/pre-commit");
-        fs::write(
+        write_executable(
             &hook,
-            format!("#!/bin/sh\nexec {BIN} --config {}\n", slow.display()),
-        )
-        .unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\nexec {BIN} --config {}\n", slow.display()),
+        );
 
         let mut commit = Command::new("git")
             .current_dir(&fx.root)
@@ -1403,10 +1400,32 @@ fn signals_during_a_commit_hook_leave_no_stale_index_lock() {
     }
 }
 
+/// Write an executable script from a child process so sibling test threads calling `fork()`
+/// never transiently inherit a writable FD on the script and cause Linux `ETXTBSY`.
+fn write_executable(path: &Path, body: &str) {
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let mut child = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod +x \"$1\"", "--"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
 fn write_hook(root: &Path, body: &str) {
     let hook = root.join(".git/hooks/pre-commit");
-    fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&hook, &format!("#!/bin/sh\n{body}\n"));
 }
 
 fn wait_for_run_lock(root: &Path, what: &str) {
@@ -1476,9 +1495,7 @@ fn git_dropping_its_index_mid_run_fails_without_recreating_it() {
 
 /// A `PATH` with this script as `git`. It finds the real one with `PATH=${PATH#*:}`.
 fn path_with_git(bin: &Path, wrapper: &str) -> String {
-    fs::create_dir_all(bin).unwrap();
-    fs::write(bin.join("git"), wrapper).unwrap();
-    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(&bin.join("git"), wrapper);
     format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
 }
 
@@ -1855,12 +1872,10 @@ fn a_dropped_index_runs_no_hook_for_its_copy() {
     let fx = Fixture::new("dropped-hook");
     prepare_partial(&fx.root, "main");
     let hook = fx.root.join(".git/hooks/post-index-change");
-    fs::write(
+    write_executable(
         &hook,
         "#!/bin/sh\ntest ! -e .git/dropped || echo ran >> .git/hook.log\n",
-    )
-    .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let script = format!("{}; touch .git/dropped", DROPS[0]);
     let out = run_with_git_index(&fx, &script, &["--no-revert"]);
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));

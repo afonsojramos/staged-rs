@@ -10,6 +10,9 @@ pub(crate) mod session;
 pub(crate) mod settle;
 #[cfg(unix)]
 mod shield;
+#[cfg(windows)]
+#[path = "shield_windows.rs"]
+mod shield;
 mod stage;
 mod vault;
 
@@ -18,7 +21,7 @@ use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -175,7 +178,7 @@ fn lines(errors: &[GitError]) -> String {
 pub struct Git {
     cwd: PathBuf,
     index_file: Option<PathBuf>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     shield: Option<Arc<shield::Shield>>,
 }
 
@@ -184,7 +187,7 @@ impl Git {
         Self {
             cwd: cwd.into(),
             index_file: None,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             shield: None,
         }
     }
@@ -198,15 +201,12 @@ impl Git {
         }
     }
 
-    /// From now on, no signal of the terminal ends a command; see `shield.rs`.
-    ///
-    /// On Windows, Ctrl+C still reaches them. A process there cannot end a command together with what
-    /// it started, unless that also ends when this process is killed.
+    /// From now on, no signal of the terminal ends a command; see `shield.rs` / `shield_windows.rs`.
     pub(crate) fn finish_despite_signals(&mut self, cancel: &CancelToken) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         self.shield
             .get_or_insert_with(|| shield::Shield::raise(cancel));
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = (&self.cwd, cancel);
     }
 
@@ -256,7 +256,7 @@ impl Git {
             cmd.stdin(Stdio::null());
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(shield) = &self.shield {
             return Ok(shield.output(cmd, stdin_bytes)?);
         }

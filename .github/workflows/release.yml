@@ -41,6 +41,8 @@ jobs:
       cli_released: ${{ steps.release.outputs['crates/staged-cli--release_created'] }}
       core_version: ${{ steps.release.outputs['crates/staged-core--version'] }}
       cli_version: ${{ steps.release.outputs['crates/staged-cli--version'] }}
+      core_sha: ${{ steps.release.outputs['crates/staged-core--sha'] }}
+      cli_sha: ${{ steps.release.outputs['crates/staged-cli--sha'] }}
       cli_tag: ${{ steps.release.outputs['crates/staged-cli--tag_name'] }}
     steps:
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
@@ -53,8 +55,11 @@ jobs:
     name: Resolve release target
     needs: release-please
     if: >-
-      always() &&
-      (needs.release-please.result == 'success' || needs.release-please.result == 'skipped')
+      !cancelled() &&
+      (github.event_name == 'workflow_dispatch' ||
+      (needs.release-please.result == 'success' &&
+      (needs.release-please.outputs.core_released == 'true' ||
+      needs.release-please.outputs.cli_released == 'true')))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -79,11 +84,12 @@ jobs:
         id: resolve
         env:
           EVENT_NAME: ${{ github.event_name }}
-          GITHUB_SHA: ${{ github.sha }}
           RP_CORE_RELEASED: ${{ needs.release-please.outputs.core_released }}
           RP_CLI_RELEASED: ${{ needs.release-please.outputs.cli_released }}
           RP_CORE_VERSION: ${{ needs.release-please.outputs.core_version }}
           RP_CLI_VERSION: ${{ needs.release-please.outputs.cli_version }}
+          RP_CORE_SHA: ${{ needs.release-please.outputs.core_sha }}
+          RP_CLI_SHA: ${{ needs.release-please.outputs.cli_sha }}
           RP_CLI_TAG: ${{ needs.release-please.outputs.cli_tag }}
           IN_CLI_TAG: ${{ inputs.cli_tag }}
           IN_CRATES: ${{ inputs.publish_crates }}
@@ -94,16 +100,34 @@ jobs:
           if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
             do_core="${RP_CORE_RELEASED:-false}"
             do_cli="${RP_CLI_RELEASED:-false}"
-            do_crates=false
-            if [ "$do_core" = "true" ] || [ "$do_cli" = "true" ]; then
-              do_crates=true
+            if [ "$do_core" = "true" ] && [ "$do_cli" = "true" ]; then
+              if [ -z "$RP_CORE_SHA" ] || [ -z "$RP_CLI_SHA" ] || [ "$RP_CORE_SHA" != "$RP_CLI_SHA" ]; then
+                echo "Released packages point to different commits (core=${RP_CORE_SHA:-<empty>}, cli=${RP_CLI_SHA:-<empty>})" >&2
+                exit 1
+              fi
+              target_sha="$RP_CORE_SHA"
+            elif [ "$do_core" = "true" ]; then
+              if [ -z "$RP_CORE_SHA" ]; then
+                echo "Missing release SHA for staged-core" >&2
+                exit 1
+              fi
+              target_sha="$RP_CORE_SHA"
+            elif [ "$do_cli" = "true" ]; then
+              if [ -z "$RP_CLI_SHA" ]; then
+                echo "Missing release SHA for staged-cli" >&2
+                exit 1
+              fi
+              target_sha="$RP_CLI_SHA"
+            else
+              echo "No released packages found in Release Please outputs" >&2
+              exit 1
             fi
             {
-              echo "target_sha=$GITHUB_SHA"
+              echo "target_sha=$target_sha"
               echo "cli_tag=${RP_CLI_TAG:-}"
               echo "core_version=${RP_CORE_VERSION:-}"
               echo "cli_version=${RP_CLI_VERSION:-}"
-              echo "do_crates=$do_crates"
+              echo "do_crates=true"
               echo "do_core=$do_core"
               echo "do_cli=$do_cli"
               echo "do_npm_build=$do_cli"
@@ -141,7 +165,10 @@ jobs:
   publish:
     name: Publish to crates.io
     needs: prepare
-    if: needs.prepare.outputs.do_crates == 'true'
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.do_crates == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -204,7 +231,10 @@ jobs:
   npm-build:
     name: npm packages
     needs: prepare
-    if: needs.prepare.outputs.do_npm_build == 'true'
+    if: >-
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.do_npm_build == 'true'
     uses: ./.github/workflows/npm.yml
     with:
       ref: ${{ needs.prepare.outputs.target_sha }}
@@ -213,7 +243,7 @@ jobs:
     name: Attach the binaries to the GitHub release
     needs: [prepare, publish, npm-build]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
       (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
       needs.npm-build.result == 'success' &&
@@ -256,7 +286,7 @@ jobs:
     name: Publish to npm
     needs: [prepare, publish, npm-build]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.prepare.result == 'success' &&
       (needs.publish.result == 'success' || needs.publish.result == 'skipped') &&
       needs.npm-build.result == 'success' &&

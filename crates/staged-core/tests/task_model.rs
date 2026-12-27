@@ -1644,3 +1644,25 @@ fn a_task_does_not_get_a_directory_in_the_place_of_a_file() {
         assert_eq!(draft, "draft\n");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn normal_exit_does_not_hang_on_grandchild_holding_stdout() {
+    let repo = Repo::new("grandchild-pipe");
+    fs::write(repo.root.join("a.txt"), "staged\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.txt",
+        vec![sh("printf 'ok\\n'; sleep 30 & exit 0")],
+    )]);
+    let started = std::time::Instant::now();
+    let outcome = staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new())
+        .expect("run succeeds");
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "task hung waiting for background grandchild holding stdout: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(outcome.task_results[0].outputs[0].stdout, b"ok\n");
+}

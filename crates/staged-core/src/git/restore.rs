@@ -247,8 +247,8 @@ fn list(
     let paths: Vec<String> = raw
         .split(|&byte| byte == 0)
         .filter(|path| !path.is_empty())
-        .filter_map(|path| String::from_utf8(path.to_vec()).ok())
-        .collect();
+        .map(|path| String::from_utf8(path.to_vec()).map_err(GitError::from))
+        .collect::<Result<_, _>>()?;
     Ok(paths.into_iter())
 }
 

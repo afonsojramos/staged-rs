@@ -17,6 +17,40 @@ pub const DEFAULT_MAX_ARG_LENGTH: usize = 24 * 1024;
 #[cfg(not(windows))]
 pub const DEFAULT_MAX_ARG_LENGTH: usize = 128 * 1024;
 
+/// Maximum bytes kept per stdout or stderr stream of one command invocation.
+/// Excess output is still drained so the child never blocks on a full pipe.
+const MAX_CAPTURED_OUTPUT: usize = 16 * 1024 * 1024;
+
+const TRUNCATED_NOTICE: &[u8] = b"\n... [output truncated at 16 MiB]\n";
+
+fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if buf.len() < limit {
+                    let take = (limit - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    if truncated {
+        buf.extend_from_slice(TRUNCATED_NOTICE);
+    }
+    buf
+}
+
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CommandOutput {
@@ -312,29 +346,21 @@ fn spawn_and_wait_cancellable(
     }
 
     let mut tree = ProcessTree::spawn(&mut cmd)?;
-    let mut child_stdout = tree.child.stdout.take();
-    let mut child_stderr = tree.child.stderr.take();
+    let child_stdout = tree.child.stdout.take();
+    let child_stderr = tree.child.stderr.take();
 
     thread::scope(|scope| {
         let out_handle = scope.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = child_stdout {
-                let _ = r.read_to_end(&mut buf);
-            }
-            buf
+            child_stdout.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
         });
         let err_handle = scope.spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(ref mut r) = child_stderr {
-                let _ = r.read_to_end(&mut buf);
-            }
-            buf
+            child_stderr.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
         });
 
         let mut was_cancelled = false;
         let started = Instant::now();
         let status = loop {
-            if let Some(status) = tree.child.try_wait()? {
+            if let Some(status) = tree.try_wait()? {
                 break status;
             }
             if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
@@ -379,7 +405,16 @@ type Job = ();
 
 impl ProcessTree {
     pub fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
-        configure_process_group(cmd);
+        Self::spawn_inner(cmd, false)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn spawn_shielded(cmd: &mut Command) -> std::io::Result<Self> {
+        Self::spawn_inner(cmd, true)
+    }
+
+    fn spawn_inner(cmd: &mut Command, shielded: bool) -> std::io::Result<Self> {
+        configure_process_group(cmd, shielded);
         let mut child = cmd.spawn()?;
         // Never resume a child that could not be placed in the Job Object: `kill` would otherwise
         // leave grandchildren behind that hold inherited pipes.
@@ -408,11 +443,39 @@ impl ProcessTree {
 
     /// How the child ended, if it did. This then also ends everything that it left running.
     pub fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
-        let status = self.child.try_wait()?;
-        if status.is_some() {
-            self.end_all();
+        if self.is_over {
+            return self.child.try_wait();
         }
-        Ok(status)
+        #[cfg(unix)]
+        {
+            // Peek without reaping (`WNOWAIT`) so the PID cannot be recycled before we kill any
+            // lingering grandchildren in the process group. `SIGKILL` to an already-exited zombie
+            // leader is a no-op and preserves its exit code.
+            match has_exited_unreaped(self.child.id()) {
+                Ok(false) => Ok(None),
+                Ok(true) => {
+                    self.is_over = true;
+                    signal_group(self.child.id(), 9);
+                    self.child.wait().map(Some)
+                }
+                Err(_) => {
+                    // Fallback if `waitid` is unsupported: reap without signalling a recycled PID.
+                    let status = self.child.try_wait()?;
+                    if status.is_some() {
+                        self.is_over = true;
+                    }
+                    Ok(status)
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let status = self.child.try_wait()?;
+            if status.is_some() {
+                self.end_all();
+            }
+            Ok(status)
+        }
     }
 
     /// Ends all processes of the tree. The ones that do not react within 200 ms are killed.
@@ -427,6 +490,14 @@ impl ProcessTree {
             // grandchildren release inherited pipes before anyone waits for these.
             let _ = self.job.take();
             terminate_process_tree(&mut self.child);
+        }
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        if !self.is_over {
+            let _ = self.kill();
         }
     }
 }
@@ -449,7 +520,7 @@ fn poll_interval(elapsed: Duration) -> Duration {
 }
 
 #[cfg(unix)]
-fn configure_process_group(cmd: &mut Command) {
+fn configure_process_group(cmd: &mut Command, _shielded: bool) {
     use std::os::unix::process::CommandExt;
     // Place child in its own process group (pgid == child pid) so cancellation kills
     // grandchildren as well as the direct child.
@@ -457,46 +528,86 @@ fn configure_process_group(cmd: &mut Command) {
 }
 
 #[cfg(windows)]
-fn configure_process_group(cmd: &mut Command) {
+fn configure_process_group(cmd: &mut Command, shielded: bool) {
     use std::os::windows::process::CommandExt;
     // Start the child with its primary thread suspended so `attach_windows_job` can place it in
     // the Job Object BEFORE the process can execute a single instruction or spawn grandchildren.
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
-    cmd.creation_flags(CREATE_SUSPENDED);
+    // Place shielded children in a new console process group so console Ctrl+C does not kill them
+    // mid-rollback or mid-settle.
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let flags = if shielded {
+        CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP
+    } else {
+        CREATE_SUSPENDED
+    };
+    cmd.creation_flags(flags);
 }
 
 #[cfg(not(any(unix, windows)))]
-fn configure_process_group(_cmd: &mut Command) {}
+fn configure_process_group(_cmd: &mut Command, _shielded: bool) {}
 
 #[cfg(unix)]
 fn terminate_process_tree(child: &mut Child) {
     const SIGTERM: i32 = 15;
     const SIGKILL: i32 = 9;
 
-    if let Ok(pid) = i32::try_from(child.id()) {
+    let raw_pid = child.id();
+    if let Ok(pid) = i32::try_from(raw_pid) {
         // SAFETY: sending signals to the negative process group id created by `process_group(0)`.
+        // The caller has not reaped `child` yet, so `pid` cannot be recycled before `SIGKILL`.
         unsafe {
             unix_kill(-pid, SIGTERM);
         }
         let deadline = Instant::now() + Duration::from_millis(200);
         while Instant::now() < deadline {
-            let child_exited = matches!(child.try_wait(), Ok(Some(_)));
-            // Check whether ANY process remains in the process group (`kill(-pid, 0)` returns
-            // -1 with ESRCH once the entire group has exited).
-            // SAFETY: signal 0 checks process-group existence without delivering a signal.
-            let group_alive = unsafe { unix_kill(-pid, 0) } == 0;
-            if child_exited && !group_alive {
-                return;
+            if matches!(has_exited_unreaped(raw_pid), Ok(true)) {
+                break;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        // Escalate to SIGKILL on the entire process group so grandchildren holding stdout/stderr
-        // pipes or mutating files cannot survive after the direct child exits.
+        // Escalate to SIGKILL on the entire process group while `child` is still unreaped, so
+        // grandchildren holding stdout/stderr pipes or mutating files cannot survive and `pid`
+        // cannot have been reused by another process group.
         unsafe {
             unix_kill(-pid, SIGKILL);
         }
     } else {
         let _ = child.kill();
+    }
+}
+
+/// Whether `child` has exited and is waiting to be reaped (`WNOWAIT`), leaving its PID reserved.
+#[cfg(unix)]
+fn has_exited_unreaped(child: u32) -> std::io::Result<bool> {
+    const P_PID: i32 = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
+        0
+    } else if cfg!(target_os = "openbsd") {
+        2
+    } else {
+        1
+    };
+    const WNOHANG: i32 = 1;
+    const WEXITED: i32 = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
+        16
+    } else {
+        4
+    };
+    const WNOWAIT: i32 = if cfg!(target_vendor = "apple") {
+        0x0000_0020
+    } else if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
+        0x0000_0008
+    } else {
+        0x0100_0000
+    };
+    let mut info = SignalInfo([0; 32]);
+    // SAFETY: `info` is at least as large as `siginfo_t` on every supported Unix system.
+    // `WNOWAIT` leaves the child unreaped so `Child::wait` still collects its exit status.
+    let result = unsafe { waitid(P_PID, child, &raw mut info, WEXITED | WNOHANG | WNOWAIT) };
+    if result == 0 {
+        Ok(info.0[0] != 0)
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
@@ -860,6 +971,38 @@ fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_bounded_truncates_and_drains_excess_output() {
+        let mut input = vec![b'a'; 100];
+        input.extend_from_slice(&[b'b'; 50]);
+        let mut cursor = std::io::Cursor::new(input);
+        let out = read_bounded(&mut cursor, 40);
+        assert_eq!(cursor.position(), 150, "reader must be drained to EOF");
+        assert!(out.starts_with(&[b'a'; 40]));
+        assert!(out.ends_with(TRUNCATED_NOTICE));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_tree_drop_terminates_unfinished_group() {
+        use std::io::{BufRead, BufReader};
+
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(Stdio::piped());
+        let mut tree = ProcessTree::spawn(&mut command).unwrap();
+        let stdout = BufReader::new(tree.child().stdout.take().unwrap());
+        let grandchild_pid: i32 = stdout.lines().next().unwrap().unwrap().parse().unwrap();
+        assert_eq!(unsafe { unix_kill(grandchild_pid, 0) }, 0);
+        drop(tree);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && unsafe { unix_kill(grandchild_pid, 0) } == 0 {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(unsafe { unix_kill(grandchild_pid, 0) }, 0);
+    }
 
     #[test]
     fn poll_interval_scales_with_runtime_and_stays_bounded() {

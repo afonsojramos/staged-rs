@@ -15,7 +15,7 @@ use std::io::{self, Read, Write as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,16 @@ pub(crate) struct Shield {
     /// A command needed the terminal. The next ones probably do too, so they all get it, and Ctrl+C
     /// reaches them.
     shares_terminal: AtomicBool,
+    /// Signals the watcher thread to exit immediately when the last `Arc<Shield>` drops.
+    shutdown: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for Shield {
+    fn drop(&mut self) {
+        let (stopped, wake) = &*self.shutdown;
+        *stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        wake.notify_all();
+    }
 }
 
 #[derive(Debug)]
@@ -84,6 +94,7 @@ impl Shield {
     }
 
     fn with_patience(cancel: &CancelToken, patience: Duration) -> Arc<Self> {
+        let shutdown = Arc::new((Mutex::new(false), Condvar::new()));
         let shield = Arc::new(Self {
             cancel: cancel.clone(),
             earlier: cancel.signals(),
@@ -92,13 +103,27 @@ impl Shield {
             running: Mutex::default(),
             gave_up: AtomicBool::new(false),
             shares_terminal: AtomicBool::new(false),
+            shutdown: Arc::clone(&shutdown),
         });
         let weak = Arc::downgrade(&shield);
         let watch = move || {
-            while let Some(shield) = weak.upgrade() {
+            let (stopped, wake) = &*shutdown;
+            let mut guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+            while !*guard {
+                let Some(shield) = weak.upgrade() else {
+                    break;
+                };
+                drop(guard);
                 shield.look();
                 drop(shield);
-                thread::sleep(Duration::from_millis(100));
+                guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+                if *guard {
+                    break;
+                }
+                guard = wake
+                    .wait_timeout(guard, Duration::from_millis(100))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
         };
         if thread::Builder::new().spawn(watch).is_err() {

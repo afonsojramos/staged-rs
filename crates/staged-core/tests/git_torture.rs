@@ -3524,3 +3524,35 @@ fn a_rollback_that_cannot_find_the_changes_says_so() {
     assert_eq!(unknown_files(edited), ["a.ts"]);
     assert!(message.contains("some files"), "{message}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_modified_file_surfaces_invalid_utf8_instead_of_silently_skipping() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = TempRepo::new("non-utf8-change");
+    let bad_name = OsStr::from_bytes(b"bad-\xff.txt");
+    let bad_path = repo.dir.join(bad_name);
+    fs::write(&bad_path, "base\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    let script = "LC_ALL=C sh -c 'for f in bad-*; do printf \"mutated\\n\" > \"$f\"; done'";
+    let err = run_on_a(&repo, script, RunOptions::default())
+        .expect_err("non-UTF-8 modified tracked file must not be silently dropped");
+    let message = err.to_string();
+    assert!(
+        matches!(
+            err,
+            EngineError::Git(GitError::InvalidUtf8(_))
+                | EngineError::RollbackFailed {
+                    error: _,
+                    rollback: GitError::ChangesUnknown { .. } | GitError::Several(_),
+                }
+        ),
+        "unexpected error: {message}"
+    );
+}

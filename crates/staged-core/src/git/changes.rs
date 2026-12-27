@@ -238,12 +238,11 @@ impl GitSession {
         let mut fields = raw.split(|&b| b == 0).filter(|field| !field.is_empty());
         let mut changes = Vec::new();
         while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
-            if let Ok(path) = String::from_utf8(path.to_vec()) {
-                changes.push(IndexChange {
-                    path,
-                    deleted: status == b"D",
-                });
-            }
+            let path = String::from_utf8(path.to_vec())?;
+            changes.push(IndexChange {
+                path,
+                deleted: status == b"D",
+            });
         }
         Ok(changes)
     }
@@ -266,11 +265,10 @@ fn changed_files(git: &Git, options: &[&str]) -> Result<Vec<String>, GitError> {
         "--ignore-submodules=all",
     ];
     let raw = git.run(&[options, &diff].concat())?;
-    Ok(raw
-        .split(|&b| b == 0)
+    raw.split(|&b| b == 0)
         .filter(|s| !s.is_empty())
-        .filter_map(|s| String::from_utf8(s.to_vec()).ok())
-        .collect())
+        .map(|s| String::from_utf8(s.to_vec()).map_err(GitError::from))
+        .collect()
 }
 
 /// Lightweight deterministic fingerprint (`(len, fnv1a_64, executable)`) of a file or symlink

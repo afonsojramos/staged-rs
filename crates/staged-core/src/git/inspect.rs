@@ -287,7 +287,10 @@ pub fn resolve_repo_paths(search_dir: &Path) -> Result<(PathBuf, PathBuf), GitEr
             "--show-toplevel",
             "--git-dir",
         ])
-        .map_err(|_| GitError::NotARepo)?;
+        .map_err(|err| match err {
+            GitError::CommandFailed { .. } => GitError::NotARepo,
+            other => other,
+        })?;
 
     let mut lines = rev.lines();
     let repo_root = PathBuf::from(lines.next().ok_or(GitError::NotARepo)?);
@@ -834,6 +837,19 @@ mod tests {
         independent.try_lock().unwrap();
         let _ = independent.unlock();
         drop(dup_handle);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_repo_paths_distinguishes_spawn_failure_from_not_a_repo() {
+        let dir = scratch_dir("resolve-repo-paths");
+        let missing = dir.join("does-not-exist");
+        assert!(matches!(
+            resolve_repo_paths(&missing),
+            Err(GitError::Spawn(_))
+        ));
+        // A real directory outside any Git repository returns `NotARepo`.
+        assert!(matches!(resolve_repo_paths(&dir), Err(GitError::NotARepo)));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -109,13 +109,13 @@ fn looks_like_fixer(spec: &CommandSpec, file_names: &HashSet<&str>) -> bool {
     let is_file = |word: &str| !spec.append_files && file_names.contains(file_name(word));
     // Split compound shell commands (e.g. `sh -c "oxfmt && oxlint --check"`) into separate
     // sub-commands so a `--check` or `--diff` flag in one sub-command does not mask a fixer in
-    // another.
+    // another, while preserving file-descriptor redirections such as `2>&1` or `&>/dev/null`.
     let mut segments: Vec<Vec<&str>> = vec![vec![spec.program.as_str()]];
     for arg in &spec.args {
         if is_file(arg) {
             continue;
         }
-        let mut parts = arg.split([';', '&', '|', '\n']);
+        let mut parts = split_shell_segments(arg);
         if let Some(first) = parts.next() {
             push_words(segments.last_mut().unwrap(), first, is_file);
         }
@@ -127,6 +127,33 @@ fn looks_like_fixer(spec: &CommandSpec, file_names: &HashSet<&str>) -> bool {
         }
     }
     segments.iter().any(|words| segment_looks_like_fixer(words))
+}
+
+/// Split `text` on shell command separators (`;`, `|`, `\n`, `&&`, standalone `&`) while leaving
+/// descriptor redirections (`2>&1`, `>&2`, `<&0`, `&>`) inside the same segment.
+fn split_shell_segments(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut splits = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let is_sep = match bytes[i] {
+            b';' | b'|' | b'\n' => true,
+            b'&' => {
+                let prev = i.checked_sub(1).map(|idx| bytes[idx]);
+                let next = bytes.get(i + 1).copied();
+                !matches!(prev, Some(b'>' | b'<')) && next != Some(b'>')
+            }
+            _ => false,
+        };
+        if is_sep {
+            splits.push(&text[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    splits.push(&text[start..]);
+    splits.into_iter()
 }
 
 fn push_words<'a>(dest: &mut Vec<&'a str>, text: &'a str, is_file: impl Fn(&str) -> bool) {
@@ -240,6 +267,7 @@ mod tests {
             "sh -c 'oxfmt && oxlint --check'",
             "sh -c 'eslint --fix && prettier --diff'",
             "oxfmt && oxlint --check",
+            "sh -c 'prettier 2>&1 -w \"$@\"' --",
         ] {
             assert_eq!(guess(command), Access::Writes, "{command}");
         }
@@ -248,6 +276,7 @@ mod tests {
     #[test]
     fn checks_are_not_taken_for_fixers() {
         for command in [
+            "sh -c 'black 2>&1 --check'",
             "eslint",
             "eslint --format stylish",
             "eslint --fix-dry-run",

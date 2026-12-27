@@ -349,7 +349,11 @@ fn spawn_and_wait_cancellable(
     let child_stdout = tree.child.stdout.take();
     let child_stderr = tree.child.stderr.take();
 
+    // Keep `tree` owned inside `thread::scope` so that if spawning a reader thread panics or
+    // `try_wait` returns an error, `tree` drops (killing the child group and closing pipes) BEFORE
+    // `thread::scope` joins the pipe reader threads.
     thread::scope(|scope| {
+        let mut tree = tree;
         let out_handle = scope.spawn(move || {
             child_stdout.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
         });
@@ -559,16 +563,10 @@ fn terminate_process_tree(child: &mut Child) {
         unsafe {
             unix_kill(-pid, SIGTERM);
         }
-        let deadline = Instant::now() + Duration::from_millis(200);
-        while Instant::now() < deadline {
-            if matches!(has_exited_unreaped(raw_pid), Ok(true)) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        // Escalate to SIGKILL on the entire process group while `child` is still unreaped, so
-        // grandchildren holding stdout/stderr pipes or mutating files cannot survive and `pid`
-        // cannot have been reused by another process group.
+        // Keep the leader unreaped for the full 200 ms grace period so grandchildren that trap
+        // SIGTERM (such as `git add` removing `.git/index.lock`) can finish cleanup even if the
+        // shell leader exits immediately, while preventing PID reuse before `SIGKILL`.
+        thread::sleep(Duration::from_millis(200));
         unsafe {
             unix_kill(-pid, SIGKILL);
         }
@@ -576,6 +574,13 @@ fn terminate_process_tree(child: &mut Child) {
         let _ = child.kill();
     }
 }
+
+/// Platform `id_t` passed to `waitid(2)`: 64-bit signed on FreeBSD/DragonFly, 32-bit unsigned
+/// elsewhere.
+#[cfg(all(unix, any(target_os = "freebsd", target_os = "dragonfly")))]
+type WaitId = i64;
+#[cfg(all(unix, not(any(target_os = "freebsd", target_os = "dragonfly"))))]
+type WaitId = u32;
 
 /// Whether `child` has exited and is waiting to be reaped (`WNOWAIT`), leaving its PID reserved.
 #[cfg(unix)]
@@ -590,6 +595,8 @@ fn has_exited_unreaped(child: u32) -> std::io::Result<bool> {
     const WNOHANG: i32 = 1;
     const WEXITED: i32 = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
         16
+    } else if cfg!(target_os = "netbsd") {
+        0x0000_0020
     } else {
         4
     };
@@ -597,17 +604,33 @@ fn has_exited_unreaped(child: u32) -> std::io::Result<bool> {
         0x0000_0020
     } else if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
         0x0000_0008
+    } else if cfg!(target_os = "openbsd") {
+        0x0000_0010
+    } else if cfg!(target_os = "netbsd") {
+        0x0001_0000
     } else {
         0x0100_0000
     };
-    let mut info = SignalInfo([0; 32]);
-    // SAFETY: `info` is at least as large as `siginfo_t` on every supported Unix system.
-    // `WNOWAIT` leaves the child unreaped so `Child::wait` still collects its exit status.
-    let result = unsafe { waitid(P_PID, child, &raw mut info, WEXITED | WNOHANG | WNOWAIT) };
-    if result == 0 {
-        Ok(info.0[0] != 0)
-    } else {
-        Err(std::io::Error::last_os_error())
+    let mut info = SignalInfo([0; 64]);
+    loop {
+        // SAFETY: `info` is 256 bytes and 8-byte aligned, which exceeds `siginfo_t` on every
+        // supported Unix system (including 136-byte 64-bit OpenBSD). `WNOWAIT` leaves the child
+        // unreaped so `Child::wait` still collects its exit status.
+        let result = unsafe {
+            waitid(
+                P_PID,
+                WaitId::from(child),
+                &raw mut info,
+                WEXITED | WNOHANG | WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(info.0[0] != 0);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
     }
 }
 
@@ -642,25 +665,40 @@ pub(crate) fn has_stopped(child: u32) -> bool {
     };
     const WNOHANG: i32 = 1;
     const WSTOPPED: i32 = if cfg!(target_vendor = "apple") { 8 } else { 2 };
-    let mut info = SignalInfo([0; 32]);
-    // SAFETY: `info` is as large as `siginfo_t` on every system. Without `WEXITED`, the child stays,
-    // so `Child::wait` still works.
-    let result = unsafe { waitid(P_PID, child, &raw mut info, WSTOPPED | WNOHANG) };
-    // The first field is the signal. It stays 0 when nothing has happened.
-    result == 0 && info.0[0] != 0
+    let mut info = SignalInfo([0; 64]);
+    loop {
+        // SAFETY: `info` is 256 bytes and 8-byte aligned, exceeding `siginfo_t` on every system.
+        // Without `WEXITED`, the child stays, so `Child::wait` still works.
+        let result = unsafe {
+            waitid(
+                P_PID,
+                WaitId::from(child),
+                &raw mut info,
+                WSTOPPED | WNOHANG,
+            )
+        };
+        if result == 0 {
+            // The first field is `si_signo`. It stays 0 when nothing has happened.
+            return info.0[0] != 0;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
 }
 
-/// `siginfo_t`, which has 128 bytes on Linux and less on other systems.
+/// Storage for `siginfo_t` (256 bytes, 8-byte aligned; exceeds Linux's 128 bytes and 64-bit
+/// OpenBSD's 136 bytes). `0[0]` is always `si_signo`.
 #[cfg(unix)]
 #[repr(C, align(8))]
-struct SignalInfo([i32; 32]);
+struct SignalInfo([i32; 64]);
 
 #[cfg(unix)]
 unsafe extern "C" {
     #[link_name = "kill"]
     fn unix_kill(pid: i32, sig: i32) -> i32;
     fn getpgrp() -> i32;
-    fn waitid(kind: i32, id: u32, info: *mut SignalInfo, options: i32) -> i32;
+    fn waitid(kind: i32, id: WaitId, info: *mut SignalInfo, options: i32) -> i32;
 }
 
 #[cfg(not(unix))]
@@ -1002,6 +1040,58 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_ne!(unsafe { unix_kill(grandchild_pid, 0) }, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_preserves_grace_period_for_grandchild_after_fast_leader_exit() {
+        use std::io::{BufRead, BufReader};
+
+        let marker =
+            std::env::temp_dir().join(format!("staged-term-grace-{}.marker", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let script = format!(
+            "sh -c 'trap \"sleep 0.06; echo cleaned > $0; exit 0\" TERM; echo ready; sleep 30 & wait' '{}' & wait",
+            marker.display()
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]).stdout(Stdio::piped());
+        let mut tree = ProcessTree::spawn(&mut command).unwrap();
+        let stdout = BufReader::new(tree.child().stdout.take().unwrap());
+        assert_eq!(stdout.lines().next().unwrap().unwrap(), "ready");
+
+        let _ = tree.kill().unwrap();
+        assert!(
+            marker.exists(),
+            "grandchild TERM cleanup trap should finish during the 200ms grace window"
+        );
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tree_owned_inside_scope_unblocks_reader_on_unwind() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30"]).stdout(Stdio::piped());
+        let mut tree = ProcessTree::spawn(&mut command).unwrap();
+        let child_stdout = tree.child.stdout.take().unwrap();
+
+        let started = Instant::now();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            thread::scope(|scope| {
+                let _tree = tree;
+                let _reader = scope.spawn(move || read_bounded(child_stdout, 1024));
+                // Simulate a panic (such as a failed second thread spawn) while `_reader` is
+                // blocked on the child's stdout pipe.
+                panic!("simulated scope panic");
+            });
+        }));
+        assert!(outcome.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "scope unwind hung waiting on pipe reader: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]

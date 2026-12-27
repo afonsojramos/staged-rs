@@ -57,9 +57,16 @@ impl GitSession {
             let mut unsure = Vec::new();
             if undo_tasks {
                 match restore.changed() {
-                    Ok((changed, unknown)) => {
-                        to_restore.extend(changed);
-                        unsure = unknown;
+                    Ok(found) => {
+                        to_restore.extend(found.files);
+                        unsure = found.unsure;
+                        if let Some(source) = found.decode_error {
+                            errors.push(GitError::ChangesUnknown {
+                                tree: backup.orig_worktree_tree.clone(),
+                                paths: Vec::new(),
+                                source: Box::new(source),
+                            });
+                        }
                     }
                     Err(source) => {
                         // At least every file with an edit of the user.

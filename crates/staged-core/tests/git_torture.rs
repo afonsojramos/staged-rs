@@ -3536,11 +3536,12 @@ fn non_utf8_modified_file_surfaces_invalid_utf8_instead_of_silently_skipping() {
     let bad_path = repo.dir.join(bad_name);
     fs::write(&bad_path, "base\n").unwrap();
     repo.write("a.ts", "base\n");
+    repo.write("b.ts", "clean-b\n");
     repo.commit_all("init");
 
     repo.write("a.ts", "staged\n");
     repo.git(&["add", "a.ts"]);
-    let script = "LC_ALL=C sh -c 'for f in bad-*; do printf \"mutated\\n\" > \"$f\"; done'";
+    let script = "LC_ALL=C sh -c 'printf \"mutated-b\\n\" > b.ts; for f in bad-*; do printf \"mutated\\n\" > \"$f\"; done'";
     let err = run_on_a(&repo, script, RunOptions::default())
         .expect_err("non-UTF-8 modified tracked file must not be silently dropped");
     let message = err.to_string();
@@ -3554,5 +3555,10 @@ fn non_utf8_modified_file_surfaces_invalid_utf8_instead_of_silently_skipping() {
                 }
         ),
         "unexpected error: {message}"
+    );
+    // Unrelated valid UTF-8 tracked files must still be restored during rollback.
+    assert_eq!(
+        fs::read_to_string(repo.dir.join("b.ts")).unwrap(),
+        "clean-b\n"
     );
 }

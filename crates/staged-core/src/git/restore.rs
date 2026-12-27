@@ -47,22 +47,33 @@ impl Left {
     }
 }
 
+/// Result of inspecting tracked worktree differences during rollback.
+pub(crate) struct ChangedFiles {
+    pub files: BTreeSet<String>,
+    pub unsure: Vec<String>,
+    /// First non-UTF-8 path decoding error encountered, if any. Valid UTF-8 paths are still
+    /// returned so rollback restores unrelated tracked files before reporting the failure.
+    pub decode_error: Option<GitError>,
+}
+
 impl Restore<'_> {
     /// Files that differ from before the run, and files with a filter that may differ.
-    pub(crate) fn changed(&self) -> Result<(BTreeSet<String>, Vec<String>), GitError> {
-        let (mut changed, all) = if let Ok(changed) = list(&self.git, &[], DIFF) {
-            let changed: BTreeSet<String> = changed.collect();
-            (changed.clone(), changed)
-        } else {
-            // Without filters, the answer is right for every file that has none.
-            let copy = self.with_copied_index()?;
-            let off = self.filters_off();
-            let changed: BTreeSet<String> = list(&copy, off, DIFF)?.collect();
-            // Unlike `git diff`, this also lists a file that has exactly the content in Git.
-            let touched = list(&self.git, off, &["diff-files", "--name-only", "-z"])?;
-            let all = touched.chain(changed.iter().cloned()).collect();
-            (changed, all)
-        };
+    pub(crate) fn changed(&self) -> Result<ChangedFiles, GitError> {
+        let (mut changed, all, decode_error) =
+            if let Ok((paths, decode_err)) = list(&self.git, &[], DIFF) {
+                let changed: BTreeSet<String> = paths.into_iter().collect();
+                (changed.clone(), changed, decode_err)
+            } else {
+                // Without filters, the answer is right for every file that has none.
+                let copy = self.with_copied_index()?;
+                let off = self.filters_off();
+                let (changed_paths, err1) = list(&copy, off, DIFF)?;
+                let changed: BTreeSet<String> = changed_paths.into_iter().collect();
+                // Unlike `git diff`, this also lists a file that has exactly the content in Git.
+                let (touched, err2) = list(&self.git, off, &["diff-files", "--name-only", "-z"])?;
+                let all = touched.into_iter().chain(changed.iter().cloned()).collect();
+                (changed, all, err1.or(err2))
+            };
         // They decide which files have a filter.
         let attributes: Vec<String> = changed
             .iter()
@@ -72,7 +83,11 @@ impl Restore<'_> {
         let _ = self.write_in_place(&attributes);
         let unsure = self.filtered(&all);
         changed.retain(|path| !unsure.contains(path));
-        Ok((changed, unsure.into_iter().collect()))
+        Ok(ChangedFiles {
+            files: changed,
+            unsure: unsure.into_iter().collect(),
+            decode_error,
+        })
     }
 
     pub(crate) fn first_try(&self, files: BTreeSet<String>, mut unsure: Vec<String>) -> Left {
@@ -242,14 +257,19 @@ fn list(
     git: &Git,
     options: &[String],
     args: &[&str],
-) -> Result<impl Iterator<Item = String> + use<>, GitError> {
+) -> Result<(Vec<String>, Option<GitError>), GitError> {
     let raw = git.run(&with_options(options, args))?;
-    let paths: Vec<String> = raw
-        .split(|&byte| byte == 0)
-        .filter(|path| !path.is_empty())
-        .map(|path| String::from_utf8(path.to_vec()).map_err(GitError::from))
-        .collect::<Result<_, _>>()?;
-    Ok(paths.into_iter())
+    let mut paths = Vec::new();
+    let mut decode_error = None;
+    for path in raw.split(|&byte| byte == 0).filter(|path| !path.is_empty()) {
+        match String::from_utf8(path.to_vec()) {
+            Ok(valid) => paths.push(valid),
+            Err(err) => {
+                decode_error.get_or_insert_with(|| GitError::from(err));
+            }
+        }
+    }
+    Ok((paths, decode_error))
 }
 
 pub(super) fn with_options<'a>(options: &'a [String], args: &[&'a str]) -> Vec<&'a str> {

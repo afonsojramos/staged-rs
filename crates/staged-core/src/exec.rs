@@ -345,22 +345,8 @@ fn spawn_and_wait_cancellable(
         cmd.env("PATH", path_val);
     }
 
-    let mut tree = ProcessTree::spawn(&mut cmd)?;
-    let child_stdout = tree.child.stdout.take();
-    let child_stderr = tree.child.stderr.take();
-
-    // Keep `tree` owned inside `thread::scope` so that if spawning a reader thread panics or
-    // `try_wait` returns an error, `tree` drops (killing the child group and closing pipes) BEFORE
-    // `thread::scope` joins the pipe reader threads.
-    thread::scope(|scope| {
-        let mut tree = tree;
-        let out_handle = scope.spawn(move || {
-            child_stdout.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
-        });
-        let err_handle = scope.spawn(move || {
-            child_stderr.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
-        });
-
+    let tree = ProcessTree::spawn(&mut cmd)?;
+    let ((status, was_cancelled), stdout, stderr) = drain_tree_pipes(tree, |tree| {
         let mut was_cancelled = false;
         let started = Instant::now();
         let status = loop {
@@ -376,19 +362,46 @@ fn spawn_and_wait_cancellable(
             }
             thread::sleep(poll_interval(started.elapsed()));
         };
+        Ok((status, was_cancelled))
+    })?;
+
+    if was_cancelled {
+        Ok(SpawnWaitResult::Cancelled { stdout, stderr })
+    } else {
+        Ok(SpawnWaitResult::Exited {
+            exit_code: status.code(),
+            stdout,
+            stderr,
+        })
+    }
+}
+
+/// Drain a [`ProcessTree`]'s piped stdout and stderr in scoped reader threads while `wait` runs.
+///
+/// Keeping `tree` owned inside `thread::scope` ensures that if spawning a reader thread panics or
+/// `wait` returns an error or unwinds, `tree` drops (killing the child group and closing pipes)
+/// BEFORE `thread::scope` joins the pipe reader threads.
+fn drain_tree_pipes<R>(
+    mut tree: ProcessTree,
+    wait: impl FnOnce(&mut ProcessTree) -> std::io::Result<R>,
+) -> std::io::Result<(R, Vec<u8>, Vec<u8>)> {
+    let child_stdout = tree.child.stdout.take();
+    let child_stderr = tree.child.stderr.take();
+
+    thread::scope(|scope| {
+        let mut tree = tree;
+        let out_handle = scope.spawn(move || {
+            child_stdout.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
+        });
+        let err_handle = scope.spawn(move || {
+            child_stderr.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
+        });
+
+        let result = wait(&mut tree)?;
 
         let stdout = out_handle.join().unwrap_or_default();
         let stderr = err_handle.join().unwrap_or_default();
-
-        if was_cancelled {
-            Ok(SpawnWaitResult::Cancelled { stdout, stderr })
-        } else {
-            Ok(SpawnWaitResult::Exited {
-                exit_code: status.code(),
-                stdout,
-                stderr,
-            })
-        }
+        Ok((result, stdout, stderr))
     })
 }
 
@@ -665,6 +678,8 @@ pub(crate) fn has_stopped(child: u32) -> bool {
     };
     const WNOHANG: i32 = 1;
     const WSTOPPED: i32 = if cfg!(target_vendor = "apple") { 8 } else { 2 };
+    // `CLD_STOPPED` in DragonFly BSD `<sys/_siginfo.h>`.
+    const DRAGONFLY_CLD_STOPPED: i32 = 5;
     let mut info = SignalInfo([0; 64]);
     loop {
         // SAFETY: `info` is 256 bytes and 8-byte aligned, exceeding `siginfo_t` on every system.
@@ -678,8 +693,11 @@ pub(crate) fn has_stopped(child: u32) -> bool {
             )
         };
         if result == 0 {
-            // The first field is `si_signo`. It stays 0 when nothing has happened.
-            return info.0[0] != 0;
+            // The first field is `si_signo`, which stays 0 when nothing has happened.
+            // On DragonFly BSD, `waitid` for a stopped child leaves `si_signo` as 0 and sets
+            // `si_code` (`info.0[2]`) to `CLD_STOPPED`.
+            return info.0[0] != 0
+                || (cfg!(target_os = "dragonfly") && info.0[2] == DRAGONFLY_CLD_STOPPED);
         }
         if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
             return false;
@@ -1050,12 +1068,12 @@ mod tests {
         let marker =
             std::env::temp_dir().join(format!("staged-term-grace-{}.marker", std::process::id()));
         let _ = std::fs::remove_file(&marker);
-        let script = format!(
-            "sh -c 'trap \"sleep 0.06; echo cleaned > $0; exit 0\" TERM; echo ready; sleep 30 & wait' '{}' & wait",
-            marker.display()
-        );
+        let script = r#"sh -c 'trap "sleep 0.06; echo cleaned > \"\$STAGED_MARKER\"; exit 0" TERM; echo ready; sleep 30 & wait' & wait"#;
         let mut command = Command::new("sh");
-        command.args(["-c", &script]).stdout(Stdio::piped());
+        command
+            .args(["-c", script])
+            .env("STAGED_MARKER", &marker)
+            .stdout(Stdio::piped());
         let mut tree = ProcessTree::spawn(&mut command).unwrap();
         let stdout = BufReader::new(tree.child().stdout.take().unwrap());
         assert_eq!(stdout.lines().next().unwrap().unwrap(), "ready");
@@ -1070,27 +1088,76 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn tree_owned_inside_scope_unblocks_reader_on_unwind() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30"]).stdout(Stdio::piped());
-        let mut tree = ProcessTree::spawn(&mut command).unwrap();
-        let child_stdout = tree.child.stdout.take().unwrap();
+    fn drain_tree_pipes_unblocks_reader_on_unwind_and_error() {
+        for should_panic in [true, false] {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "sleep 30"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let tree = ProcessTree::spawn(&mut command).unwrap();
 
-        let started = Instant::now();
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            thread::scope(|scope| {
-                let _tree = tree;
-                let _reader = scope.spawn(move || read_bounded(child_stdout, 1024));
-                // Simulate a panic (such as a failed second thread spawn) while `_reader` is
-                // blocked on the child's stdout pipe.
-                panic!("simulated scope panic");
-            });
-        }));
-        assert!(outcome.is_err());
+            let started = Instant::now();
+            if should_panic {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let _ = drain_tree_pipes::<()>(tree, |_| panic!("simulated scope panic"));
+                }));
+                assert!(outcome.is_err());
+            } else {
+                let err = drain_tree_pipes::<()>(tree, |_| {
+                    Err(std::io::Error::other("simulated wait error"))
+                })
+                .unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::Other);
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "drain_tree_pipes hung waiting on pipe reader (should_panic={should_panic}): {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn has_stopped_reports_child_stop_once_and_allows_reaping_after_continue() {
+        const SIGCONT: i32 = if cfg!(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        )) {
+            19
+        } else {
+            18
+        };
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "kill -STOP $$"]);
+        let mut tree = ProcessTree::spawn(&mut command).unwrap();
+        let pid = tree.child().id();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_stop = false;
+        while Instant::now() < deadline {
+            if has_stopped(pid) {
+                saw_stop = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(saw_stop, "expected has_stopped to detect SIGSTOP");
         assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "scope unwind hung waiting on pipe reader: {:?}",
-            started.elapsed()
+            !has_stopped(pid),
+            "expected has_stopped to report a single stop only once"
+        );
+
+        signal_group(pid, SIGCONT);
+        let status = tree.child().wait().unwrap();
+        assert!(
+            status.success(),
+            "child should exit cleanly after SIGCONT: {status}"
         );
     }
 

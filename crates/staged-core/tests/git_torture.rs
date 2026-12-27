@@ -3537,28 +3537,39 @@ fn non_utf8_modified_file_surfaces_invalid_utf8_instead_of_silently_skipping() {
     fs::write(&bad_path, "base\n").unwrap();
     repo.write("a.ts", "base\n");
     repo.write("b.ts", "clean-b\n");
+    repo.write("z.ts", "clean-z\n");
     repo.commit_all("init");
 
     repo.write("a.ts", "staged\n");
     repo.git(&["add", "a.ts"]);
-    let script = "LC_ALL=C sh -c 'printf \"mutated-b\\n\" > b.ts; for f in bad-*; do printf \"mutated\\n\" > \"$f\"; done'";
+    let script = "LC_ALL=C sh -c 'printf \"mutated-b\\n\" > b.ts; printf \"mutated-z\\n\" > z.ts; for f in bad-*; do printf \"mutated\\n\" > \"$f\"; done'";
     let err = run_on_a(&repo, script, RunOptions::default())
         .expect_err("non-UTF-8 modified tracked file must not be silently dropped");
     let message = err.to_string();
+    let EngineError::RollbackFailed { error, rollback } = &err else {
+        panic!("expected RollbackFailed with ChangesUnknown, got: {message}");
+    };
     assert!(
-        matches!(
-            err,
-            EngineError::Git(GitError::InvalidUtf8(_))
-                | EngineError::RollbackFailed {
-                    error: _,
-                    rollback: GitError::ChangesUnknown { .. } | GitError::Several(_),
-                }
-        ),
-        "unexpected error: {message}"
+        matches!(error.as_ref(), EngineError::Git(GitError::InvalidUtf8(_))),
+        "expected original InvalidUtf8 error, got: {error}"
     );
-    // Unrelated valid UTF-8 tracked files must still be restored during rollback.
+    let GitError::ChangesUnknown { source, .. } = rollback else {
+        panic!("expected rollback ChangesUnknown, got: {rollback}");
+    };
+    assert!(
+        matches!(source.as_ref(), GitError::InvalidUtf8(_)),
+        "expected rollback source InvalidUtf8, got: {source}"
+    );
+    // Unrelated valid UTF-8 tracked files both before and after the invalid path must still be
+    // restored, while the backup ref is retained for recovery.
     assert_eq!(
         fs::read_to_string(repo.dir.join("b.ts")).unwrap(),
         "clean-b\n"
     );
+    assert_eq!(
+        fs::read_to_string(repo.dir.join("z.ts")).unwrap(),
+        "clean-z\n"
+    );
+    let backups = repo.git(&["for-each-ref", "refs/staged-backup"]);
+    assert_eq!(backups.lines().count(), 1, "backup ref must be retained");
 }

@@ -52,6 +52,9 @@ pub(crate) struct Results {
 pub(crate) enum NoDigest {
     /// It declares no inputs, can write, or runs host code.
     NotRemembered,
+    /// At least one input or matched file is currently obscured by unstaged or untracked edits
+    /// that will be hidden before tasks run, so the cache can only be checked after hiding.
+    BlockedByHidden,
     /// The user expects the task to be skipped, and should know why it never is.
     Because(String),
 }
@@ -120,7 +123,7 @@ impl InputsCache<'_> {
             // A link can lead to a hidden file, also when its target is missing now.
             let is_link = |file: &String| self.repo_root.join(file).is_symlink();
             if task.files.iter().any(is_hidden) || files.iter().any(is_link) {
-                return Err(NoDigest::NotRemembered);
+                return Err(NoDigest::BlockedByHidden);
             }
         }
         let files: Vec<String> = files.into_iter().collect();
@@ -155,7 +158,7 @@ impl InputsCache<'_> {
             let text = &pattern.text;
             match &pattern.kind {
                 // Any directory on the way can be a link that leads back to a hidden file.
-                Kind::Outside(_) if !hidden.is_empty() => return Err(NoDigest::NotRemembered),
+                Kind::Outside(_) if !hidden.is_empty() => return Err(NoDigest::BlockedByHidden),
                 Kind::Outside(file) if file.is_dir() => {
                     return because(format!("`{text}` is a directory outside the repository"));
                 }
@@ -281,7 +284,7 @@ impl Selection<'_> {
                         pattern.kind.covers(name) || pattern.kind.reaches_into(name)
                     });
             return if matters && !self.inputs.excludes(name) {
-                Err(NoDigest::NotRemembered)
+                Err(NoDigest::BlockedByHidden)
             } else {
                 Ok(())
             };

@@ -178,6 +178,7 @@ fn lines(errors: &[GitError]) -> String {
 pub struct Git {
     cwd: PathBuf,
     index_file: Option<PathBuf>,
+    no_optional_locks: bool,
     #[cfg(any(unix, windows))]
     shield: Option<Arc<shield::Shield>>,
 }
@@ -187,6 +188,7 @@ impl Git {
         Self {
             cwd: cwd.into(),
             index_file: None,
+            no_optional_locks: false,
             #[cfg(any(unix, windows))]
             shield: None,
         }
@@ -197,6 +199,16 @@ impl Git {
     pub fn with_index(&self, index_file: impl Into<PathBuf>) -> Self {
         Self {
             index_file: Some(index_file.into()),
+            ..self.clone()
+        }
+    }
+
+    /// Return a clone that passes `--no-optional-locks` so read-only commands never refresh the
+    /// index file on disk.
+    #[must_use]
+    pub(crate) fn with_no_optional_locks(&self) -> Self {
+        Self {
+            no_optional_locks: true,
             ..self.clone()
         }
     }
@@ -225,9 +237,9 @@ impl Git {
             .env("GIT_LITERAL_PATHSPECS", "1")
             .arg("-c")
             .arg("core.quotepath=false");
-        if self.temporary_index().is_some() {
+        if self.no_optional_locks || self.temporary_index().is_some() {
             // `git status` writes what it found to the index, to save time later. A temporary one is
-            // only written with `edit_index`.
+            // only written with `edit_index`, and `--dry-run` must not modify index metadata.
             cmd.arg("--no-optional-locks");
         }
         cmd.args(args);

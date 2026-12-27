@@ -4,7 +4,27 @@
   "title": "staged configuration",
   "description": "Configuration for staged-rs (named rules and lint-staged 17 glob-keyed rules).",
   "type": "object",
-  "minProperties": 1,
+  "anyOf": [
+    {
+      "not": { "required": ["$schema"] },
+      "minProperties": 1
+    },
+    {
+      "required": ["$schema"],
+      "minProperties": 2
+    }
+  ],
+  "not": {
+    "required": ["files"],
+    "properties": {
+      "files": { "$ref": "#/$defs/commandList" }
+    },
+    "anyOf": [
+      { "required": ["fix"] },
+      { "required": ["check"] },
+      { "required": ["task"] }
+    ]
+  },
   "properties": {
     "$schema": {
       "type": "string",
@@ -19,7 +39,7 @@
   },
   "$defs": {
     "globOrGlobs": {
-      "description": "A picomatch glob pattern or list of glob patterns (leading `!` excludes).",
+      "description": "A non-empty picomatch glob pattern or non-empty list of glob patterns (leading `!` excludes).",
       "oneOf": [
         { "type": "string", "minLength": 1 },
         {
@@ -28,6 +48,20 @@
           "items": { "type": "string", "minLength": 1 }
         }
       ]
+    },
+    "inputsGlobOrGlobs": {
+      "description": "A picomatch glob pattern or list of glob patterns (empty array disables input caching).",
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      ]
+    },
+    "nonEmptyCommand": {
+      "type": "string",
+      "pattern": "\\S"
     },
     "commandList": {
       "description": "A shell command string, a sequential list of commands, or a list with nested parallel command arrays.",
@@ -47,14 +81,59 @@
         }
       ]
     },
+    "usableCommandList": {
+      "description": "A commandList containing at least one non-whitespace command.",
+      "allOf": [
+        { "$ref": "#/$defs/commandList" },
+        {
+          "oneOf": [
+            { "$ref": "#/$defs/nonEmptyCommand" },
+            {
+              "type": "array",
+              "contains": {
+                "oneOf": [
+                  { "$ref": "#/$defs/nonEmptyCommand" },
+                  {
+                    "type": "array",
+                    "contains": { "$ref": "#/$defs/nonEmptyCommand" }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
     "namedRule": {
       "type": "object",
       "description": "A named rule declaring matched files and separate fix/check commands.",
       "required": ["files"],
       "anyOf": [
-        { "required": ["fix"] },
-        { "required": ["check"] }
+        {
+          "required": ["fix"],
+          "properties": {
+            "fix": { "$ref": "#/$defs/usableCommandList" }
+          }
+        },
+        {
+          "required": ["check"],
+          "properties": {
+            "check": { "$ref": "#/$defs/usableCommandList" }
+          }
+        }
       ],
+      "if": {
+        "required": ["inputs"],
+        "properties": {
+          "inputs": { "$ref": "#/$defs/globOrGlobs" }
+        }
+      },
+      "then": {
+        "required": ["check"],
+        "properties": {
+          "check": { "$ref": "#/$defs/usableCommandList" }
+        }
+      },
       "additionalProperties": false,
       "properties": {
         "files": {
@@ -75,7 +154,7 @@
           "description": "Whether matched file paths are appended as arguments to commands."
         },
         "inputs": {
-          "$ref": "#/$defs/globOrGlobs",
+          "$ref": "#/$defs/inputsGlobOrGlobs",
           "description": "Glob pattern(s) covering every file whose content affects `check` (enables content-addressed skipping)."
         }
       }

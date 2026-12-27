@@ -1286,7 +1286,10 @@ fn mistakes_in_a_javascript_rule_are_explained() {
 }
 
 #[test]
-fn schema_json_is_valid_and_covers_all_named_rule_fields() {
+fn schema_json_is_valid_and_matches_cli_parser_cases() {
+    use std::io::Write;
+    use std::process::Stdio;
+
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let schema_path = manifest_dir.join("../../schema.json");
     let raw = fs::read_to_string(&schema_path).expect("schema.json exists at repo root");
@@ -1309,6 +1312,68 @@ fn schema_json_is_valid_and_covers_all_named_rule_fields() {
             .contains_key("$schema"),
         "schema should allow $schema key"
     );
+    // Schema enforces non-empty rules beyond `$schema`, rejects unnamed `{files, fix|check|task}`,
+    // requires usable non-whitespace commands for named rules, allows `inputs: []`, and requires a
+    // usable `check` when `inputs` is non-empty.
+    assert!(schema["anyOf"].is_array());
+    assert!(schema["not"].is_object());
+    assert!(schema["$defs"]["usableCommandList"].is_object());
+    assert!(schema["$defs"]["namedRule"]["if"].is_object());
+    assert!(schema["$defs"]["namedRule"]["then"].is_object());
+
+    let repo = temp_repo("schema-cli-parity");
+    fs::write(repo.join("a.ts"), "ok\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+
+    let parse_with_cli = |json: &str| -> (Option<i32>, String) {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_staged"))
+            .current_dir(&repo)
+            .args(["--config", "-", "--dry-run"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{json}\n").as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    for valid in [
+        r#"{"*.js":[]}"#,
+        r#"{"$schema":"https://example.net/s.json","*.ts":"echo ok"}"#,
+        r#"{"lint":{"files":"*","check":"lint","inputs":[]}}"#,
+        r#"{"lint":{"files":"*","fix":[],"check":"lint"}}"#,
+        r#"{"lint":{"files":"*","fix":"fmt","inputs":[]}}"#,
+        r#"{"lint":{"files":"*","check":[["","lint"]]}}"#,
+        r#"{"files":{"files":"*.ts","fix":"fmt"},"fix":{"files":"*.rs","fix":"rustfmt"}}"#,
+    ] {
+        let (code, err) = parse_with_cli(valid);
+        assert_eq!(code, Some(0), "expected CLI to accept {valid}: {err}");
+    }
+
+    for invalid in [
+        r#"{"$schema":"https://example.net/s.json"}"#,
+        r#"{"files":"*.ts","fix":"fmt"}"#,
+        r#"{"lint":{"files":"*","fix":"fmt","inputs":["*"]}}"#,
+        r#"{"lint":{"files":"*","check":[[]]}}"#,
+        r#"{"lint":{"files":"*","check":[]}}"#,
+        r#"{"lint":{"files":"*","check":"   "}}"#,
+        r#"{"lint":{"files":"*","fix":"fmt","check":[],"inputs":["*"]}}"#,
+    ] {
+        let (code, err) = parse_with_cli(invalid);
+        assert_ne!(code, Some(0), "expected CLI to reject {invalid}: {err}");
+    }
+
+    let _ = fs::remove_dir_all(&repo);
 }
 
 #[cfg(unix)]
@@ -1317,6 +1382,9 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     let repo = named_rules_repo("dry-run");
     fs::write(repo.join("a.ts"), "original\n").unwrap();
     run_git(&repo, &["add", "a.ts"]);
+    run_git(&repo, &["commit", "-m", "add a"]);
+
+    // Verify `--all --dry-run` on a clean checkout uses neutral `tracked` wording (not `staged`).
     fs::write(
         repo.join("staged.json"),
         r#"{
@@ -1326,6 +1394,30 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
         }"#,
     )
     .unwrap();
+    let (code, all_err) = run_staged(&repo, &["--all", "--dry-run"]);
+    assert_eq!(code, Some(0), "{all_err}");
+    assert!(all_err.contains("tracked file(s)"), "{all_err}");
+    assert!(!all_err.contains("staged file(s)"), "{all_err}");
+
+    // Timestamp-only change on a tracked file must NOT cause `--dry-run` to rewrite `.git/index`.
+    let index_before = fs::read(repo.join(".git/index")).unwrap();
+    let future = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(repo.join("a.ts"))
+        .unwrap()
+        .set_modified(future)
+        .unwrap();
+    let (code, _) = run_staged(&repo, &["--dry-run"]);
+    assert_eq!(code, Some(0));
+    let index_after = fs::read(repo.join(".git/index")).unwrap();
+    assert_eq!(
+        index_before, index_after,
+        "dry-run must not rewrite .git/index metadata"
+    );
+
+    fs::write(repo.join("a.ts"), "staged-v2\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
 
     // `--dry-run` prints files, DAG dependency (`types` waits for `format`), and commands,
     // without running any tool or creating backup refs.
@@ -1349,16 +1441,59 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     assert_eq!(code, Some(0), "{explain_err}");
     assert!(explain_err.contains("waits for: format"), "{explain_err}");
 
-    // Run for real once so `types` gets cached, then verify `--dry-run` shows `[cached]`.
+    // Warm `types`, while `format` still runs: `--dry-run` must mark `types` as provisional
+    // (`[cached unless inputs change]`), not a definite `[cached]`.
     assert_eq!(run_staged(&repo, &["--check"]).0, Some(0));
     assert!(
         !take_log(&repo).is_empty(),
         "check run should execute tasks"
     );
+    let (code, provisional_err) = run_staged(&repo, &["--check", "--dry-run"]);
+    assert_eq!(code, Some(0), "{provisional_err}");
+    assert!(
+        provisional_err.contains("[cached unless inputs change]"),
+        "{provisional_err}"
+    );
+    assert!(
+        !provisional_err.contains("[cached]"),
+        "provisional hit must not display definite [cached]: {provisional_err}"
+    );
+
+    // With only `types` (all-cached fast path), `--dry-run` displays definite `[cached]`.
+    fs::write(
+        repo.join("staged.json"),
+        r#"{ "types": { "files": "*.ts", "check": "./tool.sh tsc", "inputs": ["*.ts"] } }"#,
+    )
+    .unwrap();
     let (code, cached_err) = run_staged(&repo, &["--check", "--dry-run"]);
     assert_eq!(code, Some(0), "{cached_err}");
     assert!(cached_err.contains("[cached]"), "{cached_err}");
     assert_eq!(take_log(&repo), Vec::<String>::new());
+
+    // When `a.ts` has an unstaged edit, hiding will change its content, so `--dry-run` shows
+    // `[cache checked after hiding]`.
+    fs::write(repo.join("a.ts"), "unstaged-v3\n").unwrap();
+    let (code, hidden_err) = run_staged(&repo, &["--check", "--dry-run"]);
+    assert_eq!(code, Some(0), "{hidden_err}");
+    assert!(
+        hidden_err.contains("[cache checked after hiding]"),
+        "{hidden_err}"
+    );
+    fs::write(repo.join("a.ts"), "staged-v2\n").unwrap();
+
+    // With 11 matched files, default `--dry-run` summarizes after 10 and `--verbose` prints all.
+    for i in 1..=10 {
+        let name = format!("f{i:02}.ts");
+        fs::write(repo.join(&name), "x\n").unwrap();
+        run_git(&repo, &["add", &name]);
+    }
+    let (code, short_err) = run_staged(&repo, &["--dry-run"]);
+    assert_eq!(code, Some(0), "{short_err}");
+    assert!(short_err.contains("and 1 more"), "{short_err}");
+    let (code, verbose_err) = run_staged(&repo, &["--dry-run", "--verbose"]);
+    assert_eq!(code, Some(0), "{verbose_err}");
+    assert!(!verbose_err.contains("and 1 more"), "{verbose_err}");
+    assert!(verbose_err.contains("f10.ts"), "{verbose_err}");
 
     // Dynamic JS config functions are never executed during `--dry-run`.
     fs::remove_file(repo.join("staged.json")).unwrap();
@@ -1381,6 +1516,8 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
 #[cfg(unix)]
 #[test]
 fn clear_cache_removes_worktree_cache_and_forces_rerun() {
+    use std::process::Stdio;
+
     let repo = named_rules_repo("clear-cache");
     fs::write(repo.join("a.ts"), "ok\n").unwrap();
     run_git(&repo, &["add", "a.ts"]);
@@ -1396,15 +1533,48 @@ fn clear_cache_removes_worktree_cache_and_forces_rerun() {
     assert_eq!(run_staged(&repo, &[]).0, Some(0));
     assert!(take_log(&repo).is_empty(), "second run should be cached");
 
-    // `--clear-cache` wipes the cache and exits cleanly.
-    let (code, stderr) = run_staged(&repo, &["--clear-cache"]);
+    // `--dry-run --clear-cache` and `--explain --clear-cache` are rejected and leave cache intact.
+    for flag in ["--dry-run", "--explain"] {
+        let (code, err) = run_staged(&repo, &[flag, "--clear-cache"]);
+        assert_ne!(code, Some(0), "{flag} + --clear-cache must conflict: {err}");
+    }
+    assert_eq!(run_staged(&repo, &[]).0, Some(0));
+    assert!(
+        take_log(&repo).is_empty(),
+        "cache must remain populated after rejected --dry-run --clear-cache"
+    );
+
+    // `--clear-cache` ignores missing explicit config and does not block on `--config -`.
+    let (code, stderr) = run_staged(
+        &repo,
+        &["--clear-cache", "--config", "/nonexistent/staged.json"],
+    );
     assert_eq!(code, Some(0), "{stderr}");
     assert!(stderr.contains("cleared worktree cache"), "{stderr}");
 
-    // Clearing again when empty still exits 0.
-    let (code, stderr) = run_staged(&repo, &["--clear-cache"]);
-    assert_eq!(code, Some(0), "{stderr}");
-    assert!(stderr.contains("no cache file"), "{stderr}");
+    // Clearing with `--config -` and an open, unclosed stdin pipe must exit immediately.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--clear-cache", "--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let keep_stdin_open = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "--clear-cache --config - blocked waiting on open stdin"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(status.success(), "--clear-cache --config - failed");
+    drop(keep_stdin_open);
 
     // Next run must execute the check again.
     assert_eq!(run_staged(&repo, &[]).0, Some(0));
@@ -1413,6 +1583,19 @@ fn clear_cache_removes_worktree_cache_and_forces_rerun() {
         1,
         "check must rerun after --clear-cache"
     );
+
+    // A cache deletion failure (e.g., a directory at the cache path) must return non-zero and
+    // must NOT report success.
+    let cache_path = repo.join(".git/staged-cache");
+    let _ = fs::remove_file(&cache_path);
+    fs::create_dir(&cache_path).unwrap();
+    let (code, err) = run_staged(&repo, &["--clear-cache"]);
+    assert_eq!(code, Some(1), "expected deletion error, got: {err}");
+    assert!(
+        !err.contains("cleared worktree cache"),
+        "failed deletion must not claim success: {err}"
+    );
+    fs::remove_dir(&cache_path).unwrap();
 
     let _ = fs::remove_dir_all(&repo);
 }
@@ -1423,24 +1606,25 @@ fn reporter_color_and_buffered_output_behavior() {
     let repo = named_rules_repo("color-buffer");
     fs::write(repo.join("a.ts"), "ok\n").unwrap();
     run_git(&repo, &["add", "a.ts"]);
+    // Command titles do not contain the emitted tokens (`OUT_OK` / `ERR_FAIL`).
     fs::write(
         repo.join("staged.json"),
         r#"{
-            "ok": { "files": "*.ts", "check": "sh -c 'echo verbose-ok'" },
-            "bad": { "files": "*.ts", "check": "sh -c 'echo failure-detail >&2; exit 1'" }
+            "ok": { "files": "*.ts", "check": "sh -c 'printf \"%s\\n\" \"OUT\"\"_OK\"'" },
+            "bad": { "files": "*.ts", "check": "sh -c 'printf \"%s\\n\" \"ERR\"\"_FAIL\" >&2; exit 1'" }
         }"#,
     )
     .unwrap();
 
-    // `--color` emits ANSI escape sequences; failure output is flushed cleanly.
+    // `--color` emits ANSI escape sequences; failure and verbose bodies are flushed cleanly once.
     let (code, color_err) = run_staged(&repo, &["--color", "--continue-on-error", "--verbose"]);
     assert_eq!(code, Some(1), "{color_err}");
     assert!(
         color_err.contains("\x1b["),
         "expected ANSI codes: {color_err}"
     );
-    assert!(color_err.contains("verbose-ok"), "{color_err}");
-    assert!(color_err.contains("failure-detail"), "{color_err}");
+    assert_eq!(color_err.matches("OUT_OK").count(), 1, "{color_err}");
+    assert_eq!(color_err.matches("ERR_FAIL").count(), 1, "{color_err}");
 
     // `--no-color` emits no ANSI escape sequences.
     let (code, plain_err) = run_staged(&repo, &["--no-color", "--continue-on-error", "--verbose"]);
@@ -1449,7 +1633,231 @@ fn reporter_color_and_buffered_output_behavior() {
         !plain_err.contains("\x1b["),
         "unexpected ANSI codes with --no-color: {plain_err}"
     );
-    assert!(plain_err.contains("failure-detail"), "{plain_err}");
+    assert_eq!(plain_err.matches("ERR_FAIL").count(), 1, "{plain_err}");
+
+    // `--quiet` suppresses runner chrome AND buffered command headers, printing only failure body.
+    let (code, quiet_err) = run_staged(&repo, &["--quiet", "--no-color"]);
+    assert_eq!(code, Some(1), "{quiet_err}");
+    let quiet_lines: Vec<&str> = quiet_err.lines().collect();
+    assert_eq!(
+        quiet_lines,
+        vec!["ERR_FAIL"],
+        "quiet mode must print only diagnostic body without headers: {quiet_err:?}"
+    );
+
+    // `--quiet --verbose` on a passing command prints only the body without headers.
+    fs::write(
+        repo.join("staged.json"),
+        r#"{ "ok": { "files": "*.ts", "check": "sh -c 'printf \"%s\\n\" \"OUT\"\"_OK\"'" } }"#,
+    )
+    .unwrap();
+    let (code, qv_err) = run_staged(&repo, &["--quiet", "--verbose", "--no-color"]);
+    assert_eq!(code, Some(0), "{qv_err}");
+    let qv_lines: Vec<&str> = qv_err.lines().collect();
+    assert_eq!(
+        qv_lines,
+        vec!["OUT_OK"],
+        "quiet+verbose must print only task body without headers: {qv_err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_node_version_probe_rolls_back_hidden_edits_on_sigterm() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+
+    let repo = temp_repo("stalled-node-probe");
+    fs::write(repo.join("a.ts"), "base\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // Partially staged file whose unstaged edit gets hidden before dynamic TS config resolution.
+    fs::write(repo.join("a.ts"), "staged\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+    fs::write(repo.join("a.ts"), "unstaged\n").unwrap();
+
+    fs::write(
+        repo.join("staged.config.mts"),
+        "export default { '*.ts': (files: string[]) => `echo ${files.length}` };\n",
+    )
+    .unwrap();
+
+    let fake_bin = repo.join(".fake-bin");
+    fs::create_dir(&fake_bin).unwrap();
+    let ready_marker = repo.join(".probe-started");
+    let fake_node = fake_bin.join("node");
+    fs::write(
+        &fake_node,
+        format!(
+            "#!/bin/sh\necho ready > '{}'\nsleep 30\n",
+            ready_marker.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .env("PATH", path_env)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !ready_marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fake node --version probe did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Send SIGTERM to `staged` alone while `node --version` is stalled.
+    let pid = child.id().to_string();
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < wait_deadline,
+            "staged hung after SIGTERM during stalled node --version probe"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    assert_eq!(
+        fs::read_to_string(repo.join("a.ts")).unwrap(),
+        "unstaged\n",
+        "hidden unstaged edit must be rolled back after SIGTERM during node probe"
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_package_mjs_and_mts_loads_sibling_ts_with_strip_types_and_preserves_cwd() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Locate the real `node` binary and verify it supports `--experimental-strip-types`.
+    let which = Command::new("sh")
+        .args(["-c", "command -v node"])
+        .output()
+        .unwrap();
+    if !which.status.success() {
+        return;
+    }
+    let real_node = String::from_utf8_lossy(&which.stdout).trim().to_owned();
+    let supports_strip = Command::new(&real_node)
+        .args(["--experimental-strip-types", "-e", ""])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !supports_strip {
+        return;
+    }
+
+    let repo = temp_repo("two-pkg-mjs-mts");
+    fs::create_dir_all(repo.join("pkg-a")).unwrap();
+    fs::create_dir_all(repo.join("pkg-b")).unwrap();
+    fs::write(repo.join("pkg-a/a.ts"), "export const a = 1;\n").unwrap();
+    fs::write(repo.join("pkg-b/b.ts"), "export const b = 2;\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let cwd_log = repo.join("cwd.log");
+    fs::write(
+        repo.join("pkg-a/lint-staged.config.mjs"),
+        format!(
+            "export default {{ '*.ts': () => `sh -c 'pwd > \"{}\"'` }};\n",
+            cwd_log.display()
+        ),
+    )
+    .unwrap();
+    // Sibling package B has a dynamic TypeScript config with a type annotation that fails unless
+    // Node starts with `--experimental-strip-types` when Node reports v22.14.0.
+    fs::write(
+        repo.join("pkg-b/lint-staged.config.mts"),
+        "export default { '*.ts': (files: string[]) => `echo ${files.length}` };\n",
+    )
+    .unwrap();
+
+    // Shim `node` to report v22.14.0 and disable type stripping unless `--experimental-strip-types`
+    // is explicitly passed.
+    let fake_bin = repo.join(".fake-bin");
+    fs::create_dir(&fake_bin).unwrap();
+    let shim = fake_bin.join("node");
+    let no_strip_flag = if Command::new(&real_node)
+        .args(["--no-experimental-strip-types", "-e", ""])
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        "--no-experimental-strip-types"
+    } else {
+        ""
+    };
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then\n\
+               echo \"v22.14.0\"\n\
+               exit 0\n\
+             fi\n\
+             has_strip=0\n\
+             for arg in \"$@\"; do\n\
+               if [ \"$arg\" = \"--experimental-strip-types\" ]; then has_strip=1; fi\n\
+             done\n\
+             if [ \"$has_strip\" = \"0\" ] && [ -n \"{no_strip_flag}\" ]; then\n\
+               exec \"{real_node}\" {no_strip_flag} \"$@\"\n\
+             fi\n\
+             exec \"{real_node}\" \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Stage a file ONLY in pkg-a.
+    fs::write(repo.join("pkg-a/a.ts"), "export const a = 2;\n").unwrap();
+    run_git(&repo, &["add", "pkg-a/a.ts"]);
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .env("PATH", path_env)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "staged failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let recorded_cwd = fs::canonicalize(fs::read_to_string(&cwd_log).unwrap().trim()).unwrap();
+    let expected_cwd = fs::canonicalize(repo.join("pkg-a")).unwrap();
+    assert_eq!(
+        recorded_cwd, expected_cwd,
+        "pkg-a command must run in pkg-a when sibling pkg-b has a valid dynamic .mts config"
+    );
 
     let _ = fs::remove_dir_all(&repo);
 }

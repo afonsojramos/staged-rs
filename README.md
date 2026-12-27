@@ -45,7 +45,7 @@ Runs your `lint-staged` 17 config as it is, and adds a config format that knows 
 ### Requirements
 
 - Git `2.32.0` or later on `PATH`
-- Node.js only if you install `staged` with npm (`>=20`), or if you have a JavaScript (`>=20`) or TypeScript (`>=22.6`, native without experimental flags on `>=22.18`) config with [code](#config-files), such as an import or a function that uses the names of the files. Data-only `.js` and `.ts` configs run without Node.js.
+- Node.js only if you install `staged` with npm (`>=20`), or if you have a JavaScript (`>=20`) or TypeScript (`>=22.6`, native without experimental flags on `22.18+` and `23.6+`) config with [code](#config-files), such as an import or a function that uses the names of the files. Data-only `.js` and `.ts` configs run without Node.js.
 - A Rust toolchain only if you install `staged` with Cargo or from source
 
 ### Install the standalone CLI

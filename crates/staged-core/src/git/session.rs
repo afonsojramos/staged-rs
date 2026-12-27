@@ -79,6 +79,29 @@ impl GitSession {
         if let Some(ref idx) = snapshot.explicit_index_env {
             git = git.with_index(idx);
         }
+        Self::with_git(git, snapshot, lock, options, cancel)
+    }
+
+    pub fn begin_read_only(
+        snapshot: RepoSnapshot,
+        lock: RepoLock,
+        options: &RunOptions,
+        cancel: &CancelToken,
+    ) -> Self {
+        let mut git = Git::new(&snapshot.repo_root).with_no_optional_locks();
+        if let Some(ref idx) = snapshot.explicit_index_env {
+            git = git.with_index(idx);
+        }
+        Self::with_git(git, snapshot, lock, options, cancel)
+    }
+
+    fn with_git(
+        git: Git,
+        snapshot: RepoSnapshot,
+        lock: RepoLock,
+        options: &RunOptions,
+        cancel: &CancelToken,
+    ) -> Self {
         Self {
             default_index: find_default_index(&git, &snapshot.git_dir),
             #[cfg(unix)]

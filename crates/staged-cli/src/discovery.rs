@@ -240,7 +240,13 @@ impl DiscoveredConfigResolver {
         let places = Places::new(ctx.repo_root, &self.cwd);
         let programs = plan.found.iter().filter(|it| it.config.rules().is_none());
         let programs: Vec<&Path> = programs.map(|it| it.config.path.as_path()).collect();
-        let mut loaded = self.programs.load(&programs, ctx)?.into_iter();
+        let ts_hint = plan.others.iter().any(|config| {
+            config.rules().is_none() && crate::js_config::is_ts_config_path(&config.path)
+        });
+        let mut loaded = self
+            .programs
+            .load_with_ts_hint(&programs, ts_hint, ctx)?
+            .into_iter();
         let mut usable: Vec<(&Found, Arc<LoadedConfig>)> = Vec::new();
         let mut unreadable = Vec::new();
         for found in &plan.found {

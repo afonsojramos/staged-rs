@@ -627,12 +627,15 @@ impl Store {
         self.passes.contains_key(key)
     }
 
-    /// Forget everything recorded for the worktree. Returns whether a cache file existed.
-    pub(crate) fn clear(git_dir: &Path) -> bool {
+    /// Forget everything recorded for the worktree. Returns `Ok(true)` if a cache file existed
+    /// and was removed, `Ok(false)` if no cache file existed, or `Err` if removal failed.
+    pub(crate) fn clear(git_dir: &Path) -> std::io::Result<bool> {
         let path = git_dir.join(STORE_FILE_NAME);
-        let existed = path.exists();
-        let _ = fs::remove_file(path);
-        existed
+        match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Forget the tasks that were remembered by the state of the whole repository.

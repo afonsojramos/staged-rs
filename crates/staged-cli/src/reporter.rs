@@ -2,7 +2,26 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use staged_core::{Access, Event, EventSink, RecoveryInfo, ResolveError, RollbackReason, RunPlan};
+use staged_core::{
+    Access, CacheStatus, Event, EventSink, RecoveryInfo, ResolveError, RollbackReason, RunPlan,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    Staged,
+    All,
+    Diff,
+}
+
+impl SelectionKind {
+    fn adjective(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::All => "tracked",
+            Self::Diff => "changed",
+        }
+    }
+}
 
 struct BufferedOutput {
     command: String,
@@ -64,7 +83,7 @@ impl TerminalReporter {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        flush_buffered(&mut state.buffered, self.colors);
+        flush_buffered(&mut state.buffered, self.quiet && !self.debug, self.colors);
     }
 }
 
@@ -76,23 +95,25 @@ fn style(text: &str, code: &str, colors: bool) -> String {
     }
 }
 
-fn flush_buffered(buffered: &mut Vec<BufferedOutput>, colors: bool) {
+fn flush_buffered(buffered: &mut Vec<BufferedOutput>, quiet: bool, colors: bool) {
     for entry in buffered.drain(..) {
-        let failed = entry.exit_code != Some(0);
-        let ms = entry.duration.as_millis();
-        let header = if failed {
-            let mark = style("✖", "31", colors);
-            if let Some(code) = entry.exit_code {
-                format!("{mark} `{}` (exit code {code}, {ms}ms):", entry.command)
+        if !quiet {
+            let failed = entry.exit_code != Some(0);
+            let ms = entry.duration.as_millis();
+            let header = if failed {
+                let mark = style("✖", "31", colors);
+                if let Some(code) = entry.exit_code {
+                    format!("{mark} `{}` (exit code {code}, {ms}ms):", entry.command)
+                } else {
+                    format!("{mark} `{}` (killed, {ms}ms):", entry.command)
+                }
             } else {
-                format!("{mark} `{}` (killed, {ms}ms):", entry.command)
-            }
-        } else {
-            let mark = style("✓", "32", colors);
-            format!("{mark} `{}` ({ms}ms):", entry.command)
-        };
-        say!("");
-        say!("{header}");
+                let mark = style("✓", "32", colors);
+                format!("{mark} `{}` ({ms}ms):", entry.command)
+            };
+            say!("");
+            say!("{header}");
+        }
         if !entry.stdout.is_empty() {
             say!("{}", String::from_utf8_lossy(&entry.stdout).trim_end());
         }
@@ -372,7 +393,7 @@ impl EventSink for TerminalReporter {
                 }
             }
             Event::Completed { status, duration } => {
-                flush_buffered(&mut state.buffered, c);
+                flush_buffered(&mut state.buffered, self.quiet && !self.debug, c);
                 if show_info && (self.verbose || self.debug) {
                     say!(
                         "{pfx}staged: completed with {status:?} in {}ms",
@@ -386,28 +407,29 @@ impl EventSink for TerminalReporter {
 }
 
 /// Render a non-destructive `--dry-run` / `--explain` execution plan.
-pub fn print_plan(plan: &RunPlan, colors: bool) {
+pub fn print_plan(plan: &RunPlan, selection: SelectionKind, verbose: bool, colors: bool) {
+    let kind = selection.adjective();
     if plan.staged_files.is_empty() {
-        say!("staged: no staged files found.");
+        say!("staged: no {kind} files found.");
         return;
     }
     if plan.impure_config {
         let mark = style("⚠", "33", colors);
         say!(
-            "{mark} Dry run skipped execution of dynamic JS/TS config functions ({} file(s) staged).",
+            "{mark} Dry run skipped execution of dynamic JS/TS config functions ({} {kind} file(s)).",
             plan.staged_files.len()
         );
         return;
     }
     if plan.tasks.is_empty() {
         say!(
-            "staged: no staged files match any configured task ({} file(s) staged).",
+            "staged: no {kind} files match any configured task ({} {kind} file(s)).",
             plan.staged_files.len()
         );
         return;
     }
     say!(
-        "staged: dry run ({} file(s) staged, {} task(s)):",
+        "staged: dry run ({} {kind} file(s), {} task(s)):",
         plan.staged_files.len(),
         plan.tasks.len()
     );
@@ -417,10 +439,11 @@ pub fn print_plan(plan: &RunPlan, colors: bool) {
             Access::Reads => "check",
             Access::Unknown => "unknown",
         };
-        let badge = if task.cached {
-            style(" [cached]", "32", colors)
-        } else {
-            String::new()
+        let badge = match task.cache_status {
+            CacheStatus::Hit => style(" [cached]", "32", colors),
+            CacheStatus::Recheck => style(" [cached unless inputs change]", "33", colors),
+            CacheStatus::PendingHide => style(" [cache checked after hiding]", "2", colors),
+            CacheStatus::Miss | _ => String::new(),
         };
         let label = style(&task.label, "1", colors);
         let meta = style(
@@ -439,7 +462,12 @@ pub fn print_plan(plan: &RunPlan, colors: bool) {
                 say!("    waits for: {}", deps.join(", "));
             }
         }
-        say!("    files: {}", shorten(&task.files));
+        let files_display = if verbose {
+            task.files.join(", ")
+        } else {
+            shorten(&task.files)
+        };
+        say!("    files: {files_display}");
         for step in &task.commands {
             if step.len() == 1 {
                 say!("    $ {}", step[0]);

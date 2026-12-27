@@ -48,6 +48,21 @@ pub(super) struct HiddenState {
     pub(super) untracked: Vec<VaultedFile>,
 }
 
+/// How far a backed-up session has mutated the working tree.
+///
+/// Distinguishes hiding from task execution so rollback during `hide_unstaged` restores vaulted
+/// untracked files without overwriting a newer file that appeared at the original path, while
+/// post-task rollback force-restores to clear task-created files or obstructions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorktreeTouch {
+    /// Backup exists, but neither hiding nor tasks have modified the working tree.
+    Untouched,
+    /// `hide_unstaged` moved or checked out files; no task has started yet.
+    Hiding,
+    /// Task execution has started.
+    Tasks,
+}
+
 /// Lifecycle phase of a [`GitSession`].
 ///
 /// Encoding the phase as an enum ensures hidden edits cannot exist without a backup and lets
@@ -60,9 +75,10 @@ pub(super) enum SessionPhase {
         backup: Box<BackupState>,
         /// Present while unstaged edits are hidden on disk and await merge or rollback.
         hidden: Option<HiddenState>,
-        /// True once hiding or task execution has touched the working tree; prevents `Drop` from
-        /// running a destructive rollback when `hide_unstaged` refused before touching disk.
-        worktree_touched: bool,
+        /// How far hiding or task execution has touched the working tree; prevents `Drop` from
+        /// running a destructive rollback when `hide_unstaged` refused before touching disk, and
+        /// keeps mid-hiding rollbacks non-overwriting for untracked vault restores.
+        worktree_touch: WorktreeTouch,
     },
     /// Settled, rolled back, or abandoned; `Drop` is a no-op.
     Finalized,
@@ -173,13 +189,20 @@ impl GitSession {
         self.hidden().map_or(&[], |hidden| hidden.paths.as_slice())
     }
 
-    pub(super) fn mark_worktree_touched(&mut self) {
-        if let SessionPhase::BackedUp {
-            worktree_touched, ..
-        } = &mut self.phase
-        {
-            *worktree_touched = true;
+    pub(crate) fn mark_tasks_started(&mut self) {
+        if let SessionPhase::BackedUp { worktree_touch, .. } = &mut self.phase {
+            *worktree_touch = WorktreeTouch::Tasks;
         }
+    }
+
+    pub(super) fn tasks_started(&self) -> bool {
+        matches!(
+            self.phase,
+            SessionPhase::BackedUp {
+                worktree_touch: WorktreeTouch::Tasks,
+                ..
+            }
+        )
     }
 
     pub(super) fn clear_hidden(&mut self) {
@@ -191,11 +214,13 @@ impl GitSession {
     pub(super) fn set_hidden_tracked(&mut self, paths: Vec<String>) {
         if let SessionPhase::BackedUp {
             hidden,
-            worktree_touched,
+            worktree_touch,
             ..
         } = &mut self.phase
         {
-            *worktree_touched = true;
+            if *worktree_touch == WorktreeTouch::Untouched {
+                *worktree_touch = WorktreeTouch::Hiding;
+            }
             hidden.get_or_insert_with(HiddenState::default).paths = paths;
         }
     }
@@ -203,11 +228,13 @@ impl GitSession {
     pub(super) fn push_hidden_untracked(&mut self, file: VaultedFile) {
         if let SessionPhase::BackedUp {
             hidden,
-            worktree_touched,
+            worktree_touch,
             ..
         } = &mut self.phase
         {
-            *worktree_touched = true;
+            if *worktree_touch == WorktreeTouch::Untouched {
+                *worktree_touch = WorktreeTouch::Hiding;
+            }
             hidden
                 .get_or_insert_with(HiddenState::default)
                 .untracked
@@ -217,11 +244,11 @@ impl GitSession {
 
     /// Undo the most recent [`Self::push_hidden_untracked`] after a moved file was successfully
     /// restored to its original path. If no other files remain hidden, also clears the hidden
-    /// phase and resets `worktree_touched` so an untouched backup can be discarded cleanly.
+    /// phase and resets `worktree_touch` so an untouched backup can be discarded cleanly.
     pub(super) fn pop_last_hidden_untracked(&mut self) {
         if let SessionPhase::BackedUp {
             hidden,
-            worktree_touched,
+            worktree_touch,
             ..
         } = &mut self.phase
             && let Some(state) = hidden.as_mut()
@@ -229,7 +256,9 @@ impl GitSession {
             state.untracked.pop();
             if state.paths.is_empty() && state.untracked.is_empty() {
                 *hidden = None;
-                *worktree_touched = false;
+                if *worktree_touch == WorktreeTouch::Hiding {
+                    *worktree_touch = WorktreeTouch::Untouched;
+                }
             }
         }
     }
@@ -383,13 +412,19 @@ impl GitSession {
             }
             SessionPhase::BackedUp {
                 hidden,
-                worktree_touched,
+                worktree_touch,
                 ..
-            } => hidden.is_some() || (*worktree_touched && self.policy.backup.creates_backup()),
+            } => {
+                hidden.is_some()
+                    || (*worktree_touch != WorktreeTouch::Untouched
+                        && self.policy.backup.creates_backup())
+            }
         };
         self.start_to_end();
         if needs_restore {
-            return self.restore_backup(self.policy.backup.reverts());
+            let undo_tasks = self.policy.backup.reverts()
+                && (self.tasks_started() || self.baseline.resolver.is_some());
+            return self.restore_backup(undo_tasks);
         }
         self.discard_backup();
         Ok(())

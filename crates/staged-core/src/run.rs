@@ -294,7 +294,7 @@ pub fn plan(
         }
     }
 
-    let tasks = planned
+    let tasks: Vec<PlannedTask> = planned
         .into_iter()
         .enumerate()
         .map(|(task_index, task)| {
@@ -339,6 +339,17 @@ pub fn plan(
             }
         })
         .collect();
+
+    if cancel.is_cancelled() {
+        return Ok(RunPlan {
+            repo_root: repo_root_out,
+            staged_files: staged_files_out,
+            impure_config: false,
+            cancelled: true,
+            cache_unavailable: None,
+            tasks: Vec::new(),
+        });
+    }
 
     Ok(RunPlan {
         repo_root: repo_root_out,
@@ -469,6 +480,10 @@ struct Work {
 enum Stop {
     /// No task had to run.
     Idle(RunStatus),
+    /// Every resolved task hit the cache after backup/hiding, so no task ran. Hidden edits are
+    /// merged back without staging anything, and conflicts preserve newer worktree saves alongside
+    /// recovery info rather than rolling them back.
+    Cached,
     /// Code of the resolver failed before any task ran.
     Unresolved(ResolveError),
     Cancelled {
@@ -752,6 +767,7 @@ impl Run<'_> {
                 None,
             )
         } else {
+            session.mark_tasks_started();
             let repo_to_file: HashMap<&str, &StagedFile> = session
                 .snapshot()
                 .status
@@ -793,6 +809,9 @@ impl Run<'_> {
                 done.any_failed = true;
             }
         }
+        if self.cancel.is_cancelled() {
+            done.cancelled = true;
+        }
         #[cfg(windows)]
         if done.cancelled || done.any_failed {
             session.remove_lock_of_killed_task();
@@ -804,7 +823,7 @@ impl Run<'_> {
 
         let stop = if done.cancelled {
             Stop::Cancelled {
-                before_tasks: false,
+                before_tasks: all_cached,
             }
         } else if done.any_failed {
             // Fixing one rule's failure usually changes files, but a retry of the same state (the
@@ -813,6 +832,8 @@ impl Run<'_> {
             Stop::TaskFailed
         } else if let Some(index) = session.discarded_index() {
             Stop::IndexDiscarded(index.to_path_buf())
+        } else if all_cached {
+            Stop::Cached
         } else {
             Stop::Passed
         };
@@ -849,6 +870,7 @@ impl Run<'_> {
                 Fate::Staged
             }
             Stop::Passed
+            | Stop::Cached
             | Stop::Unresolved(_)
             | Stop::Cancelled { .. }
             | Stop::TaskFailed
@@ -868,8 +890,9 @@ impl Run<'_> {
             session.start_to_end();
         }
         let fate = self.fate(&stop);
-        let passed = matches!(stop, Stop::Passed);
-        let ended = match self.end_with(session, fate, passed, targeted) {
+        let passed = matches!(stop, Stop::Passed | Stop::Cached);
+        let ran_tasks = !matches!(stop, Stop::Cached | Stop::Idle(_));
+        let ended = match self.end_with(session, fate, passed, ran_tasks, targeted) {
             // Git dropped its index since the last look. Nothing is staged yet, so end like that.
             Err(GitError::IndexDiscarded(index)) if !matches!(stop, Stop::IndexDiscarded(_)) => {
                 return self.end(session, Stop::IndexDiscarded(index), targeted, task_results);
@@ -878,7 +901,7 @@ impl Run<'_> {
         };
         let status = match stop {
             Stop::Idle(status) => Ok(status),
-            Stop::Passed => Ok(RunStatus::Success),
+            Stop::Passed | Stop::Cached => Ok(RunStatus::Success),
             Stop::Cancelled { .. } => Ok(RunStatus::Cancelled),
             Stop::TaskFailed => Ok(RunStatus::TaskFailed),
             Stop::Unresolved(error) => Err(error.into()),
@@ -911,13 +934,14 @@ impl Run<'_> {
         session: &mut GitSession,
         mut fate: Fate,
         passed: bool,
+        ran_tasks: bool,
         targeted: &BTreeSet<String>,
     ) -> Result<Ended, GitError> {
         let &Self { options, sink, .. } = self;
         let mut ended = Ended::default();
 
         let mut changes = TaskChanges::default();
-        if passed || fate == Fate::Staged {
+        if ran_tasks && (passed || fate == Fate::Staged) {
             sink.on_event(Event::ApplyingChanges {
                 targeted_count: targeted.len(),
             });
@@ -927,7 +951,7 @@ impl Run<'_> {
             changes = session.task_changes()?;
         }
 
-        if passed && options.change_policy.fails_on_changes() {
+        if passed && ran_tasks && options.change_policy.fails_on_changes() {
             let refused = if options.change_policy.fails_on_staged_changes() {
                 changes.paths()
             } else {
@@ -951,7 +975,7 @@ impl Run<'_> {
                 refuses_empty: passed && !options.allow_empty && !self.nothing_staged,
             };
             let staging = (fate == Fate::Staged).then_some(&staging);
-            let on_conflict = if options.reverts() {
+            let on_conflict = if options.reverts() && ran_tasks {
                 OnConflict::Stop
             } else {
                 OnConflict::Keep

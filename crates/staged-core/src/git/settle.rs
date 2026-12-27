@@ -415,7 +415,7 @@ impl GitSession {
         let entries = std::mem::take(&mut hidden.untracked);
         let mut iter = entries.into_iter();
         while let Some(entry) = iter.next() {
-            match restore_vaulted_no_overwrite(&repo_root, &entry) {
+            match restore_vaulted_no_overwrite(&repo_root, &entry, false) {
                 Ok(RestoreStatus::Restored) => {}
                 Ok(RestoreStatus::Collided) => {
                     collided.push(entry.repo_path.clone());

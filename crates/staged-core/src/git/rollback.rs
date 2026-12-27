@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use super::backup::BackupState;
 use super::restore::{Left, Restore, is_version_of, with_options};
 use super::session::{GitSession, SessionPhase};
-use super::vault::{UNTRACKED_VAULT_DIR_NAME, remove_worktree_deleted_safe, restore_vaulted_force};
+use super::vault::{
+    RestoreStatus, UNTRACKED_VAULT_DIR_NAME, remove_worktree_deleted_safe, restore_vaulted_force,
+    restore_vaulted_no_overwrite,
+};
 use super::{Git, GitError, encode_nul_paths};
 
 impl GitSession {
@@ -17,16 +20,36 @@ impl GitSession {
         is_version_of(&self.git, &self.snapshot.repo_root, tree, path)
     }
 
-    /// Force-restore all vaulted untracked files during rollback, clearing any task-created files
-    /// or obstructing non-directory ancestors along the way.
-    fn restore_hidden_untracked_force(&mut self, keep_vault_copy: bool) -> std::io::Result<()> {
+    /// Restore all vaulted untracked files during rollback.
+    ///
+    /// Before tasks have started (for example, rolling back a mid-hiding error), restores without
+    /// overwriting so a newer file created at the original path is never destroyed; collisions
+    /// keep the vaulted copy registered and surface `ErrorKind::AlreadyExists` so rollback keeps
+    /// the vault intact and reports [`GitError::UntrackedNotRestored`]. Once tasks have started,
+    /// force-restores to clear task-created files or obstructing non-directory ancestors.
+    fn restore_hidden_untracked(
+        &mut self,
+        force: bool,
+        keep_vault_copy: bool,
+    ) -> std::io::Result<()> {
         let repo_root = self.snapshot.repo_root.clone();
         let Some(hidden) = self.hidden_mut() else {
             return Ok(());
         };
         let mut result = Ok(());
         for entry in std::mem::take(&mut hidden.untracked) {
-            let restored = restore_vaulted_force(&repo_root, &entry, keep_vault_copy);
+            let restored = if force {
+                restore_vaulted_force(&repo_root, &entry, keep_vault_copy)
+            } else {
+                match restore_vaulted_no_overwrite(&repo_root, &entry, keep_vault_copy) {
+                    Ok(RestoreStatus::Restored) => Ok(()),
+                    Ok(RestoreStatus::Collided) => Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "a newer file already exists at the original path",
+                    )),
+                    Err(err) => Err(err),
+                }
+            };
             if restored.is_err() {
                 hidden.untracked.push(entry);
             }
@@ -173,7 +196,8 @@ impl GitSession {
     /// Bring back the untracked files that the run hid. With `undo_tasks`, also undo changes to the
     /// files that the user took out of Git.
     fn restore_vault(&mut self, undo_tasks: bool, keep_vault_copy: bool) -> std::io::Result<()> {
-        let hidden = self.restore_hidden_untracked_force(keep_vault_copy);
+        let force = self.tasks_started();
+        let hidden = self.restore_hidden_untracked(force, keep_vault_copy);
         let copies = self.backup().into_iter().flat_map(|b| &b.kept_copies);
         let changed = copies
             .filter(|copy| undo_tasks && !copy.is_in_place(&self.snapshot.repo_root))

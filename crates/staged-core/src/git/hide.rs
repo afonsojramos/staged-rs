@@ -8,8 +8,8 @@ use std::path::{Component, Path, PathBuf};
 use super::inspect::RepoSnapshot;
 use super::session::GitSession;
 use super::vault::{
-    RawEntryFingerprint, UNTRACKED_VAULT_DIR_NAME, VaultedFile, move_entry_to_vault,
-    prune_empty_parents, raw_entry_fingerprint,
+    RawEntryFingerprint, RestoreStatus, UNTRACKED_VAULT_DIR_NAME, VaultedFile, move_entry_to_vault,
+    prune_empty_parents, raw_entry_fingerprint, restore_vaulted_no_overwrite,
 };
 use super::{CHECK_OUT, GitError, encode_nul_paths};
 use crate::HideMode;
@@ -130,19 +130,25 @@ impl GitSession {
                 };
                 let vault_path = vault_dir.join(idx.to_string());
                 move_entry_to_vault(&abs, &vault_path)?;
-                // Register immediately after the move, before any fallible verification, so an
-                // I/O error while reading the vaulted copy never lets `abandon()` delete the vault.
-                self.push_hidden_untracked(VaultedFile {
+                let vaulted = VaultedFile {
                     repo_path: rel.clone(),
                     vault_path: vault_path.clone(),
                     is_symlink,
                     #[cfg(windows)]
                     is_symlink_dir,
-                });
+                };
+                // Register immediately after the move, before any fallible verification, so an
+                // I/O error while reading the vaulted copy never lets `abandon()` delete the vault.
+                self.push_hidden_untracked(vaulted.clone());
                 if verify_vaulted(&vault_path)?.as_ref() != Some(&expected) {
-                    // File changed in the microsecond before rename: put the newer version back
-                    // immediately and abort rather than discarding it.
-                    if move_entry_to_vault(&vault_path, &abs).is_ok() {
+                    // File changed in the microsecond before rename: put the vaulted copy back
+                    // without overwriting any newer file created at `abs`. If a newer file already
+                    // occupies `abs`, leave the vaulted copy registered so rollback keeps the
+                    // vault intact and reports `UntrackedNotRestored`.
+                    if matches!(
+                        restore_vaulted_no_overwrite(&self.snapshot.repo_root, &vaulted, false),
+                        Ok(RestoreStatus::Restored)
+                    ) {
                         self.pop_last_hidden_untracked();
                     }
                     return Err(GitError::ConcurrentModification { path: rel });
@@ -366,5 +372,123 @@ mod tests {
             );
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_rename_recreated_file_survives_verify_error_and_mismatch() {
+        for backup_mode in [BackupMode::StashAndRevert, BackupMode::None] {
+            for mode in ["verify-error", "fingerprint-mismatch"] {
+                let dir = std::env::temp_dir().join(format!(
+                    "staged-hide-collision-{backup_mode:?}-{mode}-{}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_dir_all(&dir);
+                fs::create_dir_all(&dir).unwrap();
+                let git = Git::new(&dir);
+                git.run(&["init", "-b", "main"]).unwrap();
+                git.run(&["config", "user.name", "Test"]).unwrap();
+                git.run(&["config", "user.email", "t@e.com"]).unwrap();
+                fs::write(dir.join("a.ts"), "base\n").unwrap();
+                git.run(&["add", "a.ts"]).unwrap();
+                git.run(&["commit", "-m", "init"]).unwrap();
+
+                fs::write(dir.join("a.ts"), "staged\n").unwrap();
+                git.run(&["add", "a.ts"]).unwrap();
+                fs::write(dir.join("first.txt"), "first-secret\n").unwrap();
+                fs::write(dir.join("second.txt"), "second-secret\n").unwrap();
+
+                let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
+                let snap = inspect_staged(repo_root, git_dir, &dir, None, true, false).unwrap();
+                let lock = RepoLock::acquire(&snap.git_dir).unwrap();
+                let options = RunOptions::new(&dir)
+                    .with_backup(backup_mode)
+                    .with_hide(HideMode::All);
+                let mut session = GitSession::begin(snap, lock, &options, &CancelToken::new());
+                if backup_mode.creates_backup() {
+                    session.create_backup().unwrap();
+                }
+
+                let mut calls = 0usize;
+                let expected_vault_content = if mode == "fingerprint-mismatch" {
+                    "pre-rename-edit\n"
+                } else {
+                    "second-secret\n"
+                };
+                let hide_err = session
+                    .hide_unstaged_with_verifier(false, true, |vault_path| {
+                        calls += 1;
+                        if calls == 2 {
+                            // Model an editor saving a brand-new file at `second.txt` right after
+                            // the original was moved into the vault.
+                            fs::write(dir.join("second.txt"), "newer-editor-save\n").unwrap();
+                            if mode == "verify-error" {
+                                return Err(std::io::Error::other(
+                                    "injected post-rename read error",
+                                )
+                                .into());
+                            }
+                            fs::write(vault_path, expected_vault_content).unwrap();
+                        }
+                        raw_entry_fingerprint(vault_path)
+                    })
+                    .unwrap_err();
+
+                if mode == "verify-error" {
+                    assert!(
+                        hide_err
+                            .to_string()
+                            .contains("injected post-rename read error"),
+                        "{backup_mode:?} {mode}: {hide_err}"
+                    );
+                } else {
+                    assert!(
+                        matches!(hide_err, GitError::ConcurrentModification { ref path } if path == "second.txt"),
+                        "{backup_mode:?} {mode}: {hide_err}"
+                    );
+                }
+
+                let vault_path = session
+                    .hidden()
+                    .unwrap()
+                    .untracked
+                    .iter()
+                    .find(|entry| entry.repo_path == "second.txt")
+                    .expect("colliding vaulted entry must remain registered")
+                    .vault_path
+                    .clone();
+
+                // Rollback must restore `first.txt`, keep the newer `second.txt` intact on disk,
+                // keep the vaulted `second.txt` copy in the vault, and report UntrackedNotRestored.
+                let abandon_err = session
+                    .abandon()
+                    .expect_err("collision must report UntrackedNotRestored");
+                drop(session);
+
+                match abandon_err {
+                    GitError::UntrackedNotRestored { vault, paths, .. } => {
+                        assert_eq!(paths, vec!["second.txt"], "{backup_mode:?} {mode}");
+                        assert!(vault.is_dir(), "{backup_mode:?} {mode}: vault must stay");
+                    }
+                    other => panic!("{backup_mode:?} {mode}: unexpected abandon error {other:?}"),
+                }
+
+                assert_eq!(
+                    fs::read_to_string(dir.join("first.txt")).unwrap(),
+                    "first-secret\n",
+                    "{backup_mode:?} {mode}: earlier untracked file must be restored"
+                );
+                assert_eq!(
+                    fs::read_to_string(dir.join("second.txt")).unwrap(),
+                    "newer-editor-save\n",
+                    "{backup_mode:?} {mode}: newer file at original path must NOT be overwritten"
+                );
+                assert_eq!(
+                    fs::read_to_string(&vault_path).unwrap(),
+                    expected_vault_content,
+                    "{backup_mode:?} {mode}: original vaulted copy must survive in vault"
+                );
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
     }
 }

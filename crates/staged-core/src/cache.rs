@@ -103,10 +103,16 @@ pub(crate) struct RepoListing {
 }
 
 impl RepoListing {
-    pub(crate) fn capture(git: &Git) -> Option<Self> {
+    pub(crate) fn capture(git: &Git, cancel: Option<&CancelToken>) -> Option<Self> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return None;
+        }
         let (listed, ignored) = thread::scope(|scope| {
-            let ignored = scope.spawn(|| git.run(LIST_IGNORED));
-            (git.run(LIST_FILES), join_scoped(ignored))
+            let ignored = scope.spawn(|| git.run_cancellable(LIST_IGNORED, cancel));
+            (
+                git.run_cancellable(LIST_FILES, cancel),
+                join_scoped(ignored),
+            )
         });
         let (Ok(listed), Ok(ignored)) = (listed, ignored) else {
             return None;
@@ -416,19 +422,29 @@ impl RunState {
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return Err("cancelled");
         }
-        let list_refs = || git.run(&["for-each-ref", "--format=%(refname) %(objectname)"]);
+        let list_refs = || {
+            git.run_cancellable(
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+                cancel,
+            )
+        };
         let (owned_files, refs, config, head) = thread::scope(|scope| {
             let refs = scope.spawn(list_refs);
-            let config = scope.spawn(|| git.run(&["config", "--list", "-z"]));
+            let config = scope.spawn(|| git.run_cancellable(&["config", "--list", "-z"], cancel));
             // The refs show the commit of a branch, but not the commit of a detached `HEAD`.
             let head = scope.spawn(|| {
-                git.run(&["symbolic-ref", "-q", "HEAD"])
-                    .or_else(|_| git.run(&["rev-parse", "HEAD"]))
+                git.run_cancellable(&["symbolic-ref", "-q", "HEAD"], cancel)
+                    .or_else(|err| {
+                        if cancel.is_some_and(CancelToken::is_cancelled) {
+                            return Err(err);
+                        }
+                        git.run_cancellable(&["rev-parse", "HEAD"], cancel)
+                    })
             });
             let files = if prelisted_files.is_some() {
                 Ok(Vec::new())
             } else {
-                git.run(LIST_FILES)
+                git.run_cancellable(LIST_FILES, cancel)
             };
             (
                 files,
@@ -437,6 +453,9 @@ impl RunState {
                 join_scoped(head),
             )
         });
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err("cancelled");
+        }
         let (Ok(owned_files), Ok(refs), Ok(config), Ok(head)) = (owned_files, refs, config, head)
         else {
             return Err("Git could not list the files and refs");

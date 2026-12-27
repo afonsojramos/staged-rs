@@ -351,36 +351,60 @@ mod tests {
 
     #[test]
     fn concurrent_first_callers_wait_for_watcher_fallback_before_running() {
+        use std::sync::mpsc;
+
         let cancel = CancelToken::new();
         let shield = Shield::raise(&cancel);
-        let entered = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let t2_starting = Arc::new(AtomicBool::new(false));
+        let t2_done = Arc::new(AtomicBool::new(false));
 
         let (first_shares, second_shares) = thread::scope(|scope| {
             let s1 = Arc::clone(&shield);
-            let entered1 = Arc::clone(&entered);
             let t1 = scope.spawn(move || {
                 s1.ensure_watcher_with(|_| {
-                    entered1.store(true, Ordering::Release);
-                    thread::sleep(Duration::from_millis(40));
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
                     Err(io::Error::other("simulated thread spawn failure"))
                 });
                 s1.shares_terminal.load(Ordering::Acquire)
             });
 
-            while !entered.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(1));
-            }
-            shield.ensure_watcher_with(|_| {
-                panic!("second caller must wait on Once rather than running its own spawn")
+            // Wait until t1 is inside `Once::call_once`, before fallback is published.
+            entered_rx.recv().unwrap();
+
+            let s2 = Arc::clone(&shield);
+            let t2_starting_clone = Arc::clone(&t2_starting);
+            let t2_done_clone = Arc::clone(&t2_done);
+            let t2 = scope.spawn(move || {
+                t2_starting_clone.store(true, Ordering::Release);
+                s2.ensure_watcher_with(|_| {
+                    panic!("second caller must wait on Once rather than running its own spawn")
+                });
+                let shares = s2.shares_terminal.load(Ordering::Acquire);
+                t2_done_clone.store(true, Ordering::Release);
+                shares
             });
-            let second_shares = shield.shares_terminal.load(Ordering::Acquire);
-            (t1.join().unwrap(), second_shares)
+
+            while !t2_starting.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            thread::sleep(Duration::from_millis(20));
+            assert!(
+                !t2_done.load(Ordering::Acquire),
+                "second caller must stay blocked until first caller publishes fallback"
+            );
+
+            // Release t1 so it returns Err and publishes `shares_terminal = true`.
+            release_tx.send(()).unwrap();
+            (t1.join().unwrap(), t2.join().unwrap())
         });
 
         assert!(first_shares, "first caller must observe terminal fallback");
         assert!(
             second_shares,
-            "second concurrent caller must block until terminal fallback is published"
+            "second concurrent caller must observe terminal fallback after Once completes"
         );
     }
 }

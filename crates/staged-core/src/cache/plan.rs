@@ -96,7 +96,7 @@ impl CachePlan {
         // When both whole-repo state and `inputs` rules are checked in this plan, share one
         // `git ls-files` listing across both instead of spawning Git twice.
         let shared_snapshot = if capture_state && has_inputs {
-            cache::RepoListing::capture(env.git)
+            cache::RepoListing::capture(env.git, Some(env.cancel))
                 .map(|listing| Arc::new(cache::inputs::InputsSnapshot::from_listing(listing)))
         } else {
             None

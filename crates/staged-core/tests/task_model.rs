@@ -2498,3 +2498,64 @@ fn panicking_impure_resolver_calls_finished_before_rollback_and_unlock() {
         "RepoLock must be released after panic unwind"
     );
 }
+
+#[test]
+fn plan_observes_cancellation_during_final_task_materialization() {
+    struct CancelOnDropCallback {
+        cancel: CancelToken,
+    }
+
+    impl Drop for CancelOnDropCallback {
+        fn drop(&mut self) {
+            self.cancel.cancel();
+        }
+    }
+
+    impl TaskCallback for CancelOnDropCallback {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+
+    struct DroppingCallbackResolver {
+        cancel: CancelToken,
+    }
+
+    impl CommandResolver for DroppingCallbackResolver {
+        fn is_pure(&self) -> bool {
+            true
+        }
+
+        fn resolve(&self, _ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            Ok(vec![ResolvedTask::new(
+                "drop-cancels",
+                vec![vec![TaskAction::Callback {
+                    title: "cb".to_owned(),
+                    cwd: None,
+                    callback: Arc::new(CancelOnDropCallback {
+                        cancel: self.cancel.clone(),
+                    }),
+                }]],
+                vec!["a.txt".to_owned()],
+            )])
+        }
+    }
+
+    let repo = Repo::new("plan-cancel-during-materialize");
+    fs::write(repo.root.join("a.txt"), "changed\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let cancel = CancelToken::new();
+    let resolver = DroppingCallbackResolver {
+        cancel: cancel.clone(),
+    };
+    let plan = staged_core::plan(&repo.options(), &resolver, &cancel).unwrap();
+    assert!(
+        plan.cancelled,
+        "cancellation triggered while dropping resolved tasks during plan construction must report cancelled"
+    );
+    assert!(plan.tasks.is_empty());
+}

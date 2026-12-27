@@ -77,7 +77,7 @@ impl VaultedFile {
             #[cfg(windows)]
             self.is_symlink_dir,
         )?;
-        let status = restore_vaulted_no_overwrite(repo_root, &copy)?;
+        let status = restore_vaulted_no_overwrite(repo_root, &copy, false)?;
         Ok(matches!(status, RestoreStatus::Restored))
     }
 }
@@ -429,9 +429,12 @@ pub(super) fn move_entry_to_vault(src: &Path, dst: &Path) -> std::io::Result<()>
 }
 
 /// Restore a vaulted entry without overwriting any existing entry or obstructing ancestor.
+/// When `keep_vault_copy` is `true`, copies to a fresh inode instead of hard-linking and leaves
+/// `entry.vault_path` intact so an incomplete rollback preserves a complete vault.
 pub(super) fn restore_vaulted_no_overwrite(
     repo_root: &Path,
     entry: &VaultedFile,
+    keep_vault_copy: bool,
 ) -> std::io::Result<RestoreStatus> {
     if is_untracked_path_obstructed(repo_root, &entry.repo_path) {
         return Ok(RestoreStatus::Collided);
@@ -456,7 +459,9 @@ pub(super) fn restore_vaulted_no_overwrite(
             entry.is_symlink_dir,
         ) {
             Ok(()) => {
-                remove_vault_file(&entry.vault_path);
+                if !keep_vault_copy {
+                    remove_vault_file(&entry.vault_path);
+                }
                 return Ok(RestoreStatus::Restored);
             }
             Err(err) if is_obstruction_error(&err) => {
@@ -469,14 +474,15 @@ pub(super) fn restore_vaulted_no_overwrite(
 
     // On Windows, unlinking a hard-linked read-only vault file fails unless readonly is cleared,
     // which would clear readonly on the restored link too. Use atomic `create_new` copy for
-    // read-only regular files on Windows; use atomic `hard_link` everywhere else.
+    // read-only regular files on Windows or whenever keeping a separate vault copy; use atomic
+    // `hard_link` everywhere else.
     #[cfg(windows)]
     let prefer_copy =
         fs::symlink_metadata(&entry.vault_path).is_ok_and(|m| m.permissions().readonly());
     #[cfg(not(windows))]
     let prefer_copy = false;
 
-    if !prefer_copy {
+    if !prefer_copy && !keep_vault_copy {
         match fs::hard_link(&entry.vault_path, &abs) {
             Ok(()) => {
                 remove_vault_file(&entry.vault_path);
@@ -499,7 +505,9 @@ pub(super) fn restore_vaulted_no_overwrite(
         entry.is_symlink_dir,
     ) {
         Ok(()) => {
-            remove_vault_file(&entry.vault_path);
+            if !keep_vault_copy {
+                remove_vault_file(&entry.vault_path);
+            }
             Ok(RestoreStatus::Restored)
         }
         Err(err) if is_obstruction_error(&err) => {

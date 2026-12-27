@@ -74,40 +74,85 @@ pub fn ignored_cancellable(
 }
 
 fn run_tree_cancellable(
-    mut cmd: Command,
+    cmd: Command,
     stdin_bytes: Option<&[u8]>,
     stop: &AtomicBool,
     cancel: &CancelToken,
 ) -> Result<Output, String> {
+    run_tree_cancellable_with_limit(cmd, stdin_bytes, stop, cancel, usize::MAX)
+}
+
+fn spawn_limited<'scope, 'env, F, T>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    spawns_left: &mut usize,
+    f: F,
+) -> std::io::Result<thread::ScopedJoinHandle<'scope, T>>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    if *spawns_left == 0 {
+        return Err(std::io::Error::other("simulated thread spawn failure"));
+    }
+    *spawns_left -= 1;
+    thread::Builder::new().spawn_scoped(scope, f)
+}
+
+fn collect_pipe_output(
+    stream: &str,
+    joined: thread::Result<std::io::Result<Vec<u8>>>,
+) -> Result<Vec<u8>, String> {
+    joined
+        .map_err(|_| format!("Git {stream} reader thread panicked"))?
+        .map_err(|error| format!("failed to read Git {stream}: {error}"))
+}
+
+fn run_tree_cancellable_with_limit(
+    mut cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    stop: &AtomicBool,
+    cancel: &CancelToken,
+    mut spawns_left: usize,
+) -> Result<Output, String> {
     if stop.load(Ordering::Acquire) || cancel.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let mut tree =
+    let tree =
         ProcessTree::spawn(&mut cmd).map_err(|error| format!("cannot start Git: {error}"))?;
-    let stdin = tree.take_stdin();
-    let stdout = tree.take_stdout();
-    let stderr = tree.take_stderr();
 
     thread::scope(|scope| {
-        if let (Some(mut pipe), Some(bytes)) = (stdin, stdin_bytes) {
-            scope.spawn(move || {
-                let _ = pipe.write_all(bytes);
-            });
-        }
-        let out_handle = scope.spawn(move || {
+        // Keep `tree` owned inside the scope so any early return or panic kills and reaps Git
+        // (closing all child pipe ends) BEFORE `thread::scope` joins already-spawned pipe workers.
+        let mut tree = tree;
+        let stdin = tree.take_stdin();
+        let stdout = tree.take_stdout();
+        let stderr = tree.take_stderr();
+
+        let writer_handle = match (stdin, stdin_bytes) {
+            (Some(mut pipe), Some(bytes)) => Some(
+                spawn_limited(scope, &mut spawns_left, move || {
+                    let _ = pipe.write_all(bytes);
+                })
+                .map_err(|error| format!("cannot write Git stdin: {error}"))?,
+            ),
+            _ => None,
+        };
+        let out_handle = spawn_limited(scope, &mut spawns_left, move || {
             let mut buf = Vec::new();
             if let Some(mut reader) = stdout {
-                let _ = reader.read_to_end(&mut buf);
+                reader.read_to_end(&mut buf)?;
             }
-            buf
-        });
-        let err_handle = scope.spawn(move || {
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        })
+        .map_err(|error| format!("cannot read Git stdout: {error}"))?;
+        let err_handle = spawn_limited(scope, &mut spawns_left, move || {
             let mut buf = Vec::new();
             if let Some(mut reader) = stderr {
-                let _ = reader.read_to_end(&mut buf);
+                reader.read_to_end(&mut buf)?;
             }
-            buf
-        });
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        })
+        .map_err(|error| format!("cannot read Git stderr: {error}"))?;
 
         let started = Instant::now();
         let status = loop {
@@ -128,9 +173,15 @@ fn run_tree_cancellable(
                     .clamp(Duration::from_micros(200), Duration::from_millis(10)),
             );
         };
-        let stdout = out_handle.join().unwrap_or_default();
-        let stderr = err_handle.join().unwrap_or_default();
-        status.map(|status| Output {
+        let stdout = out_handle.join();
+        let stderr = err_handle.join();
+        if let Some(writer) = writer_handle {
+            let _ = writer.join();
+        }
+        let status = status?;
+        let stdout = collect_pipe_output("stdout", stdout)?;
+        let stderr = collect_pipe_output("stderr", stderr)?;
+        Ok(Output {
             status,
             stdout,
             stderr,
@@ -236,5 +287,85 @@ mod tests {
         assert!(error.starts_with("`git no-such-command` failed"), "{error}");
         // The rest is from Git, in the language of the user.
         assert_eq!(error.matches("no-such-command").count(), 2, "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pipe_thread_spawn_failure_kills_hung_child_instead_of_deadlocking() {
+        let stop = AtomicBool::new(false);
+        let cancel = CancelToken::new();
+        let big_stdin = vec![b'x'; 512 * 1024];
+
+        for (label, stdin_bytes, max_spawns) in [
+            ("stdout_started_stderr_failed", None, 1usize),
+            (
+                "stdin_and_stdout_started_stderr_failed",
+                Some(big_stdin.as_slice()),
+                2usize,
+            ),
+        ] {
+            let pid_file = std::env::temp_dir().join(format!(
+                "staged-cli-git-spawn-fail-{label}-{}.pid",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&pid_file);
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                &format!("echo $$ > '{}'; exec sleep 30", pid_file.display()),
+            ])
+            .stdin(if stdin_bytes.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+            let started = Instant::now();
+            let err = run_tree_cancellable_with_limit(cmd, stdin_bytes, &stop, &cancel, max_spawns)
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{label}: spawn failure hung instead of killing child"
+            );
+            assert!(
+                err.contains("simulated thread spawn failure"),
+                "{label}: unexpected error {err}"
+            );
+            if let Ok(pid_text) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = pid_text.trim().parse::<u32>()
+            {
+                let alive = Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                assert!(
+                    !alive,
+                    "{label}: hung child {pid} must be killed and reaped"
+                );
+            }
+            let _ = fs::remove_file(&pid_file);
+        }
+    }
+
+    #[test]
+    fn collect_pipe_output_propagates_read_errors_and_panics() {
+        let read_err =
+            collect_pipe_output("stdout", Ok(Err(std::io::Error::other("pipe read failed"))))
+                .unwrap_err();
+        assert!(read_err.contains("failed to read Git stdout"), "{read_err}");
+        assert!(read_err.contains("pipe read failed"), "{read_err}");
+
+        let panic_err = collect_pipe_output("stderr", Err(Box::new("boom"))).unwrap_err();
+        assert!(
+            panic_err.contains("Git stderr reader thread panicked"),
+            "{panic_err}"
+        );
+
+        let ok = collect_pipe_output("stdout", Ok(Ok(b"hello".to_vec()))).unwrap();
+        assert_eq!(ok, b"hello");
     }
 }

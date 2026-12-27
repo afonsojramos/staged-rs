@@ -103,7 +103,6 @@ impl GitSession {
         self.baseline.fingerprints = Some(map);
         // Last, because `git diff` can write the index to remember what it found on disk.
         self.baseline.index_checksum = index_checksum(&self.snapshot.index_file);
-        self.mark_worktree_touched();
         Ok(())
     }
 

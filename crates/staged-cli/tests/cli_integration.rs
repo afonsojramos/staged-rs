@@ -2492,12 +2492,13 @@ fn hung_background_discovery_git_is_killed_promptly_on_early_exit() {
     let _ = fs::remove_dir_all(&repo);
 }
 
-/// Regression test: Ctrl+C / SIGINT during a `--dry-run --cache` repository scan exits with code
-/// 130 and prints no plan output.
+/// Regression test: Ctrl+C / SIGINT during a `--dry-run --cache` repository scan kills the hung
+/// cache Git command promptly, exits with code 130, and prints no plan output.
 #[cfg(unix)]
 #[test]
 fn dry_run_signal_during_cache_scan_exits_130_without_plan() {
     use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
     let real_git = String::from_utf8_lossy(
         &Command::new("sh")
@@ -2517,7 +2518,7 @@ fn dry_run_signal_during_cache_scan_exits_130_without_plan() {
     fs::write(repo.join("a.txt"), "v2\n").unwrap();
     run_git(&repo, &["add", "a.txt"]);
 
-    let marker = repo.join(".git/cache-scan.started");
+    let pid_file = repo.join(".git/cache-scan.pid");
     let shim_bin = repo.join(".git/shim-bin");
     fs::create_dir_all(&shim_bin).unwrap();
     write_executable(
@@ -2526,12 +2527,12 @@ fn dry_run_signal_during_cache_scan_exits_130_without_plan() {
             "#!/bin/sh\n\
              case \"$*\" in\n\
                *\"for-each-ref\"*)\n\
-                 touch '{marker}'\n\
-                 sleep 0.25\n\
+                 echo $$ > '{pid_file}'\n\
+                 exec sleep 30\n\
                  ;;\n\
              esac\n\
              exec '{git}' \"$@\"\n",
-            marker = marker.display(),
+            pid_file = pid_file.display(),
             git = real_git
         ),
     );
@@ -2550,14 +2551,18 @@ fn dry_run_signal_during_cache_scan_exits_130_without_plan() {
         .spawn()
         .unwrap();
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !marker.exists() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "cache scan shim never started"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let scan_pid = loop {
+        if let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "cache scan shim never started");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let signalled_at = Instant::now();
     let pid = child.id().to_string();
     assert!(
         Command::new("kill")
@@ -2568,7 +2573,12 @@ fn dry_run_signal_during_cache_scan_exits_130_without_plan() {
     );
 
     let out = child.wait_with_output().unwrap();
+    let elapsed = signalled_at.elapsed();
     let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "cancelled --dry-run waited {elapsed:?} instead of killing cache Git command: {stderr}"
+    );
     assert_eq!(
         out.status.code(),
         Some(130),
@@ -2577,6 +2587,16 @@ fn dry_run_signal_during_cache_scan_exits_130_without_plan() {
     assert!(
         !stderr.contains("dry run"),
         "cancelled --dry-run must not print a plan: {stderr}"
+    );
+    let scan_alive = Command::new("kill")
+        .args(["-0", &scan_pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !scan_alive,
+        "cache scan Git child {scan_pid} must be killed and reaped on cancellation"
     );
     let _ = fs::remove_dir_all(&repo);
 }

@@ -397,6 +397,32 @@ impl Git {
         self.run_with_stdin(args, None)
     }
 
+    /// Run a git command and require exit code 0, returning stdout bytes. When `cancel` is `Some`
+    /// and signal shielding is not active, runs Git in a [`crate::exec::ProcessTree`] so
+    /// cancellation kills and reaps Git promptly instead of blocking in `wait_with_output()`.
+    pub(crate) fn run_cancellable(
+        &self,
+        args: &[&str],
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<u8>, GitError> {
+        let Some(cancel) = cancel else {
+            return self.run(args);
+        };
+        #[cfg(any(unix, windows))]
+        if self.shield.is_some() {
+            return self.run(args);
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled_git_error());
+        }
+        let mut cmd = self.build_cmd(args);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = output_tree_cancellable(cmd, cancel)?;
+        checked(args, output)
+    }
+
     /// Run a git command with optional stdin bytes and require exit code 0.
     pub(crate) fn run_with_stdin(
         &self,
@@ -456,6 +482,74 @@ impl Git {
             .trim_end_matches(['\r', '\n'])
             .to_owned())
     }
+}
+
+fn cancelled_git_error() -> GitError {
+    GitError::Spawn(std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "cancelled",
+    ))
+}
+
+fn output_tree_cancellable(mut cmd: Command, cancel: &CancelToken) -> Result<Output, GitError> {
+    if cancel.is_cancelled() {
+        return Err(cancelled_git_error());
+    }
+    let tree = crate::exec::ProcessTree::spawn(&mut cmd)?;
+    std::thread::scope(|scope| {
+        // Keep `tree` owned inside the scope so any early return or panic kills and reaps Git
+        // (closing all child pipe ends) before `thread::scope` joins already-spawned readers.
+        let mut tree = tree;
+        let stdout = tree.take_stdout();
+        let stderr = tree.take_stderr();
+
+        let out_handle = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let mut buf = Vec::new();
+            if let Some(mut reader) = stdout {
+                std::io::Read::read_to_end(&mut reader, &mut buf)?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        })?;
+        let err_handle = std::thread::Builder::new().spawn_scoped(scope, move || {
+            let mut buf = Vec::new();
+            if let Some(mut reader) = stderr {
+                std::io::Read::read_to_end(&mut reader, &mut buf)?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        })?;
+
+        let started = std::time::Instant::now();
+        let status = loop {
+            match tree.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = tree.kill();
+                    break Err(GitError::Spawn(error));
+                }
+            }
+            if cancel.is_cancelled() {
+                let _ = tree.kill();
+                break Err(cancelled_git_error());
+            }
+            std::thread::sleep((started.elapsed() / 10).clamp(
+                std::time::Duration::from_micros(200),
+                std::time::Duration::from_millis(10),
+            ));
+        };
+        let stdout = out_handle.join();
+        let stderr = err_handle.join();
+        let status = status?;
+        let stdout = stdout
+            .map_err(|_| GitError::Spawn(std::io::Error::other("git stdout reader panicked")))??;
+        let stderr = stderr
+            .map_err(|_| GitError::Spawn(std::io::Error::other("git stderr reader panicked")))??;
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
 }
 
 /// Stdout of a command that succeeded.

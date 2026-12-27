@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::interrupted::{AtRisk, Progress, Vaulted, delete_run_dir, now_nanos};
-use super::session::{GitSession, SessionPhase};
+use super::session::{GitSession, SessionPhase, WorktreeTouch};
 use super::vault::{
     RawEntryFingerprint, UNTRACKED_VAULT_DIR_NAME, VaultedFile, copy_entry_exact,
     raw_entry_fingerprint, remove_path_if_exists,
@@ -79,7 +79,7 @@ impl GitSession {
                     self.phase = SessionPhase::BackedUp {
                         backup: Box::new(backup),
                         hidden: None,
-                        worktree_touched: false,
+                        worktree_touch: WorktreeTouch::Untouched,
                     };
                     self.record_edits_at_risk(Vec::new(), Vec::new())?;
                 }

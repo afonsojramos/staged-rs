@@ -1,48 +1,137 @@
 use std::fmt::Write as _;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use staged_core::{Event, EventSink, RecoveryInfo, ResolveError, RollbackReason};
+use staged_core::{
+    Access, CacheStatus, Event, EventSink, RecoveryInfo, ResolveError, RollbackReason, RunPlan,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionKind {
+    Staged,
+    All,
+    Diff,
+}
+
+impl SelectionKind {
+    fn adjective(self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::All => "tracked",
+            Self::Diff => "changed",
+        }
+    }
+}
+
+struct BufferedOutput {
+    command: String,
+    exit_code: Option<i32>,
+    duration: Duration,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+#[derive(Default)]
+struct ReporterState {
+    buffered: Vec<BufferedOutput>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReporterOptions {
+    pub verbose: bool,
+    pub quiet: bool,
+    pub debug: bool,
+    pub colors: bool,
+}
 
 pub struct TerminalReporter {
     verbose: bool,
     quiet: bool,
     debug: bool,
+    colors: bool,
     started_at: Instant,
-    lock: Mutex<()>,
+    state: Mutex<ReporterState>,
 }
 
 impl TerminalReporter {
-    pub fn new(verbose: bool, quiet: bool, debug: bool) -> Self {
+    pub fn new(options: ReporterOptions) -> Self {
         Self {
-            verbose,
-            quiet,
-            debug,
+            verbose: options.verbose,
+            quiet: options.quiet,
+            debug: options.debug,
+            colors: options.colors,
             started_at: Instant::now(),
-            lock: Mutex::new(()),
+            state: Mutex::new(ReporterState::default()),
         }
     }
 
     fn debug_prefix(&self) -> String {
         if self.debug {
-            format!(
+            let text = format!(
                 "[+{:.1}ms] ",
                 self.started_at.elapsed().as_secs_f64() * 1000.0
-            )
+            );
+            style(&text, "2", self.colors)
         } else {
             String::new()
+        }
+    }
+
+    /// Flush any buffered command stdout/stderr blocks collected while tasks ran in parallel.
+    pub fn flush(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        flush_buffered(&mut state.buffered, self.quiet && !self.debug, self.colors);
+    }
+}
+
+fn style(text: &str, code: &str, colors: bool) -> String {
+    if colors {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_owned()
+    }
+}
+
+fn flush_buffered(buffered: &mut Vec<BufferedOutput>, quiet: bool, colors: bool) {
+    for entry in buffered.drain(..) {
+        if !quiet {
+            let failed = entry.exit_code != Some(0);
+            let ms = entry.duration.as_millis();
+            let header = if failed {
+                let mark = style("✖", "31", colors);
+                if let Some(code) = entry.exit_code {
+                    format!("{mark} `{}` (exit code {code}, {ms}ms):", entry.command)
+                } else {
+                    format!("{mark} `{}` (killed, {ms}ms):", entry.command)
+                }
+            } else {
+                let mark = style("✓", "32", colors);
+                format!("{mark} `{}` ({ms}ms):", entry.command)
+            };
+            say!("");
+            say!("{header}");
+        }
+        if !entry.stdout.is_empty() {
+            say!("{}", String::from_utf8_lossy(&entry.stdout).trim_end());
+        }
+        if !entry.stderr.is_empty() {
+            say!("{}", String::from_utf8_lossy(&entry.stderr).trim_end());
         }
     }
 }
 
 impl EventSink for TerminalReporter {
     fn on_event(&self, event: Event<'_>) {
-        let _guard = self
-            .lock
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pfx = self.debug_prefix();
         let show_info = !self.quiet || self.debug;
+        let c = self.colors;
 
         match event {
             Event::RepoInspected {
@@ -66,8 +155,9 @@ impl EventSink for TerminalReporter {
                 }
             }
             Event::InterruptedRunRestored { files } => {
+                let mark = style("↩", "33", c);
                 say!(
-                    "{pfx}↩ An earlier run did not finish. Restored the unstaged changes it had hidden: {}",
+                    "{pfx}{mark} An earlier run did not finish. Restored the unstaged changes it had hidden: {}",
                     shorten(files)
                 );
             }
@@ -78,13 +168,14 @@ impl EventSink for TerminalReporter {
                 files,
                 untracked_files,
             } => {
+                let mark = style("⚠", "33", c);
                 if files.is_empty() && untracked_files.is_empty() {
                     say!(
-                        "{pfx}⚠ An earlier run did not finish. Its backup may have changes that your files lack."
+                        "{pfx}{mark} An earlier run did not finish. Its backup may have changes that your files lack."
                     );
                 } else {
                     say!(
-                        "{pfx}⚠ An earlier run did not finish. Its backup has changes that differ from your files."
+                        "{pfx}{mark} An earlier run did not finish. Its backup has changes that differ from your files."
                     );
                 }
                 if !files.is_empty() {
@@ -113,19 +204,23 @@ impl EventSink for TerminalReporter {
             }
             Event::CacheUnavailable { reason } => {
                 if show_info {
-                    say!("{pfx}⚠ `--cache` is off for this run because {reason}.");
+                    let mark = style("⚠", "33", c);
+                    say!("{pfx}{mark} `--cache` is off for this run because {reason}.");
                 }
             }
             Event::InputsUnusable { label, reason, .. } => {
                 if show_info {
-                    say!("{pfx}⚠ {label} is never skipped: in `inputs`, {reason}.");
+                    let mark = style("⚠", "33", c);
+                    say!("{pfx}{mark} {label} is never skipped: in `inputs`, {reason}.");
                 }
             }
             Event::TaskCached {
                 label, file_count, ..
             } => {
                 if show_info {
-                    say!("{pfx}✓ {label} ({file_count} file(s), already passed)");
+                    let mark = style("✓", "32", c);
+                    let note = style(&format!("({file_count} file(s), already passed)"), "2", c);
+                    say!("{pfx}{mark} {label} {note}");
                 }
             }
             Event::BackupCreated { backup_ref } => {
@@ -151,7 +246,9 @@ impl EventSink for TerminalReporter {
                 label, file_count, ..
             } => {
                 if show_info {
-                    say!("{pfx}▶ {label} ({file_count} file(s))");
+                    let mark = style("▶", "36", c);
+                    let files = style(&format!("({file_count} file(s))"), "2", c);
+                    say!("{pfx}{mark} {label} {files}");
                 }
             }
             Event::CommandStarted {
@@ -186,31 +283,49 @@ impl EventSink for TerminalReporter {
                     let ms = duration.as_millis();
                     if failed {
                         if show_info {
+                            let mark = style("✖", "31", c);
                             // Without a code, a signal ended it, for example because another task
                             // failed.
                             if let Some(code) = exit_code {
-                                say!("{pfx}  ✖ `{command}` failed (exit code {code}, {ms}ms)");
+                                say!("{pfx}  {mark} `{command}` failed (exit code {code}, {ms}ms)");
                             } else {
-                                say!("{pfx}  ✖ `{command}` was killed ({ms}ms)");
+                                say!("{pfx}  {mark} `{command}` was killed ({ms}ms)");
                             }
                         }
                     } else if show_info {
-                        say!("{pfx}  ✓ `{command}` ({ms}ms)");
+                        let mark = style("✓", "32", c);
+                        say!("{pfx}  {mark} `{command}` ({ms}ms)");
                     }
-                    if !stdout.is_empty() {
-                        say!("{}", String::from_utf8_lossy(stdout).trim_end());
-                    }
-                    if !stderr.is_empty() {
-                        say!("{}", String::from_utf8_lossy(stderr).trim_end());
+                    if !stdout.is_empty() || !stderr.is_empty() {
+                        if self.debug {
+                            if !stdout.is_empty() {
+                                say!("{}", String::from_utf8_lossy(stdout).trim_end());
+                            }
+                            if !stderr.is_empty() {
+                                say!("{}", String::from_utf8_lossy(stderr).trim_end());
+                            }
+                        } else {
+                            // Buffer command bodies while parallel tasks run so output blocks do
+                            // not interleave with progress lines; flushed cleanly on completion.
+                            state.buffered.push(BufferedOutput {
+                                command: command.to_owned(),
+                                exit_code,
+                                duration,
+                                stdout: stdout.to_vec(),
+                                stderr: stderr.to_vec(),
+                            });
+                        }
                     }
                 }
             }
             Event::CommandSpawnFailed { command, error, .. } => {
-                say!("{pfx}  ✖ `{command}` failed to start: {error}");
+                let mark = style("✖", "31", c);
+                say!("{pfx}  {mark} `{command}` failed to start: {error}");
             }
             Event::CommandSkipped { command, .. } => {
                 if show_info {
-                    say!("{pfx}  ↓ {command}");
+                    let line = style(&format!("  ↓ {command}"), "2", c);
+                    say!("{pfx}{line}");
                 }
             }
             Event::TaskFinished {
@@ -222,30 +337,39 @@ impl EventSink for TerminalReporter {
                 if show_info {
                     let ms = duration.as_millis();
                     if success {
-                        say!("{pfx}✓ {label} ({ms}ms)");
+                        let mark = style("✓", "32", c);
+                        let time = style(&format!("({ms}ms)"), "2", c);
+                        say!("{pfx}{mark} {label} {time}");
                     } else {
-                        say!("{pfx}✖ {label} failed ({ms}ms)");
+                        let mark = style("✖", "31", c);
+                        let time = style(&format!("({ms}ms)"), "2", c);
+                        say!("{pfx}{mark} {label} failed {time}");
                     }
                 }
             }
-            Event::ResolverFailed { error } => match error {
-                ResolveError::Custom(message) => say!("{pfx}✖ {message}"),
-                error => say!("{pfx}✖ {error}"),
-            },
+            Event::ResolverFailed { error } => {
+                let mark = style("✖", "31", c);
+                match error {
+                    ResolveError::Custom(message) => say!("{pfx}{mark} {message}"),
+                    error => say!("{pfx}{mark} {error}"),
+                }
+            }
             Event::ApplyingChanges { targeted_count } => {
                 if show_info && (self.verbose || self.debug) {
                     say!("{pfx}staged: applying modifications across {targeted_count} file(s)");
                 }
             }
             Event::MergeConflict { recovery } => {
+                let mark = style("✖", "31", c);
                 say!(
-                    "{pfx}✖ Merge conflict restoring unstaged changes for: {}",
+                    "{pfx}{mark} Merge conflict restoring unstaged changes for: {}",
                     recovery.conflicted_files.join(", ")
                 );
                 print_recovery(recovery);
             }
             Event::RollbackStarted { reason } => {
                 if show_info {
+                    let mark = style("↩", "33", c);
                     let why = match reason {
                         RollbackReason::TaskFailed => "task failure",
                         RollbackReason::FailedOnChanges => "--fail-on-changes",
@@ -253,27 +377,106 @@ impl EventSink for TerminalReporter {
                         RollbackReason::Cancelled => "interrupted",
                         RollbackReason::ResolveFailed => "resolver failure",
                     };
-                    say!("{pfx}↩ Rolling back working tree and index ({why})...");
+                    say!("{pfx}{mark} Rolling back working tree and index ({why})...");
                 }
             }
             Event::RollbackFinished { preserved_recovery } => {
                 if show_info {
+                    let mark = style("↩", "33", c);
                     if preserved_recovery {
                         say!(
-                            "{pfx}↩ Restored original repository state (recovery patch preserved)."
+                            "{pfx}{mark} Restored original repository state (recovery patch preserved)."
                         );
                     } else {
-                        say!("{pfx}↩ Restored original repository state.");
+                        say!("{pfx}{mark} Restored original repository state.");
                     }
                 }
             }
-            Event::Completed { status, duration } if show_info && (self.verbose || self.debug) => {
-                say!(
-                    "{pfx}staged: completed with {status:?} in {}ms",
-                    duration.as_millis()
-                );
+            Event::Completed { status, duration } => {
+                flush_buffered(&mut state.buffered, self.quiet && !self.debug, c);
+                if show_info && (self.verbose || self.debug) {
+                    say!(
+                        "{pfx}staged: completed with {status:?} in {}ms",
+                        duration.as_millis()
+                    );
+                }
             }
             _ => {}
+        }
+    }
+}
+
+/// Render a non-destructive `--dry-run` / `--explain` execution plan.
+pub fn print_plan(plan: &RunPlan, selection: SelectionKind, verbose: bool, colors: bool) {
+    let kind = selection.adjective();
+    if plan.staged_files.is_empty() {
+        say!("staged: no {kind} files found.");
+        return;
+    }
+    if plan.impure_config {
+        let mark = style("⚠", "33", colors);
+        say!(
+            "{mark} Dry run skipped execution of dynamic JS/TS config functions ({} {kind} file(s)).",
+            plan.staged_files.len()
+        );
+        return;
+    }
+    if plan.tasks.is_empty() {
+        say!(
+            "staged: no {kind} files match any configured task ({} {kind} file(s)).",
+            plan.staged_files.len()
+        );
+        return;
+    }
+    say!(
+        "staged: dry run ({} {kind} file(s), {} task(s)):",
+        plan.staged_files.len(),
+        plan.tasks.len()
+    );
+    for task in &plan.tasks {
+        let access = match task.access {
+            Access::Writes => "fix",
+            Access::Reads => "check",
+            Access::Unknown => "unknown",
+        };
+        let badge = match task.cache_status {
+            CacheStatus::Hit => style(" [cached]", "32", colors),
+            CacheStatus::Recheck => style(" [cached unless inputs change]", "33", colors),
+            CacheStatus::PendingHide => style(" [cache checked after hiding]", "2", colors),
+            CacheStatus::Miss | _ => String::new(),
+        };
+        let label = style(&task.label, "1", colors);
+        let meta = style(
+            &format!("[{access}, {} file(s)]", task.files.len()),
+            "2",
+            colors,
+        );
+        say!("  {label} {meta}{badge}");
+        if !task.waits_for.is_empty() {
+            let deps: Vec<&str> = task
+                .waits_for
+                .iter()
+                .filter_map(|&idx| plan.tasks.get(idx).map(|dep| dep.label.as_str()))
+                .collect();
+            if !deps.is_empty() {
+                say!("    waits for: {}", deps.join(", "));
+            }
+        }
+        let files_display = if verbose {
+            task.files.join(", ")
+        } else {
+            shorten(&task.files)
+        };
+        say!("    files: {files_display}");
+        for step in &task.commands {
+            if step.len() == 1 {
+                say!("    $ {}", step[0]);
+            } else {
+                say!("    parallel:");
+                for cmd in step {
+                    say!("      $ {cmd}");
+                }
+            }
         }
     }
 }

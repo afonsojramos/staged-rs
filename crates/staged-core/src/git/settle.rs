@@ -425,7 +425,7 @@ mod tests {
         fs::write(dir.join("sub/third.txt"), "third\n").unwrap();
 
         let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
-        let snap = inspect_staged(repo_root, git_dir, &dir, None, true).unwrap();
+        let snap = inspect_staged(repo_root, git_dir, &dir, None, true, false).unwrap();
         let lock = RepoLock::acquire(&snap.git_dir).unwrap();
         let options = RunOptions {
             hide_all: true,

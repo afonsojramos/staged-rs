@@ -40,7 +40,7 @@ pub use crate::resolver::{
     CallbackResult, CommandResolver, CommandSpec, CompiledPatterns, FilePatterns, ResolveContext,
     ResolveError, ResolvedTask, StaticRule, StaticRules, TaskAction, TaskCallback,
 };
-pub use crate::run::run;
+pub use crate::run::{CacheStatus, PlannedTask, RunPlan, clear_cache, plan, run};
 pub use crate::scheduler::TaskResult;
 
 /// Cancels a run. The CLI does this on SIGINT, SIGTERM, or SIGHUP, and an embedding host does it from

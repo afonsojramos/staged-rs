@@ -364,12 +364,16 @@ pub(crate) fn inspect_staged(
     cwd: &Path,
     diff_filter: Option<&str>,
     include_untracked: bool,
+    no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
 
     let mut git = Git::new(&repo_root);
     if let Some(ref idx) = explicit_index_env {
         git = git.with_index(idx);
+    }
+    if no_optional_locks {
+        git = git.with_no_optional_locks();
     }
 
     // Three independent reads, so run them at once. The staged modes are needed only when files
@@ -448,6 +452,7 @@ pub(crate) fn inspect_all(
     repo_root: PathBuf,
     git_dir: PathBuf,
     cwd: &Path,
+    no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let list = ["ls-files", "--full-name", "--stage", "-z"];
     let mut snapshot = inspect_listed(
@@ -456,6 +461,7 @@ pub(crate) fn inspect_all(
         cwd,
         &list,
         parse_ls_files_regular_stage_z,
+        no_optional_locks,
     )?;
     snapshot.status = snapshot.status.merged()?;
     // Tasks would fail on a file that is not there. Hiding brings back one that is partially staged.
@@ -473,11 +479,19 @@ pub(crate) fn inspect_diff(
     cwd: &Path,
     diff_args: &[String],
     diff_filter: &str,
+    no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let filter_flag = format!("--diff-filter={}", diff_filter.trim());
     let mut args: Vec<&str> = vec!["diff", "--raw", "-z", &filter_flag];
     args.extend(diff_args.iter().map(String::as_str));
-    inspect_listed(repo_root, git_dir, cwd, &args, parse_git_diff_raw_z)
+    inspect_listed(
+        repo_root,
+        git_dir,
+        cwd,
+        &args,
+        parse_git_diff_raw_z,
+        no_optional_locks,
+    )
 }
 
 /// Inspect the repository, with the files that the Git command `list` prints.
@@ -487,11 +501,15 @@ fn inspect_listed(
     cwd: &Path,
     list: &[&str],
     parse: impl Fn(&[u8]) -> Result<Vec<String>, GitError>,
+    no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
     let mut git = Git::new(&repo_root);
     if let Some(ref idx) = explicit_index_env {
         git = git.with_index(idx);
+    }
+    if no_optional_locks {
+        git = git.with_no_optional_locks();
     }
 
     let (head_oid, raw_status, raw_files) = thread::scope(|scope| {
@@ -707,10 +725,16 @@ fn parse_porcelain_z(
 }
 
 /// Untracked files that Git does not ignore, for a snapshot that has none yet.
-pub(crate) fn list_untracked(snapshot: &RepoSnapshot) -> Result<Vec<String>, GitError> {
+pub(crate) fn list_untracked(
+    snapshot: &RepoSnapshot,
+    no_optional_locks: bool,
+) -> Result<Vec<String>, GitError> {
     let mut git = Git::new(&snapshot.repo_root);
     if let Some(ref index) = snapshot.explicit_index_env {
         git = git.with_index(index);
+    }
+    if no_optional_locks {
+        git = git.with_no_optional_locks();
     }
     let status = read_status(&git, true)?;
     let paths = Paths::new(&snapshot.repo_root, &snapshot.repo_root);

@@ -10,6 +10,7 @@ use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use crate::cache::Store;
 use crate::cache::plan::{CachePlan, hidden_paths};
 use crate::exec::{DEFAULT_MAX_ARG_LENGTH, ExecContext};
 use crate::git::changes::TaskChanges;
@@ -19,10 +20,179 @@ use crate::git::session::GitSession;
 use crate::git::settle::{OnConflict, Settled, Staging};
 use crate::git::{Git, GitError};
 use crate::{
-    CancelToken, CommandResolver, EngineError, Event, EventSink, RecoveryInfo, ResolveContext,
-    ResolveError, ResolvedTask, RollbackReason, RunOptions, RunOutcome, RunStatus, StagedFile,
-    TaskResult, resolver, scheduler,
+    Access, CancelToken, CommandResolver, EngineError, Event, EventSink, NoopEventSink,
+    RecoveryInfo, ResolveContext, ResolveError, ResolvedTask, RollbackReason, RunOptions,
+    RunOutcome, RunStatus, StagedFile, TaskResult, resolver, scheduler,
 };
+
+/// Whether a planned task will be skipped by the cache during execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CacheStatus {
+    /// No recorded pass (or caching is off); the task will run.
+    Miss,
+    /// Will be skipped without running.
+    Hit,
+    /// Matches a recorded pass now, but execution will re-check its `inputs` digest after earlier
+    /// tasks run (for example, if a fixer modifies an input file).
+    Recheck,
+    /// One or more `inputs` are obscured by unstaged or untracked edits that will be hidden before
+    /// tasks run; execution will check the cache after hiding.
+    PendingHide,
+}
+
+/// One task in a [`RunPlan`] returned by [`plan()`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PlannedTask {
+    pub task_index: usize,
+    pub label: String,
+    pub access: Access,
+    /// Repo-relative paths (with forward slashes) matched by this rule.
+    pub files: Vec<String>,
+    /// Command titles grouped by sequential step; commands inside one step run in parallel.
+    pub commands: Vec<Vec<String>>,
+    /// Task indexes that must finish before this task starts (DAG dependency order).
+    pub waits_for: Vec<usize>,
+    /// Whether this task will be skipped by the cache or re-checked at runtime.
+    pub cache_status: CacheStatus,
+}
+
+/// Non-destructive execution plan produced by [`plan()`] (`--dry-run` / `--explain`).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct RunPlan {
+    pub repo_root: PathBuf,
+    pub staged_files: Vec<StagedFile>,
+    /// True when the resolver needs to execute dynamic config code (skipped during dry-run).
+    pub impure_config: bool,
+    pub tasks: Vec<PlannedTask>,
+}
+
+/// Remove the worktree's cached task results while holding the repository run lock.
+/// Returns `true` if a cache file existed and was removed.
+pub fn clear_cache(cwd: &Path, repo_root: Option<&Path>) -> Result<bool, GitError> {
+    let search_dir = repo_root.unwrap_or(cwd);
+    let (_repo_root, git_dir) = inspect::resolve_repo_paths(search_dir)?;
+    let _lock = RepoLock::acquire(&git_dir)?;
+    Ok(Store::clear(&git_dir)?)
+}
+
+/// Inspect the repository and compute which tasks would run, in what dependency order, and which
+/// would be skipped by the cache, without creating backups, hiding files, or running commands.
+pub fn plan(options: &RunOptions, resolver: &dyn CommandResolver) -> Result<RunPlan, EngineError> {
+    let search_dir = options.repo_root.as_deref().unwrap_or(&options.cwd);
+    let (repo_root, git_dir) = inspect::resolve_repo_paths(search_dir)?;
+    let lock = RepoLock::acquire(&git_dir)?;
+    resolver.started(&repo_root);
+
+    let snapshot = inspect_repo(options, repo_root, git_dir, true)?;
+    let repo_root_out = snapshot.repo_root.clone();
+    let staged_files_out = snapshot.status.staged_files.clone();
+    if staged_files_out.is_empty() {
+        return Ok(RunPlan {
+            repo_root: repo_root_out,
+            staged_files: staged_files_out,
+            impure_config: false,
+            tasks: Vec::new(),
+        });
+    }
+
+    let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
+    let cancel = CancelToken::new();
+    let is_merged = snapshot.status.unmerged.is_empty();
+    let session = GitSession::begin_read_only(snapshot, lock, options, &cancel);
+    let hidden = if is_merged {
+        hidden_paths(options, &session)
+    } else {
+        Vec::new()
+    };
+    let ctx = ResolveContext {
+        repo_root: &session.snapshot().repo_root,
+        cwd: &options.cwd,
+        staged_files: &session.snapshot().status.staged_files,
+        max_arg_length,
+        hidden: &hidden,
+        hides_untracked: options.hide_all,
+    };
+
+    if !resolver.is_pure_for(&ctx) {
+        resolver.finished(true)?;
+        return Ok(RunPlan {
+            repo_root: repo_root_out,
+            staged_files: staged_files_out,
+            impure_config: true,
+            tasks: Vec::new(),
+        });
+    }
+
+    let planned = resolver.resolve(&ctx)?;
+    resolver.finished(true)?;
+    if planned.is_empty() {
+        return Ok(RunPlan {
+            repo_root: repo_root_out,
+            staged_files: staged_files_out,
+            impure_config: false,
+            tasks: Vec::new(),
+        });
+    }
+
+    let cache_plan = CachePlan::new(options, &session, &planned, max_arg_length, &NoopEventSink);
+    let all_cached = cache_plan.all_cached();
+    let mut waits_for = vec![Vec::new(); planned.len()];
+    for (producer, node) in cache_plan.order.iter().enumerate() {
+        for &dependent in &node.dependents {
+            waits_for[dependent].push(producer);
+        }
+    }
+
+    let tasks = planned
+        .into_iter()
+        .enumerate()
+        .map(|(task_index, task)| {
+            let cache_status = if cache_plan.cached.get(task_index).copied().unwrap_or(false) {
+                if all_cached || task.skippable_by().is_none() {
+                    CacheStatus::Hit
+                } else {
+                    CacheStatus::Recheck
+                }
+            } else if cache_plan
+                .deferred_by_hidden
+                .get(task_index)
+                .copied()
+                .unwrap_or(false)
+            {
+                CacheStatus::PendingHide
+            } else {
+                CacheStatus::Miss
+            };
+            PlannedTask {
+                task_index,
+                label: task.label,
+                access: task.access,
+                files: task.files,
+                commands: task
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        step.iter()
+                            .map(|action| action.title().to_owned())
+                            .collect()
+                    })
+                    .collect(),
+                waits_for: std::mem::take(&mut waits_for[task_index]),
+                cache_status,
+            }
+        })
+        .collect();
+
+    Ok(RunPlan {
+        repo_root: repo_root_out,
+        staged_files: staged_files_out,
+        impure_config: false,
+        tasks,
+    })
+}
 
 /// Execute the full staged-file task pipeline.
 pub fn run(
@@ -40,7 +210,7 @@ pub fn run(
     report_interrupted_runs(&lock, &repo_root, &git_dir, sink);
     resolver.started(&repo_root);
 
-    let snapshot = inspect_repo(options, repo_root, git_dir)?;
+    let snapshot = inspect_repo(options, repo_root, git_dir, false)?;
     sink.on_event(Event::RepoInspected {
         staged_count: snapshot.status.staged_files.len(),
         partial_count: snapshot.status.partially_staged.len(),
@@ -71,19 +241,34 @@ fn inspect_repo(
     options: &RunOptions,
     repo_root: PathBuf,
     git_dir: PathBuf,
+    no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let cwd = &options.cwd;
     let filter = options.diff_filter.as_deref();
     let mut snapshot = if options.all {
-        inspect::inspect_all(repo_root, git_dir, cwd)?
+        inspect::inspect_all(repo_root, git_dir, cwd, no_optional_locks)?
     } else if let Some(range) = &options.diff {
         let range = resolver::split_shell_words(range);
-        inspect::inspect_diff(repo_root, git_dir, cwd, &range, filter.unwrap_or("ACMR"))?
+        inspect::inspect_diff(
+            repo_root,
+            git_dir,
+            cwd,
+            &range,
+            filter.unwrap_or("ACMR"),
+            no_optional_locks,
+        )?
     } else {
-        inspect::inspect_staged(repo_root, git_dir, cwd, filter, options.hide_all)?
+        inspect::inspect_staged(
+            repo_root,
+            git_dir,
+            cwd,
+            filter,
+            options.hide_all,
+            no_optional_locks,
+        )?
     };
     if options.hide_all && (options.all || options.diff.is_some()) {
-        snapshot.status.untracked_files = inspect::list_untracked(&snapshot)?;
+        snapshot.status.untracked_files = inspect::list_untracked(&snapshot, no_optional_locks)?;
     }
     // Git can neither back up, hide, nor stage anything next to a file with conflicts.
     if options.stash || options.hide_unstaged || options.hide_all {

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
@@ -23,6 +24,114 @@ pub fn is_js_config_path(path: &Path) -> bool {
             e.to_ascii_lowercase().as_str(),
             "js" | "mjs" | "cjs" | "ts" | "mts" | "cts"
         )
+    })
+}
+
+/// TypeScript config extensions that require native type stripping when executed in Node.js.
+pub(crate) fn is_ts_config_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ts" | "mts" | "cts"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TsNodeMode {
+    Native,
+    ExperimentalFlag,
+    Unsupported,
+}
+
+fn parse_node_version(raw: &str) -> Option<(u32, u32)> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
+/// Node.js strips TypeScript types by default starting in 22.18.0 and 23.6.0 (and all 24.x+).
+/// Releases 22.6..=22.17 and 23.0..=23.5 need `--experimental-strip-types`. Older releases cannot
+/// import `.ts` files directly.
+fn ts_node_mode((major, minor): (u32, u32)) -> TsNodeMode {
+    match (major, minor) {
+        (24.., _) | (23, 6..) | (22, 18..) => TsNodeMode::Native,
+        (23, 0..=5) | (22, 6..=17) => TsNodeMode::ExperimentalFlag,
+        _ => TsNodeMode::Unsupported,
+    }
+}
+
+const NODE_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn probe_node_version(cancel: &CancelToken) -> Result<Option<(u32, u32)>, String> {
+    probe_node_version_with(OsStr::new("node"), NODE_VERSION_TIMEOUT, cancel)
+}
+
+/// Run `<program> --version` in a cancellable, time-bounded [`ProcessTree`] so a stalled Node
+/// launcher never blocks rollback after cancellation.
+fn probe_node_version_with(
+    program: &OsStr,
+    timeout: Duration,
+    cancel: &CancelToken,
+) -> Result<Option<(u32, u32)>, String> {
+    if cancel.is_cancelled() {
+        return Err("interrupted while checking Node.js version".to_owned());
+    }
+    let mut command = Command::new(program);
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut tree) = ProcessTree::spawn(&mut command) else {
+        return Ok(None);
+    };
+    let stdout = tree.child().stdout.take();
+    let started = Instant::now();
+
+    thread::scope(|scope| {
+        let mut tree = tree;
+        let out_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut reader) = stdout {
+                let mut chunk = [0u8; 256];
+                while buf.len() < 1024 {
+                    match reader.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let keep = n.min(1024 - buf.len());
+                            buf.extend_from_slice(&chunk[..keep]);
+                        }
+                    }
+                }
+            }
+            buf
+        });
+
+        let status = loop {
+            match tree.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = tree.kill();
+                    return Ok(None);
+                }
+            }
+            if cancel.is_cancelled() {
+                let _ = tree.kill();
+                return Err("interrupted while checking Node.js version".to_owned());
+            }
+            if started.elapsed() >= timeout {
+                let _ = tree.kill();
+                return Err("timed out while checking `node --version`".to_owned());
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        let bytes = out_handle.join().unwrap_or_default();
+        if !status.success() {
+            return Ok(None);
+        }
+        Ok(parse_node_version(&String::from_utf8_lossy(&bytes)))
     })
 }
 
@@ -492,9 +601,47 @@ struct Node {
 }
 
 impl Node {
-    /// Starts Node.js, which `config` needs.
-    fn start(config: &Path, options: &LoadOptions) -> Result<Arc<Self>, ConfigError> {
+    /// Starts Node.js, which `config` needs. When `require_ts` is set, TypeScript stripping must
+    /// be available; when only `hint_ts` is set, enable `--experimental-strip-types` proactively if
+    /// supported without failing JS-only batches on Node < 22.6.
+    fn start(
+        config: &Path,
+        require_ts: bool,
+        hint_ts: bool,
+        options: &LoadOptions,
+    ) -> Result<(Arc<Self>, bool), ConfigError> {
         let mut command = Command::new("node");
+        let mut ts_enabled = false;
+        if require_ts || hint_ts {
+            let version =
+                probe_node_version(&options.cancel).map_err(|message| ConfigError::Parse {
+                    path: config.to_path_buf(),
+                    message,
+                })?;
+            if let Some(version) = version {
+                match ts_node_mode(version) {
+                    TsNodeMode::Native => {
+                        ts_enabled = true;
+                    }
+                    TsNodeMode::ExperimentalFlag => {
+                        command.arg("--experimental-strip-types");
+                        ts_enabled = true;
+                    }
+                    TsNodeMode::Unsupported => {
+                        if require_ts {
+                            return Err(ConfigError::Parse {
+                                path: config.to_path_buf(),
+                                message: format!(
+                                    "loading a dynamic TypeScript config requires Node.js >= 22.6 \
+                                     (found v{}.{}); upgrade Node.js or use a data-only config",
+                                    version.0, version.1
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
         command
             .args(["--input-type=module", "-e", JS_BRIDGE_SCRIPT, "--"])
             .arg(if options.check { "check" } else { "fix" })
@@ -561,16 +708,19 @@ impl Node {
             }
         });
 
-        Ok(Arc::new(Self {
-            stdin: Mutex::new(tree.child().stdin.take()),
-            tree: Mutex::new(Some(tree)),
-            pending,
-            next_req_id: AtomicU64::new(1),
-            printed,
-            stderr: Mutex::new(Some(stderr)),
-            cancel: options.cancel.clone(),
-            quiet: options.quiet,
-        }))
+        Ok((
+            Arc::new(Self {
+                stdin: Mutex::new(tree.child().stdin.take()),
+                tree: Mutex::new(Some(tree)),
+                pending,
+                next_req_id: AtomicU64::new(1),
+                printed,
+                stderr: Mutex::new(Some(stderr)),
+                cancel: options.cancel.clone(),
+                quiet: options.quiet,
+            }),
+            ts_enabled,
+        ))
     }
 
     /// Loads configs, all at the same time.
@@ -761,11 +911,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+struct StartedNode {
+    node: Arc<Node>,
+    ts_enabled: bool,
+}
+
 /// Runs the JavaScript configs of a run. Like lint-staged, this uses one process, whose working
 /// directory is the one of `staged`.
 pub struct Programs {
     options: LoadOptions,
-    node: OnceLock<Arc<Node>>,
+    node: OnceLock<StartedNode>,
+    ts_node: OnceLock<Arc<Node>>,
 }
 
 impl Programs {
@@ -773,6 +929,7 @@ impl Programs {
         Self {
             options,
             node: OnceLock::new(),
+            ts_node: OnceLock::new(),
         }
     }
 
@@ -783,17 +940,46 @@ impl Programs {
         paths: &[&Path],
         ctx: &ResolveContext<'_>,
     ) -> Result<Vec<Result<LoadedConfig, ConfigError>>, ConfigError> {
+        self.load_with_ts_hint(paths, false, ctx)
+    }
+
+    /// Like [`Self::load`], with `ts_hint` signaling that later batches in the same run may load
+    /// TypeScript configs so the shared Node process starts with type stripping enabled when
+    /// supported.
+    pub fn load_with_ts_hint(
+        &self,
+        paths: &[&Path],
+        ts_hint: bool,
+        ctx: &ResolveContext<'_>,
+    ) -> Result<Vec<Result<LoadedConfig, ConfigError>>, ConfigError> {
         let Some(first) = paths.first() else {
             return Ok(Vec::new());
         };
         if let Some(hidden) = paths.iter().find(|path| !path.is_file()) {
             return Err(ConfigError::Hidden(hidden.to_path_buf()));
         }
-        let node = if let Some(node) = self.node.get() {
-            node
+        let ts_config = paths.iter().copied().find(|path| is_ts_config_path(path));
+        let node: &Arc<Node> = if let Some(started) = self.node.get() {
+            if let Some(ts_path) = ts_config
+                && !started.ts_enabled
+            {
+                if let Some(ts_node) = self.ts_node.get() {
+                    ts_node
+                } else {
+                    let (ts_node, _) = Node::start(ts_path, true, true, &self.options)?;
+                    self.ts_node.get_or_init(|| ts_node)
+                }
+            } else {
+                &started.node
+            }
         } else {
-            let node = Node::start(first, &self.options)?;
-            self.node.get_or_init(|| node)
+            let start_for = ts_config.unwrap_or(first);
+            let (node, ts_enabled) =
+                Node::start(start_for, ts_config.is_some(), ts_hint, &self.options)?;
+            &self
+                .node
+                .get_or_init(|| StartedNode { node, ts_enabled })
+                .node
         };
         let loaded = node.load(paths).into_iter().map(|config| match config {
             Ok(config) => Ok(LoadedConfig::from(config)),
@@ -814,19 +1000,36 @@ impl Programs {
 
     /// No config has to load any more, and none of them has functions.
     pub fn end(&self) {
-        if let Some(node) = self.node.get() {
-            node.end();
+        if let Some(started) = self.node.get() {
+            started.node.end();
+        }
+        if let Some(ts_node) = self.ts_node.get() {
+            ts_node.end();
         }
     }
 
     /// See [`CommandResolver::finished`].
     pub fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
-        match self.node.get() {
-            Some(node) if succeeded => node.finish().map_err(ResolveError::Custom),
-            Some(node) => {
+        let mut first_err = None;
+        for node in self
+            .node
+            .get()
+            .map(|started| &started.node)
+            .into_iter()
+            .chain(self.ts_node.get())
+        {
+            if succeeded {
+                if let Err(err) = node.finish()
+                    && first_err.is_none()
+                {
+                    first_err = Some(ResolveError::Custom(err));
+                }
+            } else {
                 node.kill();
-                Ok(())
             }
+        }
+        match first_err {
+            Some(err) => Err(err),
             None => Ok(()),
         }
     }
@@ -1066,5 +1269,77 @@ pub fn js_path(path: &Path) -> String {
         path.replace('\\', "/")
     } else {
         path.into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_node_versions_and_selects_ts_strip_mode() {
+        assert_eq!(parse_node_version("v20.19.0\n"), Some((20, 19)));
+        assert_eq!(parse_node_version("v22.6.0"), Some((22, 6)));
+        assert_eq!(parse_node_version("v22.18.0"), Some((22, 18)));
+        assert_eq!(parse_node_version("v23.5.0"), Some((23, 5)));
+        assert_eq!(parse_node_version("v23.6.0"), Some((23, 6)));
+        assert_eq!(parse_node_version("v24.1.2"), Some((24, 1)));
+        assert_eq!(parse_node_version("not-a-version"), None);
+
+        assert_eq!(ts_node_mode((20, 19)), TsNodeMode::Unsupported);
+        assert_eq!(ts_node_mode((22, 5)), TsNodeMode::Unsupported);
+        assert_eq!(ts_node_mode((22, 6)), TsNodeMode::ExperimentalFlag);
+        assert_eq!(ts_node_mode((22, 17)), TsNodeMode::ExperimentalFlag);
+        assert_eq!(ts_node_mode((22, 18)), TsNodeMode::Native);
+        assert_eq!(ts_node_mode((23, 0)), TsNodeMode::ExperimentalFlag);
+        assert_eq!(ts_node_mode((23, 5)), TsNodeMode::ExperimentalFlag);
+        assert_eq!(ts_node_mode((23, 6)), TsNodeMode::Native);
+        assert_eq!(ts_node_mode((24, 0)), TsNodeMode::Native);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_node_version_respects_cancellation_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("staged-node-probe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("fake-node");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = CancelToken::new();
+        let cancel_bg = cancel.clone();
+        let started = Instant::now();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            cancel_bg.cancel();
+        });
+        let err = probe_node_version_with(script.as_os_str(), Duration::from_secs(10), &cancel)
+            .unwrap_err();
+        assert!(err.contains("interrupted"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancelled probe took too long: {:?}",
+            started.elapsed()
+        );
+
+        let started = Instant::now();
+        let err = probe_node_version_with(
+            script.as_os_str(),
+            Duration::from_millis(80),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timed-out probe took too long: {:?}",
+            started.elapsed()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

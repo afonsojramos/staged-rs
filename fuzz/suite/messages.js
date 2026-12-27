@@ -29,17 +29,18 @@ const MEANINGS = [
 ];
 
 const TIME = /^\[\+[\d.]+ms\] /;
+const ANSI = /\x1b\[[0-9;]*m/g;
 
 /** @param {string} output of staged */
 export const translate = (output) =>
 	output
 		.split('\n')
 		.flatMap((line) => {
-			const text = line.replace(TIME, '');
+			const text = line.replace(ANSI, '').replace(TIME, '');
 			const meanings = MEANINGS.flatMap(([words, meaning]) => {
 				const found = words.exec(text);
 				return found ? [meaning(...found.slice(1))] : [];
 			});
-			return [text, ...meanings];
+			return [line, ...meanings];
 		})
 		.join('\n');

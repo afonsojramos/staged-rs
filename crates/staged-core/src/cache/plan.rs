@@ -16,6 +16,8 @@ pub(crate) struct CachePlan {
     /// Per task: its digest in that state, or `None` when it is not remembered that way.
     keys: Vec<Option<String>>,
     pub cached: Vec<bool>,
+    /// Per task: `inputs` lookup could not complete before hiding unstaged/untracked edits.
+    pub deferred_by_hidden: Vec<bool>,
     pub order: Vec<scheduler::DagNode>,
 }
 
@@ -33,6 +35,7 @@ impl CachePlan {
             state: None,
             keys: vec![None; tasks.len()],
             cached: vec![false; tasks.len()],
+            deferred_by_hidden: vec![false; tasks.len()],
             order: scheduler::plan_order(tasks),
         };
         let needs_state = tasks.iter().any(|task| task.skippable_by().is_none());
@@ -58,14 +61,19 @@ impl CachePlan {
             hidden.iter().chain(untracked).map(String::as_str).collect()
         };
         if let Some(inputs) = plan.inputs_cache(options, session, max_arg_length) {
-            let cached: Vec<bool> = tasks
-                .iter()
-                .map(|task| {
-                    let key = inputs.key(task, &not_visible);
-                    key.is_ok_and(|key| inputs.passed_before(&key))
-                })
-                .collect();
+            let mut cached = vec![false; tasks.len()];
+            let mut deferred = vec![false; tasks.len()];
+            for (index, task) in tasks.iter().enumerate() {
+                match inputs.key(task, &not_visible) {
+                    Ok(key) => cached[index] = inputs.passed_before(&key),
+                    Err(cache::inputs::NoDigest::BlockedByHidden) => {
+                        deferred[index] = true;
+                    }
+                    Err(_) => {}
+                }
+            }
             plan.cached = cached;
+            plan.deferred_by_hidden = deferred;
         }
         if let Some(state) = &plan.state {
             for (index, task) in tasks.iter().enumerate() {
@@ -165,7 +173,7 @@ impl CachePlan {
         let Some(state) = &self.state else {
             // Something that earlier passes did not depend on may be broken now.
             if any_failed && options.cache == CacheMode::Off {
-                cache::Store::clear(&session.snapshot().git_dir);
+                let _ = cache::Store::clear(&session.snapshot().git_dir);
             } else if any_failed {
                 self.store.forget_states();
             }

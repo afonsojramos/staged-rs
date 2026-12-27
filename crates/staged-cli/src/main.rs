@@ -68,7 +68,7 @@ use staged_core::{CacheMode, CancelToken, CommandResolver, RunOptions, RunStatus
 use crate::config::{LoadOptions, load_explicit_config};
 use crate::discovery::DiscoveredConfigResolver;
 use crate::js_config::ExplicitProgramResolver;
-use crate::reporter::TerminalReporter;
+use crate::reporter::{ReporterOptions, TerminalReporter};
 
 #[derive(Debug, Clone)]
 enum ConcurrentArg {
@@ -161,6 +161,14 @@ struct Cli {
     /// Skip nothing, not even rules with unchanged `inputs`. A failure forgets all passes.
     #[arg(long = "no-cache")]
     no_cache: bool,
+
+    /// Delete this worktree's cached task results and exit.
+    #[arg(long = "clear-cache", conflicts_with = "dry_run")]
+    clear_cache: bool,
+
+    /// Print the matched files, task order, and cache status without running tasks or modifying Git.
+    #[arg(long = "dry-run", alias = "explain", conflicts_with = "clear_cache")]
+    dry_run: bool,
 
     /// Run all tasks to completion even if one fails before rolling back.
     #[arg(long = "continue-on-error", overrides_with = "no_continue_on_error")]
@@ -276,7 +284,7 @@ fn main() -> ExitCode {
         None => match std::env::current_dir() {
             Ok(dir) => dir,
             Err(err) => {
-                if !cli.quiet {
+                if !cli.quiet && !cli.dry_run {
                     say!("staged: failed to determine current directory: {err}");
                 }
                 return ExitCode::from(1);
@@ -293,6 +301,27 @@ fn main() -> ExitCode {
         cancel_for_signal.cancel();
     });
     signals::keep_ignored(&ignored);
+
+    let effective_cwd = cwd;
+
+    if cli.clear_cache {
+        return match staged_core::clear_cache(&effective_cwd, cli.repo_root.as_deref()) {
+            Ok(cleared) => {
+                if !cli.quiet {
+                    if cleared {
+                        say!("staged: cleared worktree cache.");
+                    } else {
+                        say!("staged: no cache file to clear.");
+                    }
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                say!("staged: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
 
     let load = LoadOptions {
         cancel: cancel.clone(),
@@ -313,7 +342,7 @@ fn main() -> ExitCode {
     let program = cli.config.clone().filter(|_| explicit.is_none());
     let explicit_rules = explicit.map(|mut config| {
         config.rules.rules.retain(|rule| !rule.steps.is_empty());
-        if !cli.quiet {
+        if !cli.quiet && !cli.dry_run {
             for warning in &config.warnings {
                 say!("{warning}");
             }
@@ -324,8 +353,6 @@ fn main() -> ExitCode {
         say!("staged: there is no config `{}`", path.display());
         return ExitCode::from(1);
     }
-
-    let effective_cwd = cwd;
 
     let hide_partially_staged = if cli.no_hide_partially_staged || cli.hide_unstaged || cli.hide_all
     {
@@ -354,7 +381,7 @@ fn main() -> ExitCode {
         colors_enabled()
     };
 
-    if !cli.quiet {
+    if !cli.quiet && !cli.dry_run {
         if !stash {
             let reason = if cli.diff.is_some() {
                 "--diff"
@@ -428,7 +455,12 @@ fn main() -> ExitCode {
         }
     }
 
-    let reporter = TerminalReporter::new(cli.verbose, cli.quiet, cli.debug);
+    let reporter = TerminalReporter::new(ReporterOptions {
+        verbose: cli.verbose,
+        quiet: cli.quiet,
+        debug: cli.debug,
+        colors,
+    });
 
     let resolver: Box<dyn CommandResolver> = if let Some(rules) = explicit_rules {
         Box::new(rules)
@@ -443,7 +475,31 @@ fn main() -> ExitCode {
         ))
     };
 
-    match staged_core::run(&options, resolver.as_ref(), &reporter, &cancel) {
+    if cli.dry_run {
+        let selection = if options.all {
+            reporter::SelectionKind::All
+        } else if options.diff.is_some() {
+            reporter::SelectionKind::Diff
+        } else {
+            reporter::SelectionKind::Staged
+        };
+        return match staged_core::plan(&options, resolver.as_ref()) {
+            Ok(plan) => {
+                if !cli.quiet {
+                    reporter::print_plan(&plan, selection, cli.verbose, colors);
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                say!("staged: {err}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    let result = staged_core::run(&options, resolver.as_ref(), &reporter, &cancel);
+    reporter.flush();
+    match result {
         Ok(outcome) => {
             // Merge conflicts report recovery through their event; other failures here.
             if outcome.status != RunStatus::MergeConflict

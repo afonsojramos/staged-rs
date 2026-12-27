@@ -45,7 +45,7 @@ Runs your `lint-staged` 17 config as it is, and adds a config format that knows 
 ### Requirements
 
 - Git `2.32.0` or later on `PATH`
-- Node.js only if you install `staged` with npm, or if you have a JavaScript or TypeScript config with [code](#config-files), such as an import or a function that uses the names of the files
+- Node.js only if you install `staged` with npm (`>=20`), or if you have a JavaScript (`>=20`) or TypeScript (`>=22.6`, native without experimental flags on `22.18+` and `23.6+`) config with [code](#config-files), such as an import or a function that uses the names of the files. Data-only `.js` and `.ts` configs run without Node.js.
 - A Rust toolchain only if you install `staged` with Cargo or from source
 
 ### Install the standalone CLI
@@ -82,10 +82,11 @@ The release binary (`target/release/staged`) is ~3.5 MB on Linux x86_64.
 
 ### Add a config and run
 
-Create `staged.json`:
+Create `staged.json` (with editor validation via [`schema.json`](schema.json)):
 
 ```json
 {
+	"$schema": "https://raw.githubusercontent.com/afonsojramos/staged-rs/main/schema.json",
 	"format": { "files": "*.{ts,tsx,json,md}", "fix": "oxfmt", "check": "oxfmt --check" },
 	"lint": { "files": "*.{ts,tsx}", "fix": "oxlint --fix", "check": "oxlint" },
 	"types": { "files": "*.{ts,tsx}", "check": "tsc --noEmit", "passFiles": false }
@@ -366,11 +367,13 @@ There are three differences:
 | `--repo-root <DIR>` | Override Git repository root detection. |
 | `-a, --all` | Run tasks on all Git-tracked files instead of only staged files (conflicts with `--diff`). Implies `--no-stash` and `--allow-empty`. See [the differences to `lint-staged`](#lint-staged-configs) for files with unstaged changes. |
 | `--allow-empty` | Allow tasks to revert all staged changes without failing. |
-| `--color` / `--no-color` | Force or disable ANSI colors in child task output. |
+| `--color` / `--no-color` | Force or disable ANSI colors in reporter and child task output. |
 | `-p, --concurrent <N\|BOOL>` | Concurrency limit (positive integer, `true`, or `false` for serial). Alias: `--concurrency`. |
 | `--no-concurrent` | Run one task at a time (same as `--concurrent=false`). |
 | `--check` | Verify only: run `check` instead of `fix`, and fail if a file changes. See [Fix or check](#fix-or-check). |
 | `--cache` / `--no-cache` | [Also skip rules without `inputs`](#skip-rules-that-already-passed) that already passed, or skip nothing (default: skip only rules with `inputs`). |
+| `--clear-cache` | Delete this worktree's cached task results and exit. |
+| `--dry-run` | Print matched files, task dependency order, and cache status without running tasks or modifying Git. Alias: `--explain`. |
 | `--continue-on-error` | Run all tasks to completion before rolling back on failure. |
 | `-d, --debug` | Print per-phase and per-command timing trace. |
 | `--diff <RANGE>` | Run on files from `git diff <RANGE>` (for example `origin/main...HEAD`). Implies `--no-stash`. See [the differences to `lint-staged`](#lint-staged-configs) for files with unstaged changes. |

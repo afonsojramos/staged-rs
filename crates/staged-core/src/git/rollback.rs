@@ -6,8 +6,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::backup::BackupState;
-use super::restore::{Left, Restore, is_version_of, with_options};
+use super::changes::{PreResolveSave, file_fingerprint};
+use super::restore::{Left, Restore, is_attributes, is_version_of, with_options};
 use super::session::{GitSession, SessionPhase};
+use super::settle::{Conflicts, OnConflict, RecoveryInfo};
 use super::vault::{
     RestoreStatus, UNTRACKED_VAULT_DIR_NAME, remove_worktree_deleted_safe, restore_vaulted_force,
     restore_vaulted_no_overwrite,
@@ -64,26 +66,106 @@ impl GitSession {
     /// the tasks stay. It only checks out tracked files that were hidden or that differ from B, so the
     /// times of all others, and `--assume-unchanged` files, stay as they are.
     ///
+    /// Concurrent pre-resolve saves (for example during `BackupCreated` or `UnstagedHidden`) are
+    /// preserved across rollback; saves to hidden files are 3-way merged with their hidden edits
+    /// or kept alongside preserved recovery info on conflict.
+    ///
     /// Restores as much as it can. An error says what is not back. Then the backup stays, unless only
     /// the index is not back.
-    pub(crate) fn undo(&mut self) -> Result<(), GitError> {
+    pub(crate) fn undo(&mut self) -> Result<Option<RecoveryInfo>, GitError> {
         self.restore_backup(true)
     }
 
     /// Without `undo_tasks`, only the hidden files and the index come back.
-    pub(super) fn restore_backup(&mut self, undo_tasks: bool) -> Result<(), GitError> {
+    pub(super) fn restore_backup(
+        &mut self,
+        undo_tasks: bool,
+    ) -> Result<Option<RecoveryInfo>, GitError> {
         let mut errors = Vec::new();
         let mut index_error = None;
         let mut left = Left::default();
-        if let Some(backup) = self.backup() {
+        let mut rollback_recovery = None;
+        let pre_resolve_saves = self.pre_resolve_saves();
+        let mut unhidden_saves: Vec<(String, PreResolveSave)> = Vec::new();
+        let mut merged_hidden_files = Vec::new();
+        if self.backup().is_some() {
+            let hidden_set: HashSet<String> = self.hidden_paths().iter().cloned().collect();
+            let mut hidden_saves: Vec<(String, PreResolveSave)> = Vec::new();
+            for (path, save) in pre_resolve_saves {
+                if save.is_hidden && hidden_set.contains(&path) {
+                    hidden_saves.push((path, save));
+                } else {
+                    unhidden_saves.push((path, save));
+                }
+            }
+
+            let mut preserved_saves: HashSet<String> = unhidden_saves
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect();
+
+            // Merge hidden pre-resolve saves (for example saved at `UnstagedHidden`) against their
+            // hidden unstaged edits before checking out the backup. If a resolver or failed task
+            // altered the file since `watch_resolver`, reinstate the pre-resolve save first so
+            // `merge_hidden_changes` sees the exact user save.
+            if !hidden_saves.is_empty() {
+                for (path, save) in &hidden_saves {
+                    if file_fingerprint(&self.snapshot.repo_root.join(path)) != save.fingerprint
+                        && let Err(err) = save.content.restore_to(&self.snapshot.repo_root, path)
+                    {
+                        errors.push(err.into());
+                    }
+                }
+                let hidden_save_paths: Vec<String> =
+                    hidden_saves.iter().map(|(path, _)| path.clone()).collect();
+                match self.merge_hidden_changes(&hidden_save_paths) {
+                    Ok(merge) => {
+                        preserved_saves.extend(merge.settled.into_iter().map(str::to_owned));
+                        merged_hidden_files = merge.files;
+                        if !merge.conflicted.is_empty() {
+                            let conflicts = Conflicts {
+                                tracked: merge.conflicted,
+                                untracked: Vec::new(),
+                            };
+                            match self.write_patch(&conflicts, OnConflict::Keep) {
+                                Ok(Some(patch)) => {
+                                    rollback_recovery =
+                                        Some(self.recovery(patch, conflicts, OnConflict::Keep));
+                                }
+                                Ok(None) => {}
+                                Err(err) => errors.push(err),
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        preserved_saves.extend(hidden_save_paths);
+                        errors.push(err);
+                    }
+                }
+            }
+
+            // If an impure resolver or task modified a pre-resolve `.gitattributes` save, restore
+            // the user's pre-resolve version before `restore.changed` queries Git filters.
+            for (path, save) in &unhidden_saves {
+                if is_attributes(path)
+                    && file_fingerprint(&self.snapshot.repo_root.join(path)) != save.fingerprint
+                    && let Err(err) = save.content.restore_to(&self.snapshot.repo_root, path)
+                {
+                    errors.push(err.into());
+                }
+            }
+
+            let backup = self.backup().expect("checked above");
             // Compute the exact set of tracked paths currently diverging from Theirs (B)
             // before resetting the index. The backup index holds B, so this needs no real index,
             // which may be gone (below).
             let restore = self.restore(backup);
             let mut to_restore: BTreeSet<String> = self.hidden_paths().iter().cloned().collect();
             let mut unsure = Vec::new();
+            let skip_attributes: HashSet<&str> =
+                preserved_saves.iter().map(String::as_str).collect();
             if undo_tasks {
-                match restore.changed() {
+                match restore.changed(&skip_attributes) {
                     Ok(found) => {
                         to_restore.extend(found.files);
                         unsure = found.unsure;
@@ -110,15 +192,8 @@ impl GitSession {
                 }
             }
             let deleted: HashSet<&String> = self.snapshot.status.worktree_deleted.iter().collect();
-            let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
-            // Preserve unhidden tracked files saved concurrently before an impure resolver ran
-            // (for example during `BackupCreated`) if neither the resolver nor any task touched
-            // them since.
-            let keep_pre_resolve = |path: &String| {
-                !hidden.contains(path.as_str()) && self.is_unchanged_pre_resolve_save(path)
-            };
-            to_restore.retain(|path| !deleted.contains(path) && !keep_pre_resolve(path));
-            unsure.retain(|path| !deleted.contains(path) && !keep_pre_resolve(path));
+            to_restore.retain(|path| !deleted.contains(path) && !preserved_saves.contains(path));
+            unsure.retain(|path| !deleted.contains(path) && !preserved_saves.contains(path));
 
             // When a signal hits the whole process group, Git deletes its temporary index before this
             // rollback runs. No commit is left that needs it, so restore only the working tree.
@@ -129,13 +204,15 @@ impl GitSession {
             left = restore.first_try(to_restore, unsure);
 
             for del in &self.snapshot.status.worktree_deleted {
-                remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
+                if !preserved_saves.contains(del) {
+                    remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
+                }
             }
             // A task brought these back, which no index shows now. Something else than the version
             // in `HEAD` exists nowhere else, so leave it.
             if let Some(head) = self.snapshot.head_oid.as_ref().filter(|_| undo_tasks) {
                 for path in &self.snapshot.status.gone {
-                    if self.is_version_of(head, path) {
+                    if !preserved_saves.contains(path) && self.is_version_of(head, path) {
                         remove_worktree_deleted_safe(&self.snapshot.repo_root, path);
                     }
                 }
@@ -153,26 +230,45 @@ impl GitSession {
 
         if let Some(backup) = self.backup() {
             errors.extend(self.restore(backup).second_try(left));
+        }
 
-            // After the checkout, because Git refuses all of them when one is not on disk.
-            if self.discarded_index().is_none()
-                && index_error.is_none()
-                && !self.snapshot.status.intent_to_add.is_empty()
+        if !merged_hidden_files.is_empty()
+            && let Err(err) = self.write_merged(merged_hidden_files)
+        {
+            errors.push(err);
+        }
+        for (path, save) in &unhidden_saves {
+            if file_fingerprint(&self.snapshot.repo_root.join(path)) != save.fingerprint
+                && let Err(err) = save.content.restore_to(&self.snapshot.repo_root, path)
             {
-                let stdin = encode_nul_paths(
-                    self.snapshot
-                        .status
-                        .intent_to_add
-                        .iter()
-                        .map(String::as_str),
-                );
-                let args = ["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"];
-                let _ = self.edit_index(&self.git, |git| git.run_locked(&args, &stdin, &self.lock));
+                errors.push(err.into());
             }
         }
 
+        if self.backup().is_some()
+            // After the checkout and save restores, because Git refuses all of them when one is
+            // not on disk.
+            && self.discarded_index().is_none()
+            && index_error.is_none()
+            && !self.snapshot.status.intent_to_add.is_empty()
+        {
+            let stdin = encode_nul_paths(
+                self.snapshot
+                    .status
+                    .intent_to_add
+                    .iter()
+                    .map(String::as_str),
+            );
+            let args = ["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"];
+            let _ = self.edit_index(&self.git, |git| git.run_locked(&args, &stdin, &self.lock));
+        }
+
         if errors.is_empty() {
-            self.discard_backup();
+            if rollback_recovery.is_some() {
+                self.keep_backup();
+            } else {
+                self.discard_backup();
+            }
         } else {
             // Leave the record as it is. The next run compares the backup with the files, and then
             // restores, deletes, or reports it.
@@ -180,7 +276,7 @@ impl GitSession {
         }
         errors.extend(index_error);
         match errors.pop() {
-            None => Ok(()),
+            None => Ok(rollback_recovery),
             Some(error) if errors.is_empty() => Err(error),
             Some(last) => {
                 errors.push(last);

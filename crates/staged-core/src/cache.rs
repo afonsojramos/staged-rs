@@ -666,8 +666,9 @@ fn command(
     let cwd = std::path::absolute(command_cwd(spec, repo_root, default_cwd)).ok()?;
     digest.field(cwd.as_os_str().as_encoded_bytes());
     let program = program_file(&spec.program, &cwd, repo_root, task_env)?;
+    let meta = fs::metadata(&program).ok()?;
     digest.field(program.as_os_str().as_encoded_bytes());
-    digest.stat(fs::metadata(&program).ok().as_ref());
+    digest.stat(Some(&meta));
     Some(())
 }
 

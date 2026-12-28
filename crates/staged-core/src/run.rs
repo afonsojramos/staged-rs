@@ -1032,12 +1032,28 @@ impl Run<'_> {
             && (phase == EndPhase::TasksPassed
                 || (phase == EndPhase::AllCached && resolver_watched));
         let mut changes = TaskChanges::default();
-        if phase == EndPhase::TasksPassed || (phase == EndPhase::Aborted && fate == Fate::Staged) {
+        if phase == EndPhase::Aborted
+            && !session.has_pre_task_baseline()
+            && !matches!(fate, Fate::Undone(_))
+        {
+            // Under `--no-stash`, an abort before `run_tasks` settles without calling `undo()`.
+            // Restore any pre-resolve saves clobbered by the resolver and include hidden saves in
+            // `changes.unstaged` so `settle()` merges them instead of overwriting with the backup.
+            session.restore_clobbered_pre_resolve_saves()?;
+            changes.unstaged = session.hidden_pre_resolve_save_paths();
+        } else if phase == EndPhase::TasksPassed
+            || (phase == EndPhase::Aborted && fate == Fate::Staged)
+        {
             sink.on_event(Event::ApplyingChanges {
                 targeted_count: targeted.len(),
             });
             changes = session.task_changes()?;
-            ended.modified_files = session.part_of_commit(&changes.files(), targeted);
+            let task_files: Vec<String> = changes
+                .files()
+                .into_iter()
+                .filter(|path| !session.is_unchanged_pre_resolve_save(path))
+                .collect();
+            ended.modified_files = session.part_of_commit(&task_files, targeted);
         } else if checks_changes || (fate == Fate::Kept && session.is_hidden()) {
             changes = session.task_changes()?;
         }
@@ -1050,19 +1066,15 @@ impl Run<'_> {
         }
 
         if checks_changes {
-            let unstaged: Vec<String> = if phase == EndPhase::AllCached {
-                // On an all-cached run no task executed; exclude files that already held their
-                // exact on-disk content before `resolve()` (such as a concurrent save to a hidden
-                // file during `UnstagedHidden`) so `settle()` merges them instead of refusing.
-                changes
-                    .unstaged
-                    .iter()
-                    .filter(|path| !session.is_unchanged_pre_resolve_save(path))
-                    .cloned()
-                    .collect()
-            } else {
-                changes.unstaged.clone()
-            };
+            // Exclude files that already held their exact on-disk content before `resolve()`
+            // (such as a concurrent save to a hidden file during `UnstagedHidden`) so neither
+            // warm-cache nor cold-check runs refuse them, while `settle()` still merges them.
+            let unstaged: Vec<String> = changes
+                .unstaged
+                .iter()
+                .filter(|path| !session.is_unchanged_pre_resolve_save(path))
+                .cloned()
+                .collect();
             let refused = if options.change_policy.fails_on_staged_changes() {
                 changes.paths_with_unstaged(&unstaged)
             } else {
@@ -1086,7 +1098,11 @@ impl Run<'_> {
                 refuses_empty: phase.passed() && !options.allow_empty && !self.nothing_staged,
             };
             let staging = (fate == Fate::Staged).then_some(&staging);
-            let on_conflict = if options.reverts() && phase.ran_tasks() {
+            let only_pre_resolve_saves = changes
+                .files()
+                .iter()
+                .all(|path| session.is_unchanged_pre_resolve_save(path));
+            let on_conflict = if options.reverts() && phase.ran_tasks() && !only_pre_resolve_saves {
                 OnConflict::Stop
             } else {
                 OnConflict::Keep
@@ -1116,7 +1132,12 @@ impl Run<'_> {
             if let Some(reason) = reason {
                 sink.on_event(Event::RollbackStarted { reason });
             }
-            session.undo()?;
+            if let Some(recovery) = session.undo()? {
+                sink.on_event(Event::MergeConflict {
+                    recovery: &recovery,
+                });
+                ended.recovery = Some(recovery);
+            }
             if reason.is_some() {
                 sink.on_event(Event::RollbackFinished {
                     preserved_recovery: ended.recovery.is_some(),

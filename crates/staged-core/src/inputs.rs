@@ -9,6 +9,7 @@
 //! - A pattern that cannot be split into directories is an error in the config.
 
 use std::borrow::Cow;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::glob::{GlobError, GlobPattern};
@@ -23,6 +24,9 @@ pub struct Inputs {
     /// Clean absolute directory that the patterns are relative to (may be outside `repo_root`,
     /// for example when a submodule uses a parent repository's config).
     pub(crate) dir: PathBuf,
+    /// Reason why `repo_root` or `dir` could not be resolved unambiguously (for example a broken
+    /// symlink before `..`), causing `cache::inputs` to decline caching.
+    pub(crate) ambiguous_dir: Option<String>,
     pub(crate) include: Vec<InputPattern>,
     pub(crate) exclude: Vec<InputPattern>,
 }
@@ -111,10 +115,11 @@ impl Inputs {
         patterns: Vec<String>,
         ignore_case: bool,
     ) -> Result<Self, ResolveError> {
-        let (norm_root, norm_dir) = normalize_pair(repo_root, dir);
+        let (norm_root, norm_dir, ambiguous_dir) = normalize_pair(repo_root, dir);
         let mut inputs = Self {
             repo_root: norm_root,
             dir: norm_dir,
+            ambiguous_dir,
             include: Vec::new(),
             exclude: Vec::new(),
         };
@@ -568,48 +573,113 @@ fn escape_brackets(text: &str) -> String {
     escaped
 }
 
-/// Normalize `(repo_root, dir)` into matching clean paths with no embedded `..` components.
-/// Uses `fs::canonicalize` directly when both exist (preserving real symlinks), otherwise anchors
-/// both paths to the same absolute coordinate system, strips Windows verbatim prefixes, cleans
-/// lexically, and re-attempts canonicalization if both normalized paths now exist on disk.
-fn normalize_pair(repo_root: &Path, dir: &Path) -> (PathBuf, PathBuf) {
+/// Normalize `(repo_root, dir)` into matching clean paths with no embedded `..` components,
+/// resolving existing symlinks left-to-right BEFORE collapsing `..` so `/work/link/../missing/..`
+/// resolves `link/..` against the symlink target rather than stripping `link` lexically.
+/// Returns an ambiguity reason when an unresolvable symlink or inaccessible component prevents
+/// safe normalization.
+fn normalize_pair(repo_root: &Path, dir: &Path) -> (PathBuf, PathBuf, Option<String>) {
     if let (Ok(canon_root), Ok(canon_dir)) =
         (std::fs::canonicalize(repo_root), std::fs::canonicalize(dir))
     {
         return (
             strip_windows_verbatim_prefix(&canon_root),
             strip_windows_verbatim_prefix(&canon_dir),
+            None,
         );
     }
-    let anchor = |path: &Path| {
-        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-        let cleaned = normalize_lexical(&strip_windows_verbatim_prefix(&abs));
-        canonicalize_best_effort(&cleaned)
+    let mut ambiguous = None;
+    let resolve = |path: &Path, label: &str, ambiguous: &mut Option<String>| {
+        if let Some(resolved) = resolve_path_preserving_symlinks(path) {
+            resolved
+        } else {
+            ambiguous.get_or_insert_with(|| {
+                format!(
+                    "{label} `{}` cannot be resolved unambiguously",
+                    path.display()
+                )
+            });
+            let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+            normalize_lexical(&strip_windows_verbatim_prefix(&abs))
+        }
     };
-    (anchor(repo_root), anchor(dir))
+    let norm_root = resolve(repo_root, "repository root", &mut ambiguous);
+    let norm_dir = resolve(dir, "config directory", &mut ambiguous);
+    (norm_root, norm_dir, ambiguous)
 }
 
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
-        return strip_windows_verbatim_prefix(&canon);
+/// Resolve `path` component-by-component left-to-right, canonicalizing existing symlinks BEFORE
+/// applying `Component::ParentDir` (`..`). Returns `None` if an existing symlink cannot be
+/// canonicalized (broken/cyclic) or an ancestor cannot be inspected, making `..` ambiguous.
+fn resolve_path_preserving_symlinks(path: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(path).ok()?;
+    let abs = strip_windows_verbatim_prefix(&abs);
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return Some(strip_windows_verbatim_prefix(&canon));
     }
-    let mut missing_tail = Vec::new();
-    let mut cur = path;
-    while let Some(parent) = cur.parent() {
-        let Some(name) = cur.file_name() else {
-            break;
-        };
-        missing_tail.push(name.to_os_string());
-        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
-            let mut resolved = strip_windows_verbatim_prefix(&canon_parent);
-            for part in missing_tail.into_iter().rev() {
-                resolved.push(part);
+
+    let mut resolved = PathBuf::new();
+    let mut missing_depth = 0usize;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(Component::RootDir),
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                if missing_depth > 0 {
+                    resolved.push(name);
+                    missing_depth += 1;
+                    continue;
+                }
+                let next = resolved.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let canon = std::fs::canonicalize(&next).ok()?;
+                        resolved = strip_windows_verbatim_prefix(&canon);
+                    }
+                    Ok(_) => {
+                        resolved = next;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        // Canonicalize the existing prefix once before appending missing
+                        // components so OS casing and ancestor symlinks match `repo_root`.
+                        if !resolved.as_os_str().is_empty()
+                            && let Ok(canon) = std::fs::canonicalize(&resolved)
+                        {
+                            resolved = strip_windows_verbatim_prefix(&canon);
+                        }
+                        resolved.push(name);
+                        missing_depth = 1;
+                    }
+                    Err(_) => return None,
+                }
             }
-            return resolved;
+            Component::ParentDir => {
+                if missing_depth > 0 {
+                    resolved.pop();
+                    missing_depth -= 1;
+                } else {
+                    if !resolved.as_os_str().is_empty() {
+                        let canon = std::fs::canonicalize(&resolved).ok()?;
+                        resolved = strip_windows_verbatim_prefix(&canon);
+                    }
+                    if matches!(
+                        resolved.components().next_back(),
+                        Some(Component::Normal(_))
+                    ) {
+                        resolved.pop();
+                    }
+                }
+            }
         }
-        cur = parent;
     }
-    path.to_path_buf()
+
+    if missing_depth == 0
+        && let Ok(canon) = std::fs::canonicalize(&resolved)
+    {
+        return Some(strip_windows_verbatim_prefix(&canon));
+    }
+    Some(resolved)
 }
 
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
@@ -1103,11 +1173,69 @@ mod tests {
 
         let parsed =
             Inputs::parse(&repo, &missing_parent, vec!["./shared.json".into()], false).unwrap();
-        let expected_outside = canonicalize_best_effort(&base).join("shared.json");
+        let expected_outside = resolve_path_preserving_symlinks(&base)
+            .unwrap()
+            .join("shared.json");
         assert!(
             matches!(&parsed.include[0].kind, Kind::Outside(p) if p.is_absolute() && p == &expected_outside),
             "expected absolute outside path {expected_outside:?}, got {:?}",
             parsed.include[0].kind
+        );
+
+        // Relative config directory containing a missing intermediate component (`missing/..`)
+        // resolves against the same absolute coordinate system as `repo_root`.
+        let cur = std::env::current_dir().unwrap();
+        let rel_parsed =
+            Inputs::parse(&cur, Path::new("missing/.."), vec!["src/**".into()], false).unwrap();
+        assert!(rel_parsed.ambiguous_dir.is_none());
+        assert!(rel_parsed.covers("src/lib.rs"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_prefix_is_resolved_before_collapsing_parent_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "staged-inputs-symlink-prefix-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        let repo = work.join("repo");
+        let external = base.join("external");
+        let external_pkg = external.join("pkg");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&external_pkg).unwrap();
+        std::fs::write(work.join("shared.json"), "wrong\n").unwrap();
+        std::fs::write(external.join("shared.json"), "right\n").unwrap();
+
+        let link = work.join("link");
+        std::os::unix::fs::symlink(&external_pkg, &link).unwrap();
+
+        // `/work/link/../missing/..` must resolve `/work/link` -> `/external/pkg`, pop `pkg` to
+        // `/external`, then cancel `missing/..` to `/external` (NOT lexically to `/work`).
+        let dir = link.join("..").join("missing").join("..");
+        let parsed = Inputs::parse(&repo, &dir, vec!["./shared.json".into()], false).unwrap();
+        assert!(parsed.ambiguous_dir.is_none());
+        let expected = std::fs::canonicalize(&external)
+            .unwrap()
+            .join("shared.json");
+        assert!(
+            matches!(&parsed.include[0].kind, Kind::Outside(p) if p == &expected),
+            "expected {expected:?}, got {:?}",
+            parsed.include[0].kind
+        );
+
+        // A broken symlink before `..` cannot be resolved safely and marks `ambiguous_dir`.
+        let broken = work.join("broken_link");
+        std::os::unix::fs::symlink(base.join("does-not-exist/pkg"), &broken).unwrap();
+        let broken_dir = broken.join("..").join("missing").join("..");
+        let ambiguous =
+            Inputs::parse(&repo, &broken_dir, vec!["./shared.json".into()], false).unwrap();
+        assert!(
+            ambiguous.ambiguous_dir.is_some(),
+            "broken symlink before `..` must mark inputs as ambiguous"
         );
 
         let _ = std::fs::remove_dir_all(&base);

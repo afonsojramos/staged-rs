@@ -416,6 +416,9 @@ impl<'a> InputsCache<'a> {
         hidden: &HashSet<&str>,
         snapshot: Option<&InputsSnapshot>,
     ) -> Digested<BTreeSet<String>> {
+        if let Some(reason) = &inputs.ambiguous_dir {
+            return because(reason.clone());
+        }
         let mut selection = Selection {
             repo_root: self.repo_root,
             inputs,

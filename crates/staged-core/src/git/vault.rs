@@ -192,7 +192,7 @@ fn is_obstruction_error(err: &std::io::Error) -> bool {
     false
 }
 
-fn create_symlink_exact(
+pub(super) fn create_symlink_exact(
     target: &Path,
     dst: &Path,
     #[cfg(windows)] is_symlink_dir: bool,

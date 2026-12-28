@@ -3152,3 +3152,732 @@ fn missing_intermediate_dir_config_hashes_sibling_outside_repo_not_repo_file() {
         "editing sibling base/shared.json must invalidate the cache"
     );
 }
+
+#[test]
+fn impure_hidden_pre_resolve_save_survives_rollback_conflict_and_cold_check() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ImpureResolver {
+        cmd: String,
+        mutate_other: AtomicBool,
+    }
+    impl CommandResolver for ImpureResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.mutate_other.load(Ordering::Acquire) {
+                fs::write(ctx.repo_root.join("other.ts"), "MUTATED_BY_RESOLVER\n").unwrap();
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+    struct PartialSaveSink {
+        root: PathBuf,
+        partial_content: String,
+        merge_conflicts: Mutex<Vec<Vec<String>>>,
+        rollback_preserved: Mutex<Vec<bool>>,
+    }
+    impl EventSink for PartialSaveSink {
+        fn on_event(&self, event: Event<'_>) {
+            match event {
+                Event::UnstagedHidden { .. } => {
+                    fs::write(self.root.join("partial.ts"), &self.partial_content).unwrap();
+                }
+                Event::MergeConflict { recovery } => {
+                    self.merge_conflicts
+                        .lock()
+                        .unwrap()
+                        .push(recovery.conflicted_files.clone());
+                }
+                Event::RollbackFinished { preserved_recovery } => {
+                    self.rollback_preserved
+                        .lock()
+                        .unwrap()
+                        .push(preserved_recovery);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fx = Fixture::new("impure-hidden-pre-resolve-rollback");
+    fx.write("a.ts", "v1\n");
+    fx.write("other.ts", "clean\n");
+    fx.write("partial.ts", "line1\nline2\nline3\nline4\nline5\n");
+    fx.commit(&["a.ts", "other.ts", "partial.ts"]);
+
+    fx.write("a.ts", "v2\n");
+    fx.write("partial.ts", "line1\nline2-staged\nline3\nline4\nline5\n");
+    fx.git(&["add", "a.ts", "partial.ts"]);
+    let orig_index_tree = fx.git(&["write-tree"]).trim().to_owned();
+
+    let check = fx.tool("hidden_save_chk", "true");
+    let resolver = ImpureResolver {
+        cmd: check,
+        mutate_other: AtomicBool::new(false),
+    };
+    let options = RunOptions::new(&fx.root)
+        .with_cache(CacheMode::Inputs)
+        .with_change_policy(ChangePolicy::FailOnAny);
+
+    // Case A (Cold check): leave line 5 edit hidden, save line 1 at UnstagedHidden, and run a
+    // cold check that leaves `partial.ts` alone. Must NOT refuse `partial.ts`, must NOT stage
+    // line 1, and must merge both edits on disk.
+    fx.write(
+        "partial.ts",
+        "line1\nline2-staged\nline3\nline4\nline5-unstaged\n",
+    );
+    let cold_sink = PartialSaveSink {
+        root: fx.root.clone(),
+        partial_content: "line1-saved\nline2-staged\nline3\nline4\nline5\n".to_owned(),
+        merge_conflicts: Mutex::new(Vec::new()),
+        rollback_preserved: Mutex::new(Vec::new()),
+    };
+    let cold = staged_core::run(&options, &resolver, &cold_sink, &CancelToken::new()).unwrap();
+    assert_eq!(cold.status, RunStatus::Success);
+    assert!(cold.modified_files.is_empty(), "{:?}", cold.modified_files);
+    assert_eq!(fx.runs("hidden_save_chk"), 1);
+    assert_eq!(fx.git(&["write-tree"]).trim(), orig_index_tree);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "line1-saved\nline2-staged\nline3\nline4\nline5-unstaged\n"
+    );
+
+    // Warm the cache cleanly (without concurrent saves) so Cases B and C exercise the warm
+    // `AllCached` path where no task runs before rollback.
+    fx.write("partial.ts", "line1\nline2-staged\nline3\nline4\nline5\n");
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    let warm_runs = fx.runs("hidden_save_chk");
+
+    // Case B (Warm check + rollback with clean hidden merge): line 5 edit is hidden, line 1 is
+    // saved at UnstagedHidden, and resolver mutates ONLY `other.ts`. Rollback must undo `other.ts`
+    // and restore the index while merging line 1 + line 5 on `partial.ts`.
+    fx.write(
+        "partial.ts",
+        "line1\nline2-staged\nline3\nline4\nline5-unstaged\n",
+    );
+    resolver.mutate_other.store(true, Ordering::Release);
+    let merge_rollback_sink = PartialSaveSink {
+        root: fx.root.clone(),
+        partial_content: "line1-saved\nline2-staged\nline3\nline4\nline5\n".to_owned(),
+        merge_conflicts: Mutex::new(Vec::new()),
+        rollback_preserved: Mutex::new(Vec::new()),
+    };
+    let rb_clean = staged_core::run(
+        &options,
+        &resolver,
+        &merge_rollback_sink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(rb_clean.status, RunStatus::FailedOnChanges);
+    assert_eq!(rb_clean.modified_files, ["other.ts"]);
+    assert!(rb_clean.recovery.is_none());
+    assert_eq!(fx.runs("hidden_save_chk"), warm_runs);
+    assert_eq!(fx.git(&["write-tree"]).trim(), orig_index_tree);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("other.ts")).unwrap(),
+        "clean\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "line1-saved\nline2-staged\nline3\nline4\nline5-unstaged\n"
+    );
+
+    // Case C (Warm check + rollback with conflicting hidden save): save conflicts with hidden
+    // line 5 edit while resolver mutates `other.ts`. Rollback must keep the newer user save on
+    // disk, preserve the backup + conflict patch, and report `RecoveryInfo`.
+    fx.write(
+        "partial.ts",
+        "line1\nline2-staged\nline3\nline4\nline5-unstaged\n",
+    );
+    let conflict_rollback_sink = PartialSaveSink {
+        root: fx.root.clone(),
+        partial_content: "line1\nline2-staged\nline3\nline4\nline5-newer-save\n".to_owned(),
+        merge_conflicts: Mutex::new(Vec::new()),
+        rollback_preserved: Mutex::new(Vec::new()),
+    };
+    let rb_conflict = staged_core::run(
+        &options,
+        &resolver,
+        &conflict_rollback_sink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(rb_conflict.status, RunStatus::FailedOnChanges);
+    assert_eq!(rb_conflict.modified_files, ["other.ts"]);
+    assert_eq!(fx.runs("hidden_save_chk"), warm_runs);
+    assert_eq!(fx.git(&["write-tree"]).trim(), orig_index_tree);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("other.ts")).unwrap(),
+        "clean\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "line1\nline2-staged\nline3\nline4\nline5-newer-save\n"
+    );
+    let recovery = rb_conflict
+        .recovery
+        .expect("conflicting hidden pre-resolve save must produce RecoveryInfo");
+    assert!(!recovery.restored);
+    assert_eq!(recovery.conflicted_files, ["partial.ts"]);
+    assert!(
+        recovery
+            .patch_path
+            .as_ref()
+            .is_some_and(|path| path.is_file()),
+        "conflict patch must remain on disk: {recovery:?}"
+    );
+    assert!(
+        recovery.backup.is_some(),
+        "backup must be preserved on rollback merge conflict"
+    );
+    assert_eq!(
+        *conflict_rollback_sink.merge_conflicts.lock().unwrap(),
+        vec![vec!["partial.ts".to_owned()]]
+    );
+    assert_eq!(
+        *conflict_rollback_sink.rollback_preserved.lock().unwrap(),
+        vec![true]
+    );
+}
+
+#[test]
+fn impure_resolver_clobbering_pre_resolve_save_fails_and_restores_saved_bytes() {
+    #[derive(Clone, Copy)]
+    enum Mutation {
+        Overwrite,
+        Delete,
+        RevertToIndex,
+    }
+    struct ClobberResolver {
+        cmd: String,
+        mutation: Mutation,
+    }
+    impl CommandResolver for ClobberResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let notes = ctx.repo_root.join("notes.md");
+            match self.mutation {
+                Mutation::Overwrite => fs::write(&notes, "resolver-clobber\n").unwrap(),
+                Mutation::Delete => fs::remove_file(&notes).unwrap(),
+                Mutation::RevertToIndex => fs::write(&notes, "original\n").unwrap(),
+            }
+            Ok(vec![ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            )])
+        }
+    }
+    struct SaveNotesSink {
+        root: PathBuf,
+        on_hidden: bool,
+    }
+    impl EventSink for SaveNotesSink {
+        fn on_event(&self, event: Event<'_>) {
+            let should_write = if self.on_hidden {
+                matches!(event, Event::UnstagedHidden { .. })
+            } else {
+                matches!(event, Event::BackupCreated { .. })
+            };
+            if should_write {
+                fs::write(self.root.join("notes.md"), "precious-user-save\n").unwrap();
+            }
+        }
+    }
+
+    for (label, backup, on_hidden, mutation) in [
+        (
+            "stash-overwrite",
+            BackupMode::StashAndRevert,
+            false,
+            Mutation::Overwrite,
+        ),
+        (
+            "stash-delete",
+            BackupMode::StashAndRevert,
+            false,
+            Mutation::Delete,
+        ),
+        (
+            "stash-revert",
+            BackupMode::StashAndRevert,
+            false,
+            Mutation::RevertToIndex,
+        ),
+        (
+            "no-stash-hidden-revert",
+            BackupMode::None,
+            true,
+            Mutation::RevertToIndex,
+        ),
+    ] {
+        let fx = Fixture::new(&format!("clobber-pre-resolve-{label}"));
+        fx.write("a.ts", "v1\n");
+        fx.write("notes.md", "original\n");
+        fx.write("partial.ts", "p1\np2\n");
+        fx.commit(&["a.ts", "notes.md", "partial.ts"]);
+
+        fx.write("a.ts", "v2\n");
+        fx.write("partial.ts", "p1-staged\np2\n");
+        fx.git(&["add", "a.ts", "partial.ts"]);
+        if on_hidden {
+            // Leave an unstaged edit on a different file (`partial.ts`) so `UnstagedHidden` fires
+            // under `--no-stash`.
+            fx.write("partial.ts", "p1-staged\np2-unstaged\n");
+        }
+
+        let check = fx.tool(&format!("clobber_{label}"), "true");
+        let resolver = ClobberResolver {
+            cmd: check,
+            mutation,
+        };
+        let sink = SaveNotesSink {
+            root: fx.root.clone(),
+            on_hidden,
+        };
+        let options = RunOptions::new(&fx.root)
+            .with_backup(backup)
+            .with_change_policy(ChangePolicy::FailOnAny);
+        let err = staged_core::run(&options, &resolver, &sink, &CancelToken::new()).expect_err(
+            &format!("{label}: resolver clobbering pre-resolve save must fail"),
+        );
+        assert!(
+            matches!(
+                err,
+                staged_core::EngineError::Resolve(ResolveError::ChangedEdits(ref paths))
+                    if paths.contains("notes.md")
+            ),
+            "{label}: expected ChangedEdits(notes.md), got {err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.root.join("notes.md")).unwrap(),
+            "precious-user-save\n",
+            "{label}: user's pre-resolve saved bytes must be restored"
+        );
+        if on_hidden {
+            assert_eq!(
+                fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+                "p1-staged\np2-unstaged\n",
+                "{label}: hidden partial edit on unrelated file must also be restored"
+            );
+        }
+    }
+}
+
+#[test]
+fn rollback_preserves_pre_resolve_gitattributes_and_recreated_deleted_file() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MutateOtherResolver {
+        cmd: String,
+        mutate_other: AtomicBool,
+    }
+    impl CommandResolver for MutateOtherResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.mutate_other.load(Ordering::Acquire) {
+                fs::write(ctx.repo_root.join("other.ts"), "MUTATED\n").unwrap();
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+    struct SaveAttrsAndDeletedSink {
+        root: PathBuf,
+        recreated_text: String,
+    }
+    impl EventSink for SaveAttrsAndDeletedSink {
+        fn on_event(&self, event: Event<'_>) {
+            if matches!(event, Event::BackupCreated { .. }) {
+                fs::write(
+                    self.root.join(".gitattributes"),
+                    "* text=auto\n# saved-at-backup\n",
+                )
+                .unwrap();
+                fs::write(self.root.join("removed.txt"), &self.recreated_text).unwrap();
+            }
+        }
+    }
+
+    for (label, recreated_text) in [
+        ("new-content", "recreated-new-content\n"),
+        ("same-as-index", "original-removed\n"),
+    ] {
+        let fx = Fixture::new(&format!("rollback-attrs-deleted-{label}"));
+        fx.write("a.ts", "v1\n");
+        fx.write("other.ts", "clean\n");
+        fx.write(".gitattributes", "* text=auto\n");
+        fx.write("removed.txt", "original-removed\n");
+        fx.commit(&["a.ts", "other.ts", ".gitattributes", "removed.txt"]);
+
+        fx.write("a.ts", "v2\n");
+        fx.git(&["add", "a.ts"]);
+
+        let check = fx.tool(&format!("attrs_del_{label}"), "true");
+        let resolver = MutateOtherResolver {
+            cmd: check,
+            mutate_other: AtomicBool::new(false),
+        };
+        let options = RunOptions::new(&fx.root)
+            .with_cache(CacheMode::Inputs)
+            .with_change_policy(ChangePolicy::FailOnAny);
+
+        // Warm cache before deleting `removed.txt` on disk.
+        assert_eq!(
+            staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+                .unwrap()
+                .status,
+            RunStatus::Success
+        );
+
+        // Delete `removed.txt` only on disk (`worktree_deleted`, not hidden in partial mode).
+        fs::remove_file(fx.root.join("removed.txt")).unwrap();
+        resolver.mutate_other.store(true, Ordering::Release);
+        let sink = SaveAttrsAndDeletedSink {
+            root: fx.root.clone(),
+            recreated_text: recreated_text.to_owned(),
+        };
+        let outcome = staged_core::run(&options, &resolver, &sink, &CancelToken::new()).unwrap();
+        assert_eq!(outcome.status, RunStatus::FailedOnChanges, "{label}");
+        assert_eq!(outcome.modified_files, ["other.ts"], "{label}");
+        assert_eq!(
+            fs::read_to_string(fx.root.join("other.ts")).unwrap(),
+            "clean\n",
+            "{label}"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.root.join(".gitattributes")).unwrap(),
+            "* text=auto\n# saved-at-backup\n",
+            "{label}: .gitattributes pre-resolve save must not be overwritten early"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.root.join("removed.txt")).unwrap(),
+            recreated_text,
+            "{label}: recreated worktree_deleted file must not be deleted by rollback"
+        );
+    }
+}
+
+#[test]
+fn fail_on_unstaged_impure_resolver_self_staging_hidden_file_merges_both_edits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StagePartialResolver {
+        cmd: String,
+        stage_partial: AtomicBool,
+    }
+    impl CommandResolver for StagePartialResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.stage_partial.load(Ordering::Acquire) {
+                fs::write(
+                    ctx.repo_root.join("partial.ts"),
+                    "line1-resolver\nline2-staged\nline3\nline4\nline5\n",
+                )
+                .unwrap();
+                git(ctx.repo_root, &["add", "partial.ts"]);
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    let fx = Fixture::new("fail-on-unstaged-self-stage-hidden");
+    fx.write("a.ts", "v1\n");
+    fx.write("partial.ts", "line1\nline2\nline3\nline4\nline5\n");
+    fx.commit(&["a.ts", "partial.ts"]);
+
+    fx.write("a.ts", "v2\n");
+    fx.write("partial.ts", "line1\nline2-staged\nline3\nline4\nline5\n");
+    fx.git(&["add", "a.ts", "partial.ts"]);
+
+    let check = fx.tool("self_stage_hidden_chk", "true");
+    let resolver = StagePartialResolver {
+        cmd: check,
+        stage_partial: AtomicBool::new(false),
+    };
+    let options = RunOptions::new(&fx.root)
+        .with_cache(CacheMode::Inputs)
+        .with_change_policy(ChangePolicy::FailOnUnstaged);
+
+    // Warm the cache on `a.ts`.
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("self_stage_hidden_chk"), 1);
+
+    // Hide line 5 edit in `partial.ts` and let resolver edit + stage line 1.
+    fx.write(
+        "partial.ts",
+        "line1\nline2-staged\nline3\nline4\nline5-unstaged\n",
+    );
+    resolver.stage_partial.store(true, Ordering::Release);
+    let outcome =
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(fx.runs("self_stage_hidden_chk"), 1);
+    assert_eq!(
+        fx.git(&["show", ":partial.ts"]),
+        "line1-resolver\nline2-staged\nline3\nline4\nline5\n",
+        "index must keep the resolver's self-staged line 1 edit"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "line1-resolver\nline2-staged\nline3\nline4\nline5-unstaged\n",
+        "worktree must merge both resolver's line 1 edit and hidden line 5 edit"
+    );
+}
+
+#[test]
+fn diff_check_with_unrelated_unmerged_conflict_catches_resolver_self_staging() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StageOtherResolver {
+        cmd: String,
+        stage_other: AtomicBool,
+    }
+    impl CommandResolver for StageOtherResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.stage_other.load(Ordering::Acquire) {
+                fs::write(ctx.repo_root.join("other.ts"), "STAGED_UNDER_CONFLICT\n").unwrap();
+                git(ctx.repo_root, &["add", "other.ts"]);
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    let fx = Fixture::new("diff-check-unmerged-self-stage");
+    fx.write("a.ts", "v1\n");
+    fx.write("other.ts", "clean\n");
+    fx.write("conflict.ts", "base\n");
+    // Commit `a.txt` (pre-staged by `Fixture::new`) too so `git checkout` and `git merge` run
+    // cleanly without complaining about local staged changes.
+    fx.commit(&["a.txt", "a.ts", "other.ts", "conflict.ts"]);
+
+    let default_branch = fx.git(&["branch", "--show-current"]).trim().to_owned();
+    fx.git(&["checkout", "-b", "side"]);
+    fx.write("conflict.ts", "side-version\n");
+    fx.commit(&["conflict.ts"]);
+
+    fx.git(&["checkout", &default_branch]);
+    fx.write("a.ts", "v2\n");
+    fx.write("conflict.ts", "main-version\n");
+    fx.commit(&["a.ts", "conflict.ts"]);
+
+    // Produce an unresolved merge conflict on `conflict.ts` while `a.ts` and `other.ts` stay clean.
+    let merge = std::process::Command::new("git")
+        .current_dir(&fx.root)
+        .args(["merge", "side"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "expected merge conflict");
+    assert!(
+        !fx.git(&["diff", "--name-only", "--diff-filter=U"])
+            .trim()
+            .is_empty(),
+        "expected unmerged conflict.ts"
+    );
+
+    let check = fx.tool("unmerged_diff_chk", "true");
+    let resolver = StageOtherResolver {
+        cmd: check,
+        stage_other: AtomicBool::new(false),
+    };
+    let options = RunOptions::new(&fx.root)
+        .with_selection(staged_core::FileSelection::diff("HEAD~1..HEAD"))
+        .with_backup(BackupMode::None)
+        .with_hide(HideMode::None)
+        .with_cache(CacheMode::Inputs)
+        .with_change_policy(ChangePolicy::FailOnAny);
+
+    // Warm run passes despite the unrelated unmerged conflict.
+    let warm = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(warm.status, RunStatus::Success);
+    assert_eq!(fx.runs("unmerged_diff_chk"), 1);
+
+    // Impure resolver edits and stages `other.ts`: FailOnAny MUST refuse it even though
+    // `git write-tree` fails on the unmerged index.
+    resolver.stage_other.store(true, Ordering::Release);
+    let refused =
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(refused.status, RunStatus::FailedOnChanges);
+    assert_eq!(refused.modified_files, ["other.ts"]);
+    assert_eq!(fx.runs("unmerged_diff_chk"), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_prefix_missing_dir_config_hashes_symlink_target_parent_not_lexical_parent() {
+    struct DirInputsResolver {
+        dir: PathBuf,
+        cmd: String,
+    }
+    impl CommandResolver for DirInputsResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.txt".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                &self.dir,
+                vec!["./shared.json".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    let fx = Fixture::new("symlink-prefix-missing-dir");
+    let base = fx.root.parent().unwrap();
+    let work = base.join("work");
+    let external = base.join("external");
+    let external_pkg = external.join("pkg");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&external_pkg).unwrap();
+    let wrong_shared = work.join("shared.json");
+    let right_shared = external.join("shared.json");
+    fs::write(&wrong_shared, "wrong-v1\n").unwrap();
+    fs::write(&right_shared, "right-v1\n").unwrap();
+
+    let link = work.join("link");
+    std::os::unix::fs::symlink(&external_pkg, &link).unwrap();
+
+    let check = fx.tool("symlink_dir_chk", "true");
+    let resolver = DirInputsResolver {
+        dir: link.join("..").join("missing").join(".."),
+        cmd: check,
+    };
+    let options = RunOptions::new(&fx.root).with_cache(CacheMode::Inputs);
+
+    // Warm run hashes `/external/shared.json`.
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("symlink_dir_chk"), 1);
+
+    // Editing `/work/shared.json` (the wrong lexical parent) must NOT invalidate cache.
+    fs::write(&wrong_shared, "wrong-v2\n").unwrap();
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("symlink_dir_chk"), 1);
+
+    // Editing `/external/shared.json` (the real symlink target parent) MUST invalidate cache.
+    fs::write(&right_shared, "right-v2\n").unwrap();
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("symlink_dir_chk"), 2);
+
+    // A broken symlink before `..` declines caching cleanly instead of hashing an arbitrary path.
+    let broken_link = work.join("broken");
+    std::os::unix::fs::symlink(base.join("nonexistent/pkg"), &broken_link).unwrap();
+    let broken_resolver = DirInputsResolver {
+        dir: broken_link.join("..").join("missing").join(".."),
+        cmd: fx.tool("broken_symlink_chk", "true"),
+    };
+    for expected_runs in 1..=2 {
+        assert_eq!(
+            staged_core::run(
+                &options,
+                &broken_resolver,
+                &NoopEventSink,
+                &CancelToken::new()
+            )
+            .unwrap()
+            .status,
+            RunStatus::Success
+        );
+        assert_eq!(
+            fx.runs("broken_symlink_chk"),
+            expected_runs,
+            "broken symlink config dir must decline caching"
+        );
+    }
+}

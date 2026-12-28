@@ -2610,3 +2610,99 @@ fn plan_observes_cancellation_during_final_task_materialization() {
     );
     assert!(plan.tasks.is_empty());
 }
+
+#[cfg(unix)]
+#[test]
+fn relative_command_cwd_resolves_local_node_modules_bin_for_exec_and_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Component;
+
+    fn relative_path_from(base: &Path, target: &Path) -> PathBuf {
+        let base_comps: Vec<Component<'_>> = base.components().collect();
+        let target_comps: Vec<Component<'_>> = target.components().collect();
+        let common = base_comps
+            .iter()
+            .zip(&target_comps)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rel = PathBuf::new();
+        for _ in common..base_comps.len() {
+            rel.push("..");
+        }
+        for comp in &target_comps[common..] {
+            rel.push(comp.as_os_str());
+        }
+        rel
+    }
+
+    struct RelativeCwdResolver {
+        rel_cwd: PathBuf,
+    }
+    impl CommandResolver for RelativeCwdResolver {
+        fn resolve(&self, _ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut spec = CommandSpec::new("my-pkg-check", Vec::new());
+            spec.cwd = Some(self.rel_cwd.clone());
+            Ok(vec![ResolvedTask::with_access(
+                "pkg-check",
+                vec![vec![TaskAction::Command(spec)]],
+                vec!["pkg/a.ts".to_owned()],
+                staged_core::Access::Reads,
+            )])
+        }
+    }
+
+    let repo = Repo::new("relative-command-cwd-bin");
+    let pkg = repo.root.join("pkg");
+    let bin_dir = pkg.join("node_modules").join(".bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let count_file = repo.root.join(".git").join("pkg-check-runs");
+    let script = bin_dir.join("my-pkg-check");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf x >> '{}'\nexit 0\n",
+            count_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(pkg.join("a.ts"), "export const x = 1;\n").unwrap();
+    repo.git(&["add", "pkg/a.ts"]);
+
+    let cur = std::env::current_dir().unwrap();
+    let rel_pkg = relative_path_from(&cur, &pkg);
+    assert!(
+        rel_pkg.is_relative(),
+        "expected relative path to pkg, got {}",
+        rel_pkg.display()
+    );
+
+    let resolver = RelativeCwdResolver { rel_cwd: rel_pkg };
+    let options = repo.options().with_cache(staged_core::CacheMode::All);
+
+    // Run 1: must resolve and execute `<abs>/pkg/node_modules/.bin/my-pkg-check` (NOT
+    // `<pkg>/<rel_pkg>/node_modules/.bin/my-pkg-check`) and record its cache key.
+    let run1 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(run1.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+
+    // Run 2: must hit the cache because execution and cache hashing resolve the same absolute bin.
+    let run2 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(run2.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+
+    // Updating the binary itself MUST invalidate the cache key.
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n# v2\nprintf x >> '{}'\nexit 0\n",
+            count_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let run3 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(run3.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 2);
+}

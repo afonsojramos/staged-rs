@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::backup::BackupState;
-use super::changes::{Fingerprint, ResolverWatch};
+use super::changes::{Fingerprint, IndexEntries, ResolverWatch};
 use super::inspect::{RepoLock, RepoSnapshot, Status};
 use super::vault::VaultedFile;
 use super::{Git, GitError};
@@ -92,8 +92,12 @@ pub(super) struct PreTaskBaseline {
     pub(super) fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
     /// `None` when no code of a resolver ran.
     pub(super) resolver: Option<ResolverWatch>,
-    /// Tree of the index right before the tasks. `None` when nothing needs the comparison.
+    /// Tree of the index right before the tasks. `None` when nothing needs the comparison or when
+    /// the index contains unmerged entries that cannot form a tree.
     pub(super) index_tree: Option<String>,
+    /// Stage entries from `git ls-files --stage -z` used as fallback when an unmerged index
+    /// cannot produce `index_tree`.
+    pub(super) index_entries: Option<IndexEntries>,
     /// Checksum of the index file at the same moment, which usually shows that no comparison is
     /// needed.
     pub(super) index_checksum: Option<Vec<u8>>,
@@ -203,6 +207,10 @@ impl GitSession {
                 ..
             }
         )
+    }
+
+    pub(crate) fn has_pre_task_baseline(&self) -> bool {
+        self.baseline.fingerprints.is_some()
     }
 
     pub(super) fn clear_hidden(&mut self) {
@@ -424,7 +432,7 @@ impl GitSession {
         if needs_restore {
             let undo_tasks = self.policy.backup.reverts()
                 && (self.tasks_started() || self.baseline.resolver.is_some());
-            return self.restore_backup(undo_tasks);
+            return self.restore_backup(undo_tasks).map(|_| ());
         }
         self.discard_backup();
         Ok(())

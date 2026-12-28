@@ -362,12 +362,13 @@ fn spawn_and_wait_cancellable(
         index_lock,
         ..
     } = *ctx;
-    let bin_dirs = collect_node_modules_bins(cwd, repo_root, Some(canonical_root));
+    let abs_cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let bin_dirs = collect_node_modules_bins(&abs_cwd, repo_root, Some(canonical_root));
     let (resolved_program, augmented_path) =
-        resolve_program_and_path(&spec.program, cwd, &bin_dirs, task_env);
+        resolve_program_and_path(&spec.program, &abs_cwd, &bin_dirs, task_env)?;
 
     let mut cmd = Command::new(&resolved_program);
-    cmd.current_dir(cwd)
+    cmd.current_dir(&abs_cwd)
         .args(&spec.args)
         .args(extra_files)
         .stdin(Stdio::null())
@@ -757,6 +758,7 @@ fn search_path_dirs(cwd: &Path, base_path: &OsStr) -> Vec<PathBuf> {
 }
 
 /// Shared executable lookup used by both command spawning and cache program hashing.
+/// Returns `Some(path)` only when an actual executable/file target is identified on disk.
 fn find_program_in_dirs(
     program: &str,
     cwd: &Path,
@@ -766,11 +768,47 @@ fn find_program_in_dirs(
 ) -> Option<PathBuf> {
     if program.contains('/') || program.contains('\\') {
         let path = cwd.join(program);
-        let found = path
+        if let Some(found) = path
             .parent()
             .zip(path.file_name().and_then(|name| name.to_str()))
-            .and_then(|(dir, name)| find_executable_in_dir(dir, name, task_env));
-        return Some(found.unwrap_or(path));
+            .and_then(|(dir, name)| find_executable_in_dir(dir, name, task_env))
+        {
+            return Some(found);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&path)
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o111 != 0)
+            {
+                return Some(path);
+            }
+        }
+        #[cfg(windows)]
+        {
+            // On Windows, `CreateProcessW` implicitly appends `.exe` for an extensionless
+            // path-qualified executable even when `PATHEXT` omits `.EXE`. Check `.exe` before
+            // an extensionless file (which may be an unrunnable POSIX shim).
+            if path.extension().is_none() {
+                let mut exe = path.clone().into_os_string();
+                exe.push(".exe");
+                let exe_path = PathBuf::from(exe);
+                if exe_path.is_file() {
+                    return Some(exe_path);
+                }
+            }
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        return None;
     }
     for dir in bin_dirs {
         if let Some(found) = find_executable_in_dir(dir, program, task_env) {
@@ -789,13 +827,13 @@ fn find_program_in_dirs(
 
 /// Resolve bare program names (and Windows path-qualified commands honoring overridden `PATHEXT`)
 /// against `node_modules/.bin` first, then the effective `PATH` relative to the task's working
-/// directory `cwd`, while returning an augmented `PATH` for child subprocesses.
+/// directory `abs_cwd`, while returning an augmented `PATH` for child subprocesses.
 fn resolve_program_and_path(
     program: &str,
-    cwd: &Path,
+    abs_cwd: &Path,
     bin_dirs: &[PathBuf],
     task_env: &[(OsString, Option<OsString>)],
-) -> (OsString, Option<OsString>) {
+) -> std::io::Result<(OsString, Option<OsString>)> {
     let (base_path, path_overridden) = effective_env(task_env, "PATH");
     let augmented_path = if bin_dirs.is_empty() {
         None
@@ -809,24 +847,31 @@ fn resolve_program_and_path(
         std::env::join_paths(entries).ok()
     };
 
-    let abs_cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let has_separator = program.contains('/') || program.contains('\\');
     if !has_separator {
         let search_path = (cfg!(windows) || path_overridden)
             .then_some(base_path.as_deref())
             .flatten();
-        if let Some(found) =
-            find_program_in_dirs(program, &abs_cwd, bin_dirs, search_path, task_env)
+        if let Some(found) = find_program_in_dirs(program, abs_cwd, bin_dirs, search_path, task_env)
         {
-            return (found.into_os_string(), augmented_path);
+            return Ok((found.into_os_string(), augmented_path));
+        }
+        // `PATH=""` explicitly means "search no PATH directories". Return `NotFound` instead of
+        // falling through to OS `execvp`, because glibc `execvp` with `PATH=""` searches the
+        // current working directory.
+        if base_path.as_deref() == Some(OsStr::new("")) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("program not found: {program}"),
+            ));
         }
     } else if cfg!(windows)
-        && let Some(found) = find_program_in_dirs(program, &abs_cwd, &[], None, task_env)
+        && let Some(found) = find_program_in_dirs(program, abs_cwd, &[], None, task_env)
     {
-        return (found.into_os_string(), augmented_path);
+        return Ok((found.into_os_string(), augmented_path));
     }
 
-    (OsString::from(program), augmented_path)
+    Ok((OsString::from(program), augmented_path))
 }
 
 /// The file that running `program` from `cwd` starts, if it can be found.
@@ -1135,6 +1180,28 @@ mod tests {
             "expected my-tool.exe with .EXE;.CMD PATHEXT, got {}",
             found_exe.display()
         );
+        // Path-qualified lookup when PATHEXT excludes `.EXE`: must still find `.exe` rather than
+        // returning a missing unsuffixed path, and must return `None` when no file exists.
+        let tools_dir = dir.join("tools");
+        std::fs::create_dir_all(&tools_dir).unwrap();
+        std::fs::write(tools_dir.join("check.exe"), "MZ").unwrap();
+        let cmd_only = vec![(OsString::from("PATHEXT"), Some(OsString::from(".CMD")))];
+        let resolved_exe = program_file(r"tools\check", &dir, &dir, &cmd_only)
+            .expect("should resolve implicit .exe when PATHEXT omits .EXE");
+        assert!(
+            resolved_exe
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("check.exe"),
+            "expected check.exe, got {}",
+            resolved_exe.display()
+        );
+        assert_eq!(
+            program_file(r"tools\missing", &dir, &dir, &cmd_only),
+            None,
+            "missing path-qualified command must return None instead of a nonexistent path"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1156,7 +1223,7 @@ mod tests {
         std::fs::set_permissions(&cwd_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let rel_env = vec![(OsString::from("PATH"), Some(OsString::from("bin:/usr/bin")))];
-        let (spawned, _) = resolve_program_and_path("my-local-tool", &pkg, &[], &rel_env);
+        let (spawned, _) = resolve_program_and_path("my-local-tool", &pkg, &[], &rel_env).unwrap();
         assert_eq!(PathBuf::from(&spawned), rel_tool);
         assert_eq!(
             program_file("my-local-tool", &pkg, &dir, &rel_env).as_deref(),
@@ -1164,16 +1231,45 @@ mod tests {
         );
 
         let empty_seg_env = vec![(OsString::from("PATH"), Some(OsString::from(":/usr/bin")))];
-        let (spawned_cwd, _) = resolve_program_and_path("cwd-only-tool", &pkg, &[], &empty_seg_env);
+        let (spawned_cwd, _) =
+            resolve_program_and_path("cwd-only-tool", &pkg, &[], &empty_seg_env).unwrap();
         assert_eq!(PathBuf::from(&spawned_cwd), cwd_tool);
         assert_eq!(
             program_file("cwd-only-tool", &pkg, &dir, &empty_seg_env).as_deref(),
             Some(cwd_tool.as_path())
         );
 
-        // Completely empty PATH="" must not fall back to cwd.
+        // Completely empty PATH="" must not fall back to cwd in lookup OR process execution.
         let empty_path = vec![(OsString::from("PATH"), Some(OsString::from("")))];
         assert_eq!(program_file("cwd-only-tool", &pkg, &dir, &empty_path), None);
+        let err = resolve_program_and_path("cwd-only-tool", &pkg, &[], &empty_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let spec = CommandSpec::new("cwd-only-tool", Vec::new());
+        let abort = Arc::new(AtomicBool::new(false));
+        let cancel = CancelToken::new();
+        let lock_path = dir.join("index.lock");
+        let ctx = ExecContext {
+            repo_root: &dir,
+            canonical_root: &dir,
+            default_cwd: &pkg,
+            max_arg_length: DEFAULT_MAX_ARG_LENGTH,
+            continue_on_error: false,
+            task_env: &empty_path,
+            cancel: &cancel,
+            abort: &abort,
+            index_lock: &lock_path,
+            sink: &crate::NoopEventSink,
+        };
+        let outcome = execute_command_spec(&spec, &[], 0, &ctx);
+        assert!(
+            matches!(
+                outcome,
+                ExecOutcome::SpawnError { ref error, .. }
+                    if error.kind() == std::io::ErrorKind::NotFound
+            ),
+            "empty PATH must fail spawn instead of executing cwd binary: {outcome:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

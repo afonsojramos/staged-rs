@@ -563,6 +563,24 @@ mod tests {
                 "is_shielded={is_shielded}: failed setup must not leak shield.running()"
             );
             let _ = std::fs::remove_file(&marker);
+
+            // Deterministic ordering proof: a nonexistent binary would return `NotFound` if
+            // `command.spawn()` ran before pipe workers were created.
+            let mut missing = Command::new("/nonexistent-staged-shield-binary");
+            missing
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let missing_err = shield
+                .output_once_with_limit(&mut missing, Some(&big_stdin), is_shielded, 1)
+                .unwrap_err();
+            assert!(
+                missing_err
+                    .to_string()
+                    .contains("simulated thread spawn failure"),
+                "is_shielded={is_shielded}: expected worker spawn failure before command.spawn(), got {missing_err}"
+            );
+            assert!(shield.running().is_empty());
         }
     }
 

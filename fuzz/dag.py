@@ -478,6 +478,42 @@ class Repo:
                 control_output,
             )
 
+        # Dedicated warm-cache side-effect verification on `has_side_fx` repos:
+        # Step 1 warms `check_b` on clean watched files (must pass).
+        # Step 2 stages `MAKE_BAD` in `src/trigger.txt` while all other watched files stay clean;
+        # regardless of whether serial declaration order runs `check_b` before `side_fx` (as in
+        # seed 25), the concurrent run MUST recheck `check_b` after `side_fx` writes `BAD_GEN`,
+        # exit 1, and report `check_b` as failed rather than skipping it.
+        if self.has_side_fx and number == 1:
+            if code != 0 or control != 0:
+                return self.problem(
+                    number,
+                    f"warm-up step failed: concurrent={code}, serial={control}",
+                    flags,
+                    output,
+                    control_output,
+                )
+            return None
+        if self.has_side_fx and number == 2:
+            if "check_b" in skips:
+                return self.problem(
+                    number,
+                    "stale cache skip on check_b after undeclared side-effect write",
+                    flags,
+                    output,
+                    control_output,
+                )
+            if code != 1 or "check_b" not in concurrent_failures:
+                return self.problem(
+                    number,
+                    f"expected concurrent exit 1 with failed check_b on warm-cache side-effect step, got code={code}, failures={sorted(concurrent_failures)}",
+                    flags,
+                    output,
+                    control_output,
+                )
+            totals["side_fx_caught"] += 1
+            return None
+
         side_fx_races_check_b = (
             self.has_side_fx
             and "src/trigger.txt" in staged_before
@@ -516,8 +552,6 @@ class Repo:
                     output,
                     control_output,
                 )
-            if "check_b" in concurrent_failures and "check_b" in control_failures:
-                totals["side_fx_caught"] += 1
             return None
 
         # Invariant 2 (Exit parity): deterministic runs must agree on pass/fail exit code.

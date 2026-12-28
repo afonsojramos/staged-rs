@@ -13,13 +13,12 @@
 
 use std::io::{self, Read, Write as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::join_scoped;
 use crate::CancelToken;
 use crate::platform::unix::{
     SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGTERM, has_stopped, own_group, signal_group,
@@ -183,38 +182,74 @@ impl Shield {
         stdin: Option<&[u8]>,
         is_shielded: bool,
     ) -> io::Result<(Output, Option<Reason>)> {
-        let mut child = command.spawn()?;
-        let group = child.id();
-        if is_shielded {
-            self.running().push(Running {
-                group,
-                since: Instant::now(),
-                ended: None,
-            });
-        }
-        let input = child.stdin.take().zip(stdin);
-        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        let (stdout, stderr) = thread::scope(|scope| {
-            if let Some((mut pipe, bytes)) = input {
-                scope.spawn(move || {
-                    let _ = pipe.write_all(bytes);
-                });
+        self.output_once_with_limit(command, stdin, is_shielded, usize::MAX)
+    }
+
+    fn output_once_with_limit(
+        &self,
+        command: &mut Command,
+        stdin: Option<&[u8]>,
+        is_shielded: bool,
+        mut spawns_left: usize,
+    ) -> io::Result<(Output, Option<Reason>)> {
+        use std::sync::mpsc;
+
+        // Pre-spawn pipe workers BEFORE starting Git so a thread-spawn failure never leaves a
+        // running child (or a grandchild holding stdin in terminal-fallback shared-group mode)
+        // blocking `thread::scope`'s implicit join.
+        let (stdout, stderr, writer_res, active) = thread::scope(|scope| -> io::Result<_> {
+            let (in_tx, writer) = match stdin {
+                Some(bytes) => {
+                    let (tx, rx) = mpsc::sync_channel::<Option<std::process::ChildStdin>>(1);
+                    let handle = spawn_limited(scope, &mut spawns_left, move || {
+                        if let Ok(Some(mut pipe)) = rx.recv() {
+                            let _ = pipe.write_all(bytes);
+                        }
+                    })?;
+                    (Some(tx), Some(handle))
+                }
+                None => (None, None),
+            };
+            let (out_tx, out_rx) = mpsc::sync_channel::<Option<std::process::ChildStdout>>(1);
+            let out_handle = spawn_limited(scope, &mut spawns_left, move || match out_rx.recv() {
+                Ok(Some(pipe)) => read(pipe),
+                Ok(None) | Err(_) => Ok(Vec::new()),
+            })?;
+
+            let child = command.spawn()?;
+            // Keep `active` owned inside the scope so any panic or early return kills and reaps
+            // a shielded child (and clears `self.running`) before `thread::scope` joins workers.
+            let mut active = ActiveChild::new(self, child, is_shielded);
+            let child = active.child.as_mut().expect("child still active");
+            let child_stdin = child.stdin.take();
+            let child_stdout = child.stdout.take();
+            let child_stderr = child.stderr.take();
+
+            if let Some(tx) = in_tx {
+                let _ = tx.send(child_stdin);
             }
-            let stdout = stdout.map(|pipe| scope.spawn(|| read(pipe)));
-            let stderr = stderr.map_or_else(|| Ok(Vec::new()), read);
-            (stdout.map_or_else(|| Ok(Vec::new()), join_scoped), stderr)
-        });
-        // Once somebody has waited for the child, another process can get its ID.
-        let mut running = self.running();
-        let at = running.iter().position(|running| running.group == group);
-        let ended = at.and_then(|at| running.swap_remove(at).ended);
-        drop(running);
+            let _ = out_tx.send(child_stdout);
+
+            let stderr = child_stderr.map_or_else(|| Ok(Vec::new()), read);
+            let stdout = out_handle
+                .join()
+                .map_err(|_| io::Error::other("shield stdout reader thread panicked"))?;
+            let writer_res = match writer {
+                Some(handle) => handle
+                    .join()
+                    .map_err(|_| io::Error::other("shield stdin writer thread panicked")),
+                None => Ok(()),
+            };
+            Ok((stdout, stderr, writer_res, active))
+        })?;
+        let (status, ended) = active.finish()?;
+        writer_res?;
         let output = Output {
-            status: child.wait()?,
+            status,
             stdout: stdout?,
             stderr: stderr?,
         };
-        Ok((output, ended.map(|(_, reason)| reason)))
+        Ok((output, ended))
     }
 
     fn running(&self) -> MutexGuard<'_, Vec<Running>> {
@@ -265,6 +300,78 @@ impl Shield {
             signal_group(group, SIGCONT);
         }
     }
+}
+
+struct ActiveChild<'a> {
+    shield: &'a Shield,
+    child: Option<Child>,
+    group: u32,
+    is_shielded: bool,
+}
+
+impl<'a> ActiveChild<'a> {
+    fn new(shield: &'a Shield, child: Child, is_shielded: bool) -> Self {
+        let group = child.id();
+        if is_shielded {
+            shield.running().push(Running {
+                group,
+                since: Instant::now(),
+                ended: None,
+            });
+        }
+        Self {
+            shield,
+            child: Some(child),
+            group,
+            is_shielded,
+        }
+    }
+
+    fn take_running_reason(&self) -> Option<Reason> {
+        let mut running = self.shield.running();
+        let at = running
+            .iter()
+            .position(|running| running.group == self.group);
+        at.and_then(|at| running.swap_remove(at).ended)
+            .map(|(_, reason)| reason)
+    }
+
+    fn finish(mut self) -> io::Result<(ExitStatus, Option<Reason>)> {
+        // Once somebody has waited for the child, another process can get its ID.
+        let ended = self.take_running_reason();
+        let mut child = self.child.take().expect("child still active");
+        Ok((child.wait()?, ended))
+    }
+}
+
+impl Drop for ActiveChild<'_> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = self.take_running_reason();
+            if self.is_shielded {
+                signal_group(self.group, SIGKILL);
+            } else {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_limited<'scope, 'env, F, T>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    spawns_left: &mut usize,
+    f: F,
+) -> io::Result<thread::ScopedJoinHandle<'scope, T>>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    if *spawns_left == 0 {
+        return Err(io::Error::other("simulated thread spawn failure"));
+    }
+    *spawns_left -= 1;
+    thread::Builder::new().spawn_scoped(scope, f)
 }
 
 fn read(mut pipe: impl Read) -> io::Result<Vec<u8>> {
@@ -405,6 +512,103 @@ mod tests {
         assert!(
             second_shares,
             "second concurrent caller must observe terminal fallback after Once completes"
+        );
+    }
+
+    #[test]
+    fn pipe_thread_spawn_failure_avoids_starting_child_even_in_terminal_fallback() {
+        let cancel = CancelToken::new();
+        let shield = Shield::raise(&cancel);
+        let big_stdin = vec![b'x'; 512 * 1024];
+
+        for is_shielded in [true, false] {
+            let marker = new_file(&format!("spawn-fail-marker-{is_shielded}"));
+            let _ = std::fs::remove_file(&marker);
+            // If the command were spawned before the second worker failed, its background helper
+            // would inherit stdin and block the writer thread in shared-group fallback mode.
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                &format!(
+                    "touch '{}'; (sleep 30) <&0 & exec sleep 30",
+                    marker.display()
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            if is_shielded {
+                cmd.process_group(0);
+            }
+
+            let started = Instant::now();
+            // Allow stdin writer (1), fail stdout reader (2).
+            let err = shield
+                .output_once_with_limit(&mut cmd, Some(&big_stdin), is_shielded, 1)
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "is_shielded={is_shielded}: pipe spawn failure hung"
+            );
+            assert!(
+                err.to_string().contains("simulated thread spawn failure"),
+                "{err}"
+            );
+            assert!(
+                !marker.exists(),
+                "is_shielded={is_shielded}: child must not be spawned when pipe worker setup fails"
+            );
+            assert!(
+                shield.running().is_empty(),
+                "is_shielded={is_shielded}: failed setup must not leak shield.running()"
+            );
+            let _ = std::fs::remove_file(&marker);
+
+            // Deterministic ordering proof: a nonexistent binary would return `NotFound` if
+            // `command.spawn()` ran before pipe workers were created.
+            let mut missing = Command::new("/nonexistent-staged-shield-binary");
+            missing
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let missing_err = shield
+                .output_once_with_limit(&mut missing, Some(&big_stdin), is_shielded, 1)
+                .unwrap_err();
+            assert!(
+                missing_err
+                    .to_string()
+                    .contains("simulated thread spawn failure"),
+                "is_shielded={is_shielded}: expected worker spawn failure before command.spawn(), got {missing_err}"
+            );
+            assert!(shield.running().is_empty());
+        }
+    }
+
+    #[test]
+    fn active_child_drop_kills_reaps_and_unregisters_unconditionally() {
+        let cancel = CancelToken::new();
+        let shield = Shield::raise(&cancel);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 30"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd.spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let active = ActiveChild::new(&shield, child, true);
+        assert_eq!(shield.running().len(), 1);
+        assert!(crate::platform::unix::process_exists(pid));
+
+        drop(active);
+
+        assert!(
+            shield.running().is_empty(),
+            "ActiveChild::drop must remove child from shield.running()"
+        );
+        assert!(
+            !crate::platform::unix::process_exists(pid),
+            "ActiveChild::drop must kill and reap child pid {pid}"
         );
     }
 }

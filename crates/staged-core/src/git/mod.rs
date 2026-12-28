@@ -378,14 +378,25 @@ impl Git {
             // path lists (>64KB) cannot deadlock against stdout/stderr pipe buffers, and an early
             // git exit (BrokenPipe) still surfaces the real exit status and stderr.
             std::thread::scope(|scope| {
-                let writer = scope.spawn(move || {
+                let writer = match std::thread::Builder::new().spawn_scoped(scope, move || {
                     if let Some(mut pipe) = stdin {
                         let _ = pipe.write_all(bytes);
                     }
-                });
+                }) {
+                    Ok(handle) => handle,
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(err.into());
+                    }
+                };
                 let out = child.wait_with_output();
-                let _ = writer.join();
-                Ok(out?)
+                let writer_res = writer
+                    .join()
+                    .map_err(|_| std::io::Error::other("git stdin writer thread panicked"));
+                let out = out?;
+                writer_res?;
+                Ok(out)
             })
         } else {
             Ok(child.wait_with_output()?)

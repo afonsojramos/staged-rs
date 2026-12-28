@@ -10,6 +10,7 @@ These scripts compare `staged` with `lint-staged`, `picomatch`, and Node.js, or 
 | `globs.py` | The paths that a random glob matches | `picomatch` 4.0.7 |
 | `configs.py` | The rules of a random JavaScript config, which `staged` reads from its text | Node.js |
 | `skips.py` | Runs that may skip a `check` with `inputs` | The same run with `--no-cache` |
+| `dag.py` | Concurrent multi-rule DAG runs with mixed fixers and `inputs` checks | The same run with `--concurrent false --no-cache` |
 | `ctrl_c.py` | The files and locks after Ctrl+C in a real commit, at a random moment while the run ends | What must be true after every commit |
 | `releases.py` | Everything that a user can see after a run in a random repository | Another build of `staged` |
 
@@ -26,6 +27,7 @@ python3 fuzz/configs.py
 python3 fuzz/discovery.py
 python3 fuzz/lint_staged.py
 python3 fuzz/skips.py
+python3 fuzz/dag.py
 python3 fuzz/ctrl_c.py
 ```
 

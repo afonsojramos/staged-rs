@@ -67,6 +67,9 @@ jobs:
       - name: Never skip a check that fails
         if: ${{ !cancelled() }}
         run: python3 fuzz/skips.py --seed "$SEED" --count "$((100 * SCALE))"
+      - name: Match serial --no-cache across concurrent multi-rule DAGs
+        if: ${{ !cancelled() }}
+        run: python3 fuzz/dag.py --seed "$SEED" --count "$((100 * SCALE))"
       - name: Lose nothing after Ctrl+C
         if: ${{ !cancelled() }}
         run: python3 fuzz/ctrl_c.py --seed "$SEED" --count "$((1000 * SCALE))"
@@ -121,3 +124,6 @@ jobs:
       - name: Never skip a check that fails (macOS)
         if: ${{ runner.os == 'macOS' && !cancelled() }}
         run: python fuzz/skips.py --seed "$SEED" --count "$((50 * SCALE))"
+      - name: Match serial --no-cache across concurrent multi-rule DAGs
+        if: ${{ !cancelled() }}
+        run: python fuzz/dag.py --seed "$SEED" --count "$((30 * SCALE))"

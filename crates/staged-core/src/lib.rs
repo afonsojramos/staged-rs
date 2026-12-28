@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub use crate::access::Access;
 pub use crate::cache::CacheMode;
 pub use crate::events::{Event, EventSink, InterruptedBackup, NoopEventSink, RollbackReason};
-pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH, ProcessTree};
+pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH, ProcessOutput, ProcessTree};
 pub use crate::git::GitError;
 pub use crate::git::inspect::{StagedFile, StagedState, relative_slash_path};
 pub use crate::git::settle::{BackupRef, PreservedBackup, RecoveryInfo};

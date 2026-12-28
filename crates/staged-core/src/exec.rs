@@ -1,7 +1,9 @@
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{
+    Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -23,7 +25,8 @@ pub const DEFAULT_MAX_ARG_LENGTH: usize = 128 * 1024;
 /// Excess output is still drained so the child never blocks on a full pipe.
 const MAX_CAPTURED_OUTPUT: usize = 16 * 1024 * 1024;
 
-const TRUNCATED_NOTICE: &[u8] = b"\n... [output truncated at 16 MiB]\n";
+const TRUNCATED_NOTICE_16MIB: &[u8] = b"\n... [output truncated at 16 MiB]\n";
+const TRUNCATED_NOTICE_GENERIC: &[u8] = b"\n... [output truncated]\n";
 
 fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -48,9 +51,41 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
         }
     }
     if truncated {
-        buf.extend_from_slice(TRUNCATED_NOTICE);
+        let notice = if limit == MAX_CAPTURED_OUTPUT {
+            TRUNCATED_NOTICE_16MIB
+        } else {
+            TRUNCATED_NOTICE_GENERIC
+        };
+        buf.extend_from_slice(notice);
     }
     buf
+}
+
+fn read_pipe(mut reader: impl Read, max_output: Option<usize>) -> std::io::Result<Vec<u8>> {
+    if let Some(limit) = max_output {
+        Ok(read_bounded(reader, limit))
+    } else {
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+fn collect_pipe_output(
+    stream: &str,
+    joined: thread::Result<std::io::Result<Vec<u8>>>,
+) -> std::io::Result<Vec<u8>> {
+    joined.map_err(|_| std::io::Error::other(format!("process {stream} reader thread panicked")))?
+}
+
+/// Result of [`ProcessTree::collect_output`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ProcessOutput {
+    /// The child process tree exited on its own.
+    Exited(Output),
+    /// `should_stop` returned `true`, so the process tree was terminated and reaped.
+    Stopped { stdout: Vec<u8>, stderr: Vec<u8> },
 }
 
 #[derive(Debug, Clone)]
@@ -357,46 +392,25 @@ fn spawn_and_wait_cancellable(
     }
 
     let tree = ProcessTree::spawn(&mut cmd)?;
-    let ((status, was_cancelled), stdout, stderr) = drain_tree_pipes(tree, |tree| {
-        let mut was_cancelled = false;
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = tree.try_wait()? {
-                break status;
+    match tree.collect_output(None, Some(MAX_CAPTURED_OUTPUT), |_| {
+        if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
+            if cfg!(windows) {
+                let_git_write_the_index(index_lock);
             }
-            if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
-                was_cancelled = true;
-                if cfg!(windows) {
-                    let_git_write_the_index(index_lock);
-                }
-                break tree.kill()?;
-            }
-            thread::sleep(poll_interval(started.elapsed()));
-        };
-        Ok((status, was_cancelled))
-    })?;
-
-    if was_cancelled {
-        Ok(SpawnWaitResult::Cancelled { stdout, stderr })
-    } else {
-        Ok(SpawnWaitResult::Exited {
-            exit_code: status.code(),
-            stdout,
-            stderr,
-        })
+            true
+        } else {
+            false
+        }
+    })? {
+        ProcessOutput::Exited(output) => Ok(SpawnWaitResult::Exited {
+            exit_code: output.status.code(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        }),
+        ProcessOutput::Stopped { stdout, stderr } => {
+            Ok(SpawnWaitResult::Cancelled { stdout, stderr })
+        }
     }
-}
-
-/// Drain a [`ProcessTree`]'s piped stdout and stderr in scoped reader threads while `wait` runs.
-///
-/// Keeping `tree` owned inside `thread::scope` ensures that if spawning a reader thread fails or
-/// `wait` returns an error or unwinds, `tree` drops (killing the child group and closing pipes)
-/// BEFORE `thread::scope` joins already-spawned pipe reader threads.
-fn drain_tree_pipes<R>(
-    tree: ProcessTree,
-    wait: impl FnOnce(&mut ProcessTree) -> std::io::Result<R>,
-) -> std::io::Result<(R, Vec<u8>, Vec<u8>)> {
-    drain_tree_pipes_with_limit(tree, wait, usize::MAX)
 }
 
 fn spawn_limited<'scope, 'env, F, T>(
@@ -413,34 +427,6 @@ where
     }
     *spawns_left -= 1;
     thread::Builder::new().spawn_scoped(scope, f)
-}
-
-fn drain_tree_pipes_with_limit<R>(
-    tree: ProcessTree,
-    wait: impl FnOnce(&mut ProcessTree) -> std::io::Result<R>,
-    mut spawns_left: usize,
-) -> std::io::Result<(R, Vec<u8>, Vec<u8>)> {
-    thread::scope(|scope| {
-        let mut tree = tree;
-        let child_stdout = tree.take_stdout();
-        let child_stderr = tree.take_stderr();
-        let out_handle = spawn_limited(scope, &mut spawns_left, move || {
-            child_stdout.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
-        })?;
-        let err_handle = spawn_limited(scope, &mut spawns_left, move || {
-            child_stderr.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
-        })?;
-
-        let result = wait(&mut tree)?;
-
-        let stdout = out_handle
-            .join()
-            .map_err(|_| std::io::Error::other("task stdout reader thread panicked"))?;
-        let stderr = err_handle
-            .join()
-            .map_err(|_| std::io::Error::other("task stderr reader thread panicked"))?;
-        Ok((result, stdout, stderr))
-    })
 }
 
 /// A child process, and everything that it starts: a process group on Unix, and a Job Object on
@@ -537,6 +523,107 @@ impl ProcessTree {
             }
             Ok(status)
         }
+    }
+
+    /// Drain piped `stdin`, `stdout`, and `stderr` in scoped threads while polling until the
+    /// process exits or `should_stop(elapsed)` returns `true`, in which case the process tree is
+    /// terminated and reaped before pipe threads are joined.
+    ///
+    /// Keeping `self` owned inside the thread scope guarantees that any thread-spawn failure,
+    /// wait error, or panic kills and reaps the child group (closing child pipe ends) before
+    /// already-spawned pipe threads are joined.
+    ///
+    /// When `max_output` is `Some(limit)`, at most `limit` bytes are retained per stream while
+    /// draining the rest so the child cannot block on a full pipe; truncation appends a notice.
+    /// When `None`, streams are read to EOF without a cap and I/O read errors are returned.
+    pub fn collect_output(
+        self,
+        stdin: Option<&[u8]>,
+        max_output: Option<usize>,
+        should_stop: impl FnMut(Duration) -> bool,
+    ) -> std::io::Result<ProcessOutput> {
+        self.collect_output_with_limit(stdin, max_output, should_stop, usize::MAX)
+    }
+
+    fn collect_output_with_limit(
+        self,
+        stdin: Option<&[u8]>,
+        max_output: Option<usize>,
+        mut should_stop: impl FnMut(Duration) -> bool,
+        mut spawns_left: usize,
+    ) -> std::io::Result<ProcessOutput> {
+        thread::scope(|scope| {
+            // Keep `tree` owned inside the scope so any early return or panic kills and reaps
+            // the child tree (closing child pipe ends) BEFORE `thread::scope` joins already-spawned
+            // pipe threads.
+            let mut tree = self;
+            let child_stdin = tree.take_stdin();
+            let child_stdout = tree.take_stdout();
+            let child_stderr = tree.take_stderr();
+
+            let writer_handle = match (child_stdin, stdin) {
+                (Some(mut pipe), Some(bytes)) => {
+                    Some(spawn_limited(scope, &mut spawns_left, move || {
+                        let _ = pipe.write_all(bytes);
+                    })?)
+                }
+                _ => None,
+            };
+            let out_handle = match child_stdout {
+                Some(pipe) => Some(spawn_limited(scope, &mut spawns_left, move || {
+                    read_pipe(pipe, max_output)
+                })?),
+                None => None,
+            };
+            let err_handle = match child_stderr {
+                Some(pipe) => Some(spawn_limited(scope, &mut spawns_left, move || {
+                    read_pipe(pipe, max_output)
+                })?),
+                None => None,
+            };
+
+            let started = Instant::now();
+            let exited_status = loop {
+                if let Some(status) = tree.try_wait()? {
+                    break Some(status);
+                }
+                if should_stop(started.elapsed()) {
+                    let _ = tree.kill()?;
+                    break None;
+                }
+                thread::sleep(poll_interval(started.elapsed()));
+            };
+
+            let out_joined = out_handle.map(thread::ScopedJoinHandle::join);
+            let err_joined = err_handle.map(thread::ScopedJoinHandle::join);
+            let writer_joined = writer_handle.map(thread::ScopedJoinHandle::join);
+
+            let stdout = match out_joined {
+                Some(joined) => collect_pipe_output("stdout", joined),
+                None => Ok(Vec::new()),
+            };
+            let stderr = match err_joined {
+                Some(joined) => collect_pipe_output("stderr", joined),
+                None => Ok(Vec::new()),
+            };
+            if let Some(Err(_)) = writer_joined {
+                return Err(std::io::Error::other(
+                    "process stdin writer thread panicked",
+                ));
+            }
+
+            match exited_status {
+                Some(status) => Ok(ProcessOutput::Exited(Output {
+                    status,
+                    stdout: stdout?,
+                    stderr: stderr?,
+                })),
+                None => Ok(ProcessOutput::Stopped {
+                    stdout: stdout.unwrap_or_default(),
+                    stderr: stderr.unwrap_or_default(),
+                }),
+            }
+        })
     }
 
     /// Ends all processes of the tree. The ones that do not react within 200 ms are killed.
@@ -772,7 +859,29 @@ mod tests {
         let out = read_bounded(&mut cursor, 40);
         assert_eq!(cursor.position(), 150, "reader must be drained to EOF");
         assert!(out.starts_with(&[b'a'; 40]));
-        assert!(out.ends_with(TRUNCATED_NOTICE));
+        assert!(out.ends_with(TRUNCATED_NOTICE_GENERIC));
+    }
+
+    #[test]
+    fn collect_pipe_output_propagates_read_errors_and_panics() {
+        let read_err =
+            collect_pipe_output("stdout", Ok(Err(std::io::Error::other("pipe read failed"))))
+                .unwrap_err();
+        assert!(
+            read_err.to_string().contains("pipe read failed"),
+            "{read_err}"
+        );
+
+        let panic_err = collect_pipe_output("stderr", Err(Box::new("boom"))).unwrap_err();
+        assert!(
+            panic_err
+                .to_string()
+                .contains("process stderr reader thread panicked"),
+            "{panic_err}"
+        );
+
+        let ok = collect_pipe_output("stdout", Ok(Ok(b"hello".to_vec()))).unwrap();
+        assert_eq!(ok, b"hello");
     }
 
     #[cfg(unix)]
@@ -824,34 +933,31 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn drain_tree_pipes_unblocks_reader_on_unwind_and_error() {
-        for should_panic in [true, false] {
-            let mut command = Command::new("sh");
-            command
-                .args(["-c", "sleep 30"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let tree = ProcessTree::spawn(&mut command).unwrap();
+    fn collect_output_unblocks_reader_on_unwind() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let tree = ProcessTree::spawn(&mut command).unwrap();
+        let pid = i32::try_from(tree.id()).unwrap();
 
-            let started = Instant::now();
-            if should_panic {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    let _ = drain_tree_pipes::<()>(tree, |_| panic!("simulated scope panic"));
-                }));
-                assert!(outcome.is_err());
-            } else {
-                let err = drain_tree_pipes::<()>(tree, |_| {
-                    Err(std::io::Error::other("simulated wait error"))
-                })
-                .unwrap_err();
-                assert_eq!(err.kind(), std::io::ErrorKind::Other);
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(3),
-                "drain_tree_pipes hung waiting on pipe reader (should_panic={should_panic}): {:?}",
-                started.elapsed()
-            );
-        }
+        let started = Instant::now();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = tree.collect_output(None, Some(MAX_CAPTURED_OUTPUT), |_| {
+                panic!("simulated poll panic");
+            });
+        }));
+        assert!(outcome.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "collect_output hung waiting on pipe reader: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !platform::unix::process_exists(pid),
+            "hung child {pid} must be killed and reaped on unwind"
+        );
     }
 
     #[cfg(unix)]
@@ -944,31 +1050,46 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn drain_tree_pipes_spawn_failure_kills_hung_child() {
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "exec sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let tree = ProcessTree::spawn(&mut command).unwrap();
-        let pid = i32::try_from(tree.id()).unwrap();
-        assert!(platform::unix::process_exists(pid));
+    fn collect_output_spawn_failure_kills_hung_child() {
+        let big_stdin = vec![b'x'; 512 * 1024];
+        for (label, stdin_bytes, max_spawns) in [
+            ("stdout_started_stderr_failed", None, 1usize),
+            (
+                "stdin_and_stdout_started_stderr_failed",
+                Some(big_stdin.as_slice()),
+                2usize,
+            ),
+        ] {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "exec sleep 30"])
+                .stdin(if stdin_bytes.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let tree = ProcessTree::spawn(&mut command).unwrap();
+            let pid = i32::try_from(tree.id()).unwrap();
+            assert!(platform::unix::process_exists(pid));
 
-        let started = Instant::now();
-        // Allow stdout reader (1), fail stderr reader (2).
-        let err = drain_tree_pipes_with_limit(tree, ProcessTree::kill, 1).unwrap_err();
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "pipe spawn failure hung instead of killing child"
-        );
-        assert!(
-            err.to_string().contains("simulated thread spawn failure"),
-            "{err}"
-        );
-        assert!(
-            !platform::unix::process_exists(pid),
-            "hung child {pid} must be killed and reaped"
-        );
+            let started = Instant::now();
+            let err = tree
+                .collect_output_with_limit(stdin_bytes, None, |_| false, max_spawns)
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{label}: pipe spawn failure hung instead of killing child"
+            );
+            assert!(
+                err.to_string().contains("simulated thread spawn failure"),
+                "{label}: {err}"
+            );
+            assert!(
+                !platform::unix::process_exists(pid),
+                "{label}: hung child {pid} must be killed and reaped"
+            );
+        }
     }
 }

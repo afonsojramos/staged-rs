@@ -113,6 +113,25 @@ impl DiscoveredConfigResolver {
         }
     }
 
+    /// Dynamic JS/TS config files discovered during planning that prevented a pure dry-run.
+    pub fn impure_config_paths(&self, repo_root: &Path) -> Vec<String> {
+        let Some(Ok(plan)) = self.plan.get() else {
+            return Vec::new();
+        };
+        let root = canonicalize_clean(repo_root);
+        let mut seen = HashSet::new();
+        plan.found
+            .iter()
+            .filter(|it| it.config.rules().is_none())
+            .map(|it| &it.config.path)
+            .chain(plan.others.iter().map(|cfg| &cfg.path))
+            .filter_map(|path| {
+                let rel = relative_slash_path(path, &root);
+                seen.insert(rel.clone()).then_some(rel)
+            })
+            .collect()
+    }
+
     fn plan(&self, ctx: &ResolveContext<'_>) -> Result<&Plan, String> {
         self.plan
             .get_or_init(|| self.make_plan(ctx).map_err(|error| error.to_string()))

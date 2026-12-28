@@ -1623,7 +1623,17 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     assert!(!verbose_err.contains("and 1 more"), "{verbose_err}");
     assert!(verbose_err.contains("f10.ts"), "{verbose_err}");
 
-    // Dynamic JS config functions are never executed during `--dry-run`.
+    // `--all --cache --dry-run` surfaces the notice explaining why rules without `inputs` stay
+    // uncached.
+    let (code, all_cache_err) = run_staged(&repo, &["--all", "--cache", "--dry-run"]);
+    assert_eq!(code, Some(0), "{all_cache_err}");
+    assert!(
+        all_cache_err.contains("only rules with `inputs` are skipped"),
+        "{all_cache_err}"
+    );
+
+    // Dynamic JS config functions are never executed during `--dry-run`, and the output names
+    // the config file that prevented static planning.
     fs::remove_file(repo.join("staged.json")).unwrap();
     fs::write(
         repo.join("staged.config.mjs"),
@@ -1633,6 +1643,10 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     let (code, js_err) = run_staged(&repo, &["--dry-run"]);
     assert_eq!(code, Some(0), "{js_err}");
     assert!(js_err.contains("dynamic JS/TS config"), "{js_err}");
+    assert!(
+        js_err.contains("staged.config.mjs"),
+        "dry-run should name the dynamic config file: {js_err}"
+    );
     assert!(
         !repo.join("pwned.txt").exists(),
         "dry-run must not execute dynamic JS config code"

@@ -1167,6 +1167,13 @@ impl ExplicitProgramResolver {
         }
         Ok(config)
     }
+
+    /// Config path formatted relative to `repo_root` for `--dry-run` diagnostics.
+    pub fn config_path(&self, repo_root: &Path) -> String {
+        let root = canonicalize_clean(repo_root);
+        let path = canonicalize_clean(&self.path);
+        staged_core::relative_slash_path(&path, &root)
+    }
 }
 
 impl CommandResolver for ExplicitProgramResolver {

@@ -123,6 +123,75 @@ pub fn clear_cache(cwd: &Path, repo_root: Option<&Path>) -> Result<bool, GitErro
     Ok(Store::clear(&git_dir)?)
 }
 
+impl RunPlan {
+    fn empty(
+        repo_root: PathBuf,
+        staged_files: Vec<StagedFile>,
+        impure_config: bool,
+        cancelled: bool,
+    ) -> Self {
+        Self {
+            repo_root,
+            staged_files,
+            impure_config,
+            cancelled,
+            cache_unavailable: None,
+            tasks: Vec::new(),
+        }
+    }
+}
+
+/// Shared repository setup produced by [`prepare_run`] for both [`plan()`] and [`run()`].
+struct PreparedRun<'a> {
+    lock: RepoLock,
+    resolver_guard: ResolverGuard<'a>,
+    snapshot: RepoSnapshot,
+    max_arg_length: usize,
+    is_merged: bool,
+    nothing_staged: bool,
+}
+
+enum PrepareOutcome<'a> {
+    Ready(Box<PreparedRun<'a>>),
+    Cancelled(PathBuf),
+}
+
+fn prepare_run<'a>(
+    options: &RunOptions,
+    resolver: &'a dyn CommandResolver,
+    cancel: &CancelToken,
+    no_optional_locks: bool,
+    abort_if_pre_cancelled: bool,
+    on_locked: impl FnOnce(&RepoLock, &Path, &Path),
+) -> Result<PrepareOutcome<'a>, EngineError> {
+    let search_dir = options.repo_root.as_deref().unwrap_or(&options.cwd);
+
+    // The lock comes first, so that nobody looks at a repository in which another run hides files.
+    let (repo_root, git_dir) = inspect::resolve_repo_paths(search_dir)?;
+    let lock = RepoLock::acquire(&git_dir)?;
+    if abort_if_pre_cancelled && cancel.is_cancelled() {
+        return Ok(PrepareOutcome::Cancelled(repo_root));
+    }
+    on_locked(&lock, &repo_root, &git_dir);
+    // Construct the guard before `started()` so a panic during startup or inspection still calls
+    // `finished(false)` while `lock` is held.
+    let resolver_guard = ResolverGuard::new(resolver);
+    resolver.started(&repo_root, cancel);
+
+    let snapshot = inspect_repo(options, repo_root, git_dir, no_optional_locks)?;
+    let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
+    let is_merged = snapshot.status.unmerged.is_empty();
+    let nothing_staged = snapshot.status.staged.is_empty();
+    Ok(PrepareOutcome::Ready(Box::new(PreparedRun {
+        lock,
+        resolver_guard,
+        snapshot,
+        max_arg_length,
+        is_merged,
+        nothing_staged,
+    })))
+}
+
 /// Inspect the repository and compute which tasks would run, in what dependency order, and which
 /// would be skipped by the cache, without creating backups, hiding files, or running commands.
 pub fn plan(
@@ -130,61 +199,39 @@ pub fn plan(
     resolver: &dyn CommandResolver,
     cancel: &CancelToken,
 ) -> Result<RunPlan, EngineError> {
-    let search_dir = options.repo_root.as_deref().unwrap_or(&options.cwd);
-    let (repo_root, git_dir) = inspect::resolve_repo_paths(search_dir)?;
-    let _lock = RepoLock::acquire(&git_dir)?;
-    if cancel.is_cancelled() {
-        return Ok(RunPlan {
-            repo_root,
-            staged_files: Vec::new(),
-            impure_config: false,
-            cancelled: true,
-            cache_unavailable: None,
-            tasks: Vec::new(),
-        });
-    }
-    let mut resolver_guard = ResolverGuard::new(resolver);
-    resolver.started(&repo_root, cancel);
-
-    let snapshot = inspect_repo(options, repo_root, git_dir, true)?;
+    let PreparedRun {
+        lock: _lock,
+        mut resolver_guard,
+        snapshot,
+        max_arg_length,
+        is_merged,
+        ..
+    } = match prepare_run(options, resolver, cancel, true, true, |_, _, _| {})? {
+        PrepareOutcome::Ready(prepared) => *prepared,
+        PrepareOutcome::Cancelled(repo_root) => {
+            return Ok(RunPlan::empty(repo_root, Vec::new(), false, true));
+        }
+    };
     let repo_root_out = snapshot.repo_root.clone();
     let staged_files_out = snapshot.status.staged_files.clone();
     if cancel.is_cancelled() {
         resolver_guard.finish_ignored();
-        return Ok(RunPlan {
-            repo_root: repo_root_out,
-            staged_files: staged_files_out,
-            impure_config: false,
-            cancelled: true,
-            cache_unavailable: None,
-            tasks: Vec::new(),
-        });
+        return Ok(RunPlan::empty(repo_root_out, staged_files_out, false, true));
     }
     if staged_files_out.is_empty() {
         let finished = resolver_guard.finish(true);
         if cancel.is_cancelled() {
-            return Ok(RunPlan {
-                repo_root: repo_root_out,
-                staged_files: staged_files_out,
-                impure_config: false,
-                cancelled: true,
-                cache_unavailable: None,
-                tasks: Vec::new(),
-            });
+            return Ok(RunPlan::empty(repo_root_out, staged_files_out, false, true));
         }
         finished?;
-        return Ok(RunPlan {
-            repo_root: repo_root_out,
-            staged_files: staged_files_out,
-            impure_config: false,
-            cancelled: false,
-            cache_unavailable: None,
-            tasks: Vec::new(),
-        });
+        return Ok(RunPlan::empty(
+            repo_root_out,
+            staged_files_out,
+            false,
+            false,
+        ));
     }
 
-    let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
-    let is_merged = snapshot.status.unmerged.is_empty();
     let mut git = Git::new(&snapshot.repo_root).with_no_optional_locks();
     if let Some(ref idx) = snapshot.explicit_index_env {
         git = git.with_index(idx);
@@ -207,37 +254,16 @@ pub fn plan(
     if !resolver.is_pure_for(&ctx) {
         let finished = resolver_guard.finish(!cancel.is_cancelled());
         if cancel.is_cancelled() {
-            return Ok(RunPlan {
-                repo_root: repo_root_out,
-                staged_files: staged_files_out,
-                impure_config: true,
-                cancelled: true,
-                cache_unavailable: None,
-                tasks: Vec::new(),
-            });
+            return Ok(RunPlan::empty(repo_root_out, staged_files_out, true, true));
         }
         finished?;
-        return Ok(RunPlan {
-            repo_root: repo_root_out,
-            staged_files: staged_files_out,
-            impure_config: true,
-            cancelled: false,
-            cache_unavailable: None,
-            tasks: Vec::new(),
-        });
+        return Ok(RunPlan::empty(repo_root_out, staged_files_out, true, false));
     }
 
     let planned = match resolver.resolve(&ctx) {
         Ok(_) | Err(_) if cancel.is_cancelled() => {
             resolver_guard.finish_ignored();
-            return Ok(RunPlan {
-                repo_root: repo_root_out,
-                staged_files: staged_files_out,
-                impure_config: false,
-                cancelled: true,
-                cache_unavailable: None,
-                tasks: Vec::new(),
-            });
+            return Ok(RunPlan::empty(repo_root_out, staged_files_out, false, true));
         }
         Ok(planned) => planned,
         Err(error) => {
@@ -247,25 +273,16 @@ pub fn plan(
     };
     let finished = resolver_guard.finish(true);
     if cancel.is_cancelled() {
-        return Ok(RunPlan {
-            repo_root: repo_root_out,
-            staged_files: staged_files_out,
-            impure_config: false,
-            cancelled: true,
-            cache_unavailable: None,
-            tasks: Vec::new(),
-        });
+        return Ok(RunPlan::empty(repo_root_out, staged_files_out, false, true));
     }
     finished?;
     if planned.is_empty() {
-        return Ok(RunPlan {
-            repo_root: repo_root_out,
-            staged_files: staged_files_out,
-            impure_config: false,
-            cancelled: false,
-            cache_unavailable: None,
-            tasks: Vec::new(),
-        });
+        return Ok(RunPlan::empty(
+            repo_root_out,
+            staged_files_out,
+            false,
+            false,
+        ));
     }
 
     let mut cache_plan = CachePlan::new(
@@ -277,14 +294,7 @@ pub fn plan(
         &NoopEventSink,
     );
     if cancel.is_cancelled() {
-        return Ok(RunPlan {
-            repo_root: repo_root_out,
-            staged_files: staged_files_out,
-            impure_config: false,
-            cancelled: true,
-            cache_unavailable: None,
-            tasks: Vec::new(),
-        });
+        return Ok(RunPlan::empty(repo_root_out, staged_files_out, false, true));
     }
     let all_cached = cache_plan.all_cached();
     let cache_unavailable = cache_plan.cache_unavailable.take();
@@ -342,14 +352,7 @@ pub fn plan(
         .collect();
 
     if cancel.is_cancelled() {
-        return Ok(RunPlan {
-            repo_root: repo_root_out,
-            staged_files: staged_files_out,
-            impure_config: false,
-            cancelled: true,
-            cache_unavailable: None,
-            tasks: Vec::new(),
-        });
+        return Ok(RunPlan::empty(repo_root_out, staged_files_out, false, true));
     }
 
     Ok(RunPlan {
@@ -370,18 +373,25 @@ pub fn run(
     cancel: &CancelToken,
 ) -> Result<RunOutcome, EngineError> {
     let started = Instant::now();
-    let search_dir = options.repo_root.as_deref().unwrap_or(&options.cwd);
-
-    // The lock comes first, so that nobody looks at a repository in which another run hides files.
-    let (repo_root, git_dir) = inspect::resolve_repo_paths(search_dir)?;
-    let lock = RepoLock::acquire(&git_dir)?;
-    report_interrupted_runs(&lock, &repo_root, &git_dir, sink);
-    // Construct the guard before `started()` so a panic during startup or inspection still calls
-    // `finished(false)` while `lock` is held.
-    let resolver_guard = ResolverGuard::new(resolver);
-    resolver.started(&repo_root, cancel);
-
-    let snapshot = inspect_repo(options, repo_root, git_dir, false)?;
+    let PrepareOutcome::Ready(prepared) = prepare_run(
+        options,
+        resolver,
+        cancel,
+        false,
+        false,
+        |lock, repo_root, git_dir| report_interrupted_runs(lock, repo_root, git_dir, sink),
+    )?
+    else {
+        unreachable!("run() does not pre-cancel in prepare_run")
+    };
+    let PreparedRun {
+        lock,
+        resolver_guard,
+        snapshot,
+        max_arg_length,
+        is_merged,
+        nothing_staged,
+    } = *prepared;
     sink.on_event(Event::RepoInspected {
         staged_count: snapshot.status.staged_files.len(),
         partial_count: snapshot.status.partially_staged.len(),
@@ -392,9 +402,9 @@ pub fn run(
         resolver,
         sink,
         cancel,
-        max_arg_length: options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH),
-        is_merged: snapshot.status.unmerged.is_empty(),
-        nothing_staged: snapshot.status.staged.is_empty(),
+        max_arg_length,
+        is_merged,
+        nothing_staged,
     };
     let mut session = GitSession::begin(snapshot, lock, options, cancel);
     // Rebind `resolver_guard` AFTER `session` so on panic unwind Rust drops the guard first,
@@ -506,6 +516,41 @@ enum Stop {
 enum ImpureResolve {
     Tasks(Vec<ResolvedTask>),
     Cancelled,
+}
+
+/// Execution phase reached before [`Run::end_with`] settles or rolls back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EndPhase {
+    /// Stopped before backup/hiding or with no matching work.
+    Idle,
+    /// Every task hit the cache after backup/hiding; no task executed.
+    AllCached,
+    /// Tasks executed and all passed.
+    TasksPassed,
+    /// Stopped after backup/hiding due to failure, cancellation, resolver error, or dropped index.
+    Aborted,
+}
+
+impl EndPhase {
+    fn from_stop(stop: &Stop) -> Self {
+        match stop {
+            Stop::Idle(_) => Self::Idle,
+            Stop::Cached => Self::AllCached,
+            Stop::Passed => Self::TasksPassed,
+            Stop::TaskFailed
+            | Stop::Cancelled { .. }
+            | Stop::Unresolved(_)
+            | Stop::IndexDiscarded(_) => Self::Aborted,
+        }
+    }
+
+    fn passed(self) -> bool {
+        matches!(self, Self::TasksPassed | Self::AllCached)
+    }
+
+    fn ran_tasks(self) -> bool {
+        matches!(self, Self::TasksPassed | Self::Aborted)
+    }
 }
 
 /// What happens to the changes of the tasks at the end of a run.
@@ -915,13 +960,11 @@ impl Run<'_> {
             session.start_to_end();
         }
         let fate = self.fate(&stop);
-        let passed = matches!(stop, Stop::Passed | Stop::Cached);
-        let ran_tasks = !matches!(stop, Stop::Cached | Stop::Idle(_));
+        let phase = EndPhase::from_stop(&stop);
         let ended = match self.end_with(
             session,
             fate,
-            passed,
-            ran_tasks,
+            phase,
             targeted,
             plan.as_deref_mut(),
             inputs_results,
@@ -969,13 +1012,11 @@ impl Run<'_> {
 
     /// Keep or undo what the tasks changed. When all tasks passed, what they changed can still make
     /// the run fail, and then its fate is another one.
-    #[allow(clippy::too_many_arguments)]
     fn end_with(
         &self,
         session: &mut GitSession,
         mut fate: Fate,
-        passed: bool,
-        ran_tasks: bool,
+        phase: EndPhase,
         targeted: &BTreeSet<String>,
         plan: Option<&mut CachePlan>,
         inputs_results: &mut Option<crate::cache::inputs::Results>,
@@ -984,10 +1025,11 @@ impl Run<'_> {
         let mut ended = Ended::default();
 
         let resolver_watched = session.resolver_watched_changes();
-        let checks_changes =
-            passed && options.change_policy.fails_on_changes() && (ran_tasks || resolver_watched);
+        let checks_changes = options.change_policy.fails_on_changes()
+            && (phase == EndPhase::TasksPassed
+                || (phase == EndPhase::AllCached && resolver_watched));
         let mut changes = TaskChanges::default();
-        if ran_tasks && (passed || fate == Fate::Staged) {
+        if phase == EndPhase::TasksPassed || (phase == EndPhase::Aborted && fate == Fate::Staged) {
             sink.on_event(Event::ApplyingChanges {
                 targeted_count: targeted.len(),
             });
@@ -1025,10 +1067,10 @@ impl Run<'_> {
             let staging = Staging {
                 targeted,
                 // With `all` or `diff`, a run does not need a commit.
-                refuses_empty: passed && !options.allow_empty && !self.nothing_staged,
+                refuses_empty: phase.passed() && !options.allow_empty && !self.nothing_staged,
             };
             let staging = (fate == Fate::Staged).then_some(&staging);
-            let on_conflict = if options.reverts() && ran_tasks {
+            let on_conflict = if options.reverts() && phase.ran_tasks() {
                 OnConflict::Stop
             } else {
                 OnConflict::Keep
@@ -1039,7 +1081,7 @@ impl Run<'_> {
                 Settled::Conflict(recovery) => {
                     // Always emit `MergeConflict` so every conflict delivers recovery through
                     // the same event path (as well as `RunOutcome::recovery`).
-                    if passed && ended.refused.is_none() {
+                    if phase.passed() && ended.refused.is_none() {
                         ended.refused = Some(RunStatus::MergeConflict);
                         ended.modified_files = Vec::new();
                     }

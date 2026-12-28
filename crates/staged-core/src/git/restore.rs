@@ -58,7 +58,12 @@ pub(crate) struct ChangedFiles {
 
 impl Restore<'_> {
     /// Files that differ from before the run, and files with a filter that may differ.
-    pub(crate) fn changed(&self) -> Result<ChangedFiles, GitError> {
+    /// `.gitattributes` paths in `skip_attributes` are left untouched so pre-resolve concurrent
+    /// saves survive rollback.
+    pub(crate) fn changed(
+        &self,
+        skip_attributes: &HashSet<&str>,
+    ) -> Result<ChangedFiles, GitError> {
         let (mut changed, all, decode_error) =
             if let Ok((paths, decode_err)) = list(&self.git, &[], DIFF) {
                 let changed: BTreeSet<String> = paths.into_iter().collect();
@@ -77,7 +82,7 @@ impl Restore<'_> {
         // They decide which files have a filter.
         let attributes: Vec<String> = changed
             .iter()
-            .filter(|path| is_attributes(path))
+            .filter(|path| is_attributes(path) && !skip_attributes.contains(path.as_str()))
             .cloned()
             .collect();
         let _ = self.write_in_place(&attributes);
@@ -289,7 +294,7 @@ pub(super) fn is_version_of(git: &Git, repo_root: &Path, tree: &str, path: &str)
         .is_ok_and(|version| fs::read(&on_disk).is_ok_and(|bytes| bytes == version))
 }
 
-fn is_attributes(path: &str) -> bool {
+pub(super) fn is_attributes(path: &str) -> bool {
     path.rsplit('/').next() == Some(".gitattributes")
 }
 

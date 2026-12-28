@@ -1,7 +1,9 @@
-use std::ffi::OsString;
-use std::io::Read;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::process::{
+    Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
+};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -23,7 +25,8 @@ pub const DEFAULT_MAX_ARG_LENGTH: usize = 128 * 1024;
 /// Excess output is still drained so the child never blocks on a full pipe.
 const MAX_CAPTURED_OUTPUT: usize = 16 * 1024 * 1024;
 
-const TRUNCATED_NOTICE: &[u8] = b"\n... [output truncated at 16 MiB]\n";
+const TRUNCATED_NOTICE_16MIB: &[u8] = b"\n... [output truncated at 16 MiB]\n";
+const TRUNCATED_NOTICE_GENERIC: &[u8] = b"\n... [output truncated]\n";
 
 fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -48,9 +51,41 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
         }
     }
     if truncated {
-        buf.extend_from_slice(TRUNCATED_NOTICE);
+        let notice = if limit == MAX_CAPTURED_OUTPUT {
+            TRUNCATED_NOTICE_16MIB
+        } else {
+            TRUNCATED_NOTICE_GENERIC
+        };
+        buf.extend_from_slice(notice);
     }
     buf
+}
+
+fn read_pipe(mut reader: impl Read, max_output: Option<usize>) -> std::io::Result<Vec<u8>> {
+    if let Some(limit) = max_output {
+        Ok(read_bounded(reader, limit))
+    } else {
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+}
+
+fn collect_pipe_output(
+    stream: &str,
+    joined: thread::Result<std::io::Result<Vec<u8>>>,
+) -> std::io::Result<Vec<u8>> {
+    joined.map_err(|_| std::io::Error::other(format!("process {stream} reader thread panicked")))?
+}
+
+/// Result of [`ProcessTree::collect_output`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ProcessOutput {
+    /// The child process tree exited on its own.
+    Exited(Output),
+    /// `should_stop` returned `true`, so the process tree was terminated and reaped.
+    Stopped { stdout: Vec<u8>, stderr: Vec<u8> },
 }
 
 #[derive(Debug, Clone)]
@@ -115,11 +150,12 @@ pub(crate) fn chunk_files(
 /// Shared inputs for running the actions of one run.
 pub(crate) struct ExecContext<'a> {
     pub repo_root: &'a Path,
+    pub canonical_root: &'a Path,
     pub default_cwd: &'a Path,
     pub max_arg_length: usize,
     pub continue_on_error: bool,
-    /// Extra environment variables for every spawned command.
-    pub task_env: &'a [(OsString, OsString)],
+    /// Extra environment variable overrides for every spawned command.
+    pub task_env: &'a [(OsString, Option<OsString>)],
     pub cancel: &'a CancelToken,
     /// Set when another action failed and the run is stopping.
     pub abort: &'a Arc<AtomicBool>,
@@ -319,17 +355,20 @@ fn spawn_and_wait_cancellable(
 ) -> std::io::Result<SpawnWaitResult> {
     let ExecContext {
         repo_root,
+        canonical_root,
         task_env,
         cancel,
         abort,
         index_lock,
         ..
     } = *ctx;
-    let bin_dirs = collect_node_modules_bins(cwd, repo_root);
-    let (resolved_program, augmented_path) = resolve_program_and_path(&spec.program, &bin_dirs);
+    let abs_cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let bin_dirs = collect_node_modules_bins(&abs_cwd, repo_root, Some(canonical_root));
+    let (resolved_program, augmented_path) =
+        resolve_program_and_path(&spec.program, &abs_cwd, &bin_dirs, task_env)?;
 
     let mut cmd = Command::new(&resolved_program);
-    cmd.current_dir(cwd)
+    cmd.current_dir(&abs_cwd)
         .args(&spec.args)
         .args(extra_files)
         .stdin(Stdio::null())
@@ -337,10 +376,16 @@ fn spawn_and_wait_cancellable(
         .stderr(Stdio::piped());
 
     for (key, value) in task_env {
-        if value.is_empty() {
-            cmd.env_remove(key);
-        } else {
-            cmd.env(key, value);
+        if augmented_path.is_some() && is_env_key_eq(key, "PATH") {
+            continue;
+        }
+        match value {
+            Some(val) => {
+                cmd.env(key, val);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
         }
     }
     if let Some(path_val) = augmented_path {
@@ -348,46 +393,25 @@ fn spawn_and_wait_cancellable(
     }
 
     let tree = ProcessTree::spawn(&mut cmd)?;
-    let ((status, was_cancelled), stdout, stderr) = drain_tree_pipes(tree, |tree| {
-        let mut was_cancelled = false;
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = tree.try_wait()? {
-                break status;
+    match tree.collect_output(None, Some(MAX_CAPTURED_OUTPUT), |_| {
+        if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
+            if cfg!(windows) {
+                let_git_write_the_index(index_lock);
             }
-            if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
-                was_cancelled = true;
-                if cfg!(windows) {
-                    let_git_write_the_index(index_lock);
-                }
-                break tree.kill()?;
-            }
-            thread::sleep(poll_interval(started.elapsed()));
-        };
-        Ok((status, was_cancelled))
-    })?;
-
-    if was_cancelled {
-        Ok(SpawnWaitResult::Cancelled { stdout, stderr })
-    } else {
-        Ok(SpawnWaitResult::Exited {
-            exit_code: status.code(),
-            stdout,
-            stderr,
-        })
+            true
+        } else {
+            false
+        }
+    })? {
+        ProcessOutput::Exited(output) => Ok(SpawnWaitResult::Exited {
+            exit_code: output.status.code(),
+            stdout: output.stdout,
+            stderr: output.stderr,
+        }),
+        ProcessOutput::Stopped { stdout, stderr } => {
+            Ok(SpawnWaitResult::Cancelled { stdout, stderr })
+        }
     }
-}
-
-/// Drain a [`ProcessTree`]'s piped stdout and stderr in scoped reader threads while `wait` runs.
-///
-/// Keeping `tree` owned inside `thread::scope` ensures that if spawning a reader thread fails or
-/// `wait` returns an error or unwinds, `tree` drops (killing the child group and closing pipes)
-/// BEFORE `thread::scope` joins already-spawned pipe reader threads.
-fn drain_tree_pipes<R>(
-    tree: ProcessTree,
-    wait: impl FnOnce(&mut ProcessTree) -> std::io::Result<R>,
-) -> std::io::Result<(R, Vec<u8>, Vec<u8>)> {
-    drain_tree_pipes_with_limit(tree, wait, usize::MAX)
 }
 
 fn spawn_limited<'scope, 'env, F, T>(
@@ -404,34 +428,6 @@ where
     }
     *spawns_left -= 1;
     thread::Builder::new().spawn_scoped(scope, f)
-}
-
-fn drain_tree_pipes_with_limit<R>(
-    tree: ProcessTree,
-    wait: impl FnOnce(&mut ProcessTree) -> std::io::Result<R>,
-    mut spawns_left: usize,
-) -> std::io::Result<(R, Vec<u8>, Vec<u8>)> {
-    thread::scope(|scope| {
-        let mut tree = tree;
-        let child_stdout = tree.take_stdout();
-        let child_stderr = tree.take_stderr();
-        let out_handle = spawn_limited(scope, &mut spawns_left, move || {
-            child_stdout.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
-        })?;
-        let err_handle = spawn_limited(scope, &mut spawns_left, move || {
-            child_stderr.map_or_else(Vec::new, |r| read_bounded(r, MAX_CAPTURED_OUTPUT))
-        })?;
-
-        let result = wait(&mut tree)?;
-
-        let stdout = out_handle
-            .join()
-            .map_err(|_| std::io::Error::other("task stdout reader thread panicked"))?;
-        let stderr = err_handle
-            .join()
-            .map_err(|_| std::io::Error::other("task stderr reader thread panicked"))?;
-        Ok((result, stdout, stderr))
-    })
 }
 
 /// A child process, and everything that it starts: a process group on Unix, and a Job Object on
@@ -530,6 +526,107 @@ impl ProcessTree {
         }
     }
 
+    /// Drain piped `stdin`, `stdout`, and `stderr` in scoped threads while polling until the
+    /// process exits or `should_stop(elapsed)` returns `true`, in which case the process tree is
+    /// terminated and reaped before pipe threads are joined.
+    ///
+    /// Keeping `self` owned inside the thread scope guarantees that any thread-spawn failure,
+    /// wait error, or panic kills and reaps the child group (closing child pipe ends) before
+    /// already-spawned pipe threads are joined.
+    ///
+    /// When `max_output` is `Some(limit)`, at most `limit` bytes are retained per stream while
+    /// draining the rest so the child cannot block on a full pipe; truncation appends a notice.
+    /// When `None`, streams are read to EOF without a cap and I/O read errors are returned.
+    pub fn collect_output(
+        self,
+        stdin: Option<&[u8]>,
+        max_output: Option<usize>,
+        should_stop: impl FnMut(Duration) -> bool,
+    ) -> std::io::Result<ProcessOutput> {
+        self.collect_output_with_limit(stdin, max_output, should_stop, usize::MAX)
+    }
+
+    fn collect_output_with_limit(
+        self,
+        stdin: Option<&[u8]>,
+        max_output: Option<usize>,
+        mut should_stop: impl FnMut(Duration) -> bool,
+        mut spawns_left: usize,
+    ) -> std::io::Result<ProcessOutput> {
+        thread::scope(|scope| {
+            // Keep `tree` owned inside the scope so any early return or panic kills and reaps
+            // the child tree (closing child pipe ends) BEFORE `thread::scope` joins already-spawned
+            // pipe threads.
+            let mut tree = self;
+            let child_stdin = tree.take_stdin();
+            let child_stdout = tree.take_stdout();
+            let child_stderr = tree.take_stderr();
+
+            let writer_handle = match (child_stdin, stdin) {
+                (Some(mut pipe), Some(bytes)) => {
+                    Some(spawn_limited(scope, &mut spawns_left, move || {
+                        let _ = pipe.write_all(bytes);
+                    })?)
+                }
+                _ => None,
+            };
+            let out_handle = match child_stdout {
+                Some(pipe) => Some(spawn_limited(scope, &mut spawns_left, move || {
+                    read_pipe(pipe, max_output)
+                })?),
+                None => None,
+            };
+            let err_handle = match child_stderr {
+                Some(pipe) => Some(spawn_limited(scope, &mut spawns_left, move || {
+                    read_pipe(pipe, max_output)
+                })?),
+                None => None,
+            };
+
+            let started = Instant::now();
+            let exited_status = loop {
+                if let Some(status) = tree.try_wait()? {
+                    break Some(status);
+                }
+                if should_stop(started.elapsed()) {
+                    let _ = tree.kill()?;
+                    break None;
+                }
+                thread::sleep(poll_interval(started.elapsed()));
+            };
+
+            let out_joined = out_handle.map(thread::ScopedJoinHandle::join);
+            let err_joined = err_handle.map(thread::ScopedJoinHandle::join);
+            let writer_joined = writer_handle.map(thread::ScopedJoinHandle::join);
+
+            let stdout = match out_joined {
+                Some(joined) => collect_pipe_output("stdout", joined),
+                None => Ok(Vec::new()),
+            };
+            let stderr = match err_joined {
+                Some(joined) => collect_pipe_output("stderr", joined),
+                None => Ok(Vec::new()),
+            };
+            if let Some(Err(_)) = writer_joined {
+                return Err(std::io::Error::other(
+                    "process stdin writer thread panicked",
+                ));
+            }
+
+            match exited_status {
+                Some(status) => Ok(ProcessOutput::Exited(Output {
+                    status,
+                    stdout: stdout?,
+                    stderr: stderr?,
+                })),
+                None => Ok(ProcessOutput::Stopped {
+                    stdout: stdout.unwrap_or_default(),
+                    stderr: stderr.unwrap_or_default(),
+                }),
+            }
+        })
+    }
+
     /// Ends all processes of the tree. The ones that do not react within 200 ms are killed.
     pub fn kill(&mut self) -> std::io::Result<ExitStatus> {
         self.end_all();
@@ -573,9 +670,19 @@ fn poll_interval(elapsed: Duration) -> Duration {
 
 /// Collect existing `node_modules/.bin` directories walking upward from `cwd` through `repo_root`
 /// (nearest first), matching npm/pnpm/yarn and `lint-staged` executable discovery.
-fn collect_node_modules_bins(cwd: &Path, repo_root: &Path) -> Vec<PathBuf> {
+fn collect_node_modules_bins(
+    cwd: &Path,
+    repo_root: &Path,
+    canonical_root: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut bins = Vec::new();
-    let canonical_root = std::fs::canonicalize(repo_root).ok();
+    let owned_canonical;
+    let canonical_root = if let Some(root) = canonical_root {
+        Some(root)
+    } else {
+        owned_canonical = std::fs::canonicalize(repo_root).ok();
+        owned_canonical.as_deref()
+    };
     let mut cur = Some(cwd);
     while let Some(dir) = cur {
         let candidate = dir.join("node_modules").join(".bin");
@@ -583,9 +690,9 @@ fn collect_node_modules_bins(cwd: &Path, repo_root: &Path) -> Vec<PathBuf> {
             bins.push(candidate);
         }
         if dir == repo_root
-            || canonical_root
-                .as_ref()
-                .is_some_and(|root| std::fs::canonicalize(dir).ok().as_ref() == Some(root))
+            || canonical_root.is_some_and(|root| {
+                dir == root || std::fs::canonicalize(dir).ok().as_deref() == Some(root)
+            })
         {
             break;
         }
@@ -594,60 +701,198 @@ fn collect_node_modules_bins(cwd: &Path, repo_root: &Path) -> Vec<PathBuf> {
     bins
 }
 
-/// Resolve bare program names against `node_modules/.bin` first (avoiding `posix_spawnp` ignoring
-/// the child's modified `PATH` on Unix, and handling `.cmd`/`.exe` on Windows) while also
-/// returning an augmented `PATH` for child sub-processes.
-fn resolve_program_and_path(program: &str, bin_dirs: &[PathBuf]) -> (OsString, Option<OsString>) {
+/// Case-insensitive on Windows, exact on Unix.
+pub(crate) fn is_env_key_eq(key: &OsStr, expected_ascii: &str) -> bool {
+    #[cfg(windows)]
+    {
+        key.to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(expected_ascii))
+    }
+    #[cfg(not(windows))]
+    {
+        key == OsStr::new(expected_ascii)
+    }
+}
+
+/// Effective value of `key_ascii` after applying `task_env` overrides (last-entry-wins,
+/// case-insensitive on Windows), plus whether `task_env` explicitly touched the key.
+fn effective_env(
+    task_env: &[(OsString, Option<OsString>)],
+    key_ascii: &str,
+) -> (Option<OsString>, bool) {
+    let mut overridden = false;
+    let mut last: Option<&OsStr> = None;
+    for (key, value) in task_env {
+        if is_env_key_eq(key, key_ascii) {
+            overridden = true;
+            last = value.as_deref();
+        }
+    }
+    if overridden {
+        (last.map(OsStr::to_os_string), true)
+    } else {
+        (std::env::var_os(key_ascii), false)
+    }
+}
+
+/// Split `base_path` into concrete search directories resolved against the task's working
+/// directory `cwd`. Preserves POSIX Unix empty-segment (`:` -> `cwd`) semantics when `base_path`
+/// is non-empty, skips empty segments on Windows (`;;`), and treats completely empty `PATH=""` as
+/// searching no directories.
+fn search_path_dirs(cwd: &Path, base_path: &OsStr) -> Vec<PathBuf> {
+    if base_path.is_empty() {
+        return Vec::new();
+    }
+    let mut dirs = Vec::new();
+    for entry in std::env::split_paths(base_path) {
+        if entry.as_os_str().is_empty() {
+            #[cfg(unix)]
+            dirs.push(cwd.to_path_buf());
+        } else if entry.is_relative() {
+            dirs.push(cwd.join(entry));
+        } else {
+            dirs.push(entry);
+        }
+    }
+    dirs
+}
+
+/// Shared executable lookup used by both command spawning and cache program hashing.
+/// Returns `Some(path)` only when an actual executable/file target is identified on disk.
+fn find_program_in_dirs(
+    program: &str,
+    cwd: &Path,
+    bin_dirs: &[PathBuf],
+    base_path: Option<&OsStr>,
+    task_env: &[(OsString, Option<OsString>)],
+) -> Option<PathBuf> {
+    if program.contains('/') || program.contains('\\') {
+        let path = cwd.join(program);
+        if let Some(found) = path
+            .parent()
+            .zip(path.file_name().and_then(|name| name.to_str()))
+            .and_then(|(dir, name)| find_executable_in_dir(dir, name, task_env))
+        {
+            return Some(found);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(&path)
+                && meta.is_file()
+                && (meta.permissions().mode() & 0o111 != 0)
+            {
+                return Some(path);
+            }
+        }
+        #[cfg(windows)]
+        {
+            // On Windows, `CreateProcessW` implicitly appends `.exe` for an extensionless
+            // path-qualified executable even when `PATHEXT` omits `.EXE`. Check `.exe` before
+            // an extensionless file (which may be an unrunnable POSIX shim).
+            if path.extension().is_none() {
+                let mut exe = path.clone().into_os_string();
+                exe.push(".exe");
+                let exe_path = PathBuf::from(exe);
+                if exe_path.is_file() {
+                    return Some(exe_path);
+                }
+            }
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        return None;
+    }
+    for dir in bin_dirs {
+        if let Some(found) = find_executable_in_dir(dir, program, task_env) {
+            return Some(found);
+        }
+    }
+    if let Some(existing) = base_path {
+        for dir in search_path_dirs(cwd, existing) {
+            if let Some(found) = find_executable_in_dir(&dir, program, task_env) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve bare program names (and Windows path-qualified commands honoring overridden `PATHEXT`)
+/// against `node_modules/.bin` first, then the effective `PATH` relative to the task's working
+/// directory `abs_cwd`, while returning an augmented `PATH` for child subprocesses.
+fn resolve_program_and_path(
+    program: &str,
+    abs_cwd: &Path,
+    bin_dirs: &[PathBuf],
+    task_env: &[(OsString, Option<OsString>)],
+) -> std::io::Result<(OsString, Option<OsString>)> {
+    let (base_path, path_overridden) = effective_env(task_env, "PATH");
     let augmented_path = if bin_dirs.is_empty() {
         None
     } else {
         let mut entries: Vec<PathBuf> = bin_dirs.to_vec();
-        if let Some(existing) = std::env::var_os("PATH") {
-            entries.extend(std::env::split_paths(&existing));
+        if let Some(ref existing) = base_path
+            && !existing.is_empty()
+        {
+            entries.extend(std::env::split_paths(existing));
         }
         std::env::join_paths(entries).ok()
     };
 
     let has_separator = program.contains('/') || program.contains('\\');
     if !has_separator {
-        for dir in bin_dirs {
-            if let Some(found) = find_executable_in_dir(dir, program) {
-                return (found.into_os_string(), augmented_path);
-            }
+        let search_path = (cfg!(windows) || path_overridden)
+            .then_some(base_path.as_deref())
+            .flatten();
+        if let Some(found) = find_program_in_dirs(program, abs_cwd, bin_dirs, search_path, task_env)
+        {
+            return Ok((found.into_os_string(), augmented_path));
         }
-        #[cfg(windows)]
-        if let Some(existing) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&existing) {
-                if let Some(found) = find_executable_in_dir(&dir, program) {
-                    return (found.into_os_string(), augmented_path);
-                }
-            }
+        // `PATH=""` explicitly means "search no PATH directories". Return `NotFound` instead of
+        // falling through to OS `execvp`, because glibc `execvp` with `PATH=""` searches the
+        // current working directory.
+        if base_path.as_deref() == Some(OsStr::new("")) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("program not found: {program}"),
+            ));
         }
+    } else if cfg!(windows)
+        && let Some(found) = find_program_in_dirs(program, abs_cwd, &[], None, task_env)
+    {
+        return Ok((found.into_os_string(), augmented_path));
     }
 
-    (OsString::from(program), augmented_path)
+    Ok((OsString::from(program), augmented_path))
 }
 
 /// The file that running `program` from `cwd` starts, if it can be found.
-pub(crate) fn program_file(program: &str, cwd: &Path, repo_root: &Path) -> Option<PathBuf> {
-    if program.contains('/') || program.contains('\\') {
-        let path = cwd.join(program);
-        // On Windows this adds the extension.
-        let found = path
-            .parent()
-            .zip(path.file_name().and_then(|name| name.to_str()))
-            .and_then(|(dir, name)| find_executable_in_dir(dir, name));
-        return Some(found.unwrap_or(path));
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    collect_node_modules_bins(cwd, repo_root)
-        .into_iter()
-        .chain(std::env::split_paths(&path))
-        .find_map(|dir| find_executable_in_dir(&dir, program))
+pub(crate) fn program_file(
+    program: &str,
+    cwd: &Path,
+    repo_root: &Path,
+    task_env: &[(OsString, Option<OsString>)],
+) -> Option<PathBuf> {
+    let abs_cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let (base_path, _) = effective_env(task_env, "PATH");
+    let bin_dirs = collect_node_modules_bins(&abs_cwd, repo_root, None);
+    find_program_in_dirs(program, &abs_cwd, &bin_dirs, base_path.as_deref(), task_env)
 }
 
 #[cfg(unix)]
-fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+fn find_executable_in_dir(
+    dir: &Path,
+    program: &str,
+    _task_env: &[(OsString, Option<OsString>)],
+) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let candidate = dir.join(program);
     let meta = std::fs::metadata(&candidate).ok()?;
@@ -659,9 +904,25 @@ fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
-    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-    let pathext_entries: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
+fn effective_pathext(task_env: &[(OsString, Option<OsString>)]) -> Vec<String> {
+    let raw = effective_env(task_env, "PATHEXT")
+        .0
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_owned());
+    raw.split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(windows)]
+fn find_executable_in_dir(
+    dir: &Path,
+    program: &str,
+    task_env: &[(OsString, Option<OsString>)],
+) -> Option<PathBuf> {
+    let pathext_entries = effective_pathext(task_env);
     // npm installs an extensionless POSIX shell script (e.g. `node_modules/.bin/eslint`) beside
     // `eslint.cmd`. Prefer runnable `PATHEXT` entries unless `program` already carries one.
     let program_has_pathext = Path::new(program).extension().is_some_and(|ext| {
@@ -686,7 +947,11 @@ fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+fn find_executable_in_dir(
+    dir: &Path,
+    program: &str,
+    _task_env: &[(OsString, Option<OsString>)],
+) -> Option<PathBuf> {
     let candidate = dir.join(program);
     candidate.is_file().then_some(candidate)
 }
@@ -703,7 +968,29 @@ mod tests {
         let out = read_bounded(&mut cursor, 40);
         assert_eq!(cursor.position(), 150, "reader must be drained to EOF");
         assert!(out.starts_with(&[b'a'; 40]));
-        assert!(out.ends_with(TRUNCATED_NOTICE));
+        assert!(out.ends_with(TRUNCATED_NOTICE_GENERIC));
+    }
+
+    #[test]
+    fn collect_pipe_output_propagates_read_errors_and_panics() {
+        let read_err =
+            collect_pipe_output("stdout", Ok(Err(std::io::Error::other("pipe read failed"))))
+                .unwrap_err();
+        assert!(
+            read_err.to_string().contains("pipe read failed"),
+            "{read_err}"
+        );
+
+        let panic_err = collect_pipe_output("stderr", Err(Box::new("boom"))).unwrap_err();
+        assert!(
+            panic_err
+                .to_string()
+                .contains("process stderr reader thread panicked"),
+            "{panic_err}"
+        );
+
+        let ok = collect_pipe_output("stdout", Ok(Ok(b"hello".to_vec()))).unwrap();
+        assert_eq!(ok, b"hello");
     }
 
     #[cfg(unix)]
@@ -755,37 +1042,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn drain_tree_pipes_unblocks_reader_on_unwind_and_error() {
-        for should_panic in [true, false] {
-            let mut command = Command::new("sh");
-            command
-                .args(["-c", "sleep 30"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
-            let tree = ProcessTree::spawn(&mut command).unwrap();
+    fn collect_output_unblocks_reader_on_unwind() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let tree = ProcessTree::spawn(&mut command).unwrap();
+        let pid = i32::try_from(tree.id()).unwrap();
 
-            let started = Instant::now();
-            if should_panic {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    let _ = drain_tree_pipes::<()>(tree, |_| panic!("simulated scope panic"));
-                }));
-                assert!(outcome.is_err());
-            } else {
-                let err = drain_tree_pipes::<()>(tree, |_| {
-                    Err(std::io::Error::other("simulated wait error"))
-                })
-                .unwrap_err();
-                assert_eq!(err.kind(), std::io::ErrorKind::Other);
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(3),
-                "drain_tree_pipes hung waiting on pipe reader (should_panic={should_panic}): {:?}",
-                started.elapsed()
-            );
-        }
+        let started = Instant::now();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = tree.collect_output(None, Some(MAX_CAPTURED_OUTPUT), |_| {
+                panic!("simulated poll panic");
+            });
+        }));
+        assert!(outcome.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "collect_output hung waiting on pipe reader: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            !platform::unix::process_exists(pid),
+            "hung child {pid} must be killed and reaped on unwind"
+        );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    ))]
     #[test]
     fn has_stopped_reports_child_stop_once_and_allows_reaping_after_continue() {
         let mut command = Command::new("sh");
@@ -860,7 +1149,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("my-tool"), "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::write(dir.join("my-tool.cmd"), "@ECHO OFF\r\n").unwrap();
-        let found = find_executable_in_dir(&dir, "my-tool").expect("should find .cmd");
+        let found = find_executable_in_dir(&dir, "my-tool", &[]).expect("should find .cmd");
         assert!(
             found
                 .file_name()
@@ -870,36 +1159,168 @@ mod tests {
             "expected my-tool.cmd, got {}",
             found.display()
         );
+        // Reversed PATHEXT override in `task_env` must win over the host default order.
+        std::fs::write(dir.join("my-tool.exe"), "MZ").unwrap();
+        let cmd_first = vec![(OsString::from("pathext"), Some(OsString::from(".CMD;.EXE")))];
+        let found_cmd =
+            find_executable_in_dir(&dir, "my-tool", &cmd_first).expect("should honor PATHEXT");
+        assert!(
+            found_cmd
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("my-tool.cmd"),
+            "expected my-tool.cmd with reversed PATHEXT, got {}",
+            found_cmd.display()
+        );
+        let exe_first = vec![(OsString::from("PATHEXT"), Some(OsString::from(".EXE;.CMD")))];
+        let found_exe =
+            find_executable_in_dir(&dir, "my-tool", &exe_first).expect("should honor PATHEXT");
+        assert!(
+            found_exe
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("my-tool.exe"),
+            "expected my-tool.exe with .EXE;.CMD PATHEXT, got {}",
+            found_exe.display()
+        );
+        // Path-qualified lookup when PATHEXT excludes `.EXE`: must still find `.exe` rather than
+        // returning a missing unsuffixed path, and must return `None` when no file exists.
+        let tools_dir = dir.join("tools");
+        std::fs::create_dir_all(&tools_dir).unwrap();
+        std::fs::write(tools_dir.join("check.exe"), "MZ").unwrap();
+        let cmd_only = vec![(OsString::from("PATHEXT"), Some(OsString::from(".CMD")))];
+        let resolved_exe = program_file(r"tools\check", &dir, &dir, &cmd_only)
+            .expect("should resolve implicit .exe when PATHEXT omits .EXE");
+        assert!(
+            resolved_exe
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("check.exe"),
+            "expected check.exe, got {}",
+            resolved_exe.display()
+        );
+        assert_eq!(
+            program_file(r"tools\missing", &dir, &dir, &cmd_only),
+            None,
+            "missing path-qualified command must return None instead of a nonexistent path"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
-    fn drain_tree_pipes_spawn_failure_kills_hung_child() {
-        let mut command = Command::new("sh");
-        command
-            .args(["-c", "exec sleep 30"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let tree = ProcessTree::spawn(&mut command).unwrap();
-        let pid = i32::try_from(tree.id()).unwrap();
-        assert!(platform::unix::process_exists(pid));
+    fn relative_and_empty_path_entries_resolve_against_task_cwd() {
+        use std::os::unix::fs::PermissionsExt;
 
-        let started = Instant::now();
-        // Allow stdout reader (1), fail stderr reader (2).
-        let err = drain_tree_pipes_with_limit(tree, ProcessTree::kill, 1).unwrap_err();
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "pipe spawn failure hung instead of killing child"
+        let dir = std::env::temp_dir().join(format!("staged-rel-path-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pkg = dir.join("pkg");
+        let pkg_bin = pkg.join("bin");
+        std::fs::create_dir_all(&pkg_bin).unwrap();
+        let rel_tool = pkg_bin.join("my-local-tool");
+        std::fs::write(&rel_tool, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&rel_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd_tool = pkg.join("cwd-only-tool");
+        std::fs::write(&cwd_tool, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cwd_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rel_env = vec![(OsString::from("PATH"), Some(OsString::from("bin:/usr/bin")))];
+        let (spawned, _) = resolve_program_and_path("my-local-tool", &pkg, &[], &rel_env).unwrap();
+        assert_eq!(PathBuf::from(&spawned), rel_tool);
+        assert_eq!(
+            program_file("my-local-tool", &pkg, &dir, &rel_env).as_deref(),
+            Some(rel_tool.as_path())
         );
-        assert!(
-            err.to_string().contains("simulated thread spawn failure"),
-            "{err}"
+
+        let empty_seg_env = vec![(OsString::from("PATH"), Some(OsString::from(":/usr/bin")))];
+        let (spawned_cwd, _) =
+            resolve_program_and_path("cwd-only-tool", &pkg, &[], &empty_seg_env).unwrap();
+        assert_eq!(PathBuf::from(&spawned_cwd), cwd_tool);
+        assert_eq!(
+            program_file("cwd-only-tool", &pkg, &dir, &empty_seg_env).as_deref(),
+            Some(cwd_tool.as_path())
         );
+
+        // Completely empty PATH="" must not fall back to cwd in lookup OR process execution.
+        let empty_path = vec![(OsString::from("PATH"), Some(OsString::from("")))];
+        assert_eq!(program_file("cwd-only-tool", &pkg, &dir, &empty_path), None);
+        let err = resolve_program_and_path("cwd-only-tool", &pkg, &[], &empty_path).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let spec = CommandSpec::new("cwd-only-tool", Vec::new());
+        let abort = Arc::new(AtomicBool::new(false));
+        let cancel = CancelToken::new();
+        let lock_path = dir.join("index.lock");
+        let ctx = ExecContext {
+            repo_root: &dir,
+            canonical_root: &dir,
+            default_cwd: &pkg,
+            max_arg_length: DEFAULT_MAX_ARG_LENGTH,
+            continue_on_error: false,
+            task_env: &empty_path,
+            cancel: &cancel,
+            abort: &abort,
+            index_lock: &lock_path,
+            sink: &crate::NoopEventSink,
+        };
+        let outcome = execute_command_spec(&spec, &[], 0, &ctx);
         assert!(
-            !platform::unix::process_exists(pid),
-            "hung child {pid} must be killed and reaped"
+            matches!(
+                outcome,
+                ExecOutcome::SpawnError { ref error, .. }
+                    if error.kind() == std::io::ErrorKind::NotFound
+            ),
+            "empty PATH must fail spawn instead of executing cwd binary: {outcome:?}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_output_spawn_failure_kills_hung_child() {
+        let big_stdin = vec![b'x'; 512 * 1024];
+        for (label, stdin_bytes, max_spawns) in [
+            ("stdout_started_stderr_failed", None, 1usize),
+            (
+                "stdin_and_stdout_started_stderr_failed",
+                Some(big_stdin.as_slice()),
+                2usize,
+            ),
+        ] {
+            let mut command = Command::new("sh");
+            command
+                .args(["-c", "exec sleep 30"])
+                .stdin(if stdin_bytes.is_some() {
+                    Stdio::piped()
+                } else {
+                    Stdio::null()
+                })
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let tree = ProcessTree::spawn(&mut command).unwrap();
+            let pid = i32::try_from(tree.id()).unwrap();
+            assert!(platform::unix::process_exists(pid));
+
+            let started = Instant::now();
+            let err = tree
+                .collect_output_with_limit(stdin_bytes, None, |_| false, max_spawns)
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "{label}: pipe spawn failure hung instead of killing child"
+            );
+            assert!(
+                err.to_string().contains("simulated thread spawn failure"),
+                "{label}: {err}"
+            );
+            assert!(
+                !platform::unix::process_exists(pid),
+                "{label}: hung child {pid} must be killed and reaped"
+            );
+        }
     }
 }

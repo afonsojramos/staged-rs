@@ -32,13 +32,16 @@ use crate::resolver::{ResolvedTask, TaskAction};
 /// (before any task runs, or after all writers finish).
 pub(crate) struct InputsSnapshot {
     listing: RepoListing,
+    /// Only populate the shared content hash map when multiple `inputs` tasks can reuse it.
+    cache_contents: bool,
     contents: RwLock<HashMap<PathBuf, Option<ContentDigest>>>,
 }
 
 impl InputsSnapshot {
-    pub(crate) fn from_listing(listing: RepoListing) -> Self {
+    pub(crate) fn from_listing(listing: RepoListing, cache_contents: bool) -> Self {
         Self {
             listing,
+            cache_contents,
             contents: RwLock::new(HashMap::new()),
         }
     }
@@ -47,27 +50,62 @@ impl InputsSnapshot {
         &self.listing.listed
     }
 
-    fn content_of(&self, path: &Path) -> Option<ContentDigest> {
-        if let Some(cached) = self
-            .contents
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(path)
-        {
-            return cached.clone();
+    /// Hash a chunk of file paths, acquiring the shared map at most once for reads and once for
+    /// writes across the entire chunk (and bypassing the map altogether when `cache_contents` is
+    /// false).
+    fn contents_of_chunk(
+        &self,
+        paths: &[PathBuf],
+        cancel: Option<&CancelToken>,
+    ) -> Digested<Vec<Option<ContentDigest>>> {
+        if !self.cache_contents {
+            let mut results = Vec::with_capacity(paths.len());
+            for path in paths {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(NoDigest::Cancelled);
+                }
+                results.push(ContentDigest::read(path));
+            }
+            return Ok(results);
         }
-        let computed = ContentDigest::read(path);
-        self.contents
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(path.to_path_buf())
-            .or_insert_with(|| computed.clone());
-        computed
+
+        let mut results: Vec<Option<Option<ContentDigest>>> = vec![None; paths.len()];
+        let mut missing = Vec::new();
+        {
+            let map = self.contents.read().unwrap_or_else(PoisonError::into_inner);
+            for (idx, path) in paths.iter().enumerate() {
+                if let Some(cached) = map.get(path) {
+                    results[idx] = Some(cached.clone());
+                } else {
+                    missing.push(idx);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let mut computed = Vec::with_capacity(missing.len());
+            for &idx in &missing {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(NoDigest::Cancelled);
+                }
+                let digest = ContentDigest::read(&paths[idx]);
+                results[idx] = Some(digest.clone());
+                computed.push((idx, digest));
+            }
+            let mut map = self
+                .contents
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, digest) in computed {
+                map.entry(paths[idx].clone()).or_insert(digest);
+            }
+        }
+        Ok(results.into_iter().map(Option::unwrap).collect())
     }
 }
 
 struct SharedSlot {
     epoch: u64,
+    active_writers: usize,
     snapshot: Option<Arc<InputsSnapshot>>,
 }
 
@@ -77,12 +115,13 @@ pub(crate) struct InputsCache<'a> {
     pub default_cwd: &'a Path,
     pub relative: bool,
     pub max_arg_length: usize,
-    pub task_env: &'a [(OsString, OsString)],
+    pub task_env: &'a [(OsString, Option<OsString>)],
     /// Whether a change to a tracked file fails the run, and whether a staged one does. A pass counts
     /// only in runs with the same settings: a less strict run accepts a check that changes files.
     pub fails_on: [bool; 2],
     pub store: &'a Store,
     pub cancel: Option<&'a CancelToken>,
+    share_contents: bool,
     pub results: Mutex<Results>,
     shared: RwLock<SharedSlot>,
     /// Serializes concurrent `RepoListing::capture` calls on a cold shared slot so a parallel
@@ -125,10 +164,11 @@ impl<'a> InputsCache<'a> {
         default_cwd: &'a Path,
         relative: bool,
         max_arg_length: usize,
-        task_env: &'a [(OsString, OsString)],
+        task_env: &'a [(OsString, Option<OsString>)],
         fails_on: [bool; 2],
         store: &'a Store,
         initial: Option<Arc<InputsSnapshot>>,
+        share_contents: bool,
         cancel: Option<&'a CancelToken>,
     ) -> Self {
         Self {
@@ -141,9 +181,11 @@ impl<'a> InputsCache<'a> {
             fails_on,
             store,
             cancel,
+            share_contents,
             results: Mutex::default(),
             shared: RwLock::new(SharedSlot {
                 epoch: 0,
+                active_writers: 0,
                 snapshot: initial,
             }),
             capture_lock: Mutex::new(()),
@@ -152,6 +194,25 @@ impl<'a> InputsCache<'a> {
 
     pub(crate) fn passed_before(&self, key: &str) -> bool {
         self.store.contains(key)
+    }
+
+    /// Record that a writer task has started and discard any cached snapshot. While any writer is
+    /// active, [`Self::key_shared`] falls back to an unshared fresh listing and never publishes to
+    /// the shared slot.
+    pub(crate) fn begin_writer(&self) {
+        let mut slot = self.shared.write().unwrap_or_else(PoisonError::into_inner);
+        slot.active_writers += 1;
+        slot.epoch = slot.epoch.wrapping_add(1);
+        slot.snapshot = None;
+    }
+
+    /// Record that a writer task has finished and discard any cached snapshot so subsequent
+    /// readers observe the post-write filesystem state.
+    pub(crate) fn end_writer(&self) {
+        let mut slot = self.shared.write().unwrap_or_else(PoisonError::into_inner);
+        slot.active_writers = slot.active_writers.saturating_sub(1);
+        slot.epoch = slot.epoch.wrapping_add(1);
+        slot.snapshot = None;
     }
 
     /// Discard the cached snapshot whenever a task starts or finishes so later checks see fresh
@@ -177,8 +238,9 @@ impl<'a> InputsCache<'a> {
         }
     }
 
-    /// Digest using a shared quiescent snapshot (`git ls-files` + per-file hash cache). Safe only
-    /// when no task that may mutate files is currently running.
+    /// Digest using a shared quiescent snapshot (`git ls-files` + per-file hash cache) when no
+    /// writer is currently active; automatically falls back to an unshared fresh read while any
+    /// writer is in flight.
     pub(crate) fn key_shared(
         &self,
         task: &ResolvedTask,
@@ -191,7 +253,7 @@ impl<'a> InputsCache<'a> {
             return Err(NoDigest::Cancelled);
         }
         let snapshot = self.shared_snapshot()?;
-        self.key_with_snapshot(task, inputs, hidden, Some(&snapshot))
+        self.key_with_snapshot(task, inputs, hidden, snapshot.as_deref())
     }
 
     /// Digest reading directly from Git and disk without sharing or populating the snapshot cache.
@@ -206,24 +268,31 @@ impl<'a> InputsCache<'a> {
         self.key_with_snapshot(task, inputs, hidden, None)
     }
 
-    fn shared_snapshot(&self) -> Digested<Arc<InputsSnapshot>> {
+    fn shared_snapshot(&self) -> Digested<Option<Arc<InputsSnapshot>>> {
         {
             let slot = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+            if slot.active_writers > 0 {
+                return Ok(None);
+            }
             if let Some(existing) = &slot.snapshot {
-                return Ok(Arc::clone(existing));
+                return Ok(Some(Arc::clone(existing)));
             }
         }
         // Single-flight capture: one worker lists the repository while peer readers wait for the
         // populated snapshot instead of each spawning duplicate `git ls-files` processes.
-        // `invalidate()` only touches `self.shared`, so starting a writer never blocks on this lock.
+        // `begin_writer()` / `end_writer()` / `invalidate()` only touch `self.shared`, so starting
+        // a writer never blocks on this lock.
         let _capture = self
             .capture_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let captured_epoch = {
             let slot = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+            if slot.active_writers > 0 {
+                return Ok(None);
+            }
             if let Some(existing) = &slot.snapshot {
-                return Ok(Arc::clone(existing));
+                return Ok(Some(Arc::clone(existing)));
             }
             slot.epoch
         };
@@ -236,13 +305,14 @@ impl<'a> InputsCache<'a> {
             }
             return because("Git could not list the files");
         };
-        let fresh = Arc::new(InputsSnapshot::from_listing(listing));
+        let fresh = Arc::new(InputsSnapshot::from_listing(listing, self.share_contents));
         let mut slot = self.shared.write().unwrap_or_else(PoisonError::into_inner);
-        if slot.epoch == captured_epoch {
-            Ok(Arc::clone(slot.snapshot.get_or_insert(fresh)))
+        if slot.active_writers == 0 && slot.epoch == captured_epoch {
+            Ok(Some(Arc::clone(slot.snapshot.get_or_insert(fresh))))
         } else {
-            // Invalidated while capturing: return this listing to the caller without publishing.
-            Ok(fresh)
+            // Invalidated or a writer started while capturing: return this listing to the caller
+            // without publishing it to peer readers.
+            Ok(Some(fresh))
         }
     }
 
@@ -256,15 +326,28 @@ impl<'a> InputsCache<'a> {
         hidden: &HashSet<&str>,
         snapshot: Option<&InputsSnapshot>,
     ) -> Digested<String> {
+        if task
+            .steps
+            .iter()
+            .flatten()
+            .any(|action| matches!(action, TaskAction::Callback { .. }))
+        {
+            return because("task callbacks cannot be cached");
+        }
         let mut digest = Digest::new();
         digest.field(env!("CARGO_PKG_VERSION"));
         digest.environment(self.task_env);
         digest.field(self.fails_on.map(u8::from));
-        for dir in inputs.dir.ancestors() {
-            digest.installation(dir);
-            if dir == self.repo_root {
-                break;
+        if inputs.dir.starts_with(&inputs.repo_root) {
+            for dir in inputs.dir.ancestors() {
+                digest.installation(dir);
+                if dir == inputs.repo_root {
+                    break;
+                }
             }
+        } else {
+            digest.installation(&inputs.dir);
+            digest.installation(&inputs.repo_root);
         }
         // Only a command that gets the file names can tell which files were staged.
         let gets_files = task.steps.iter().flatten().any(|action| match action {
@@ -280,6 +363,7 @@ impl<'a> InputsCache<'a> {
             self.default_cwd,
             self.relative,
             self.max_arg_length,
+            self.task_env,
         )
         .ok_or(NoDigest::NotRemembered)?;
 
@@ -296,16 +380,22 @@ impl<'a> InputsCache<'a> {
         let files: Vec<String> = files.into_iter().collect();
         let parts = in_chunks(&files, 64, |chunk| {
             let mut part = Digest::new();
-            for file in chunk {
-                if self.cancel.is_some_and(CancelToken::is_cancelled) {
-                    return Err(NoDigest::Cancelled);
+            let full_paths: Vec<PathBuf> =
+                chunk.iter().map(|file| self.repo_root.join(file)).collect();
+            let contents = if let Some(snap) = snapshot {
+                snap.contents_of_chunk(&full_paths, self.cancel)?
+            } else {
+                let mut out = Vec::with_capacity(full_paths.len());
+                for full_path in &full_paths {
+                    if self.cancel.is_some_and(CancelToken::is_cancelled) {
+                        return Err(NoDigest::Cancelled);
+                    }
+                    out.push(ContentDigest::read(full_path));
                 }
+                out
+            };
+            for (file, content) in chunk.iter().zip(contents) {
                 part.field(file);
-                let full_path = self.repo_root.join(file);
-                let content = match snapshot {
-                    Some(snap) => snap.content_of(&full_path),
-                    None => ContentDigest::read(&full_path),
-                };
                 let Some(content) = content else {
                     return because(format!("`{file}` cannot be read as a file"));
                 };
@@ -326,6 +416,9 @@ impl<'a> InputsCache<'a> {
         hidden: &HashSet<&str>,
         snapshot: Option<&InputsSnapshot>,
     ) -> Digested<BTreeSet<String>> {
+        if let Some(reason) = &inputs.ambiguous_dir {
+            return because(reason.clone());
+        }
         let mut selection = Selection {
             repo_root: self.repo_root,
             inputs,
@@ -344,6 +437,9 @@ impl<'a> InputsCache<'a> {
             match &pattern.kind {
                 // Any directory on the way can be a link that leads back to a hidden file.
                 Kind::Outside(_) if !hidden.is_empty() => return Err(NoDigest::BlockedByHidden),
+                Kind::Outside(file) if !file.is_absolute() => {
+                    return because(format!("`{text}` cannot be resolved to an absolute path"));
+                }
                 Kind::Outside(file) if file.is_dir() => {
                     return because(format!("`{text}` is a directory outside the repository"));
                 }
@@ -494,12 +590,29 @@ impl Selection<'_> {
             };
         }
         // A file can have been replaced with a link, whatever the index says. One that counts is read
-        // later, and then a directory is noticed.
-        if !file.is_symlink && file.is_tracked && self.inputs.covers(name) {
-            self.add(name);
-        } else if !self.passes_over_link(name)? {
-            self.add(name);
-            if self.is_searched_by_name(name) && self.is_link_to_directory(name) {
+        // later, and then a directory is noticed. Check pure pattern predicates before touching the
+        // filesystem so unrelated entries never pay an `lstat`.
+        let covered = self.inputs.covers(name);
+        if covered {
+            if (!file.is_symlink && file.is_tracked) || !self.is_link_to_directory(name) {
+                self.add_covered(name);
+            } else if !self.inputs.excludes_directory(name) {
+                if self.any_reaches_into(name) {
+                    return because(format!("`{name}` is a symbolic link to a directory"));
+                }
+                self.add_covered(name);
+                if self.is_searched_by_name(name) {
+                    self.links.push(name.to_owned());
+                }
+            }
+        } else {
+            let reaches = self.any_reaches_into(name);
+            let searched =
+                !reaches && self.is_searched_by_name(name) && !self.inputs.excludes_directory(name);
+            if (reaches || searched) && self.is_link_to_directory(name) {
+                if reaches {
+                    return because(format!("`{name}` is a symbolic link to a directory"));
+                }
                 self.links.push(name.to_owned());
             }
         }
@@ -513,8 +626,12 @@ impl Selection<'_> {
         }
         let name = self.name(entry)?.into_owned();
         let Some(dir) = name.strip_suffix('/') else {
-            if !self.passes_over_link(&name)? {
-                self.add(&name);
+            if self.inputs.covers(&name) {
+                if !self.passes_over_link(&name)? {
+                    self.add_covered(&name);
+                }
+            } else if self.any_reaches_into(&name) {
+                let _ = self.passes_over_link(&name)?;
             }
             return Ok(());
         };
@@ -547,7 +664,8 @@ impl Selection<'_> {
                 return because(format!("a file name in `{dir}` is not valid UTF-8"));
             };
             let path = format!("{dir}/{name}");
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let file_type = entry.file_type().ok();
+            if file_type.is_some_and(|kind| kind.is_dir()) {
                 if name != ".git"
                     && pattern.kind.searches_ignored(&path)
                     && !self.inputs.excludes_directory(&path)
@@ -556,7 +674,8 @@ impl Selection<'_> {
                 }
                 continue;
             }
-            if !self.passes_over_link(&path)?
+            let is_symlink = file_type.is_none_or(|kind| kind.is_symlink());
+            if (!is_symlink || !self.passes_over_link(&path)?)
                 && pattern.kind.covers(&path)
                 && !self.inputs.excludes(&path)
             {
@@ -567,12 +686,13 @@ impl Selection<'_> {
         Ok(())
     }
 
-    fn add(&mut self, name: &str) {
-        if !self.inputs.covers(name) {
-            return;
-        }
-        for (matched, pattern) in self.matched.iter_mut().zip(&self.inputs.include) {
-            *matched |= pattern.kind.covers(name);
+    fn add_covered(&mut self, name: &str) {
+        if self.matched.len() == 1 {
+            self.matched[0] = true;
+        } else {
+            for (matched, pattern) in self.matched.iter_mut().zip(&self.inputs.include) {
+                *matched |= pattern.kind.covers(name);
+            }
         }
         self.files.insert(name.to_owned());
     }
@@ -652,5 +772,62 @@ impl Selection<'_> {
             return because(format!("the file name `{name}` is not valid UTF-8"));
         }
         Ok(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_snapshot_is_disabled_while_any_writer_is_active() {
+        let dir =
+            std::env::temp_dir().join(format!("staged-inputs-writer-slot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-b", "main"]).unwrap();
+        git.run(&["config", "user.name", "Test"]).unwrap();
+        git.run(&["config", "user.email", "t@e.com"]).unwrap();
+        fs::write(dir.join("a.ts"), "v1\n").unwrap();
+        git.run(&["add", "a.ts"]).unwrap();
+        let store = Store::open(&dir.join(".git"));
+        let cache = InputsCache::new(
+            &git,
+            &dir,
+            &dir,
+            false,
+            128 * 1024,
+            &[],
+            [false, false],
+            &store,
+            None,
+            true,
+            None,
+        );
+
+        // Quiescent capture populates the shared slot.
+        let s1 = cache.shared_snapshot().unwrap().expect("shared snapshot");
+        let s2 = cache.shared_snapshot().unwrap().expect("reused snapshot");
+        assert!(Arc::ptr_eq(&s1, &s2));
+
+        // While a writer is active, `shared_snapshot` returns `None` and leaves the slot empty.
+        cache.begin_writer();
+        assert!(cache.shared_snapshot().unwrap().is_none());
+        assert!(
+            cache
+                .shared
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .snapshot
+                .is_none()
+        );
+
+        // Once the writer ends, sharing resumes with a fresh snapshot.
+        cache.end_writer();
+        let s3 = cache.shared_snapshot().unwrap().expect("fresh snapshot");
+        assert!(!Arc::ptr_eq(&s1, &s3));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

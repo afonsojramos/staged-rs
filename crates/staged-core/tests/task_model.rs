@@ -2,7 +2,6 @@
 //! host callback steps (`{ title, task }` objects), command titles, task environment, and the
 //! repository-root working directory for `git` commands.
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -327,10 +326,7 @@ fn task_env_and_git_working_directory() {
         ],
     )]);
     let recorder = Recorder::default();
-    let options = RunOptions::new(repo.root.join("pkg")).with_task_env(vec![(
-        OsString::from("STAGED_TEST_VAR"),
-        OsString::from("from host"),
-    )]);
+    let options = RunOptions::new(repo.root.join("pkg")).with_env("STAGED_TEST_VAR", "from host");
 
     let outcome = staged_core::run(&options, &rules, &recorder, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
@@ -342,6 +338,64 @@ fn task_env_and_git_working_directory() {
         .find(|(title, ..)| title.starts_with("git "))
         .unwrap();
     assert_eq!(git_event.2, "\n");
+}
+
+/// `task_env` distinguishes `Some("")` (set empty) from `None` (unset), and preserves an explicit
+/// `PATH` override even when `node_modules/.bin` exists alongside it.
+#[cfg(unix)]
+#[test]
+fn task_env_distinguishes_empty_from_unset_and_preserves_custom_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new("env-empty-and-path");
+    fs::create_dir_all(repo.root.join("node_modules/.bin")).unwrap();
+    let custom_bin = repo.root.join("custom-bin");
+    fs::create_dir_all(&custom_bin).unwrap();
+    let marker = repo.root.join(".git/env-probe");
+    let custom_tool = custom_bin.join("custom-probe-tool");
+    fs::write(
+        &custom_tool,
+        format!(
+            "#!/bin/sh\n\
+             case \":$PATH:\" in *\":{custom}:\"*) has_custom=yes ;; *) has_custom=no ;; esac\n\
+             case \":$PATH:\" in *\"node_modules/.bin\"*) has_nm=yes ;; *) has_nm=no ;; esac\n\
+             printf 'empty=%s|unset=%s|path_has_custom=%s|path_has_nm=%s' \
+             \"${{STAGED_EMPTY+set}}:${{STAGED_EMPTY-}}\" \
+             \"${{PATH_CHECK_UNSET+set}}\" \
+             \"$has_custom\" \
+             \"$has_nm\" \
+             > {}\n",
+            quote(&marker),
+            custom = custom_bin.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&custom_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(repo.root.join("a.txt"), "hi\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries = vec![custom_bin];
+    entries.extend(std::env::split_paths(&base_path));
+    let combined_path = std::env::join_paths(entries).unwrap();
+
+    let mut cmd = CommandSpec::new("custom-probe-tool", Vec::new());
+    cmd.append_files = false;
+    let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![cmd])]);
+    let options = repo
+        .options()
+        .with_env("STAGED_EMPTY", "")
+        .with_env("PATH_CHECK_UNSET", "present")
+        .without_env("PATH_CHECK_UNSET")
+        .with_env("PATH", combined_path);
+
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap(),
+        "empty=set:|unset=|path_has_custom=yes|path_has_nm=yes"
+    );
 }
 
 /// While a merge is in progress, lint-staged runs tasks only on files that also differ from
@@ -1360,7 +1414,7 @@ fn a_resolver_is_called_at_the_right_moments() {
         fn is_pure(&self) -> bool {
             false
         }
-        fn started(&self, repo_root: &Path) {
+        fn started(&self, repo_root: &Path, _cancel: &CancelToken) {
             let lock = fs::File::open(repo_root.join(".git/staged.lock")).unwrap();
             assert!(lock.try_lock().is_err(), "the run has the lock");
             self.note("started");
@@ -2180,7 +2234,7 @@ fn resolver_finished_called_on_early_exit_and_errors() {
     }
 
     impl CommandResolver for LifecycleResolver {
-        fn started(&self, _repo_root: &Path) {
+        fn started(&self, _repo_root: &Path, _cancel: &CancelToken) {
             self.started.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -2558,4 +2612,100 @@ fn plan_observes_cancellation_during_final_task_materialization() {
         "cancellation triggered while dropping resolved tasks during plan construction must report cancelled"
     );
     assert!(plan.tasks.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_command_cwd_resolves_local_node_modules_bin_for_exec_and_cache() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Component;
+
+    fn relative_path_from(base: &Path, target: &Path) -> PathBuf {
+        let base_comps: Vec<Component<'_>> = base.components().collect();
+        let target_comps: Vec<Component<'_>> = target.components().collect();
+        let common = base_comps
+            .iter()
+            .zip(&target_comps)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let mut rel = PathBuf::new();
+        for _ in common..base_comps.len() {
+            rel.push("..");
+        }
+        for comp in &target_comps[common..] {
+            rel.push(comp.as_os_str());
+        }
+        rel
+    }
+
+    struct RelativeCwdResolver {
+        rel_cwd: PathBuf,
+    }
+    impl CommandResolver for RelativeCwdResolver {
+        fn resolve(&self, _ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut spec = CommandSpec::new("my-pkg-check", Vec::new());
+            spec.cwd = Some(self.rel_cwd.clone());
+            Ok(vec![ResolvedTask::with_access(
+                "pkg-check",
+                vec![vec![TaskAction::Command(spec)]],
+                vec!["pkg/a.ts".to_owned()],
+                staged_core::Access::Reads,
+            )])
+        }
+    }
+
+    let repo = Repo::new("relative-command-cwd-bin");
+    let pkg = repo.root.join("pkg");
+    let bin_dir = pkg.join("node_modules").join(".bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let count_file = repo.root.join(".git").join("pkg-check-runs");
+    let script = bin_dir.join("my-pkg-check");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf x >> '{}'\nexit 0\n",
+            count_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(pkg.join("a.ts"), "export const x = 1;\n").unwrap();
+    repo.git(&["add", "pkg/a.ts"]);
+
+    let cur = std::env::current_dir().unwrap();
+    let rel_pkg = relative_path_from(&cur, &pkg);
+    assert!(
+        rel_pkg.is_relative(),
+        "expected relative path to pkg, got {}",
+        rel_pkg.display()
+    );
+
+    let resolver = RelativeCwdResolver { rel_cwd: rel_pkg };
+    let options = repo.options().with_cache(staged_core::CacheMode::All);
+
+    // Run 1: must resolve and execute `<abs>/pkg/node_modules/.bin/my-pkg-check` (NOT
+    // `<pkg>/<rel_pkg>/node_modules/.bin/my-pkg-check`) and record its cache key.
+    let run1 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(run1.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+
+    // Run 2: must hit the cache because execution and cache hashing resolve the same absolute bin.
+    let run2 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(run2.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 1);
+
+    // Updating the binary itself MUST invalidate the cache key.
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n# v2\nprintf x >> '{}'\nexit 0\n",
+            count_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let run3 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(run3.status, RunStatus::Success);
+    assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 2);
 }

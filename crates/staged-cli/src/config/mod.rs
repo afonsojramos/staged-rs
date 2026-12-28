@@ -1,0 +1,769 @@
+mod js_validation;
+mod static_formats;
+
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use staged_core::{Access, CancelToken, StaticRules};
+
+use crate::js_config::{LoadedJsConfig, is_js_config_path};
+use crate::{braces, js_text};
+
+use self::js_validation::parse_javascript;
+pub(crate) use self::js_validation::{
+    RawJsConfig, ValidatedJsAction, ValidatedJsRule, validate_raw_js_config,
+};
+use self::static_formats::{LINT_STAGED_KEY, parse_file, parse_package_manifest, parse_stdin};
+
+#[derive(Debug, Clone)]
+pub enum ConfigError {
+    NotFound,
+    Empty {
+        path: PathBuf,
+    },
+    Io {
+        path: PathBuf,
+        message: String,
+    },
+    /// The file is not valid, or has no config. lint-staged goes on without it, but fails for a
+    /// config with wrong values, which is [`Self::Parse`] or [`Self::Empty`].
+    Unreadable {
+        path: PathBuf,
+        message: String,
+    },
+    Parse {
+        path: PathBuf,
+        message: String,
+    },
+    Stdin(String),
+    /// Git cannot say which configs there are.
+    Listing(String),
+    /// A JavaScript config loads after `--hide-all` hides untracked files.
+    Hidden(PathBuf),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => write!(
+                f,
+                "no staged configuration found (looked for .stagedrc*, staged.{{json,toml,yaml,yml}}, .lintstagedrc*, lint-staged.config.*, package.{{json,yaml,yml}})"
+            ),
+            Self::Empty { path } => {
+                write!(f, "staged configuration in `{}` is empty", path.display())
+            }
+            Self::Io { path, message } => {
+                write!(f, "failed to read config `{}`: {message}", path.display())
+            }
+            Self::Unreadable { path, message } | Self::Parse { path, message } => {
+                write!(f, "failed to parse config `{}`: {message}", path.display())
+            }
+            Self::Stdin(message) => write!(f, "failed to read config from stdin: {message}"),
+            Self::Listing(message) => write!(f, "failed to look for configs: {message}"),
+            Self::Hidden(path) => write!(
+                f,
+                "`--hide-all` hides the config `{path}`, because Git does not track it. Run `git add` on it first",
+                path = path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl ConfigError {
+    /// Whether lint-staged goes on without the config.
+    pub fn is_unreadable(&self) -> bool {
+        matches!(self, Self::Unreadable { .. } | Self::Io { .. })
+    }
+}
+
+pub enum ConfigRules {
+    Static(StaticRules),
+    Js(LoadedJsConfig),
+}
+
+pub struct LoadedConfig {
+    pub rules: ConfigRules,
+    pub warnings: Vec<String>,
+}
+
+impl LoadedConfig {
+    /// Whether Node.js has to call a function of it.
+    pub fn needs_node(&self) -> bool {
+        matches!(&self.rules, ConfigRules::Js(js) if js.needs_node)
+    }
+
+    /// Whether a rule can match files outside the directory of the config.
+    pub fn reaches_outside(&self) -> bool {
+        match &self.rules {
+            ConfigRules::Static(rules) => rules.rules.iter().any(|r| r.files.reaches_outside()),
+            ConfigRules::Js(js) => js.rules.iter().any(|r| r.patterns().reaches_outside()),
+        }
+    }
+}
+
+/// A file with the name of a config. It belongs to the directory where somebody put it, which is not
+/// where a link leads to.
+pub struct ConfigFile {
+    pub path: PathBuf,
+    /// Whether `lint-staged` reads it too, and it should mean the same.
+    pub is_lint_staged: bool,
+    pub content: Content,
+}
+
+pub enum Content {
+    Rules(Arc<LoadedConfig>),
+    /// A JavaScript config that is more than data is a program, which has to run first. Its text
+    /// can prove that no pattern starts with `../`.
+    Program {
+        stays_inside: bool,
+    },
+    /// A manifest without rules, or one that is not valid.
+    Nothing,
+    Broken(ConfigError),
+}
+
+impl ConfigFile {
+    pub fn read(path: PathBuf, options: &LoadOptions) -> Self {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut is_lint_staged =
+            name.starts_with(".lintstagedrc") || name.starts_with("lint-staged.config.");
+        let content = if is_js_config_path(&path) {
+            // When nobody can read it, Node.js says why.
+            let text = read(&path).unwrap_or_default();
+            match parse_javascript(&path, &text, options) {
+                Some(Ok(config)) => Content::Rules(Arc::new(config.into())),
+                Some(Err(error)) => Content::Broken(error),
+                None => Content::Program {
+                    stays_inside: js_text::stays_inside(&text),
+                },
+            }
+        } else if is_manifest(&*name) {
+            match parse_package_manifest(&path, options) {
+                Ok(Some((config, key))) => {
+                    is_lint_staged = key == LINT_STAGED_KEY;
+                    Content::Rules(Arc::new(config.into()))
+                }
+                Ok(None) | Err(ConfigError::Unreadable { .. }) => Content::Nothing,
+                Err(error) => Content::Broken(error),
+            }
+        } else {
+            match parse_file(&path, options) {
+                Ok(config) => Content::Rules(Arc::new(config.into())),
+                Err(error) => Content::Broken(error),
+            }
+        };
+        Self {
+            path,
+            is_lint_staged,
+            content,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.path.parent().unwrap_or(&self.path)
+    }
+
+    pub fn rules(&self) -> Option<&Arc<LoadedConfig>> {
+        match &self.content {
+            Content::Rules(config) => Some(config),
+            _ => None,
+        }
+    }
+}
+
+/// How to load configs.
+#[derive(Clone)]
+pub struct LoadOptions {
+    pub cancel: CancelToken,
+    pub quiet: bool,
+    /// `--check`: prefer the `check` command of a rule to its `fix` command.
+    pub check: bool,
+    /// Per-run cache of ancestor `package.json` module types.
+    pub package_types: js_text::PackageTypeCache,
+}
+
+/// Names the JSON schema for editors.
+pub(super) const SCHEMA_KEY: &str = "$schema";
+
+/// What `finalize_loaded_config` and the JavaScript bridge warn about.
+pub const GIT_ADD_WARNING: &str = "⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index.";
+
+/// The JavaScript bridge says the same.
+fn inputs_without_check(name: &str) -> String {
+    format!("rule `{name}` has `inputs`, but no `check` command to skip. A fixer always runs")
+}
+
+/// The JavaScript bridge says the same.
+pub(super) const RULE_WITHOUT_NAME: &str =
+    "a rule with `files` needs a name, for example `lint: { files, fix }`";
+
+/// The JavaScript bridge says the same.
+fn no_check_warning(name: &str) -> String {
+    format!("⚠ Rule `{name}` has no `check` command, so `--check` runs its `fix` command.")
+}
+
+/// Repair globs such as `*.{ts}`, like lint-staged, and say so.
+pub(super) fn fix_braces(pattern: &str, warnings: &mut Vec<String>) -> String {
+    let fixed = braces::fix(pattern);
+    if fixed != pattern {
+        warnings.push(format!(
+            "⚠ Detected incorrect braces with only single value: `{pattern}`. Reformatted as: `{fixed}`"
+        ));
+    }
+    fixed
+}
+
+pub(super) struct SelectedNamedRule<T> {
+    pub files: Vec<String>,
+    pub inputs: Vec<String>,
+    pub access: Access,
+    pub chosen: T,
+}
+
+/// Shared named-rule semantic validation across JSON/YAML/TOML/manifests and static/dynamic JS:
+/// selects `fix` vs `check`, validates `inputs` requires a usable `check`, normalizes single-value
+/// braces, and emits `--check` fallback warnings.
+pub(super) fn select_named_rule<T>(
+    name: &str,
+    files: Vec<String>,
+    inputs: Vec<String>,
+    fix: Option<T>,
+    check: Option<T>,
+    check_mode: bool,
+    warnings: &mut Vec<String>,
+) -> Result<SelectedNamedRule<T>, String> {
+    let has_fix = fix.is_some();
+    let has_check = check.is_some();
+    if !has_fix && !has_check {
+        return Err(format!("rule `{name}` needs a `fix` or a `check` command"));
+    }
+    if !inputs.is_empty() && !has_check {
+        return Err(inputs_without_check(name));
+    }
+    let files = files
+        .into_iter()
+        .map(|pattern| fix_braces(&pattern, warnings))
+        .collect();
+    if check_mode && !has_check && has_fix {
+        warnings.push(no_check_warning(name));
+    }
+    let inputs = inputs
+        .into_iter()
+        .map(|pattern| fix_braces(&pattern, warnings))
+        .collect();
+    let (access, chosen) = if check_mode {
+        match check {
+            Some(c) => (Access::Reads, c),
+            None => (Access::Writes, fix.expect("checked non-empty above")),
+        }
+    } else {
+        match fix {
+            Some(f) => (Access::Writes, f),
+            None => (Access::Reads, check.expect("checked non-empty above")),
+        }
+    };
+    Ok(SelectedNamedRule {
+        files,
+        inputs,
+        access,
+        chosen,
+    })
+}
+
+/// Every name of a config. The first one in a directory wins. The names of lint-staged have the
+/// order of lint-staged, which is the one of the alphabet.
+pub const CANDIDATE_FILES: &[&str] = &[
+    ".stagedrc.json",
+    "staged.json",
+    ".stagedrc.toml",
+    "staged.toml",
+    ".stagedrc.yaml",
+    ".stagedrc.yml",
+    "staged.yaml",
+    "staged.yml",
+    ".stagedrc",
+    ".stagedrc.mjs",
+    ".stagedrc.mts",
+    ".stagedrc.js",
+    ".stagedrc.ts",
+    ".stagedrc.cjs",
+    ".stagedrc.cts",
+    "staged.config.mjs",
+    "staged.config.mts",
+    "staged.config.js",
+    "staged.config.ts",
+    "staged.config.cjs",
+    "staged.config.cts",
+    ".lintstagedrc",
+    ".lintstagedrc.cjs",
+    ".lintstagedrc.cts",
+    ".lintstagedrc.js",
+    ".lintstagedrc.json",
+    ".lintstagedrc.mjs",
+    ".lintstagedrc.mts",
+    ".lintstagedrc.ts",
+    ".lintstagedrc.yaml",
+    ".lintstagedrc.yml",
+    "lint-staged.config.cjs",
+    "lint-staged.config.cts",
+    "lint-staged.config.js",
+    "lint-staged.config.mjs",
+    "lint-staged.config.mts",
+    "lint-staged.config.ts",
+    "package.json",
+    "package.yaml",
+    "package.yml",
+];
+
+/// Load the config that the user names with `--config`. `None` when it is a program, which has to
+/// run.
+pub fn load_explicit_config(
+    path: &Path,
+    options: &LoadOptions,
+) -> Result<Option<StaticConfig>, ConfigError> {
+    if path == Path::new("-") {
+        parse_stdin(std::io::stdin().lock(), options).map(Some)
+    } else if is_js_config_path(path) {
+        let text = read(path).unwrap_or_default();
+        parse_javascript(path, &text, options).transpose()
+    } else {
+        parse_file(path, options).map(Some)
+    }
+}
+
+/// A config that does not need Node.js.
+pub struct StaticConfig {
+    pub rules: StaticRules,
+    pub warnings: Vec<String>,
+}
+
+impl From<StaticConfig> for LoadedConfig {
+    fn from(config: StaticConfig) -> Self {
+        Self {
+            rules: ConfigRules::Static(config.rules),
+            warnings: config.warnings,
+        }
+    }
+}
+
+impl From<LoadedJsConfig> for LoadedConfig {
+    fn from(mut loaded: LoadedJsConfig) -> Self {
+        Self {
+            warnings: std::mem::take(&mut loaded.warnings),
+            rules: ConfigRules::Js(loaded),
+        }
+    }
+}
+
+/// Like Node.js, this replaces what is not UTF-8.
+pub(super) fn read(path: &Path) -> Result<String, ConfigError> {
+    let bytes = fs::read(path).map_err(|error| ConfigError::Io {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub fn is_manifest(name: impl AsRef<OsStr>) -> bool {
+    let name = name.as_ref();
+    name == "package.json" || name == "package.yaml" || name == "package.yml"
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn options(check: bool) -> LoadOptions {
+        LoadOptions {
+            cancel: CancelToken::new(),
+            quiet: true,
+            check,
+            package_types: js_text::PackageTypeCache::default(),
+        }
+    }
+
+    /// Load `text` as a config file with this name.
+    fn load(name: &str, text: &str, check: bool) -> Result<StaticConfig, String> {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "staged-config-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, text).unwrap();
+        let loaded = parse_file(&path, &options(check)).map_err(|err| err.to_string());
+        let _ = fs::remove_dir_all(&dir);
+        loaded
+    }
+
+    /// One line per rule, to compare formats.
+    fn describe(config: &StaticConfig) -> Vec<String> {
+        let rules = &config.rules.rules;
+        rules
+            .iter()
+            .map(|rule| {
+                let steps: Vec<Vec<String>> = rule
+                    .steps
+                    .iter()
+                    .map(|step| {
+                        step.iter()
+                            .map(|c| {
+                                format!("{}{}", c.title, if c.append_files { " +" } else { "" })
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let access = rule.access;
+                format!(
+                    "{} {:?} {access:?} {steps:?} {:?}",
+                    rule.label, rule.files, rule.inputs
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn nested_arrays_become_parallel_steps() {
+        let config = load(
+            "a.json",
+            r#"{ "*.ts": ["a --x", ["b", "c 'd e'"], "f"], "*.md": "g" }"#,
+            false,
+        )
+        .unwrap();
+        let titles: Vec<(&str, Vec<Vec<&str>>)> = config
+            .rules
+            .rules
+            .iter()
+            .map(|rule| {
+                let steps = rule.steps.iter();
+                let titles = steps.map(|step| step.iter().map(|c| c.title.as_str()).collect());
+                (rule.label.as_str(), titles.collect())
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("*.ts", vec![vec!["a --x"], vec!["b", "c 'd e'"], vec!["f"]]),
+                ("*.md", vec![vec!["g"]]),
+            ]
+        );
+        assert_eq!(config.rules.rules[0].steps[1][1].args, ["d e"]);
+    }
+
+    #[test]
+    fn named_rules_mean_the_same_in_every_format() {
+        let json = r#"{
+            "$schema": "https://example.com/schema.json",
+            "format": { "files": "*.{ts,md}", "fix": "oxfmt" },
+            "types": {
+                "files": ["*.ts", "!*.d.ts"],
+                "check": ["tsc", ["a", "b"]],
+                "passFiles": false,
+                "inputs": ["src/**/*.ts", "tsconfig.json"]
+            },
+            "*.css": "stylelint"
+        }"#;
+        let yaml = r#"
+$schema: https://example.com/schema.json
+format: { files: "*.{ts,md}", fix: oxfmt }
+types:
+  files: ["*.ts", "!*.d.ts"]
+  check: [tsc, [a, b]]
+  passFiles: false
+  inputs: [src/**/*.ts, tsconfig.json]
+"*.css": stylelint
+"#;
+        // In TOML, plain values come before tables.
+        let toml = r#"
+"$schema" = "https://example.com/schema.json"
+"*.css" = "stylelint"
+
+[format]
+files = "*.{ts,md}"
+fix = "oxfmt"
+
+[types]
+files = ["*.ts", "!*.d.ts"]
+check = ["tsc", ["a", "b"]]
+passFiles = false
+inputs = ["src/**/*.ts", "tsconfig.json"]
+"#;
+        let expected = describe(&load("staged.json", json, false).unwrap());
+        assert_eq!(expected.len(), 3);
+        assert!(expected[0].starts_with("format "), "{expected:?}");
+        assert!(
+            expected[0].contains(r#"Some(Writes) [["oxfmt +"]] []"#),
+            "{expected:?}"
+        );
+        assert!(
+            expected[1]
+                .contains(r#"Some(Reads) [["tsc"], ["a", "b"]] ["src/**/*.ts", "tsconfig.json"]"#),
+            "{expected:?}"
+        );
+        assert!(
+            expected[2].contains(r#"None [["stylelint +"]] []"#),
+            "{expected:?}"
+        );
+
+        assert_eq!(
+            describe(&load("staged.yaml", yaml, false).unwrap()),
+            expected
+        );
+        let mut from_toml = describe(&load("staged.toml", toml, false).unwrap());
+        from_toml.rotate_left(1);
+        assert_eq!(from_toml, expected);
+        let manifest = format!(r#"{{ "name": "x", "staged": {json} }}"#);
+        assert_eq!(
+            describe(&load("package.json", &manifest, false).unwrap()),
+            expected
+        );
+    }
+
+    #[test]
+    fn check_mode_prefers_the_check_command() {
+        let text = r#"{
+            "both": { "files": "*", "fix": "eslint --fix", "check": "eslint" },
+            "fix": { "files": "*", "fix": "oxfmt" },
+            "check": { "files": "*", "check": "tsc" }
+        }"#;
+        let commands = |check| -> Vec<(String, Option<Access>)> {
+            let config = load("staged.json", text, check).unwrap();
+            let rules = config.rules.rules.iter();
+            rules
+                .map(|rule| (rule.steps[0][0].title.clone(), rule.access))
+                .collect()
+        };
+        let (reads, writes) = (Some(Access::Reads), Some(Access::Writes));
+        assert_eq!(
+            commands(false),
+            [
+                ("eslint --fix".into(), writes),
+                ("oxfmt".into(), writes),
+                ("tsc".into(), reads)
+            ]
+        );
+        assert_eq!(
+            commands(true),
+            [
+                ("eslint".into(), reads),
+                ("oxfmt".into(), writes),
+                ("tsc".into(), reads)
+            ]
+        );
+    }
+
+    #[test]
+    fn mistakes_in_a_named_rule_are_explained() {
+        for (rule, message) in [
+            (
+                r#"{ "files": "*.ts" }"#,
+                "rule `lint` needs a `fix` or a `check` command",
+            ),
+            (
+                r#"{ "files": "*.ts", "fix": [] }"#,
+                "rule `lint` needs a `fix` or a `check` command",
+            ),
+            (
+                r#"{ "files": [], "fix": "x" }"#,
+                "rule `lint` has an empty `files` list",
+            ),
+            (r#"{ "fix": "x" }"#, "missing field `files`"),
+            (
+                r#"{ "files": "*", "fix": "x", "input": "a" }"#,
+                "unknown field `input`, expected one of `files`, `fix`, `check`, `passFiles`, `inputs`",
+            ),
+            (
+                "3",
+                "a command, a list of commands, or a rule with `files` and `fix` or `check`",
+            ),
+        ] {
+            let text = format!(r#"{{ "lint": {rule} }}"#);
+            let error = load("staged.json", &text, false).err().expect(rule);
+            assert!(error.contains(message), "{rule}: {error}");
+        }
+    }
+
+    #[test]
+    fn package_manifest_preserves_rule_declaration_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "staged-pkg-order-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let pkg_json = dir.join("package.json");
+        fs::write(
+            &pkg_json,
+            r#"{ "name": "order-test", "lint-staged": { "*.ts": "eslint --fix", "*": "prettier --write" } }"#,
+        )
+        .unwrap();
+        let (cfg, key) = parse_package_manifest(&pkg_json, &options(false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(key, "lint-staged");
+        let patterns: Vec<&str> = cfg.rules.rules.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(patterns, vec!["*.ts", "*"]);
+
+        let pkg_yaml = dir.join("package.yaml");
+        fs::write(
+            &pkg_yaml,
+            "name: order-test\nlint-staged:\n  '*.ts': eslint --fix\n  '*': prettier --write\n",
+        )
+        .unwrap();
+        let (cfg_yaml, _) = parse_package_manifest(&pkg_yaml, &options(false))
+            .unwrap()
+            .unwrap();
+        let yaml_patterns: Vec<&str> = cfg_yaml
+            .rules
+            .rules
+            .iter()
+            .map(|r| r.label.as_str())
+            .collect();
+        assert_eq!(yaml_patterns, vec!["*.ts", "*"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mistake_has_the_name_of_its_rule_once() {
+        for (name, text, position) in [
+            (
+                "staged.json",
+                r#"{ "a.b": { "files": "x", "fixes": "y" } }"#,
+                "column 32",
+            ),
+            ("staged.json", r#"{ "a.b": 3 }"#, "column 10"),
+            ("staged.yaml", "a.b:\n  files: x\n  fixes: y\n", "line 3"),
+            (
+                "staged.yaml",
+                "a.b:\n  files: x\n  passFiles: y\n",
+                "line 3",
+            ),
+            (
+                "staged.toml",
+                "['a.b']\nfiles = 'x'\nfixes = 'y'\n",
+                "line 3",
+            ),
+            (
+                "staged.toml",
+                "'a.b' = { files = 'x', passFiles = 'y' }\n",
+                "line 1",
+            ),
+            (
+                "package.json",
+                r#"{ "staged": { "a.b": { "fix": "y" } } }"#,
+                "column 35",
+            ),
+            (
+                "package.yaml",
+                "name: x\nstaged:\n  a.b:\n    files: x\n    fixes: y\n",
+                "line 5",
+            ),
+        ] {
+            let error = load(name, text, false).err().expect(text);
+            // TOML shows the line itself instead.
+            let is_shown = name.ends_with("toml");
+            assert!(
+                is_shown || error.matches("a.b").count() == 1,
+                "{name}: {error}"
+            );
+            assert_eq!(error.matches(" line ").count(), 1, "{name}: {error}");
+            assert!(error.contains(position), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_field_that_no_rule_uses_can_have_any_value() {
+        let json = [r#""\ud800""#, "1e999", "[[{}]]", "123456789012345678901"];
+        for other in json {
+            let text = format!(
+                r#"{{ "other": {other}, "lint-staged": {{ "*": "a" }}, "lint-staged": {{ "*": "b", "*": "c" }} }}"#
+            );
+            let config = describe(&load("package.json", &text, false).unwrap());
+            assert!(
+                config.len() == 1 && config[0].contains("\"c +\""),
+                "{config:?}"
+            );
+        }
+        assert!(load("package.json", r#"{ "lint-staged": { "*": "x" }, }"#, false).is_err());
+
+        let yaml = [
+            "123456789012345678901",
+            "-0x123456789012345678901",
+            "!!int a",
+            ".nan",
+            "!a b",
+        ];
+        for other in yaml {
+            let text = format!("other: {other}\nlint-staged:\n  '*': x\n");
+            let config = load("package.yaml", &text, false);
+            assert_eq!(describe(&config.expect(other)).len(), 1, "{other}");
+            let config = load("staged.yaml", &format!("$schema: {other}\n'*': x\n"), false);
+            assert_eq!(describe(&config.expect(other)).len(), 1, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_config_from_stdin_ends_with_the_line_that_closes_it() {
+        /// A pipe that nobody closes.
+        struct Open<'a>(&'a [u8]);
+        impl Read for Open<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.is_empty(), "would wait forever");
+                self.0.read(buffer)
+            }
+        }
+
+        let json = b"{\n  \"*.ts\": [\"a\", \"b\"],\n  \"*.md\": \"c {}\"\n}\n";
+        let config = parse_stdin(Open(json), &options(false)).ok().unwrap();
+        assert_eq!(describe(&config).len(), 2);
+
+        for (text, message) in [
+            ("{ \"*.ts\": \"a\"", "EOF while parsing an object"),
+            ("", "EOF while parsing a value"),
+            ("[]", "invalid type: sequence"),
+            ("{ \"*.ts\": \"a\" }junk\n", "text after the config"),
+            ("{ \"*.ts\": \"a\" } }", "text after the config"),
+        ] {
+            let error = parse_stdin(text.as_bytes(), &options(false)).err().unwrap();
+            let error = error.to_string();
+            assert!(
+                error.starts_with("failed to read config from stdin: ") && error.contains(message),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn static_javascript_parser_treats_literal_bom_as_blank_command() {
+        let dir = std::env::temp_dir().join(format!("staged-js-bom-static-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("staged.config.mjs");
+        let text = "export default { lint: { files: '*.ts', fix: '\u{feff}', check: 'lint' } };";
+        fs::write(&path, text).unwrap();
+
+        let parsed = parse_javascript(&path, text, &options(false))
+            .expect("literal U+FEFF must be parsed statically without Node.js")
+            .expect("valid static config");
+        assert_eq!(parsed.rules.rules.len(), 1);
+        assert_eq!(parsed.rules.rules[0].access, Some(Access::Reads));
+        assert_eq!(parsed.rules.rules[0].steps[0][0].title, "lint");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

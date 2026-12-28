@@ -49,6 +49,16 @@ impl<'a> CacheEnv<'a> {
     }
 }
 
+/// How thoroughly [`CachePlan::new`] should evaluate task caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CachePlanMode {
+    /// Inspect every task's cache status (used by [`crate::plan`] / `--dry-run`).
+    AllTasks,
+    /// Only compute what [`crate::run`] needs: skip `inputs` scanning once `all_cached()` is
+    /// impossible, because the scheduler checks `inputs` tasks again after hiding and writers.
+    ShortCircuit,
+}
+
 /// Which tasks a run can skip, how to remember the ones that pass, and which ones wait for others.
 pub(crate) struct CachePlan {
     store: cache::Store,
@@ -56,6 +66,9 @@ pub(crate) struct CachePlan {
     state: Option<cache::RunState>,
     /// Per task: its digest in that state, or `None` when it is not remembered that way.
     keys: Vec<Option<String>>,
+    /// Whether more than one task in this plan declares `inputs`, so sharing file content hashes
+    /// across tasks inside an [`InputsSnapshot`] pays off.
+    share_inputs_contents: bool,
     pub cached: Vec<bool>,
     /// Per task: `inputs` lookup could not complete before hiding unstaged/untracked edits.
     pub deferred_by_hidden: Vec<bool>,
@@ -72,13 +85,20 @@ impl CachePlan {
         env: CacheEnv<'_>,
         tasks: &[ResolvedTask],
         max_arg_length: usize,
+        mode: CachePlanMode,
         sink: &dyn EventSink,
     ) -> Self {
         let snapshot = env.snapshot;
+        let inputs_task_count = tasks
+            .iter()
+            .filter(|task| task.skippable_by().is_some())
+            .count();
+        let share_inputs_contents = inputs_task_count > 1;
         let mut plan = Self {
             store: cache::Store::open(&snapshot.git_dir),
             state: None,
             keys: vec![None; tasks.len()],
+            share_inputs_contents,
             cached: vec![false; tasks.len()],
             deferred_by_hidden: vec![false; tasks.len()],
             unusable_inputs: vec![None; tasks.len()],
@@ -88,16 +108,20 @@ impl CachePlan {
         if env.cancel.is_cancelled() {
             return plan;
         }
-        let needs_state = tasks.iter().any(|task| task.skippable_by().is_none());
-        let has_inputs = tasks.iter().any(|task| task.skippable_by().is_some());
+        let has_inputs = inputs_task_count > 0;
+        let needs_state = inputs_task_count < tasks.len();
         let capture_state =
             options.cache == CacheMode::All && needs_state && !options.selection.chooses_files();
         let hidden = hidden_paths(options, snapshot);
         // When both whole-repo state and `inputs` rules are checked in this plan, share one
         // `git ls-files` listing across both instead of spawning Git twice.
         let shared_snapshot = if capture_state && has_inputs {
-            cache::RepoListing::capture(env.git, Some(env.cancel))
-                .map(|listing| Arc::new(cache::inputs::InputsSnapshot::from_listing(listing)))
+            cache::RepoListing::capture(env.git, Some(env.cancel)).map(|listing| {
+                Arc::new(cache::inputs::InputsSnapshot::from_listing(
+                    listing,
+                    share_inputs_contents,
+                ))
+            })
         } else {
             None
         };
@@ -124,52 +148,6 @@ impl CachePlan {
         if env.cancel.is_cancelled() {
             return plan;
         }
-        // What a hidden file looks like to a task is unknown until it is hidden.
-        let not_visible: HashSet<&str> = if env.is_hidden {
-            HashSet::new()
-        } else {
-            let untracked = visibility(options, env, &hidden).hidden_untracked;
-            hidden.iter().chain(untracked).map(String::as_str).collect()
-        };
-        let inputs_check = plan
-            .inputs_cache_with_snapshot(
-                options,
-                env.git,
-                snapshot,
-                max_arg_length,
-                shared_snapshot,
-                Some(env.cancel),
-            )
-            .map(|inputs| {
-                let mut cached = vec![false; tasks.len()];
-                let mut deferred = vec![false; tasks.len()];
-                let mut unusable = vec![None; tasks.len()];
-                for (index, task) in tasks.iter().enumerate() {
-                    if env.cancel.is_cancelled() {
-                        break;
-                    }
-                    match inputs.key_shared(task, &not_visible) {
-                        Ok(key) => cached[index] = inputs.passed_before(&key),
-                        Err(cache::inputs::NoDigest::BlockedByHidden) => {
-                            deferred[index] = true;
-                        }
-                        Err(cache::inputs::NoDigest::Because(reason)) => {
-                            unusable[index] = Some(reason);
-                        }
-                        Err(cache::inputs::NoDigest::NotRemembered) => {}
-                        Err(cache::inputs::NoDigest::Cancelled) => break,
-                    }
-                }
-                (cached, deferred, unusable)
-            });
-        if env.cancel.is_cancelled() {
-            return plan;
-        }
-        if let Some((cached, deferred, unusable)) = inputs_check {
-            plan.cached = cached;
-            plan.deferred_by_hidden = deferred;
-            plan.unusable_inputs = unusable;
-        }
         if let Some(state) = &plan.state {
             for (index, task) in tasks.iter().enumerate() {
                 if env.cancel.is_cancelled() {
@@ -182,10 +160,79 @@ impl CachePlan {
                         &options.cwd,
                         options.relative,
                         max_arg_length,
+                        &options.task_env,
                     );
                     plan.cached[index] = key.as_ref().is_some_and(|key| plan.store.contains(key));
                     plan.keys[index] = key;
                 }
+            }
+        }
+        let non_inputs_all_cached = !needs_state
+            || (plan.state.is_some()
+                && tasks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, task)| task.skippable_by().is_none())
+                    .all(|(index, _)| plan.cached[index]));
+        let check_inputs = has_inputs && (mode == CachePlanMode::AllTasks || non_inputs_all_cached);
+        if check_inputs {
+            // What a hidden file looks like to a task is unknown until it is hidden.
+            let not_visible: HashSet<&str> = if env.is_hidden {
+                HashSet::new()
+            } else {
+                let untracked = visibility(options, env, &hidden).hidden_untracked;
+                hidden.iter().chain(untracked).map(String::as_str).collect()
+            };
+            let inputs_check = plan
+                .inputs_cache_with_snapshot(
+                    options,
+                    env.git,
+                    snapshot,
+                    max_arg_length,
+                    shared_snapshot,
+                    Some(env.cancel),
+                )
+                .map(|inputs| {
+                    let mut cached = plan.cached.clone();
+                    let mut deferred = vec![false; tasks.len()];
+                    let mut unusable = vec![None; tasks.len()];
+                    for (index, task) in tasks.iter().enumerate() {
+                        if env.cancel.is_cancelled() {
+                            break;
+                        }
+                        if task.skippable_by().is_none() {
+                            continue;
+                        }
+                        let hit = match inputs.key_shared(task, &not_visible) {
+                            Ok(key) => {
+                                let passed = inputs.passed_before(&key);
+                                cached[index] = passed;
+                                passed
+                            }
+                            Err(cache::inputs::NoDigest::BlockedByHidden) => {
+                                deferred[index] = true;
+                                false
+                            }
+                            Err(cache::inputs::NoDigest::Because(reason)) => {
+                                unusable[index] = Some(reason);
+                                false
+                            }
+                            Err(cache::inputs::NoDigest::NotRemembered) => false,
+                            Err(cache::inputs::NoDigest::Cancelled) => break,
+                        };
+                        if !hit && mode == CachePlanMode::ShortCircuit {
+                            break;
+                        }
+                    }
+                    (cached, deferred, unusable)
+                });
+            if env.cancel.is_cancelled() {
+                return plan;
+            }
+            if let Some((cached, deferred, unusable)) = inputs_check {
+                plan.cached = cached;
+                plan.deferred_by_hidden = deferred;
+                plan.unusable_inputs = unusable;
             }
         }
         // Nothing tells what a task without inputs depends on, so it is only skipped when nothing
@@ -247,6 +294,7 @@ impl CachePlan {
                 ],
                 &self.store,
                 initial,
+                self.share_inputs_contents,
                 cancel,
             )
         })

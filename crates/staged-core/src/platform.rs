@@ -63,91 +63,113 @@ pub(crate) mod unix {
         }
     };
 
-    /// Platform `id_t` passed to `waitid(2)`: 64-bit signed on FreeBSD/DragonFly, 32-bit signed
-    /// on Solaris/illumos, and 32-bit unsigned elsewhere.
-    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
-    type WaitId = i64;
-    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
-    type WaitId = i32;
-    #[cfg(not(any(
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "solaris",
-        target_os = "illumos"
-    )))]
-    type WaitId = u32;
-
-    const P_PID: i32 = if cfg!(any(
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "solaris",
-        target_os = "illumos"
-    )) {
-        0
-    } else if cfg!(target_os = "openbsd") {
-        2
-    } else {
-        1
-    };
-
-    const WNOHANG: i32 = if cfg!(any(target_os = "solaris", target_os = "illumos")) {
-        0x40
-    } else {
-        1
-    };
-
-    const WEXITED: i32 = if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
-        16
-    } else if cfg!(target_os = "netbsd") {
-        0x0000_0020
-    } else if cfg!(any(target_os = "solaris", target_os = "illumos")) {
-        1
-    } else {
-        4
-    };
-
-    const WSTOPPED: i32 = if cfg!(target_vendor = "apple") {
-        8
-    } else if cfg!(any(target_os = "solaris", target_os = "illumos")) {
-        4
-    } else {
-        2
-    };
-
-    const WNOWAIT: i32 = if cfg!(target_vendor = "apple") {
-        0x0000_0020
-    } else if cfg!(any(target_os = "freebsd", target_os = "dragonfly")) {
-        0x0000_0008
-    } else if cfg!(target_os = "openbsd") {
-        0x0000_0010
-    } else if cfg!(target_os = "netbsd") {
-        0x0001_0000
-    } else if cfg!(any(target_os = "solaris", target_os = "illumos")) {
-        0x0000_0080
-    } else {
-        0x0100_0000
-    };
-
-    /// Storage for `siginfo_t` (256 bytes, 8-byte aligned; at least as large as `siginfo_t` on
-    /// every supported Unix system, including 128-byte Linux, 136-byte 64-bit OpenBSD, and
-    /// 256-byte 64-bit Solaris/illumos). `0[0]` is always `si_signo`.
-    #[repr(C, align(8))]
-    struct SignalInfo([i32; 64]);
-
-    fn wait_id(child: u32) -> io::Result<WaitId> {
-        WaitId::try_from(child).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "child PID exceeds platform id_t",
-            )
-        })
-    }
-
     unsafe extern "C" {
         #[link_name = "kill"]
         fn unix_kill(pid: i32, sig: i32) -> i32;
         fn getpgrp() -> i32;
-        fn waitid(kind: i32, id: WaitId, info: *mut SignalInfo, options: i32) -> i32;
+    }
+
+    /// Verified `waitid(2)` bindings for mainstream Unix targets (Linux, Android, Apple, FreeBSD).
+    /// Other Unix targets use the safe fallbacks in the `not(...)` block below instead of guessing
+    /// untested `siginfo_t` layouts and flag constants.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    ))]
+    mod waitid_abi {
+        use std::io;
+
+        #[cfg(target_os = "freebsd")]
+        type WaitId = i64;
+        #[cfg(not(target_os = "freebsd"))]
+        type WaitId = u32;
+
+        const P_PID: i32 = if cfg!(target_os = "freebsd") { 0 } else { 1 };
+        const WNOHANG: i32 = 1;
+        const WEXITED: i32 = if cfg!(target_os = "freebsd") { 16 } else { 4 };
+        const WSTOPPED: i32 = if cfg!(target_vendor = "apple") { 8 } else { 2 };
+        const WNOWAIT: i32 = if cfg!(target_vendor = "apple") {
+            0x0000_0020
+        } else if cfg!(target_os = "freebsd") {
+            0x0000_0008
+        } else {
+            0x0100_0000
+        };
+
+        /// Storage for `siginfo_t` (256 bytes, 8-byte aligned; exceeds Linux 128B, Apple 104B, and
+        /// FreeBSD 80B layouts). `0[0]` is `si_signo`.
+        #[repr(C, align(8))]
+        struct SignalInfo([i32; 64]);
+
+        unsafe extern "C" {
+            fn waitid(kind: i32, id: WaitId, info: *mut SignalInfo, options: i32) -> i32;
+        }
+
+        fn wait_id(child: u32) -> io::Result<WaitId> {
+            WaitId::try_from(child).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "child PID exceeds platform id_t",
+                )
+            })
+        }
+
+        pub(super) fn has_exited_unreaped(child: u32) -> io::Result<bool> {
+            let id = wait_id(child)?;
+            let mut info = SignalInfo([0; 64]);
+            loop {
+                // SAFETY: `info` is 256 bytes and 8-byte aligned, which exceeds `siginfo_t` on
+                // Linux, Android, Apple, and FreeBSD. `WNOWAIT` leaves the child unreaped so
+                // `Child::wait` still collects its exit status.
+                let result =
+                    unsafe { waitid(P_PID, id, &raw mut info, WEXITED | WNOHANG | WNOWAIT) };
+                if result == 0 {
+                    return Ok(info.0[0] != 0);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+
+        pub(super) fn has_stopped(child: u32) -> bool {
+            let Ok(id) = wait_id(child) else {
+                return false;
+            };
+            let mut info = SignalInfo([0; 64]);
+            loop {
+                // SAFETY: `info` is 256 bytes and 8-byte aligned. Without `WEXITED`, the child
+                // stays unreaped so `Child::wait` still works.
+                let result = unsafe { waitid(P_PID, id, &raw mut info, WSTOPPED | WNOHANG) };
+                if result == 0 {
+                    return info.0[0] != 0;
+                }
+                if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                    return false;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    )))]
+    mod waitid_abi {
+        use std::io;
+
+        pub(super) fn has_exited_unreaped(_child: u32) -> io::Result<bool> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+
+        pub(super) fn has_stopped(_child: u32) -> bool {
+            false
+        }
     }
 
     pub(crate) fn configure_process_group(cmd: &mut Command, _shielded: bool) {
@@ -180,22 +202,7 @@ pub(crate) mod unix {
     /// Whether `child` has exited and is waiting to be reaped (`WNOWAIT`), leaving its PID
     /// reserved.
     pub(crate) fn has_exited_unreaped(child: u32) -> io::Result<bool> {
-        let id = wait_id(child)?;
-        let mut info = SignalInfo([0; 64]);
-        loop {
-            // SAFETY: `info` is 256 bytes and 8-byte aligned, which is at least as large as
-            // `siginfo_t` on every supported Unix system (including 256-byte 64-bit
-            // Solaris/illumos and 136-byte 64-bit OpenBSD). `WNOWAIT` leaves the child unreaped
-            // so `Child::wait` still collects its exit status.
-            let result = unsafe { waitid(P_PID, id, &raw mut info, WEXITED | WNOHANG | WNOWAIT) };
-            if result == 0 {
-                return Ok(info.0[0] != 0);
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() != io::ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
+        waitid_abi::has_exited_unreaped(child)
     }
 
     /// Send a signal to a process group. Its leader must still exist or remain unreaped.
@@ -217,28 +224,7 @@ pub(crate) mod unix {
     /// Whether a child of this process has stopped since the last call. The system stops a process
     /// that reads from the terminal and is not in its foreground group.
     pub(crate) fn has_stopped(child: u32) -> bool {
-        // `CLD_STOPPED` in DragonFly BSD `<sys/_siginfo.h>`.
-        const DRAGONFLY_CLD_STOPPED: i32 = 5;
-        let Ok(id) = wait_id(child) else {
-            return false;
-        };
-        let mut info = SignalInfo([0; 64]);
-        loop {
-            // SAFETY: `info` is 256 bytes and 8-byte aligned, at least as large as `siginfo_t` on
-            // every supported Unix system (including 256-byte 64-bit Solaris/illumos). Without
-            // `WEXITED`, the child stays unreaped so `Child::wait` still works.
-            let result = unsafe { waitid(P_PID, id, &raw mut info, WSTOPPED | WNOHANG) };
-            if result == 0 {
-                // The first field is `si_signo`, which stays 0 when nothing has happened.
-                // On DragonFly BSD, `waitid` for a stopped child leaves `si_signo` as 0 and sets
-                // `si_code` (`info.0[2]`) to `CLD_STOPPED`.
-                return info.0[0] != 0
-                    || (cfg!(target_os = "dragonfly") && info.0[2] == DRAGONFLY_CLD_STOPPED);
-            }
-            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                return false;
-            }
-        }
+        waitid_abi::has_stopped(child)
     }
 
     #[cfg(test)]

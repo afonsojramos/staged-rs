@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use staged_core::{
-    CallbackResult, CancelToken, CommandResolver, CommandSpec, Inputs, ProcessTree, ResolveContext,
-    ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
+    CallbackResult, CancelToken, CommandResolver, CommandSpec, Inputs, ProcessOutput, ProcessTree,
+    ResolveContext, ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
 };
 
 use crate::config::{
@@ -86,60 +86,33 @@ fn probe_node_version_with(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let Ok(mut tree) = ProcessTree::spawn(&mut command) else {
+    let Ok(tree) = ProcessTree::spawn(&mut command) else {
         return Ok(None);
     };
-    let stdout = tree.take_stdout();
-    let started = Instant::now();
-
-    thread::scope(|scope| {
-        let mut tree = tree;
-        let Ok(out_handle) = thread::Builder::new().spawn_scoped(scope, move || {
-            let mut buf = Vec::new();
-            if let Some(mut reader) = stdout {
-                let mut chunk = [0u8; 256];
-                while buf.len() < 1024 {
-                    match reader.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            let keep = n.min(1024 - buf.len());
-                            buf.extend_from_slice(&chunk[..keep]);
-                        }
-                    }
-                }
-            }
-            buf
-        }) else {
-            let _ = tree.kill();
-            return Ok(None);
-        };
-
-        let status = loop {
-            match tree.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {}
-                Err(_) => {
-                    let _ = tree.kill();
-                    return Ok(None);
-                }
-            }
-            if cancel.is_cancelled() {
-                let _ = tree.kill();
-                return Err("interrupted while checking Node.js version".to_owned());
-            }
-            if started.elapsed() >= timeout {
-                let _ = tree.kill();
-                return Err("timed out while checking `node --version`".to_owned());
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
-
-        let bytes = out_handle.join().unwrap_or_default();
-        if !status.success() {
-            return Ok(None);
+    let mut stop_reason: Option<&'static str> = None;
+    let output = match tree.collect_output(None, Some(1024), |elapsed| {
+        if cancel.is_cancelled() {
+            stop_reason = Some("interrupted while checking Node.js version");
+            true
+        } else if elapsed >= timeout {
+            stop_reason = Some("timed out while checking `node --version`");
+            true
+        } else {
+            false
         }
-        Ok(parse_node_version(&String::from_utf8_lossy(&bytes)))
-    })
+    }) {
+        Ok(ProcessOutput::Exited(output)) => output,
+        Ok(_) => {
+            return Err(stop_reason
+                .unwrap_or("interrupted while checking Node.js version")
+                .to_owned());
+        }
+        Err(_) => return Ok(None),
+    };
+    if !output.status.success() {
+        return Ok(None);
+    }
+    Ok(parse_node_version(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) returned by `fs::canonicalize`
@@ -1020,10 +993,10 @@ impl LoadedJsConfig {
             return Ok(None);
         }
         let rule = &self.rules[index];
-        let mut task = ResolvedTask::new(rule.label.clone(), steps, files);
-        if let Some(access) = rule.access {
-            task.access = access;
-        }
+        let mut task = match rule.access {
+            Some(access) => ResolvedTask::with_access(rule.label.clone(), steps, files, access),
+            None => ResolvedTask::new(rule.label.clone(), steps, files),
+        };
         if !rule.inputs.is_empty() {
             let dir = dir.unwrap_or(ctx.cwd);
             task.inputs = Some(Inputs::new(ctx.repo_root, dir, rule.inputs.clone())?);
@@ -1193,6 +1166,13 @@ impl ExplicitProgramResolver {
             reporter::warn(self.programs.options.quiet, warning);
         }
         Ok(config)
+    }
+
+    /// Config path formatted relative to `repo_root` for `--dry-run` diagnostics.
+    pub fn config_path(&self, repo_root: &Path) -> String {
+        let root = canonicalize_clean(repo_root);
+        let path = canonicalize_clean(&self.path);
+        staged_core::relative_slash_path(&path, &root)
     }
 }
 

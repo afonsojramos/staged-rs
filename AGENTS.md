@@ -20,5 +20,5 @@ Workspace rules for agents working on `staged-core` and `staged-cli`.
 
 - Run `mise run check` (`cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`).
 - Check `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` when changing public items or doc comments.
-- Run the relevant differential fuzzers under `fuzz/` (`suite.py`, `globs.py`, `configs.py`, `discovery.py`, `lint_staged.py`, `skips.py`, `ctrl_c.py`) after changing behavior in those subsystems.
+- Run the relevant differential fuzzers under `fuzz/` (`suite.py`, `globs.py`, `configs.py`, `discovery.py`, `lint_staged.py`, `skips.py`, `dag.py`, `ctrl_c.py`) after changing behavior in those subsystems.
 - Use `fuzz/releases.py` against the previous release binary to verify behavior-preserving refactors.

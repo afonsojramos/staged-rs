@@ -49,7 +49,9 @@ impl GitSession {
                 let is_outside = self.policy.chooses_files
                     && self.commit_indexes.default_index.is_some()
                     && !self.snapshot.status.staged.contains(path);
-                !is_outside && !drafts.contains(path.as_str())
+                !is_outside
+                    && !drafts.contains(path.as_str())
+                    && !self.is_unchanged_pre_resolve_save(path)
             });
             paths
         };

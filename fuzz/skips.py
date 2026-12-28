@@ -138,7 +138,11 @@ def selects(pattern, config, path, ignored_dirs, literal):
 
 def selected_files(root, spec):
     """Every path of a file that counts, also behind links."""
+    parent_mode = spec["config"] == ".."
+    repo_name = os.path.basename(root)
     ignored = set(spec["ignored"])
+    if parent_mode:
+        ignored = {f"{repo_name}/{d}" for d in ignored}
     includes = [p for p in spec["inputs"] if not p.startswith("!")]
     excludes = [p[1:] for p in spec["inputs"] if p.startswith("!")]
     found = []
@@ -148,6 +152,14 @@ def selected_files(root, spec):
             os.path.join(root, "src", pattern.split("/back/")[1])
         ):
             found.append("src/" + pattern.split("/back/")[1])
+    if parent_mode:
+        outside_file = os.path.join(os.path.dirname(root), "outside", "o.ts")
+        if (
+            os.path.isfile(outside_file)
+            and any(selects(p, "", "outside/o.ts", set(), True) for p in includes)
+            and not any(selects(p, "", "outside/o.ts", set(), False) for p in excludes)
+        ):
+            found.append("../outside/o.ts")
     stack = [("", frozenset())]
     while stack:
         directory, seen = stack.pop()
@@ -160,12 +172,17 @@ def selected_files(root, spec):
                 continue
             if entry.is_dir():
                 stack.append((path, seen | {real}))
-            elif (
-                entry.is_file()
-                and any(selects(p, spec["config"], path, ignored, True) for p in includes)
-                and not any(selects(p, spec["config"], path, set(), False) for p in excludes)
-            ):
-                found.append(path)
+            else:
+                match_path = f"{repo_name}/{path}" if parent_mode else path
+                match_cfg = "" if parent_mode else spec["config"]
+                if (
+                    entry.is_file()
+                    and any(selects(p, match_cfg, match_path, ignored, True) for p in includes)
+                    and not any(
+                        selects(p, match_cfg, match_path, set(), False) for p in excludes
+                    )
+                ):
+                    found.append(path)
     return found
 
 
@@ -248,6 +265,8 @@ LAST = [
 
 
 def random_exception(rng, config):
+    if config == "..":
+        return "repo/" + random_exception(rng, "")
     # Exceptions for whole directories, one or more levels down.
     if rng.random() < 0.35:
         start = rng.choice(
@@ -271,6 +290,15 @@ def random_exception(rng, config):
 
 
 def random_pattern(rng, config):
+    if config == "..":
+        if rng.random() < 0.25:
+            return "outside/o.ts"
+        inner = random_pattern(rng, "")
+        if "/" not in inner:
+            return "repo/" + inner
+        if inner.startswith("./"):
+            return "repo/" + inner[2:]
+        return "repo/" + inner
     if rng.random() < 0.25:
         return rng.choice(
             [
@@ -329,13 +357,23 @@ class Repo:
         self.rng = random.Random(seed)
         self.staged = staged
         self.base = str(base)
-        self.dir = self.base + "/repo"
-        self.copy = self.base + "/copy"
+        rng = self.rng
+        self.config = rng.choice(["", "", "", "", "packages/app", ".."])
+        self.parent_mode = self.config == ".."
+        if self.parent_mode:
+            self.work = self.base + "/work"
+            self.copy_work = self.base + "/copy_work"
+            self.dir = self.work + "/repo"
+            self.copy = self.copy_work + "/repo"
+        else:
+            self.work = self.base
+            self.copy_work = None
+            self.dir = self.base + "/repo"
+            self.copy = self.base + "/copy"
         self.log = []
         self.failed = False
-        rng = self.rng
         os.makedirs(self.dir)
-        os.makedirs(self.base + "/outside")
+        os.makedirs(self.work + "/outside")
         self.git("init", "-q", "-b", "main")
         self.write(".gitignore", "dist\nnode_modules\n*.log\n")
         self.write("../outside/o.ts", "good\n")
@@ -352,8 +390,7 @@ class Repo:
         self.links = rng.random() < 0.5
         for _ in range(rng.choice([1, 1, 2]) if self.links else 0):
             self.random_link()
-        os.symlink("repo/src", self.base + "/back")
-        self.config = rng.choice(["", "", "", "packages/app"])
+        os.symlink("repo/src", self.work + "/back")
         self.write_config()
         self.write("trigger.txt", "0\n")
         self.write("packages/app/trigger.txt", "0\n")
@@ -428,6 +465,11 @@ class Repo:
         present = [file for file in FILES + IGNORED if os.path.isfile(os.path.join(self.dir, file))]
 
         def useful(pattern):
+            if self.parent_mode:
+                if pattern == "outside/o.ts":
+                    return True
+                ignored = {f"repo/{d}" for d in IGNORED_DIRS}
+                return any(selects(pattern, "", f"repo/{file}", ignored, True) for file in present)
             return any(
                 selects(pattern, self.config, file, set(IGNORED_DIRS), True) for file in present
             )
@@ -437,12 +479,12 @@ class Repo:
                 pattern = make(rng, self.config)
                 if not must_match or useful(pattern):
                     return pattern
-            return "tsconfig.json"
+            return "repo/tsconfig.json" if self.parent_mode else "tsconfig.json"
 
         inputs = [pick(rng.random() < 0.97) for _ in range(rng.choice([1, 1, 2, 2, 3]))]
         for _ in range(rng.choice([0, 0, 0, 1, 1, 2])):
             inputs.append("!" + pick(rng.random() < 0.7, random_exception))
-        if rng.random() < 0.05:
+        if not self.parent_mode and rng.random() < 0.05:
             inputs.append(
                 "/".join([".."] * (len([n for n in self.config.split("/") if n]) + 1))
                 + "/back/"
@@ -460,9 +502,10 @@ class Repo:
         self.spec = spec
         with open(self.base + "/spec.json", "w") as file:
             json.dump(spec, file)
+        trigger_glob = "repo/trigger.txt" if self.parent_mode else "trigger.txt"
         rules = {
             "check": {
-                "files": "trigger.txt",
+                "files": trigger_glob,
                 "check": f"{sys.executable} {os.path.abspath(__file__)} --check {self.base}/spec.json",
                 "passFiles": False,
                 "inputs": inputs,
@@ -472,15 +515,18 @@ class Repo:
         if rng.random() < 0.3:
             # Keeps its temporary file outside the repository, because the rule can be killed.
             script = f'for f; do if grep -q RAW "$f"; then sed s/RAW/BAD/ "$f" > {self.base}/t.$$ && cat {self.base}/t.$$ > "$f"; fi; done'
-            rules["format"] = {"files": "*.ts", "fix": f"sh -c '{script}' sh"}
-        if rng.random() < 0.2:
+            rules["format"] = {
+                "files": "repo/*.ts" if self.parent_mode else "*.ts",
+                "fix": f"sh -c '{script}' sh",
+            }
+        if not self.parent_mode and rng.random() < 0.2:
             self.has_generator = True
             rules["generate"] = {
                 "files": "trigger.txt",
                 "fix": "sh -c 'cp trigger.txt src/gen.ts 2> /dev/null || true'",
                 "passFiles": False,
             }
-        if self.links and rng.random() < 0.2:
+        if not self.parent_mode and self.links and rng.random() < 0.2:
             # A fixer that replaces a file with a link to a directory.
             self.has_generator = True
             link = rng.choice(["src/ext", "src/b.json", "lib/ext"])
@@ -489,19 +535,24 @@ class Repo:
             script = f"cd $(git rev-parse --show-toplevel) && test -d {os.path.dirname(link)} && test ! -d {link} && rm -f {link} && ln -s {relative} {link}; true"
             rules["link"] = {"files": "trigger.txt", "fix": f"sh -c '{script}'", "passFiles": False}
         if rng.random() < 0.3:
+            fail_marker = "repo/.git/fail" if self.parent_mode else ".git/fail"
             rules["other"] = {
-                "files": "trigger.txt",
-                "check": "test ! -e .git/fail",
+                "files": trigger_glob,
+                "check": f"test ! -e {fail_marker}",
                 "passFiles": False,
             }
         if rng.random() < 0.15:
-            rules["*.txt"] = "true"
+            rules["repo/*.txt" if self.parent_mode else "*.txt"] = "true"
         names = list(rules)
         rng.shuffle(names)
         self.rules = {name: rules[name] for name in names}
-        self.write(
-            (self.config + "/" if self.config else "") + "staged.json", json.dumps(self.rules)
-        )
+        if self.parent_mode:
+            with open(self.work + "/staged.json", "w") as file:
+                file.write(json.dumps(self.rules))
+        else:
+            self.write(
+                (self.config + "/" if self.config else "") + "staged.json", json.dumps(self.rules)
+            )
 
     def edit(self):
         rng = self.rng
@@ -574,10 +625,13 @@ class Repo:
 
     def run(self, directory, *args):
         env = dict(os.environ, FUZZ_ROOT=directory)
-        cwd = os.path.join(directory, self.config)
-        result = subprocess.run(
-            [self.staged, *args], cwd=cwd, env=env, capture_output=True, text=True
-        )
+        if self.parent_mode:
+            cwd = os.path.dirname(directory)
+            cmd = [self.staged, "--repo-root", directory, "--config", "staged.json", *args]
+        else:
+            cwd = os.path.join(directory, self.config)
+            cmd = [self.staged, *args]
+        result = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
         return result.returncode, result.stdout + result.stderr
 
     def step(self, number, totals):
@@ -589,7 +643,7 @@ class Repo:
             for _ in range(rng.choice([0, 0, 1, 1, 1, 2])):
                 self.edit()
         # Something has to be staged.
-        trigger = (self.config + "/" if self.config else "") + "trigger.txt"
+        trigger = (self.config + "/" if self.config and not self.parent_mode else "") + "trigger.txt"
         if rng.random() < 0.5 or not self.git("diff", "--cached", "--name-only", "--", trigger):
             text = f"{number}\n"
             if self.has_generator:
@@ -597,8 +651,12 @@ class Repo:
             self.write(trigger, text)
             self.git("add", "--", trigger)
         args = rng.choice(FLAGS)
-        shutil.rmtree(self.copy, ignore_errors=True)
-        subprocess.run(["cp", "-a", self.dir, self.copy], check=True)
+        if self.parent_mode:
+            shutil.rmtree(self.copy_work, ignore_errors=True)
+            subprocess.run(["cp", "-a", self.work, self.copy_work], check=True)
+        else:
+            shutil.rmtree(self.copy, ignore_errors=True)
+            subprocess.run(["cp", "-a", self.dir, self.copy], check=True)
         self.log.append(f"run {' '.join(args)}")
         code, output = self.run(self.dir, *args)
         control_args = [arg for arg in args if arg != "--cache"]
@@ -652,7 +710,8 @@ class Repo:
                 text = content.read()
             if "BAD" in text or "RAW" in text:
                 self.write(file, "good\n")
-            self.git("add", "--", file, ok=False)
+            if not file.startswith("../"):
+                self.git("add", "--", file, ok=False)
         fail = self.dir + "/.git/fail"
         if os.path.exists(fail):
             os.unlink(fail)

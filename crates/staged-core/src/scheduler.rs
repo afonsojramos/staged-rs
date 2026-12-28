@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -73,17 +73,20 @@ struct SchedulerState {
     /// Tasks that can start. The first one in declaration order goes next, so that with one worker
     /// the rules of a lint-staged config run in that order.
     ready: BTreeSet<usize>,
-    /// Checks that passed before with the same inputs. A task that still runs can change those
-    /// inputs without saying so, for example generate code. So when everything else is done, look
-    /// at them again, and skip or run them. Nothing waits for a check.
-    late: BTreeSet<usize>,
-    /// Everything else is done, and the late tasks are in `ready`.
-    is_last_round: bool,
+    /// Checks that passed before with the same inputs, mapped to the `exec_epoch` when they
+    /// started checking. A task that still runs can change those inputs without saying so, for
+    /// example generate code. Once everything else finishes, if `exec_epoch` has not advanced
+    /// since every deferred check started (zero tasks executed and zero event-sink callbacks ran
+    /// in between), all deferred checks can be finalized as cached together; otherwise the shared
+    /// snapshot is invalidated and they re-verify. Nothing waits for a check.
+    late: BTreeMap<usize, u64>,
+    /// Monotonic counter incremented whenever any task finishes executing or panics. Pre-hide
+    /// `late` entries from `CachePlan` start at epoch 0 while `exec_epoch` starts at 1, so they
+    /// always re-verify after hiding.
+    exec_epoch: u64,
     in_degree: Vec<usize>,
     started: Vec<bool>,
     in_flight: usize,
-    /// Running tasks whose `access != Access::Reads` (they may mutate files while in flight).
-    writers_in_flight: usize,
     completed: usize,
     failed: bool,
     results: Vec<Option<TaskResult>>,
@@ -135,6 +138,7 @@ struct InFlightGuard<'a> {
     state: &'a Mutex<SchedulerState>,
     cv: &'a Condvar,
     abort: &'a AtomicBool,
+    inputs: Option<&'a InputsCache<'a>>,
     is_writer: bool,
     armed: bool,
 }
@@ -143,14 +147,19 @@ impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.abort.store(true, Ordering::Release);
+            if let Some(cache) = self.inputs {
+                if self.is_writer {
+                    cache.end_writer();
+                } else {
+                    cache.invalidate();
+                }
+            }
             let mut guard = self
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard.in_flight = guard.in_flight.saturating_sub(1);
-            if self.is_writer {
-                guard.writers_in_flight = guard.writers_in_flight.saturating_sub(1);
-            }
+            guard.exec_epoch = guard.exec_epoch.wrapping_add(1);
             guard.failed = true;
             self.cv.notify_all();
         }
@@ -228,12 +237,16 @@ pub(crate) fn run_tasks(
     };
     let state = Mutex::new(SchedulerState {
         ready,
-        late: (0..total).filter(|&idx| is_late(idx)).collect(),
-        is_last_round: false,
+        // Pre-hide `late` tasks from `CachePlan` start at epoch 0 (< `exec_epoch = 1`) so they
+        // always re-verify after hiding once other tasks finish.
+        late: (0..total)
+            .filter(|&idx| is_late(idx))
+            .map(|idx| (idx, 0))
+            .collect(),
+        exec_epoch: 1,
         in_degree,
         started: (0..total).map(is_cached).collect(),
         in_flight: 0,
-        writers_in_flight: 0,
         completed: (0..total).filter(|&idx| is_cached(idx)).count(),
         failed: false,
         results: tasks
@@ -253,7 +266,7 @@ pub(crate) fn run_tasks(
 
             scope.spawn(move || {
                 loop {
-                    let (task_index, decides_now, is_writer, can_share_snapshot) = {
+                    let (task_index, decides_now, is_writer, start_epoch) = {
                         let mut guard = state_ref
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -268,29 +281,49 @@ pub(crate) fn run_tasks(
                                 guard.started[idx] = true;
                                 guard.in_flight += 1;
                                 let is_writer = tasks[idx].access != Access::Reads;
-                                if is_writer {
-                                    guard.writers_in_flight += 1;
+                                if is_writer && let Some(cache) = inputs {
+                                    cache.begin_writer();
+                                }
+                                // Only skip directly when this is the sole remaining task (so no
+                                // peer task or `EventSink` callback can run before another check).
+                                let is_sole_remaining = guard.completed + 1 == total;
+                                break (idx, is_sole_remaining, is_writer, guard.exec_epoch);
+                            }
+                            if guard.in_flight == 0 && !guard.late.is_empty() {
+                                let all_current = guard
+                                    .late
+                                    .values()
+                                    .all(|&checked_at| checked_at == guard.exec_epoch);
+                                if !all_current {
                                     if let Some(cache) = inputs {
                                         cache.invalidate();
                                     }
+                                    guard.ready =
+                                        std::mem::take(&mut guard.late).into_keys().collect();
+                                    cv_ref.notify_all();
+                                    continue;
                                 }
-                                let can_share = guard.writers_in_flight == 0;
-                                let others_done = guard.completed + guard.late.len() + 1 == total;
-                                break (
-                                    idx,
-                                    guard.is_last_round || others_done,
-                                    is_writer,
-                                    can_share,
-                                );
-                            }
-                            if guard.in_flight == 0 && !guard.late.is_empty() {
-                                if let Some(cache) = inputs {
-                                    cache.invalidate();
+                                // Converged: every remaining task hit the quiescent snapshot with
+                                // zero executed tasks and zero event-sink callbacks since any of
+                                // them started checking. Finalize and report all of them together.
+                                let converged: Vec<usize> =
+                                    std::mem::take(&mut guard.late).into_keys().collect();
+                                for &idx in &converged {
+                                    guard.started[idx] = true;
+                                    guard.completed += 1;
+                                    guard.results[idx] = Some(cached_result(idx, &tasks[idx]));
                                 }
-                                guard.ready = std::mem::take(&mut guard.late);
-                                guard.is_last_round = true;
                                 cv_ref.notify_all();
-                                continue;
+                                drop(guard);
+                                for idx in converged {
+                                    let task = &tasks[idx];
+                                    sink.on_event(Event::TaskCached {
+                                        task_index: idx,
+                                        label: &task.label,
+                                        file_count: task.files.len(),
+                                    });
+                                }
+                                return;
                             }
                             if guard.completed == total || guard.in_flight == 0 {
                                 return;
@@ -305,6 +338,7 @@ pub(crate) fn run_tasks(
                         state: state_ref,
                         cv: cv_ref,
                         abort: abort_ref,
+                        inputs,
                         is_writer,
                         armed: true,
                     };
@@ -319,26 +353,24 @@ pub(crate) fn run_tasks(
                         exec,
                         callback_cancel: callback_cancel_ref,
                     };
-                    let result = run.run_unless_passed(inputs, decides_now, can_share_snapshot);
+                    let result = run.run_unless_passed(inputs, decides_now);
 
                     in_flight_guard.armed = false;
                     if is_writer && let Some(cache) = inputs {
-                        cache.invalidate();
+                        cache.end_writer();
                     }
                     let mut guard = state_ref
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     guard.in_flight -= 1;
-                    if is_writer {
-                        guard.writers_in_flight = guard.writers_in_flight.saturating_sub(1);
-                    }
                     let Some(result) = result else {
                         guard.started[task_index] = false;
-                        guard.late.insert(task_index);
+                        guard.late.insert(task_index, start_epoch);
                         cv_ref.notify_all();
                         continue;
                     };
                     let success = result.success;
+                    guard.exec_epoch = guard.exec_epoch.wrapping_add(1);
                     guard.completed += 1;
                     guard.results[task_index] = Some(result);
                     if !success {
@@ -351,7 +383,7 @@ pub(crate) fn run_tasks(
 
                     for &dep in &dag[task_index].dependents {
                         guard.in_degree[dep] -= 1;
-                        if guard.in_degree[dep] == 0 && !guard.late.contains(&dep) {
+                        if guard.in_degree[dep] == 0 && !guard.late.contains_key(&dep) {
                             guard.ready.insert(dep);
                         }
                     }
@@ -405,7 +437,6 @@ impl TaskRun<'_> {
         &self,
         inputs: Option<&InputsCache<'_>>,
         decides_now: bool,
-        can_share_snapshot: bool,
     ) -> Option<TaskResult> {
         let Self {
             task, task_index, ..
@@ -413,11 +444,7 @@ impl TaskRun<'_> {
         let Some(cache) = inputs else {
             return Some(self.run());
         };
-        let key = if can_share_snapshot {
-            cache.key_shared(task, &HashSet::new())
-        } else {
-            cache.key_fresh(task, &HashSet::new())
-        };
+        let key = cache.key_shared(task, &HashSet::new());
         Some(match key {
             Ok(key) if cache.passed_before(&key) => {
                 if !decides_now {
@@ -641,6 +668,7 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
                 ctx.repo_paths,
                 ctx.repo_to_file,
                 exec.repo_root,
+                exec.canonical_root,
                 cwd,
                 exec.default_cwd,
                 ctx.relative_paths,
@@ -664,6 +692,7 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
                 ctx.repo_paths,
                 ctx.repo_to_file,
                 exec.repo_root,
+                exec.canonical_root,
                 callback_cwd,
                 exec.default_cwd,
                 ctx.relative_paths,
@@ -724,17 +753,13 @@ fn format_command_files(
     repo_paths: &[&str],
     repo_to_file: &HashMap<&str, &StagedFile>,
     repo_root: &Path,
+    canonical_root: &Path,
     cmd_cwd: &Path,
     default_cwd: &Path,
     relative_paths: bool,
 ) -> Vec<String> {
     let canonical_cmd_cwd = if relative_paths && cmd_cwd != default_cwd {
         Some(std::fs::canonicalize(cmd_cwd).unwrap_or_else(|_| cmd_cwd.to_path_buf()))
-    } else {
-        None
-    };
-    let canonical_root = if canonical_cmd_cwd.is_some() {
-        Some(std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()))
     } else {
         None
     };
@@ -745,8 +770,8 @@ fn format_command_files(
             if let Some(staged) = repo_to_file.get(repo_path) {
                 if !relative_paths {
                     staged.abs_path.to_string_lossy().into_owned()
-                } else if let (Some(ccwd), Some(croot)) = (&canonical_cmd_cwd, &canonical_root) {
-                    relative_slash_path(&croot.join(repo_path), ccwd)
+                } else if let Some(ccwd) = &canonical_cmd_cwd {
+                    relative_slash_path(&canonical_root.join(repo_path), ccwd)
                 } else {
                     staged.cwd_rel_path.clone()
                 }

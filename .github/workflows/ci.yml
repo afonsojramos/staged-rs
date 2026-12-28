@@ -45,8 +45,12 @@ jobs:
         run: cargo package --locked --no-verify --list -p staged-cli
 
   msrv:
-    name: MSRV (1.89.0)
-    runs-on: ubuntu-latest
+    name: MSRV 1.89.0 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     env:
       # Override rust-toolchain.toml so Cargo checks with the declared MSRV.
       RUSTUP_TOOLCHAIN: 1.89.0
@@ -59,7 +63,7 @@ jobs:
           toolchain: 1.89.0
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: msrv-1.89.0
+          key: msrv-1.89.0-${{ matrix.os }}
       - name: Check workspace on MSRV
         run: |
           rustc --version

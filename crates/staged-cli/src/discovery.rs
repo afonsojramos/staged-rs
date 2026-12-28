@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use staged_core::{
-    CommandResolver, FilePatterns, ResolveContext, ResolveError, ResolvedTask, TaskAction,
-    relative_slash_path,
+    CancelToken, CommandResolver, FilePatterns, ResolveContext, ResolveError, ResolvedTask,
+    TaskAction, relative_slash_path,
 };
 
 use crate::config::{
@@ -111,6 +111,25 @@ impl DiscoveredConfigResolver {
             plan: OnceLock::new(),
             scopes: OnceLock::new(),
         }
+    }
+
+    /// Dynamic JS/TS config files discovered during planning that prevented a pure dry-run.
+    pub fn impure_config_paths(&self, repo_root: &Path) -> Vec<String> {
+        let Some(Ok(plan)) = self.plan.get() else {
+            return Vec::new();
+        };
+        let root = canonicalize_clean(repo_root);
+        let mut seen = HashSet::new();
+        plan.found
+            .iter()
+            .filter(|it| it.config.rules().is_none())
+            .map(|it| &it.config.path)
+            .chain(plan.others.iter().map(|cfg| &cfg.path))
+            .filter_map(|path| {
+                let rel = relative_slash_path(path, &root);
+                seen.insert(rel.clone()).then_some(rel)
+            })
+            .collect()
     }
 
     fn plan(&self, ctx: &ResolveContext<'_>) -> Result<&Plan, String> {
@@ -419,9 +438,11 @@ impl CommandResolver for DiscoveredConfigResolver {
         })
     }
 
-    fn started(&self, repo_root: &Path) {
+    fn started(&self, repo_root: &Path, cancel: &CancelToken) {
         let Places { root, start, .. } = Places::new(repo_root, &self.cwd);
-        self.listing.start(root, start, self.load.clone());
+        let mut load = self.load.clone();
+        load.cancel = cancel.clone();
+        self.listing.start(root, start, load);
     }
 
     fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {

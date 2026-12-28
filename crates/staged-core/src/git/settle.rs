@@ -121,17 +121,17 @@ pub(crate) enum Settled {
 }
 
 /// Files whose hidden edits cannot come back.
-struct Conflicts {
-    tracked: Vec<String>,
-    untracked: Vec<String>,
+pub(super) struct Conflicts {
+    pub(super) tracked: Vec<String>,
+    pub(super) untracked: Vec<String>,
 }
 
 /// How the hidden edits of the files that tasks changed come back.
-struct HiddenMerge<'a> {
-    files: Vec<MergedFile>,
-    conflicted: Vec<String>,
+pub(super) struct HiddenMerge<'a> {
+    pub(super) files: Vec<MergedFile>,
+    pub(super) conflicted: Vec<String>,
     /// The changed files, except those whose hidden version is restored as it was.
-    settled: HashSet<&'a str>,
+    pub(super) settled: HashSet<&'a str>,
 }
 
 /// Patch of the conflicting unstaged changes after a rollback, in the worktree's `git_dir`.
@@ -221,7 +221,7 @@ impl GitSession {
     }
 
     /// Write the hidden edits that cannot come back to a patch. `None` without conflicts.
-    fn write_patch(
+    pub(super) fn write_patch(
         &self,
         conflicts: &Conflicts,
         on_conflict: OnConflict,
@@ -256,7 +256,7 @@ impl GitSession {
     }
 
     /// What the user needs after a conflict. Nothing is left of the backup when the run is undone.
-    fn recovery(
+    pub(super) fn recovery(
         &self,
         patch: PathBuf,
         conflicts: Conflicts,
@@ -288,7 +288,10 @@ impl GitSession {
 
     /// 3-way merge the hidden unstaged edits of the `changed` files that were hidden into the
     /// tasks' versions.
-    fn merge_hidden_changes<'a>(&self, changed: &'a [String]) -> Result<HiddenMerge<'a>, GitError> {
+    pub(super) fn merge_hidden_changes<'a>(
+        &self,
+        changed: &'a [String],
+    ) -> Result<HiddenMerge<'a>, GitError> {
         let mut merge = HiddenMerge {
             files: Vec::new(),
             conflicted: Vec::new(),
@@ -343,7 +346,7 @@ impl GitSession {
         Ok(merge)
     }
 
-    fn write_merged(&self, merged: Vec<MergedFile>) -> Result<(), GitError> {
+    pub(super) fn write_merged(&self, merged: Vec<MergedFile>) -> Result<(), GitError> {
         for (path, bytes, executable) in merged {
             let abs = self.snapshot.repo_root.join(&path);
             fs::write(&abs, bytes)?;
@@ -443,7 +446,7 @@ fn empty_tree_for(oid: &str) -> &'static str {
 }
 
 #[cfg(unix)]
-fn apply_executable_bit(path: &std::path::Path, executable: bool) {
+pub(super) fn apply_executable_bit(path: &std::path::Path, executable: bool) {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = fs::metadata(path) {
         let mut perms = meta.permissions();
@@ -461,7 +464,7 @@ fn apply_executable_bit(path: &std::path::Path, executable: bool) {
 }
 
 #[cfg(not(unix))]
-fn apply_executable_bit(_path: &std::path::Path, _executable: bool) {}
+pub(super) fn apply_executable_bit(_path: &std::path::Path, _executable: bool) {}
 
 #[cfg(test)]
 mod tests {

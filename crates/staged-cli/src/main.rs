@@ -59,19 +59,43 @@ mod signals {
 }
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser};
 use staged_core::{
     BackupMode, CacheMode, CancelToken, ChangePolicy, CommandResolver, FileSelection, HideMode,
-    RunOptions, RunStatus,
+    RunOptions, RunStatus, StaticRules,
 };
 
 use crate::config::{LoadOptions, load_explicit_config};
 use crate::discovery::DiscoveredConfigResolver;
 use crate::js_config::ExplicitProgramResolver;
 use crate::reporter::{ColorMode, ReporterOptions, TerminalReporter};
+
+enum CliResolver {
+    Static(StaticRules),
+    Program(ExplicitProgramResolver),
+    Discovered(DiscoveredConfigResolver),
+}
+
+impl CliResolver {
+    fn as_resolver(&self) -> &dyn CommandResolver {
+        match self {
+            Self::Static(rules) => rules,
+            Self::Program(program) => program,
+            Self::Discovered(discovered) => discovered,
+        }
+    }
+
+    fn impure_config_paths(&self, repo_root: &Path) -> Vec<String> {
+        match self {
+            Self::Static(_) => Vec::new(),
+            Self::Program(program) => vec![program.config_path(repo_root)],
+            Self::Discovered(discovered) => discovered.impure_config_paths(repo_root),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum ConcurrentArg {
@@ -394,34 +418,32 @@ fn main() -> ExitCode {
         colors_enabled()
     };
 
-    if !cli.dry_run {
-        if !stash {
-            let reason = if has_diff {
-                "--diff"
-            } else if cli.all {
-                "--all"
-            } else {
-                "--no-stash"
-            };
-            reporter::warn(
-                cli.quiet,
-                format_args!(
-                    "⚠ Skipping backup because `{reason}` was used. This might result in data loss."
-                ),
-            );
-        }
-        if cli.cache && (cli.all || has_diff) {
-            reporter::warn(
-                cli.quiet,
-                "⚠ With `--all` or `--diff`, only rules with `inputs` are skipped, also with `--cache`.",
-            );
-        }
-        if cli.no_hide_partially_staged && !cli.hide_unstaged && !cli.hide_all {
-            reporter::warn(
-                cli.quiet,
-                "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used.",
-            );
-        }
+    if !cli.dry_run && !stash {
+        let reason = if has_diff {
+            "--diff"
+        } else if cli.all {
+            "--all"
+        } else {
+            "--no-stash"
+        };
+        reporter::warn(
+            cli.quiet,
+            format_args!(
+                "⚠ Skipping backup because `{reason}` was used. This might result in data loss."
+            ),
+        );
+    }
+    if cli.cache && (cli.all || has_diff) {
+        reporter::warn(
+            cli.quiet,
+            "⚠ With `--all` or `--diff`, only rules with `inputs` are skipped, also with `--cache`.",
+        );
+    }
+    if !cli.dry_run && cli.no_hide_partially_staged && !cli.hide_unstaged && !cli.hide_all {
+        reporter::warn(
+            cli.quiet,
+            "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used.",
+        );
     }
 
     let selection = if cli.all {
@@ -474,21 +496,19 @@ fn main() -> ExitCode {
             CacheMode::All
         } else {
             CacheMode::Inputs
-        })
-        // Remove the conflicting color env var so inherited `FORCE_COLOR=1` / `NO_COLOR=1` cannot
-        // override the chosen setting or trigger Node's `NO_COLOR ignored` warning.
-        .with_task_env(if colors {
-            vec![
-                ("FORCE_COLOR".into(), "true".into()),
-                ("NO_COLOR".into(), "".into()),
-                ("NODE_DISABLE_COLORS".into(), "".into()),
-            ]
-        } else {
-            vec![
-                ("NO_COLOR".into(), "true".into()),
-                ("FORCE_COLOR".into(), "".into()),
-            ]
         });
+    // Remove the conflicting color env var so inherited `FORCE_COLOR=1` / `NO_COLOR=1` cannot
+    // override the chosen setting or trigger Node's `NO_COLOR ignored` warning.
+    options = if colors {
+        options
+            .with_env("FORCE_COLOR", "true")
+            .without_env("NO_COLOR")
+            .without_env("NODE_DISABLE_COLORS")
+    } else {
+        options
+            .with_env("NO_COLOR", "true")
+            .without_env("FORCE_COLOR")
+    };
     if let Some(repo_root) = cli.repo_root {
         options = options.with_repo_root(repo_root);
     }
@@ -517,12 +537,12 @@ fn main() -> ExitCode {
         },
     });
 
-    let resolver: Box<dyn CommandResolver> = if let Some(rules) = explicit_rules {
-        Box::new(rules)
+    let resolver = if let Some(rules) = explicit_rules {
+        CliResolver::Static(rules)
     } else if let Some(path) = program {
-        Box::new(ExplicitProgramResolver::new(path, options.relative, load))
+        CliResolver::Program(ExplicitProgramResolver::new(path, options.relative, load))
     } else {
-        Box::new(DiscoveredConfigResolver::new(
+        CliResolver::Discovered(DiscoveredConfigResolver::new(
             options.relative,
             load,
             options.cwd.clone(),
@@ -536,13 +556,18 @@ fn main() -> ExitCode {
             FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
             _ => reporter::SelectionKind::Staged,
         };
-        return match staged_core::plan(&options, resolver.as_ref(), &cancel) {
+        return match staged_core::plan(&options, resolver.as_resolver(), &cancel) {
             Ok(plan) => {
                 if plan.cancelled {
                     return ExitCode::from(130);
                 }
                 if !cli.quiet {
-                    reporter::print_plan(&plan, selection, cli.verbose, colors);
+                    let impure_configs = if plan.impure_config {
+                        resolver.impure_config_paths(&plan.repo_root)
+                    } else {
+                        Vec::new()
+                    };
+                    reporter::print_plan(&plan, selection, &impure_configs, cli.verbose, colors);
                 }
                 ExitCode::SUCCESS
             }
@@ -553,7 +578,7 @@ fn main() -> ExitCode {
         };
     }
 
-    let result = staged_core::run(&options, resolver.as_ref(), &reporter, &cancel);
+    let result = staged_core::run(&options, resolver.as_resolver(), &reporter, &cancel);
     reporter.flush();
     match result {
         Ok(outcome) => match outcome.status {
@@ -573,8 +598,9 @@ fn main() -> ExitCode {
                 say!("staged: prevented an empty git commit (pass --allow-empty to permit).");
                 ExitCode::from(1)
             }
-            RunStatus::TaskFailed | RunStatus::MergeConflict => ExitCode::from(1),
             RunStatus::Cancelled => ExitCode::from(130),
+            // TaskFailed, MergeConflict, and any future non-success status.
+            _ => ExitCode::from(1),
         },
         Err(err) => {
             say!("staged: {err}");

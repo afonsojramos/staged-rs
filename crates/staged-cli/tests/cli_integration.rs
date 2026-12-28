@@ -1623,7 +1623,17 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     assert!(!verbose_err.contains("and 1 more"), "{verbose_err}");
     assert!(verbose_err.contains("f10.ts"), "{verbose_err}");
 
-    // Dynamic JS config functions are never executed during `--dry-run`.
+    // `--all --cache --dry-run` surfaces the notice explaining why rules without `inputs` stay
+    // uncached.
+    let (code, all_cache_err) = run_staged(&repo, &["--all", "--cache", "--dry-run"]);
+    assert_eq!(code, Some(0), "{all_cache_err}");
+    assert!(
+        all_cache_err.contains("only rules with `inputs` are skipped"),
+        "{all_cache_err}"
+    );
+
+    // Dynamic JS config functions are never executed during `--dry-run`, and the output names
+    // the config file that prevented static planning.
     fs::remove_file(repo.join("staged.json")).unwrap();
     fs::write(
         repo.join("staged.config.mjs"),
@@ -1633,6 +1643,10 @@ fn dry_run_and_explain_show_plan_and_never_mutate_repo() {
     let (code, js_err) = run_staged(&repo, &["--dry-run"]);
     assert_eq!(code, Some(0), "{js_err}");
     assert!(js_err.contains("dynamic JS/TS config"), "{js_err}");
+    assert!(
+        js_err.contains("staged.config.mjs"),
+        "dry-run should name the dynamic config file: {js_err}"
+    );
     assert!(
         !repo.join("pwned.txt").exists(),
         "dry-run must not execute dynamic JS config code"
@@ -2208,7 +2222,8 @@ fn git_subprocess_counts_stay_bounded_on_cached_and_hide_all_runs() {
     );
     assert_eq!(status_n, 1, "--all --hide-all should run git status once");
 
-    // 2. 1 fixer + 4 warm `inputs` checks: single-flight snapshot keeps `ls-files` <= 6.
+    // 2. 1 fixer + 4 warm `inputs` checks: ShortCircuit skips pre-hide `inputs` scanning and the
+    //    quiescent snapshot stays valid across the `late` round, keeping `ls-files` <= 4.
     let (_, ls_files_n, _) = run_counted(
         "count-single-flight",
         &|repo| {
@@ -2234,11 +2249,44 @@ fn git_subprocess_counts_stay_bounded_on_cached_and_hide_all_runs() {
         true,
     );
     assert!(
-        ls_files_n <= 6,
-        "expected single-flight inputs cache to use <= 6 ls-files calls, got {ls_files_n}"
+        ls_files_n <= 4,
+        "expected ShortCircuit + single-flight inputs cache to use <= 4 ls-files calls, got {ls_files_n}"
     );
 
-    // 3. Genuinely impure JS config + 4 warm `inputs` checks short-circuit before task snapshot
+    // 3. Fixer + cold `inputs` check under `--check`: ShortCircuit skips pre-hide `inputs` listing
+    //    (<= 5 ls-files total: 1 discovery + 2 pre-task + 2 post-task) and `record_inputs` reuses
+    //    `task_changes` instead of running a duplicate `git diff --name-only` (<= 4 diffs total).
+    let (_, cold_ls_files_n, cold_diff_n) = run_counted(
+        "count-check-cold-inputs",
+        &|repo| {
+            fs::write(repo.join("a.txt"), "1\n").unwrap();
+            fs::write(repo.join("cfg.json"), "{}\n").unwrap();
+            fs::write(
+                repo.join("staged.json"),
+                r#"{
+                    "fix": {"files": "*.txt", "fix": "true"},
+                    "chk": {"files": "*.txt", "check": "true", "inputs": ["cfg.json"]}
+                }"#,
+            )
+            .unwrap();
+            run_git(&repo.to_path_buf(), &["add", "-A"]);
+            run_git(&repo.to_path_buf(), &["commit", "-m", "init"]);
+            fs::write(repo.join("a.txt"), "2\n").unwrap();
+            run_git(&repo.to_path_buf(), &["add", "a.txt"]);
+        },
+        &["--check"],
+        false,
+    );
+    assert!(
+        cold_ls_files_n <= 5,
+        "expected fixer + cold inputs check to use <= 5 ls-files calls, got {cold_ls_files_n}"
+    );
+    assert!(
+        cold_diff_n <= 4,
+        "expected --check with inputs task to use <= 4 diff calls, got {cold_diff_n}"
+    );
+
+    // 4. Genuinely impure JS config + 4 warm `inputs` checks short-circuit before task snapshot
     //    and task execution (no per-task `ls-files` herd or pre/post-task `git diff`).
     if Command::new("node").arg("--version").output().is_ok() {
         let (_, ls_files_n, diff_n) = run_counted(

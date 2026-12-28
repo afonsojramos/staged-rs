@@ -627,20 +627,61 @@ fn edits_to_visible_files_and_options_run_the_task_again() {
     fx.run(&[("*.txt", &format!("{check} --strict"))]);
     let relative = fx.options().with_relative(true);
     run_with(&relative, &[("*.txt", &check)]);
-    let environment = fx
-        .options()
-        .with_task_env(vec![("LINT_MODE".into(), "strict".into())]);
+    let environment = fx.options().with_env("LINT_MODE", "strict");
     run_with(&environment, &[("*.txt", &check)]);
     assert_eq!(fx.runs("check"), 8);
 
     // Color settings differ between a terminal and an IDE, and change nothing else.
-    let colors = fx
-        .options()
-        .with_task_env(vec![("FORCE_COLOR".into(), "true".into())]);
+    let colors = fx.options().with_env("FORCE_COLOR", "true");
     fx.run(&[("*.txt", &check)]);
     let before = fx.runs("check");
     run_with(&colors, &[("*.txt", &check)]);
     assert_eq!(fx.runs("check"), before);
+}
+
+/// Changing a binary resolved from a `task_env` `PATH` override outside the repository
+/// invalidates an `inputs` cache key (exercising `program_file` directly, not whole-repo scans).
+#[cfg(unix)]
+#[test]
+fn cache_tracks_binary_resolved_from_task_env_path() {
+    let fx = Fixture::new("task-env-path-cache");
+    let custom_bin = fx.outside.join("custom-bin");
+    fs::create_dir_all(&custom_bin).unwrap();
+    let count_file = fx.outside.join("custom-runs");
+    let script = custom_bin.join("my-checker");
+    let write_script = |body: &str| {
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    write_script(&format!("echo x >> '{}'\nexit 0", shell_path(&count_file)));
+
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries = vec![custom_bin];
+    entries.extend(std::env::split_paths(&base_path));
+    let combined_path = std::env::join_paths(entries).unwrap();
+
+    let options = RunOptions::new(&fx.root)
+        .with_cache(CacheMode::Inputs)
+        .with_env("PATH", combined_path);
+    let make_rules = || vec![check_rule("*.txt", "my-checker", &["*.txt"])];
+    assert_eq!(run_rules(&options, make_rules()).status, RunStatus::Success);
+    assert_eq!(run_rules(&options, make_rules()).status, RunStatus::Success);
+    assert_eq!(
+        fs::read_to_string(&count_file).unwrap().lines().count(),
+        1,
+        "second run should hit the inputs cache"
+    );
+
+    // Replace the binary on the overridden PATH outside the worktree with a failing version;
+    // the cache must miss because `program_file` tracks the overridden PATH binary's metadata.
+    write_script(&format!("echo x >> '{}'\nexit 1", shell_path(&count_file)));
+    assert_eq!(
+        run_rules(&options, make_rules()).status,
+        RunStatus::TaskFailed,
+        "modified binary on task_env PATH must invalidate the cache"
+    );
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
 }
 
 /// Each of these ends in a state the task did not check, or did not pass.
@@ -2431,4 +2472,1474 @@ fn backup_created_and_command_finished_edits_cannot_poison_inputs_cache() {
         "stale planning hash must not cache a pass for BAD content"
     );
     assert_eq!(fx.runs("validate"), 2);
+}
+
+#[test]
+fn parent_dir_config_inputs_resolve_inside_and_outside_repo_soundly() {
+    struct ParentResolver {
+        config_dir: PathBuf,
+        inputs: Vec<String>,
+    }
+    impl CommandResolver for ParentResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut task = ResolvedTask::with_access(
+                "chk",
+                vec![vec![TaskAction::Command(CommandSpec::new("true", vec![]))]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                &self.config_dir,
+                self.inputs.clone(),
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    let parent = std::env::temp_dir().join(format!("staged-parent-inputs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&parent);
+    let sub = parent.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&sub)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "t@e.com"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+    fs::write(parent.join("shared.json"), "{\"v\":1}\n").unwrap();
+    fs::write(sub.join("a.ts"), "v1\n").unwrap();
+    run_git(&["add", "a.ts"]);
+    run_git(&["commit", "-m", "init"]);
+    fs::write(sub.join("a.ts"), "v2\n").unwrap();
+    run_git(&["add", "a.ts"]);
+
+    let options = RunOptions::new(&sub).with_cache(CacheMode::Inputs);
+    let resolver = ParentResolver {
+        config_dir: parent.clone(),
+        inputs: vec!["sub/a.ts".into(), "shared.json".into()],
+    };
+
+    // Run 1 misses and caches; Run 2 hits cache.
+    let r1 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(r1.status, RunStatus::Success);
+    assert_eq!(cached(&r1), [false]);
+    let r2 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(r2.status, RunStatus::Success);
+    assert_eq!(cached(&r2), [true]);
+
+    // Modifying `shared.json` outside `sub` invalidates the cache.
+    fs::write(parent.join("shared.json"), "{\"v\":2}\n").unwrap();
+    let r3 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(r3.status, RunStatus::Success);
+    assert_eq!(cached(&r3), [false]);
+
+    // `../a.ts` from `parent` refers to `<parent>/../a.ts` (missing), NOT `sub/a.ts`.
+    let bad_resolver = ParentResolver {
+        config_dir: parent.clone(),
+        inputs: vec!["../a.ts".into()],
+    };
+    let plan = staged_core::plan(&options, &bad_resolver, &CancelToken::new()).unwrap();
+    assert!(
+        matches!(
+            &plan.tasks[0].cache_status,
+            staged_core::CacheStatus::Unusable(reason) if reason.contains("matches no file")
+        ),
+        "unexpected cache_status: {:?}",
+        plan.tasks[0].cache_status
+    );
+
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn impure_cache_hit_enforces_change_policy_on_resolver_mutations_but_allows_pre_resolve_saves() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MutatingImpureResolver {
+        cmd: String,
+        mutate_other: AtomicBool,
+    }
+    impl CommandResolver for MutatingImpureResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.mutate_other.load(Ordering::Acquire) {
+                fs::write(ctx.repo_root.join("other.ts"), "MUTATED_BY_RESOLVER\n").unwrap();
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+    struct PreResolveSave(PathBuf);
+    impl EventSink for PreResolveSave {
+        fn on_event(&self, event: Event<'_>) {
+            if matches!(event, Event::BackupCreated { .. }) {
+                fs::write(self.0.join("notes.md"), "saved-before-resolve\n").unwrap();
+            }
+        }
+    }
+
+    let fx = Fixture::new("impure-cached-check-policy");
+    fx.write("a.ts", "v1\n");
+    fx.write("other.ts", "clean\n");
+    fx.write("notes.md", "original\n");
+    fx.commit(&["a.ts", "other.ts", "notes.md"]);
+    fx.write("a.ts", "v2\n");
+    fx.git(&["add", "a.ts"]);
+
+    let check = fx.tool("impure_policy_chk", "true");
+    let resolver = MutatingImpureResolver {
+        cmd: check,
+        mutate_other: AtomicBool::new(false),
+    };
+    let options = RunOptions::new(&fx.root)
+        .with_cache(CacheMode::Inputs)
+        .with_change_policy(ChangePolicy::FailOnAny);
+
+    // Run 1 warms the cache under --check.
+    let first = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(first.status, RunStatus::Success);
+    assert_eq!(fx.runs("impure_policy_chk"), 1);
+
+    // Run 2 hits cache while the resolver mutates `other.ts`: must fail and roll back `other.ts`.
+    resolver.mutate_other.store(true, Ordering::Release);
+    let second =
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(second.status, RunStatus::FailedOnChanges);
+    assert_eq!(second.modified_files, ["other.ts"]);
+    assert_eq!(fx.runs("impure_policy_chk"), 1);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("other.ts")).unwrap(),
+        "clean\n"
+    );
+
+    // Run 3: a concurrent save to `notes.md` during `BackupCreated` (before resolve) with a
+    // clean resolver must still pass and keep `notes.md` intact.
+    resolver.mutate_other.store(false, Ordering::Release);
+    let third = staged_core::run(
+        &options,
+        &resolver,
+        &PreResolveSave(fx.root.clone()),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(third.status, RunStatus::Success);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("notes.md")).unwrap(),
+        "saved-before-resolve\n"
+    );
+}
+
+#[test]
+fn callback_with_inputs_reports_unusable_in_run_and_plan() {
+    struct OkCallback;
+    impl TaskCallback for OkCallback {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+    struct CallbackWithInputs;
+    impl CommandResolver for CallbackWithInputs {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let steps = vec![vec![TaskAction::Callback {
+                title: "js-check".into(),
+                cwd: None,
+                callback: Arc::new(OkCallback),
+            }]];
+            let mut task =
+                ResolvedTask::with_access("cb", steps, vec!["a.txt".to_owned()], Access::Reads);
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.txt".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+    #[derive(Default)]
+    struct UnusableSink(Mutex<Vec<String>>);
+    impl EventSink for UnusableSink {
+        fn on_event(&self, event: Event<'_>) {
+            if let Event::InputsUnusable { reason, .. } = event {
+                self.0.lock().unwrap().push(reason.to_owned());
+            }
+        }
+    }
+
+    let fx = Fixture::new("callback-inputs-unusable");
+    let options = RunOptions::new(&fx.root).with_cache(CacheMode::Inputs);
+    let plan = staged_core::plan(&options, &CallbackWithInputs, &CancelToken::new()).unwrap();
+    assert!(
+        matches!(
+            &plan.tasks[0].cache_status,
+            staged_core::CacheStatus::Unusable(reason) if reason.contains("callback")
+        ),
+        "expected Unusable, got {:?}",
+        plan.tasks[0].cache_status
+    );
+
+    let sink = UnusableSink::default();
+    let outcome =
+        staged_core::run(&options, &CallbackWithInputs, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(cached(&outcome), [false]);
+    assert!(
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.contains("callback")),
+        "expected Event::InputsUnusable, got {:?}",
+        sink.0.lock().unwrap()
+    );
+}
+
+#[test]
+fn impure_cache_hit_fail_on_any_preserves_pre_resolve_saves_on_settle_and_rollback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ImpureResolver {
+        cmd: String,
+        mutate_other: AtomicBool,
+    }
+    impl CommandResolver for ImpureResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.mutate_other.load(Ordering::Acquire) {
+                fs::write(ctx.repo_root.join("other.ts"), "MUTATED_BY_RESOLVER\n").unwrap();
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+    struct ConcurrentSaveSink {
+        root: PathBuf,
+        save_partial: bool,
+    }
+    impl EventSink for ConcurrentSaveSink {
+        fn on_event(&self, event: Event<'_>) {
+            match event {
+                Event::BackupCreated { .. } => {
+                    fs::write(self.root.join("notes.md"), "saved-at-backup\n").unwrap();
+                }
+                Event::UnstagedHidden { .. } if self.save_partial => {
+                    fs::write(
+                        self.root.join("partial.ts"),
+                        "line1-saved\nline2-staged\nline3\nline4\nline5\n",
+                    )
+                    .unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fx = Fixture::new("impure-cached-pre-resolve-saves");
+    fx.write("a.ts", "v1\n");
+    fx.write("other.ts", "clean\n");
+    fx.write("notes.md", "original\n");
+    fx.write("partial.ts", "line1\nline2\nline3\nline4\nline5\n");
+    fx.commit(&["a.ts", "other.ts", "notes.md", "partial.ts"]);
+
+    fx.write("a.ts", "v2\n");
+    fx.write("partial.ts", "line1\nline2-staged\nline3\nline4\nline5\n");
+    fx.git(&["add", "a.ts", "partial.ts"]);
+
+    let check = fx.tool("impure_save_chk", "true");
+    let resolver = ImpureResolver {
+        cmd: check,
+        mutate_other: AtomicBool::new(false),
+    };
+    let options = RunOptions::new(&fx.root)
+        .with_cache(CacheMode::Inputs)
+        .with_change_policy(ChangePolicy::FailOnAny);
+
+    // Warm the cache under FailOnAny.
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("impure_save_chk"), 1);
+
+    // Case 1: Save `notes.md` at BackupCreated AND `partial.ts` at UnstagedHidden with a clean
+    // impure resolver. Must NOT fail `FailOnAny`, must preserve `notes.md`, and must 3-way merge
+    // `partial.ts` with its hidden unstaged edit.
+    fx.write(
+        "partial.ts",
+        "line1\nline2-staged\nline3\nline4\nline5-unstaged\n",
+    );
+    let sink = ConcurrentSaveSink {
+        root: fx.root.clone(),
+        save_partial: true,
+    };
+    let merged = staged_core::run(&options, &resolver, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(merged.status, RunStatus::Success);
+    assert_eq!(fx.runs("impure_save_chk"), 1);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("notes.md")).unwrap(),
+        "saved-at-backup\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "line1-saved\nline2-staged\nline3\nline4\nline5-unstaged\n"
+    );
+    assert_eq!(
+        fx.git(&["diff", "--cached", "--name-only"]).trim(),
+        "a.ts\na.txt\npartial.ts"
+    );
+
+    // Case 2: Reset `notes.md` and `partial.ts`, then save `notes.md` at BackupCreated while the
+    // resolver mutates `other.ts`. Must refuse ONLY `other.ts`, roll back `other.ts` and the
+    // index, AND preserve `notes.md`'s pre-resolve save across rollback.
+    fx.write("notes.md", "original\n");
+    fx.write("partial.ts", "line1\nline2-staged\nline3\nline4\nline5\n");
+    resolver.mutate_other.store(true, Ordering::Release);
+    let sink_rollback = ConcurrentSaveSink {
+        root: fx.root.clone(),
+        save_partial: false,
+    };
+    let failed =
+        staged_core::run(&options, &resolver, &sink_rollback, &CancelToken::new()).unwrap();
+    assert_eq!(failed.status, RunStatus::FailedOnChanges);
+    assert_eq!(failed.modified_files, ["other.ts"]);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("other.ts")).unwrap(),
+        "clean\n",
+        "resolver mutation must be rolled back"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("notes.md")).unwrap(),
+        "saved-at-backup\n",
+        "pre-resolve save to notes.md must survive rollback"
+    );
+    assert_eq!(
+        fx.git(&["diff", "--cached", "--name-only"]).trim(),
+        "a.ts\na.txt\npartial.ts"
+    );
+}
+
+#[test]
+fn impure_cache_hit_catches_resolver_self_staged_edit_under_fail_on_any() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SelfStagingResolver {
+        cmd: String,
+        stage_other: AtomicBool,
+    }
+    impl CommandResolver for SelfStagingResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.stage_other.load(Ordering::Acquire) {
+                fs::write(ctx.repo_root.join("other.ts"), "STAGED_BY_RESOLVER\n").unwrap();
+                git(ctx.repo_root, &["add", "other.ts"]);
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    for backup_mode in [BackupMode::StashAndRevert, BackupMode::None] {
+        let fx = Fixture::new(&format!("impure-self-stage-{backup_mode:?}"));
+        fx.write("a.ts", "v1\n");
+        fx.write("other.ts", "clean\n");
+        fx.commit(&["a.ts", "other.ts"]);
+        fx.write("a.ts", "v2\n");
+        fx.git(&["add", "a.ts"]);
+
+        let check = fx.tool("self_stage_chk", "true");
+        let resolver = SelfStagingResolver {
+            cmd: check,
+            stage_other: AtomicBool::new(false),
+        };
+        let options = RunOptions::new(&fx.root)
+            .with_cache(CacheMode::Inputs)
+            .with_backup(backup_mode)
+            .with_change_policy(ChangePolicy::FailOnAny);
+
+        // Warm the cache.
+        assert_eq!(
+            staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+                .unwrap()
+                .status,
+            RunStatus::Success
+        );
+        assert_eq!(fx.runs("self_stage_chk"), 1);
+
+        // Next run hits cache while resolver writes AND stages `other.ts`: FailOnAny must refuse.
+        resolver.stage_other.store(true, Ordering::Release);
+        let refused =
+            staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+        assert_eq!(
+            refused.status,
+            RunStatus::FailedOnChanges,
+            "{backup_mode:?}: resolver self-staging must fail FailOnAny"
+        );
+        assert_eq!(refused.modified_files, ["other.ts"]);
+        assert_eq!(fx.runs("self_stage_chk"), 1);
+        if backup_mode == BackupMode::StashAndRevert {
+            assert_eq!(
+                fs::read_to_string(fx.root.join("other.ts")).unwrap(),
+                "clean\n"
+            );
+            assert_eq!(
+                fx.git(&["diff", "--cached", "--name-only"]).trim(),
+                "a.ts\na.txt"
+            );
+        }
+    }
+
+    // FailOnUnstaged still permits self-staged edits.
+    let fx = Fixture::new("impure-self-stage-unstaged-policy");
+    fx.write("a.ts", "v1\n");
+    fx.write("other.ts", "clean\n");
+    fx.commit(&["a.ts", "other.ts"]);
+    fx.write("a.ts", "v2\n");
+    fx.git(&["add", "a.ts"]);
+    let check = fx.tool("self_stage_unstaged_chk", "true");
+    let resolver = SelfStagingResolver {
+        cmd: check,
+        stage_other: AtomicBool::new(false),
+    };
+    let options = RunOptions::new(&fx.root)
+        .with_cache(CacheMode::Inputs)
+        .with_change_policy(ChangePolicy::FailOnUnstaged);
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    resolver.stage_other.store(true, Ordering::Release);
+    let allowed =
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(allowed.status, RunStatus::Success);
+}
+
+#[test]
+fn late_round_converges_before_task_cached_and_invalidates_after_peer_sink_mutation() {
+    struct MutateOnFinished {
+        cfg: PathBuf,
+        events: Mutex<Vec<String>>,
+    }
+    impl EventSink for MutateOnFinished {
+        fn on_event(&self, event: Event<'_>) {
+            match event {
+                Event::TaskCached { label, .. } => {
+                    self.events.lock().unwrap().push(format!("cached:{label}"));
+                    // Mutate `cfg.json` when the first converged `TaskCached` arrives.
+                    fs::write(&self.cfg, "BAD\n").unwrap();
+                }
+                Event::TaskFinished { label, .. } => {
+                    self.events
+                        .lock()
+                        .unwrap()
+                        .push(format!("finished:{label}"));
+                    if label == "peer" {
+                        fs::write(&self.cfg, "BAD\n").unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fx = Fixture::new("late-round-sink-mutation");
+    fx.write("cfg.json", "good\n");
+    fx.commit(&["cfg.json"]);
+    let check_a = fx.tool("chk_a", "! grep -q BAD cfg.json");
+    let check_b = fx.tool("chk_b", "true");
+    let options = RunOptions::new(&fx.root)
+        .with_cache(CacheMode::Inputs)
+        .with_concurrency(1);
+
+    let rule_a = || {
+        let mut r = check_rule("*.txt", &check_a, &["cfg.json"]);
+        r.label = "check_a".into();
+        r
+    };
+    let rule_b = || {
+        let mut r = check_rule("*.txt", &check_b, &["*.txt"]);
+        r.label = "check_b".into();
+        r
+    };
+
+    // Warm both checks on clean `a.txt` + `cfg.json`.
+    assert_eq!(
+        run_rules(&options, vec![rule_a(), rule_b()]).status,
+        RunStatus::Success
+    );
+    assert_eq!((fx.runs("chk_a"), fx.runs("chk_b")), (1, 1));
+
+    // Part 1: Partially stage `a.txt` so pre-hide cache check is deferred. With 1 worker, both
+    // warm checks defer to `late` and converge BEFORE any `TaskCached` event fires, so `check_a`
+    // and `check_b` are reported in declaration order after both decisions are already final.
+    fx.write("a.txt", "staged\nunstaged\n");
+    let sink_both_warm = MutateOnFinished {
+        cfg: fx.root.join("cfg.json"),
+        events: Mutex::new(Vec::new()),
+    };
+    let out1 = staged_core::run(
+        &options,
+        &StaticRules::new(vec![rule_a(), rule_b()]),
+        &sink_both_warm,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(out1.status, RunStatus::Success);
+    assert_eq!(
+        *sink_both_warm.events.lock().unwrap(),
+        vec!["cached:check_a", "cached:check_b"]
+    );
+
+    // Part 2: Restore `cfg.json` and pair warm `check_a` with a cold `peer` check whose
+    // `TaskFinished` event sink writes `BAD` into `cfg.json`. `check_a` MUST invalidate and
+    // re-verify against the updated `cfg.json`, catching `BAD` and failing.
+    fx.write("cfg.json", "good\n");
+    let peer_cmd = fx.tool("peer_cmd", "true");
+    let mut peer_rule = check_rule("*.txt", &peer_cmd, &[]);
+    peer_rule.label = "peer".into();
+    let sink_peer_mutates = MutateOnFinished {
+        cfg: fx.root.join("cfg.json"),
+        events: Mutex::new(Vec::new()),
+    };
+    let out2 = staged_core::run(
+        &options,
+        &StaticRules::new(vec![rule_a(), peer_rule]),
+        &sink_peer_mutates,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        out2.status,
+        RunStatus::TaskFailed,
+        "late check_a must re-read cfg.json after peer's TaskFinished sink mutated it"
+    );
+    assert_eq!(fx.runs("chk_a"), 2);
+}
+
+#[test]
+fn missing_intermediate_dir_config_hashes_sibling_outside_repo_not_repo_file() {
+    struct MissingIntermediateResolver {
+        dir: PathBuf,
+        cmd: String,
+    }
+    impl CommandResolver for MissingIntermediateResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.txt".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                &self.dir,
+                vec!["./shared.json".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    let fx = Fixture::new("missing-intermediate-dir");
+    let base = fx.root.parent().unwrap();
+    let outside_shared = base.join("shared.json");
+    let repo_shared = fx.root.join("shared.json");
+    fs::write(&outside_shared, "outside-v1\n").unwrap();
+    fs::write(&repo_shared, "repo-v1\n").unwrap();
+    fx.commit(&["shared.json"]);
+
+    let check = fx.tool("missing_dir_chk", "true");
+    let resolver = MissingIntermediateResolver {
+        dir: base.join("missing").join(".."),
+        cmd: check,
+    };
+    let options = RunOptions::new(&fx.root).with_cache(CacheMode::Inputs);
+
+    // Run 1 populates cache against `base/shared.json`.
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("missing_dir_chk"), 1);
+
+    // Editing the same-named file INSIDE the repository (`repo/shared.json`) must NOT invalidate.
+    fs::write(&repo_shared, "repo-v2\n").unwrap();
+    fx.commit(&["shared.json"]);
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(
+        fx.runs("missing_dir_chk"),
+        1,
+        "editing repo/shared.json must not affect outside ./shared.json digest"
+    );
+
+    // Editing the actual sibling outside the repository (`base/shared.json`) MUST invalidate.
+    fs::write(&outside_shared, "outside-v2\n").unwrap();
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(
+        fx.runs("missing_dir_chk"),
+        2,
+        "editing sibling base/shared.json must invalidate the cache"
+    );
+}
+
+#[test]
+fn impure_hidden_pre_resolve_save_survives_rollback_conflict_and_cold_check() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ImpureResolver {
+        cmd: String,
+        mutate_other: AtomicBool,
+    }
+    impl CommandResolver for ImpureResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.mutate_other.load(Ordering::Acquire) {
+                fs::write(ctx.repo_root.join("other.ts"), "MUTATED_BY_RESOLVER\n").unwrap();
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+    struct PartialSaveSink {
+        root: PathBuf,
+        partial_content: String,
+        merge_conflicts: Mutex<Vec<Vec<String>>>,
+        rollback_preserved: Mutex<Vec<bool>>,
+    }
+    impl EventSink for PartialSaveSink {
+        fn on_event(&self, event: Event<'_>) {
+            match event {
+                Event::UnstagedHidden { .. } => {
+                    fs::write(self.root.join("partial.ts"), &self.partial_content).unwrap();
+                }
+                Event::MergeConflict { recovery } => {
+                    self.merge_conflicts
+                        .lock()
+                        .unwrap()
+                        .push(recovery.conflicted_files.clone());
+                }
+                Event::RollbackFinished { preserved_recovery } => {
+                    self.rollback_preserved
+                        .lock()
+                        .unwrap()
+                        .push(preserved_recovery);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fx = Fixture::new("impure-hidden-pre-resolve-rollback");
+    fx.write("a.ts", "v1\n");
+    fx.write("other.ts", "clean\n");
+    fx.write("partial.ts", "line1\nline2\nline3\nline4\nline5\n");
+    fx.commit(&["a.ts", "other.ts", "partial.ts"]);
+
+    fx.write("a.ts", "v2\n");
+    fx.write("partial.ts", "line1\nline2-staged\nline3\nline4\nline5\n");
+    fx.git(&["add", "a.ts", "partial.ts"]);
+    let orig_index_tree = fx.git(&["write-tree"]).trim().to_owned();
+
+    let check = fx.tool("hidden_save_chk", "true");
+    let resolver = ImpureResolver {
+        cmd: check,
+        mutate_other: AtomicBool::new(false),
+    };
+    let options = RunOptions::new(&fx.root)
+        .with_cache(CacheMode::Inputs)
+        .with_change_policy(ChangePolicy::FailOnAny);
+
+    // Case A (Cold check): leave line 5 edit hidden, save line 1 at UnstagedHidden, and run a
+    // cold check that leaves `partial.ts` alone. Must NOT refuse `partial.ts`, must NOT stage
+    // line 1, and must merge both edits on disk.
+    fx.write(
+        "partial.ts",
+        "line1\nline2-staged\nline3\nline4\nline5-unstaged\n",
+    );
+    let cold_sink = PartialSaveSink {
+        root: fx.root.clone(),
+        partial_content: "line1-saved\nline2-staged\nline3\nline4\nline5\n".to_owned(),
+        merge_conflicts: Mutex::new(Vec::new()),
+        rollback_preserved: Mutex::new(Vec::new()),
+    };
+    let cold = staged_core::run(&options, &resolver, &cold_sink, &CancelToken::new()).unwrap();
+    assert_eq!(cold.status, RunStatus::Success);
+    assert!(cold.modified_files.is_empty(), "{:?}", cold.modified_files);
+    assert_eq!(fx.runs("hidden_save_chk"), 1);
+    assert_eq!(fx.git(&["write-tree"]).trim(), orig_index_tree);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "line1-saved\nline2-staged\nline3\nline4\nline5-unstaged\n"
+    );
+
+    // Warm the cache cleanly (without concurrent saves) so Cases B and C exercise the warm
+    // `AllCached` path where no task runs before rollback.
+    fx.write("partial.ts", "line1\nline2-staged\nline3\nline4\nline5\n");
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    let warm_runs = fx.runs("hidden_save_chk");
+
+    // Case B (Warm check + rollback with clean hidden merge): line 5 edit is hidden, line 1 is
+    // saved at UnstagedHidden, and resolver mutates ONLY `other.ts`. Rollback must undo `other.ts`
+    // and restore the index while merging line 1 + line 5 on `partial.ts`.
+    fx.write(
+        "partial.ts",
+        "line1\nline2-staged\nline3\nline4\nline5-unstaged\n",
+    );
+    resolver.mutate_other.store(true, Ordering::Release);
+    let merge_rollback_sink = PartialSaveSink {
+        root: fx.root.clone(),
+        partial_content: "line1-saved\nline2-staged\nline3\nline4\nline5\n".to_owned(),
+        merge_conflicts: Mutex::new(Vec::new()),
+        rollback_preserved: Mutex::new(Vec::new()),
+    };
+    let rb_clean = staged_core::run(
+        &options,
+        &resolver,
+        &merge_rollback_sink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(rb_clean.status, RunStatus::FailedOnChanges);
+    assert_eq!(rb_clean.modified_files, ["other.ts"]);
+    assert!(rb_clean.recovery.is_none());
+    assert_eq!(fx.runs("hidden_save_chk"), warm_runs);
+    assert_eq!(fx.git(&["write-tree"]).trim(), orig_index_tree);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("other.ts")).unwrap(),
+        "clean\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "line1-saved\nline2-staged\nline3\nline4\nline5-unstaged\n"
+    );
+
+    // Case C (Warm check + rollback with conflicting hidden save): save conflicts with hidden
+    // line 5 edit while resolver mutates `other.ts`. Rollback must keep the newer user save on
+    // disk, preserve the backup + conflict patch, and report `RecoveryInfo`.
+    fx.write(
+        "partial.ts",
+        "line1\nline2-staged\nline3\nline4\nline5-unstaged\n",
+    );
+    let conflict_rollback_sink = PartialSaveSink {
+        root: fx.root.clone(),
+        partial_content: "line1\nline2-staged\nline3\nline4\nline5-newer-save\n".to_owned(),
+        merge_conflicts: Mutex::new(Vec::new()),
+        rollback_preserved: Mutex::new(Vec::new()),
+    };
+    let rb_conflict = staged_core::run(
+        &options,
+        &resolver,
+        &conflict_rollback_sink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(rb_conflict.status, RunStatus::FailedOnChanges);
+    assert_eq!(rb_conflict.modified_files, ["other.ts"]);
+    assert_eq!(fx.runs("hidden_save_chk"), warm_runs);
+    assert_eq!(fx.git(&["write-tree"]).trim(), orig_index_tree);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("other.ts")).unwrap(),
+        "clean\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "line1\nline2-staged\nline3\nline4\nline5-newer-save\n"
+    );
+    let recovery = rb_conflict
+        .recovery
+        .expect("conflicting hidden pre-resolve save must produce RecoveryInfo");
+    assert!(!recovery.restored);
+    assert_eq!(recovery.conflicted_files, ["partial.ts"]);
+    assert!(
+        recovery
+            .patch_path
+            .as_ref()
+            .is_some_and(|path| path.is_file()),
+        "conflict patch must remain on disk: {recovery:?}"
+    );
+    assert!(
+        recovery.backup.is_some(),
+        "backup must be preserved on rollback merge conflict"
+    );
+    assert_eq!(
+        *conflict_rollback_sink.merge_conflicts.lock().unwrap(),
+        vec![vec!["partial.ts".to_owned()]]
+    );
+    assert_eq!(
+        *conflict_rollback_sink.rollback_preserved.lock().unwrap(),
+        vec![true]
+    );
+}
+
+#[test]
+fn impure_resolver_clobbering_pre_resolve_save_fails_and_restores_saved_bytes() {
+    #[derive(Clone, Copy)]
+    enum Mutation {
+        Overwrite,
+        Delete,
+        RevertToIndex,
+    }
+    struct ClobberResolver {
+        cmd: String,
+        mutation: Mutation,
+    }
+    impl CommandResolver for ClobberResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let notes = ctx.repo_root.join("notes.md");
+            match self.mutation {
+                Mutation::Overwrite => fs::write(&notes, "resolver-clobber\n").unwrap(),
+                Mutation::Delete => fs::remove_file(&notes).unwrap(),
+                Mutation::RevertToIndex => fs::write(&notes, "original\n").unwrap(),
+            }
+            Ok(vec![ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            )])
+        }
+    }
+    struct SaveNotesSink {
+        root: PathBuf,
+        on_hidden: bool,
+    }
+    impl EventSink for SaveNotesSink {
+        fn on_event(&self, event: Event<'_>) {
+            let should_write = if self.on_hidden {
+                matches!(event, Event::UnstagedHidden { .. })
+            } else {
+                matches!(event, Event::BackupCreated { .. })
+            };
+            if should_write {
+                fs::write(self.root.join("notes.md"), "precious-user-save\n").unwrap();
+            }
+        }
+    }
+
+    for (label, backup, on_hidden, mutation) in [
+        (
+            "stash-overwrite",
+            BackupMode::StashAndRevert,
+            false,
+            Mutation::Overwrite,
+        ),
+        (
+            "stash-delete",
+            BackupMode::StashAndRevert,
+            false,
+            Mutation::Delete,
+        ),
+        (
+            "stash-revert",
+            BackupMode::StashAndRevert,
+            false,
+            Mutation::RevertToIndex,
+        ),
+        (
+            "no-stash-hidden-revert",
+            BackupMode::None,
+            true,
+            Mutation::RevertToIndex,
+        ),
+    ] {
+        let fx = Fixture::new(&format!("clobber-pre-resolve-{label}"));
+        fx.write("a.ts", "v1\n");
+        fx.write("notes.md", "original\n");
+        fx.write("partial.ts", "p1\np2\n");
+        fx.commit(&["a.ts", "notes.md", "partial.ts"]);
+
+        fx.write("a.ts", "v2\n");
+        fx.write("partial.ts", "p1-staged\np2\n");
+        fx.git(&["add", "a.ts", "partial.ts"]);
+        if on_hidden {
+            // Leave an unstaged edit on a different file (`partial.ts`) so `UnstagedHidden` fires
+            // under `--no-stash`.
+            fx.write("partial.ts", "p1-staged\np2-unstaged\n");
+        }
+
+        let check = fx.tool(&format!("clobber_{label}"), "true");
+        let resolver = ClobberResolver {
+            cmd: check,
+            mutation,
+        };
+        let sink = SaveNotesSink {
+            root: fx.root.clone(),
+            on_hidden,
+        };
+        let options = RunOptions::new(&fx.root)
+            .with_backup(backup)
+            .with_change_policy(ChangePolicy::FailOnAny);
+        let err = staged_core::run(&options, &resolver, &sink, &CancelToken::new()).expect_err(
+            &format!("{label}: resolver clobbering pre-resolve save must fail"),
+        );
+        assert!(
+            matches!(
+                err,
+                staged_core::EngineError::Resolve(ResolveError::ChangedEdits(ref paths))
+                    if paths.contains("notes.md")
+            ),
+            "{label}: expected ChangedEdits(notes.md), got {err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.root.join("notes.md")).unwrap(),
+            "precious-user-save\n",
+            "{label}: user's pre-resolve saved bytes must be restored"
+        );
+        if on_hidden {
+            assert_eq!(
+                fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+                "p1-staged\np2-unstaged\n",
+                "{label}: hidden partial edit on unrelated file must also be restored"
+            );
+        }
+    }
+
+    // Large (>256 KiB) pre-resolve save spills to a private temp file on disk rather than
+    // buffering in RAM, restores byte-for-byte after resolver clobber, and leaves no temp leak.
+    {
+        struct SaveLargeSink {
+            root: PathBuf,
+            payload: Vec<u8>,
+        }
+        impl EventSink for SaveLargeSink {
+            fn on_event(&self, event: Event<'_>) {
+                if matches!(event, Event::BackupCreated { .. }) {
+                    fs::write(self.root.join("notes.md"), &self.payload).unwrap();
+                }
+            }
+        }
+
+        let fx = Fixture::new("clobber-pre-resolve-spilled-large");
+        fx.write("a.ts", "v1\n");
+        fx.write("notes.md", "small-base\n");
+        fx.commit(&["a.ts", "notes.md"]);
+        fx.write("a.ts", "v2\n");
+        fx.git(&["add", "a.ts"]);
+
+        let large_payload: Vec<u8> = (0usize..(300 * 1024))
+            .map(|i| b'A' + u8::try_from(i % 26).unwrap())
+            .collect();
+        let check = fx.tool("clobber_large", "true");
+        let resolver = ClobberResolver {
+            cmd: check,
+            mutation: Mutation::Overwrite,
+        };
+        let sink = SaveLargeSink {
+            root: fx.root.clone(),
+            payload: large_payload.clone(),
+        };
+        let options = RunOptions::new(&fx.root).with_change_policy(ChangePolicy::FailOnAny);
+        let err = staged_core::run(&options, &resolver, &sink, &CancelToken::new())
+            .expect_err("resolver clobbering large spilled save must fail");
+        assert!(
+            matches!(
+                err,
+                staged_core::EngineError::Resolve(ResolveError::ChangedEdits(ref paths))
+                    if paths.contains("notes.md")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            fs::read(fx.root.join("notes.md")).unwrap(),
+            large_payload,
+            "spilled large save must be restored byte-for-byte"
+        );
+        let leftover_spills: Vec<_> = fs::read_dir(fx.root.join(".git"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".staged-save-"))
+            .collect();
+        assert!(
+            leftover_spills.is_empty(),
+            "spilled temp files must be cleaned up: {leftover_spills:?}"
+        );
+    }
+}
+
+#[test]
+fn rollback_preserves_pre_resolve_gitattributes_and_recreated_deleted_file() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MutateOtherResolver {
+        cmd: String,
+        mutate_other: AtomicBool,
+    }
+    impl CommandResolver for MutateOtherResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.mutate_other.load(Ordering::Acquire) {
+                fs::write(ctx.repo_root.join("other.ts"), "MUTATED\n").unwrap();
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+    struct SaveAttrsAndDeletedSink {
+        root: PathBuf,
+        recreated_text: String,
+    }
+    impl EventSink for SaveAttrsAndDeletedSink {
+        fn on_event(&self, event: Event<'_>) {
+            if matches!(event, Event::BackupCreated { .. }) {
+                fs::write(
+                    self.root.join(".gitattributes"),
+                    "*.bin binary\n# saved-at-backup\n",
+                )
+                .unwrap();
+                fs::write(self.root.join("removed.txt"), &self.recreated_text).unwrap();
+            }
+        }
+    }
+
+    for (label, recreated_text) in [
+        ("new-content", "recreated-new-content\n"),
+        ("same-as-index", "original-removed\n"),
+    ] {
+        let fx = Fixture::new(&format!("rollback-attrs-deleted-{label}"));
+        fx.write("a.ts", "v1\n");
+        fx.write("other.ts", "clean\n");
+        fx.write(".gitattributes", "*.bin binary\n");
+        fx.write("removed.txt", "original-removed\n");
+        fx.commit(&["a.ts", "other.ts", ".gitattributes", "removed.txt"]);
+
+        fx.write("a.ts", "v2\n");
+        fx.git(&["add", "a.ts"]);
+
+        let check = fx.tool(&format!("attrs_del_{label}"), "true");
+        let resolver = MutateOtherResolver {
+            cmd: check,
+            mutate_other: AtomicBool::new(false),
+        };
+        let options = RunOptions::new(&fx.root)
+            .with_cache(CacheMode::Inputs)
+            .with_change_policy(ChangePolicy::FailOnAny);
+
+        // Warm cache before deleting `removed.txt` on disk.
+        assert_eq!(
+            staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+                .unwrap()
+                .status,
+            RunStatus::Success
+        );
+
+        // Delete `removed.txt` only on disk (`worktree_deleted`, not hidden in partial mode).
+        fs::remove_file(fx.root.join("removed.txt")).unwrap();
+        resolver.mutate_other.store(true, Ordering::Release);
+        let sink = SaveAttrsAndDeletedSink {
+            root: fx.root.clone(),
+            recreated_text: recreated_text.to_owned(),
+        };
+        let outcome = staged_core::run(&options, &resolver, &sink, &CancelToken::new()).unwrap();
+        assert_eq!(outcome.status, RunStatus::FailedOnChanges, "{label}");
+        assert_eq!(outcome.modified_files, ["other.ts"], "{label}");
+        assert_eq!(
+            fs::read_to_string(fx.root.join("other.ts")).unwrap(),
+            "clean\n",
+            "{label}"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.root.join(".gitattributes")).unwrap(),
+            "*.bin binary\n# saved-at-backup\n",
+            "{label}: .gitattributes pre-resolve save must not be overwritten early"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.root.join("removed.txt")).unwrap(),
+            recreated_text,
+            "{label}: recreated worktree_deleted file must not be deleted by rollback"
+        );
+    }
+}
+
+#[test]
+fn fail_on_unstaged_impure_resolver_self_staging_hidden_file_merges_both_edits() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StagePartialResolver {
+        cmd: String,
+        stage_partial: AtomicBool,
+    }
+    impl CommandResolver for StagePartialResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.stage_partial.load(Ordering::Acquire) {
+                fs::write(
+                    ctx.repo_root.join("partial.ts"),
+                    "line1-resolver\nline2-staged\nline3\nline4\nline5\n",
+                )
+                .unwrap();
+                git(ctx.repo_root, &["add", "partial.ts"]);
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    let fx = Fixture::new("fail-on-unstaged-self-stage-hidden");
+    fx.write("a.ts", "v1\n");
+    fx.write("partial.ts", "line1\nline2\nline3\nline4\nline5\n");
+    fx.commit(&["a.ts", "partial.ts"]);
+
+    fx.write("a.ts", "v2\n");
+    fx.write("partial.ts", "line1\nline2-staged\nline3\nline4\nline5\n");
+    fx.git(&["add", "a.ts", "partial.ts"]);
+
+    let check = fx.tool("self_stage_hidden_chk", "true");
+    let resolver = StagePartialResolver {
+        cmd: check,
+        stage_partial: AtomicBool::new(false),
+    };
+    let options = RunOptions::new(&fx.root)
+        .with_cache(CacheMode::Inputs)
+        .with_change_policy(ChangePolicy::FailOnUnstaged);
+
+    // Warm the cache on `a.ts`.
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("self_stage_hidden_chk"), 1);
+
+    // Hide line 5 edit in `partial.ts` and let resolver edit + stage line 1.
+    fx.write(
+        "partial.ts",
+        "line1\nline2-staged\nline3\nline4\nline5-unstaged\n",
+    );
+    resolver.stage_partial.store(true, Ordering::Release);
+    let outcome =
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(fx.runs("self_stage_hidden_chk"), 1);
+    assert_eq!(
+        fx.git(&["show", ":partial.ts"]),
+        "line1-resolver\nline2-staged\nline3\nline4\nline5\n",
+        "index must keep the resolver's self-staged line 1 edit"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.root.join("partial.ts")).unwrap(),
+        "line1-resolver\nline2-staged\nline3\nline4\nline5-unstaged\n",
+        "worktree must merge both resolver's line 1 edit and hidden line 5 edit"
+    );
+}
+
+#[test]
+fn diff_check_with_unrelated_unmerged_conflict_catches_resolver_self_staging() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StageOtherResolver {
+        cmd: String,
+        stage_other: AtomicBool,
+    }
+    impl CommandResolver for StageOtherResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.stage_other.load(Ordering::Acquire) {
+                fs::write(ctx.repo_root.join("other.ts"), "STAGED_UNDER_CONFLICT\n").unwrap();
+                git(ctx.repo_root, &["add", "other.ts"]);
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    let fx = Fixture::new("diff-check-unmerged-self-stage");
+    fx.write("a.ts", "v1\n");
+    fx.write("other.ts", "clean\n");
+    fx.write("conflict.ts", "base\n");
+    // Commit `a.txt` (pre-staged by `Fixture::new`) too so `git checkout` and `git merge` run
+    // cleanly without complaining about local staged changes.
+    fx.commit(&["a.txt", "a.ts", "other.ts", "conflict.ts"]);
+
+    let default_branch = fx.git(&["branch", "--show-current"]).trim().to_owned();
+    fx.git(&["checkout", "-b", "side"]);
+    fx.write("conflict.ts", "side-version\n");
+    fx.commit(&["conflict.ts"]);
+
+    fx.git(&["checkout", &default_branch]);
+    fx.write("a.ts", "v2\n");
+    fx.write("conflict.ts", "main-version\n");
+    fx.commit(&["a.ts", "conflict.ts"]);
+
+    // Produce an unresolved merge conflict on `conflict.ts` while `a.ts` and `other.ts` stay clean.
+    let merge = std::process::Command::new("git")
+        .current_dir(&fx.root)
+        .args(["merge", "side"])
+        .output()
+        .unwrap();
+    assert!(!merge.status.success(), "expected merge conflict");
+    assert!(
+        !fx.git(&["diff", "--name-only", "--diff-filter=U"])
+            .trim()
+            .is_empty(),
+        "expected unmerged conflict.ts"
+    );
+
+    let check = fx.tool("unmerged_diff_chk", "true");
+    let resolver = StageOtherResolver {
+        cmd: check,
+        stage_other: AtomicBool::new(false),
+    };
+    let options = RunOptions::new(&fx.root)
+        .with_selection(staged_core::FileSelection::diff("HEAD~1..HEAD"))
+        .with_backup(BackupMode::None)
+        .with_hide(HideMode::None)
+        .with_cache(CacheMode::Inputs)
+        .with_change_policy(ChangePolicy::FailOnAny);
+
+    // Warm run passes despite the unrelated unmerged conflict.
+    let warm = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(warm.status, RunStatus::Success);
+    assert_eq!(fx.runs("unmerged_diff_chk"), 1);
+
+    // Impure resolver edits and stages `other.ts`: FailOnAny MUST refuse it even though
+    // `git write-tree` fails on the unmerged index.
+    resolver.stage_other.store(true, Ordering::Release);
+    let refused =
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(refused.status, RunStatus::FailedOnChanges);
+    assert_eq!(refused.modified_files, ["other.ts"]);
+    assert_eq!(fx.runs("unmerged_diff_chk"), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_prefix_missing_dir_config_hashes_symlink_target_parent_not_lexical_parent() {
+    struct DirInputsResolver {
+        dir: PathBuf,
+        cmd: String,
+    }
+    impl CommandResolver for DirInputsResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.txt".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                &self.dir,
+                vec!["./shared.json".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    let fx = Fixture::new("symlink-prefix-missing-dir");
+    let base = fx.root.parent().unwrap();
+    let work = base.join("work");
+    let external = base.join("external");
+    let external_pkg = external.join("pkg");
+    fs::create_dir_all(&work).unwrap();
+    fs::create_dir_all(&external_pkg).unwrap();
+    let wrong_shared = work.join("shared.json");
+    let right_shared = external.join("shared.json");
+    fs::write(&wrong_shared, "wrong-v1\n").unwrap();
+    fs::write(&right_shared, "right-v1\n").unwrap();
+
+    let link = work.join("link");
+    std::os::unix::fs::symlink(&external_pkg, &link).unwrap();
+
+    let check = fx.tool("symlink_dir_chk", "true");
+    let resolver = DirInputsResolver {
+        dir: link.join("..").join("missing").join(".."),
+        cmd: check,
+    };
+    let options = RunOptions::new(&fx.root).with_cache(CacheMode::Inputs);
+
+    // Warm run hashes `/external/shared.json`.
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("symlink_dir_chk"), 1);
+
+    // Editing `/work/shared.json` (the wrong lexical parent) must NOT invalidate cache.
+    fs::write(&wrong_shared, "wrong-v2\n").unwrap();
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("symlink_dir_chk"), 1);
+
+    // Editing `/external/shared.json` (the real symlink target parent) MUST invalidate cache.
+    fs::write(&right_shared, "right-v2\n").unwrap();
+    assert_eq!(
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new())
+            .unwrap()
+            .status,
+        RunStatus::Success
+    );
+    assert_eq!(fx.runs("symlink_dir_chk"), 2);
+
+    // A broken symlink before `..` declines caching cleanly instead of hashing an arbitrary path.
+    let broken_link = work.join("broken");
+    std::os::unix::fs::symlink(base.join("nonexistent/pkg"), &broken_link).unwrap();
+    let broken_resolver = DirInputsResolver {
+        dir: broken_link.join("..").join("missing").join(".."),
+        cmd: fx.tool("broken_symlink_chk", "true"),
+    };
+    for expected_runs in 1..=2 {
+        assert_eq!(
+            staged_core::run(
+                &options,
+                &broken_resolver,
+                &NoopEventSink,
+                &CancelToken::new()
+            )
+            .unwrap()
+            .status,
+            RunStatus::Success
+        );
+        assert_eq!(
+            fx.runs("broken_symlink_chk"),
+            expected_runs,
+            "broken symlink config dir must decline caching"
+        );
+    }
 }

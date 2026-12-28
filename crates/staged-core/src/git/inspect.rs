@@ -39,6 +39,7 @@ impl StagedFile {
 #[derive(Debug, Clone)]
 pub(crate) struct RepoSnapshot {
     pub repo_root: PathBuf,
+    pub canonical_root: PathBuf,
     pub git_dir: PathBuf,
     /// Effective index file path (honors `GIT_INDEX_FILE` during `git commit -a` / `--only`).
     pub index_file: PathBuf,
@@ -435,9 +436,11 @@ pub(crate) fn inspect_staged(
             .retain(|file| changed.contains(file.repo_path.as_bytes()));
     }
 
+    let canonical_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
     Ok(RepoSnapshot {
         in_merge_or_rebase: is_in_merge_or_rebase(&git_dir),
         repo_root,
+        canonical_root,
         git_dir,
         index_file,
         explicit_index_env,
@@ -543,9 +546,11 @@ fn inspect_listed(
         .collect();
     status.staged_files = files;
 
+    let canonical_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
     Ok(RepoSnapshot {
         in_merge_or_rebase: is_in_merge_or_rebase(&git_dir),
         repo_root,
+        canonical_root,
         git_dir,
         index_file,
         explicit_index_env,

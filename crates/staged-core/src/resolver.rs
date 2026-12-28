@@ -343,9 +343,20 @@ pub struct ResolvedTask {
 impl ResolvedTask {
     /// A task that says nothing about what it does to `files`, like a lint-staged rule.
     pub fn new(label: impl Into<String>, steps: Vec<Vec<TaskAction>>, files: Vec<String>) -> Self {
+        let access = Access::guess(&steps, &files);
+        Self::with_access(label, steps, files, access)
+    }
+
+    /// A task with an explicit [`Access`] declaration (avoids guessing from command strings).
+    pub fn with_access(
+        label: impl Into<String>,
+        steps: Vec<Vec<TaskAction>>,
+        files: Vec<String>,
+        access: Access,
+    ) -> Self {
         Self {
             label: label.into(),
-            access: Access::guess(&steps, &files),
+            access,
             steps,
             files,
             inputs: None,
@@ -395,13 +406,24 @@ pub trait CommandResolver: Send + Sync {
     /// Called when the run has the lock of the repository, and before it reads the status. From
     /// here on, no other run hides files, so slow work that reads them can start in a thread. It
     /// has to end before [`Self::is_pure_for`] returns, because this run hides files afterwards.
-    fn started(&self, _repo_root: &Path) {}
+    ///
+    /// Use `cancel` to stop background work promptly if the run is cancelled before
+    /// [`Self::resolve`]. Whenever `started` runs, [`Self::finished`] is guaranteed to run before
+    /// rollback or lock release (even on early exits, errors, panics, or [`crate::plan()`]).
+    fn started(&self, _repo_root: &Path, _cancel: &CancelToken) {}
 
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError>;
 
-    /// Called after [`Self::resolve`], when no task runs any more, and before the run keeps or
-    /// undoes changes. `succeeded` says whether the tasks passed. A resolver that runs code of the
-    /// user has to end it here, because it could still change files. An error fails the run.
+    /// Called whenever [`Self::started`] ran, before the run keeps or undoes changes and before
+    /// releasing the worktree lock (including on zero staged files, inspection errors, panics, and
+    /// [`crate::plan()`]). `succeeded` reflects whether resolution and task execution succeeded up
+    /// to resolver teardown (before post-teardown settlement checks such as `ChangePolicy`,
+    /// empty-commit rejection, merge conflicts, or a discarded index). Callers that need the final
+    /// run status should inspect [`crate::RunOutcome::status`]. A resolver that runs code of the
+    /// user must shut it down here so nothing writes after rollback. An error fails the run.
+    ///
+    /// Stateful resolvers that retain per-run state (such as a child worker process) should either
+    /// reset in `finished` or be constructed fresh per [`crate::run()`] / [`crate::plan()`] call.
     fn finished(&self, _succeeded: bool) -> Result<(), ResolveError> {
         Ok(())
     }
@@ -450,10 +472,10 @@ impl StaticRule {
             .iter()
             .map(|step| step.iter().cloned().map(TaskAction::Command).collect())
             .collect();
-        let mut task = ResolvedTask::new(self.label.clone(), steps, files);
-        if let Some(access) = self.access {
-            task.access = access;
-        }
+        let mut task = match self.access {
+            Some(access) => ResolvedTask::with_access(self.label.clone(), steps, files, access),
+            None => ResolvedTask::new(self.label.clone(), steps, files),
+        };
         if !self.inputs.is_empty() {
             task.inputs = Some(Inputs::new(repo_root, dir, self.inputs.clone())?);
         }

@@ -403,6 +403,7 @@ impl EventSink for TerminalReporter {
                         RollbackReason::MergeConflict => "merge conflict",
                         RollbackReason::Cancelled => "interrupted",
                         RollbackReason::ResolveFailed => "resolver failure",
+                        _ => "error",
                     };
                     say!("{pfx}{mark} Rolling back working tree and index ({why})...");
                 }
@@ -434,7 +435,13 @@ impl EventSink for TerminalReporter {
 }
 
 /// Render a non-destructive `--dry-run` / `--explain` execution plan.
-pub fn print_plan(plan: &RunPlan, selection: SelectionKind, verbose: bool, colors: bool) {
+pub fn print_plan(
+    plan: &RunPlan,
+    selection: SelectionKind,
+    impure_configs: &[String],
+    verbose: bool,
+    colors: bool,
+) {
     let kind = selection.adjective();
     if plan.staged_files.is_empty() {
         say!("staged: no {kind} files found.");
@@ -442,10 +449,18 @@ pub fn print_plan(plan: &RunPlan, selection: SelectionKind, verbose: bool, color
     }
     if plan.impure_config {
         let mark = style("⚠", "33", colors);
-        say!(
-            "{mark} Dry run skipped execution of dynamic JS/TS config functions ({} {kind} file(s)).",
-            plan.staged_files.len()
-        );
+        if impure_configs.is_empty() {
+            say!(
+                "{mark} Dry run skipped execution of dynamic JS/TS config functions ({} {kind} file(s)).",
+                plan.staged_files.len()
+            );
+        } else {
+            say!(
+                "{mark} Dry run skipped execution of dynamic JS/TS config functions ({}; {} {kind} file(s)).",
+                shorten(impure_configs),
+                plan.staged_files.len()
+            );
+        }
         return;
     }
     if plan.tasks.is_empty() {

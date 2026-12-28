@@ -39,8 +39,9 @@ pub use crate::git::settle::{BackupRef, PreservedBackup, RecoveryInfo};
 pub use crate::glob::GlobError;
 pub use crate::inputs::Inputs;
 pub use crate::resolver::{
-    CallbackResult, CommandResolver, CommandSpec, CompiledPatterns, FilePatterns, ResolveContext,
-    ResolveError, ResolvedTask, StaticRule, StaticRules, TaskAction, TaskCallback,
+    CallbackResult, CommandResolver, CommandSpec, CompiledPatterns, FilePatterns, FnResolver,
+    ResolveContext, ResolveError, ResolvedTask, StaticRule, StaticRules, TaskAction, TaskCallback,
+    resolver_fn,
 };
 pub use crate::run::{CacheStatus, PlannedTask, RunPlan, clear_cache, plan, run};
 pub use crate::scheduler::TaskResult;

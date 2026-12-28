@@ -154,13 +154,12 @@ fn assert_restored(dir: &Path, name: &str) {
 }
 
 fn sh(script: &str) -> CommandSpec {
-    CommandSpec {
-        program: "sh".to_owned(),
-        args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
-        append_files: false,
-        cwd: None,
-        title: script.to_owned(),
-    }
+    CommandSpec::new(
+        "sh",
+        vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
+    )
+    .with_append_files(false)
+    .with_title(script)
 }
 
 fn wait_for(path: &Path, what: &str) {

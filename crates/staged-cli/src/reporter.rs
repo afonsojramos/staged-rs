@@ -483,7 +483,7 @@ pub fn print_plan(
         let access = match task.access {
             Access::Writes => "fix",
             Access::Reads => "check",
-            Access::Unknown => "unknown",
+            Access::Unknown | _ => "unknown",
         };
         let badge = match &task.cache_status {
             CacheStatus::Hit => style(" [cached]", "32", colors),

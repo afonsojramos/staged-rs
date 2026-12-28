@@ -80,13 +80,11 @@ impl Drop for Repo {
 }
 
 fn sh(script: &str) -> CommandSpec {
-    CommandSpec {
-        program: "sh".to_owned(),
-        args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
-        append_files: true,
-        cwd: None,
-        title: script.to_owned(),
-    }
+    CommandSpec::new(
+        "sh",
+        vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
+    )
+    .with_title(script)
 }
 
 fn quote(path: &Path) -> String {
@@ -187,10 +185,7 @@ impl TaskCallback for EditCallback {
             fs::write(file, content.replacen("staged", "edited by callback", 1)).unwrap();
         }
         self.seen.lock().unwrap().extend(files.iter().cloned());
-        CallbackResult {
-            success: self.succeed,
-            output: "callback output".to_owned(),
-        }
+        CallbackResult::new(self.succeed, "callback output")
     }
 }
 
@@ -1090,10 +1085,8 @@ fn a_check_runs_after_the_fixers_of_its_files() {
     let repo = Repo::new("check-after-fix");
     fs::write(repo.root.join("a.txt"), "raw\n").unwrap();
     repo.git(&["add", "a.txt"]);
-    let rule = |access, script: &str| StaticRule {
-        access: Some(access),
-        ..StaticRule::new("*.txt", vec![sh(script)])
-    };
+    let rule =
+        |access, script: &str| StaticRule::new("*.txt", vec![sh(script)]).with_access(access);
     let rules = StaticRules::new(vec![
         rule(Access::Reads, "grep -q fixed a.txt"),
         rule(Access::Writes, "sleep 0.1; echo fixed > a.txt"),
@@ -1458,10 +1451,7 @@ fn a_resolver_hears_when_no_task_runs_any_more() {
     struct Callback(bool);
     impl TaskCallback for Callback {
         fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
-            CallbackResult {
-                success: self.0,
-                output: String::new(),
-            }
+            CallbackResult::new(self.0, "")
         }
     }
     struct Finishing {
@@ -1717,17 +1707,11 @@ fn task_callback_observes_live_cancel_token() {
             while Instant::now() < deadline {
                 if cancel.is_cancelled() {
                     self.saw_cancel.store(true, Ordering::Release);
-                    return CallbackResult {
-                        success: false,
-                        output: "cancelled in callback".to_owned(),
-                    };
+                    return CallbackResult::failed("cancelled in callback");
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
 
@@ -1807,17 +1791,11 @@ fn failed_sibling_cancels_active_callback_and_respects_continue_on_error() {
             while Instant::now() < deadline {
                 if cancel.is_cancelled() {
                     self.saw_cancel.store(true, Ordering::Release);
-                    return CallbackResult {
-                        success: false,
-                        output: "stopped by sibling".to_owned(),
-                    };
+                    return CallbackResult::failed("stopped by sibling");
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            CallbackResult {
-                success: true,
-                output: "completed".to_owned(),
-            }
+            CallbackResult::ok("completed")
         }
     }
 
@@ -1828,10 +1806,7 @@ fn failed_sibling_cancels_active_callback_and_respects_continue_on_error() {
             while !self.0.load(Ordering::Acquire) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            CallbackResult {
-                success: false,
-                output: "failed sibling".to_owned(),
-            }
+            CallbackResult::failed("failed sibling")
         }
     }
 
@@ -2036,10 +2011,7 @@ fn callback_calling_cancel_cancels_the_run_and_skips_later_steps() {
                 fs::write(file, "partial edit\n").unwrap();
             }
             cancel.cancel();
-            CallbackResult {
-                success: self.succeed,
-                output: "requested cancel".to_owned(),
-            }
+            CallbackResult::new(self.succeed, "requested cancel")
         }
     }
 
@@ -2047,10 +2019,7 @@ fn callback_calling_cancel_cancels_the_run_and_skips_later_steps() {
     impl TaskCallback for MustNotRunCallback {
         fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             self.0.store(true, Ordering::Release);
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
 
@@ -2126,10 +2095,7 @@ fn recovery_info_and_run_options_builders_cover_typed_api() {
             for file in files {
                 fs::write(file, "rewritten\n").unwrap();
             }
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
 
@@ -2567,10 +2533,7 @@ fn plan_observes_cancellation_during_final_task_materialization() {
 
     impl TaskCallback for CancelOnDropCallback {
         fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
 
@@ -2708,4 +2671,72 @@ fn relative_command_cwd_resolves_local_node_modules_bin_for_exec_and_cache() {
     let run3 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(run3.status, RunStatus::Success);
     assert_eq!(fs::read_to_string(&count_file).unwrap().len(), 2);
+}
+
+#[test]
+fn closure_and_builder_embedding_api_works_end_to_end() {
+    use staged_core::{Access, FilePatterns, Inputs, resolver_fn};
+
+    let repo = Repo::new("closure-builder-api");
+    fs::write(repo.root.join("note.txt"), "hello\n").unwrap();
+    repo.git(&["add", "note.txt"]);
+
+    let seen_files: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_for_cb = Arc::clone(&seen_files);
+    let resolver = resolver_fn(move |ctx: &ResolveContext<'_>| {
+        let matched = ctx.matching_files(&FilePatterns::glob("*.txt"))?;
+        let files: Vec<String> = matched.into_iter().map(|f| f.repo_path.clone()).collect();
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let seen = Arc::clone(&seen_for_cb);
+        let cb = TaskAction::callback(
+            "inspect",
+            Arc::new(move |paths: &[String], _cancel: &CancelToken| {
+                seen.lock().unwrap().extend(paths.iter().cloned());
+                CallbackResult::ok("inspected")
+            }),
+        );
+        let inputs = Inputs::new(ctx.repo_root, ctx.cwd, vec!["*.txt".to_owned()])?;
+        Ok(vec![
+            ResolvedTask::with_access("custom-check", vec![vec![cb]], files, Access::Reads)
+                .with_inputs(inputs),
+        ])
+    });
+
+    let events: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let sink = |event: Event<'_>| {
+        if let Event::TaskFinished { label, .. } = event {
+            events.lock().unwrap().push(label.to_owned());
+        }
+    };
+
+    let outcome = staged_core::run(&repo.options(), &resolver, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(outcome.task_results.len(), 1);
+    assert_eq!(outcome.task_results[0].outputs[0].stdout, b"inspected");
+    assert_eq!(*events.lock().unwrap(), vec!["custom-check".to_owned()]);
+    assert_eq!(seen_files.lock().unwrap().len(), 1);
+
+    let rule = StaticRule::named(
+        "lint",
+        FilePatterns::glob("*.txt"),
+        vec![vec![
+            CommandSpec::new("sh", vec!["-c".to_owned(), "true".to_owned()])
+                .with_append_files(false)
+                .with_cwd(&repo.root)
+                .with_title("noop"),
+        ]],
+        Access::Reads,
+        vec!["*.txt".to_owned()],
+    );
+    let plan = staged_core::plan(
+        &repo.options(),
+        &StaticRules::new(vec![rule]),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(plan.tasks.len(), 1);
+    assert_eq!(plan.tasks[0].label, "lint");
+    assert_eq!(plan.tasks[0].commands, vec![vec!["noop".to_owned()]]);
 }

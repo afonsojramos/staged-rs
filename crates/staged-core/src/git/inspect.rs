@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use super::{Git, GitError, join_scoped};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StagedState {
     FullyStaged,
     PartiallyStaged,
@@ -110,7 +111,7 @@ impl Status {
 /// process-wide registry, because NFS emulates `flock` with per-process POSIX locks that never
 /// conflict within a process.
 #[derive(Debug)]
-pub struct RepoLock {
+pub(crate) struct RepoLock {
     // Field order is drop order: release the OS lock before the in-process registration.
     held: Held,
     _registration: InProcessRegistration,

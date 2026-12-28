@@ -99,7 +99,7 @@ pub struct CommandOutput {
 }
 
 #[derive(Debug)]
-pub enum ExecOutcome {
+pub(crate) enum ExecOutcome {
     Success(Vec<CommandOutput>),
     Failed(Vec<CommandOutput>),
     Cancelled(Vec<CommandOutput>),

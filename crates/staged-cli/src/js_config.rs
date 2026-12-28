@@ -1098,10 +1098,7 @@ struct JsTaskCallback {
 impl TaskCallback for JsTaskCallback {
     fn run(&self, files: &[String], cancel: &CancelToken) -> CallbackResult {
         if cancel.is_cancelled() {
-            return CallbackResult {
-                success: false,
-                output: "cancelled".to_owned(),
-            };
+            return CallbackResult::failed("cancelled");
         }
         let normalized: Vec<String> = files
             .iter()
@@ -1123,18 +1120,11 @@ impl TaskCallback for JsTaskCallback {
                     files: &normalized,
                 });
         match res {
-            Ok(resp) if resp.ok => CallbackResult {
-                success: resp.success,
-                output: resp.output,
-            },
-            Ok(resp) => CallbackResult {
-                success: false,
-                output: resp.error.unwrap_or_else(|| "JS task failed".to_owned()),
-            },
-            Err(err) => CallbackResult {
-                success: false,
-                output: err,
-            },
+            Ok(resp) if resp.ok => CallbackResult::new(resp.success, resp.output),
+            Ok(resp) => {
+                CallbackResult::failed(resp.error.unwrap_or_else(|| "JS task failed".to_owned()))
+            }
+            Err(err) => CallbackResult::failed(err),
         }
     }
 }

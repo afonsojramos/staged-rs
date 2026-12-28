@@ -40,7 +40,7 @@ impl std::error::Error for GlobError {}
 /// - leading negation `!pattern`
 /// - `lint-staged` defaults: `dot: true` and `matchBase: true` (patterns without `/` match basename)
 #[derive(Debug, Clone)]
-pub struct GlobPattern {
+pub(crate) struct GlobPattern {
     negated: bool,
     branches: Vec<CompiledBranch>,
 }

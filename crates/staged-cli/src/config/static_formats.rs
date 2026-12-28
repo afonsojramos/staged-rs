@@ -150,13 +150,13 @@ impl NamedRule {
         for command in chosen.iter_mut().flatten() {
             command.append_files &= self.pass_files;
         }
-        Ok(StaticRule {
-            label: name.to_owned(),
-            files: FilePatterns::list(selected.files),
-            steps: chosen,
-            access: Some(selected.access),
-            inputs: selected.inputs,
-        })
+        Ok(StaticRule::named(
+            name,
+            FilePatterns::list(selected.files),
+            chosen,
+            selected.access,
+            selected.inputs,
+        ))
     }
 }
 

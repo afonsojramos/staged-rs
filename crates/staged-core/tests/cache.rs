@@ -159,19 +159,14 @@ fn run_rules(options: &RunOptions, rules: Vec<StaticRule>) -> RunOutcome {
 
 /// A named rule with only `check`.
 fn check_rule(pattern: &str, command: &str, inputs: &[&str]) -> StaticRule {
-    StaticRule {
-        access: Some(Access::Reads),
-        inputs: inputs.iter().map(|input| (*input).to_owned()).collect(),
-        ..lint_staged_rule(pattern, command)
-    }
+    lint_staged_rule(pattern, command)
+        .with_access(Access::Reads)
+        .with_inputs(inputs.iter().map(|input| (*input).to_owned()).collect())
 }
 
 /// A named rule with only `fix`.
 fn fix_rule(pattern: &str, command: &str) -> StaticRule {
-    StaticRule {
-        access: Some(Access::Writes),
-        ..lint_staged_rule(pattern, command)
-    }
+    lint_staged_rule(pattern, command).with_access(Access::Writes)
 }
 
 fn cached(outcome: &RunOutcome) -> Vec<bool> {
@@ -535,9 +530,8 @@ fn a_failure_removes_an_earlier_pass() {
         let second = fx.tool("second", &format!("! test -e '{}'", shell_path(&broken)));
         // The second rule waits for the first, so it runs again when the first has to.
         let list = |first: &str| {
-            let writer = |pattern, command: &str| StaticRule {
-                access: Some(Access::Writes),
-                ..lint_staged_rule(pattern, command)
+            let writer = |pattern, command: &str| {
+                lint_staged_rule(pattern, command).with_access(Access::Writes)
             };
             StaticRules::new(vec![writer("*.txt", first), writer("a.*", &second)])
         };
@@ -767,10 +761,7 @@ fn host_callbacks_always_run() {
     impl TaskCallback for Count {
         fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             *self.0.lock().unwrap() += 1;
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
     struct Resolver(Arc<Mutex<usize>>);
@@ -842,11 +833,9 @@ fn unobservable_repositories_turn_the_cache_off() {
 
 /// Run one rule that declares `inputs`, with the default options.
 fn run_with_inputs(fx: &Fixture, command: &str, inputs: &[&str], pass_files: bool) -> RunOutcome {
-    let mut rule = StaticRule {
-        access: Some(Access::Reads),
-        inputs: inputs.iter().map(|input| (*input).to_owned()).collect(),
-        ..lint_staged_rule("*.txt", command)
-    };
+    let mut rule = lint_staged_rule("*.txt", command)
+        .with_access(Access::Reads)
+        .with_inputs(inputs.iter().map(|input| (*input).to_owned()).collect());
     rule.steps[0][0].append_files = pass_files;
     let options = fx.options().with_cache(CacheMode::default());
     let rules = StaticRules::new(vec![rule]);
@@ -1100,12 +1089,10 @@ fn every_file_that_a_pattern_selects_is_an_input() {
         prepare(&fx);
         let check = fx.tool("check", "");
         let run = || {
-            let mut rule = StaticRule {
-                access: Some(Access::Reads),
-                files: FilePatterns::list(["**", "../**", "../../**"]),
-                inputs: inputs.iter().map(|input| (*input).to_owned()).collect(),
-                ..lint_staged_rule("*", &check)
-            };
+            let mut rule = lint_staged_rule("*", &check)
+                .with_access(Access::Reads)
+                .with_files(FilePatterns::list(["**", "../**", "../../**"]))
+                .with_inputs(inputs.iter().map(|input| (*input).to_owned()).collect());
             rule.steps[0][0].append_files = false;
             let options = RunOptions::new(fx.root.join(dir)).with_cache(CacheMode::default());
             let rules = StaticRules::new(vec![rule]);
@@ -1170,11 +1157,9 @@ fn a_rule_that_is_never_skipped_says_why() {
         fx.write("packages/b.json", "x\n");
         fx.link("../shared", "packages/linked");
         let check = fx.tool("check", "");
-        let rule = StaticRule {
-            access: Some(Access::Reads),
-            inputs: inputs.iter().map(|input| (*input).to_owned()).collect(),
-            ..lint_staged_rule("*.txt", &check)
-        };
+        let rule = lint_staged_rule("*.txt", &check)
+            .with_access(Access::Reads)
+            .with_inputs(inputs.iter().map(|input| (*input).to_owned()).collect());
         let options = fx.options().with_cache(CacheMode::default());
         let sink = Reasons::default();
         let rules = StaticRules::new(vec![rule]);
@@ -1234,11 +1219,11 @@ fn an_exception_for_a_whole_entry_runs_the_rule_every_time() {
 fn a_rule_that_writes_always_runs() {
     let fx = Fixture::new("writer-inputs");
     let generate = fx.tool("generate", "cat a.txt > other.md");
-    let rules = StaticRules::new(vec![StaticRule {
-        access: Some(Access::Writes),
-        inputs: vec!["a.txt".into()],
-        ..lint_staged_rule("*.txt", &generate)
-    }]);
+    let rules = StaticRules::new(vec![
+        lint_staged_rule("*.txt", &generate)
+            .with_access(Access::Writes)
+            .with_inputs(vec!["a.txt".into()]),
+    ]);
     let options = fx.options().with_cache(CacheMode::default());
     for _ in 0..3 {
         staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
@@ -1503,15 +1488,10 @@ fn a_skipped_check_runs_after_all_when_a_generator_changes_its_inputs() {
     );
     let check = fx.tool("check", "! grep -q BAD other.md");
     let rules = StaticRules::new(vec![
-        StaticRule {
-            access: Some(Access::Reads),
-            inputs: vec!["other.md".into()],
-            ..lint_staged_rule("*.log", &check)
-        },
-        StaticRule {
-            access: Some(Access::Writes),
-            ..lint_staged_rule("*.txt", &generate)
-        },
+        lint_staged_rule("*.log", &check)
+            .with_access(Access::Reads)
+            .with_inputs(vec!["other.md".into()]),
+        lint_staged_rule("*.txt", &generate).with_access(Access::Writes),
     ]);
     let options = fx.options().with_cache(CacheMode::default());
     let run = || staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
@@ -1556,11 +1536,9 @@ fn inputs_that_cannot_be_trusted_run_the_rule_every_time() {
     let broken = fx.outside.join("broken");
     let check = fx.tool("check", &format!("! test -e '{}'", shell_path(&broken)));
     let run = |options: RunOptions| {
-        let rule = StaticRule {
-            access: Some(Access::Reads),
-            inputs: vec!["other.md".into()],
-            ..lint_staged_rule("*.txt", &check)
-        };
+        let rule = lint_staged_rule("*.txt", &check)
+            .with_access(Access::Reads)
+            .with_inputs(vec!["other.md".into()]);
         let rules = StaticRules::new(vec![rule]);
         staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
             .unwrap()
@@ -1605,15 +1583,10 @@ fn a_check_with_inputs_is_decided_after_its_fixers() {
     );
     let check = fx.tool("check", "grep -q fixed a.txt");
     let rules = StaticRules::new(vec![
-        StaticRule {
-            access: Some(Access::Reads),
-            inputs: vec!["*.txt".into()],
-            ..lint_staged_rule("*.txt", &check)
-        },
-        StaticRule {
-            access: Some(Access::Writes),
-            ..lint_staged_rule("*.txt", &fix)
-        },
+        lint_staged_rule("*.txt", &check)
+            .with_access(Access::Reads)
+            .with_inputs(vec!["*.txt".into()]),
+        lint_staged_rule("*.txt", &fix).with_access(Access::Writes),
     ]);
     let options = fx.options().with_cache(CacheMode::default());
     let run = || {
@@ -2660,10 +2633,7 @@ fn callback_with_inputs_reports_unusable_in_run_and_plan() {
     struct OkCallback;
     impl TaskCallback for OkCallback {
         fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
     struct CallbackWithInputs;

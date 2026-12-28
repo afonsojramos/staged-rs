@@ -499,13 +499,13 @@ pub(super) fn parse_javascript(
                     })
                     .filter(|step| !step.is_empty())
                     .collect();
-                StaticRule {
-                    label: rule.label,
-                    files,
-                    steps,
-                    access: rule.access,
-                    inputs: rule.inputs,
+                let mut built = StaticRule::with_steps(rule.label, steps)
+                    .with_files(files)
+                    .with_inputs(rule.inputs);
+                if let Some(access) = rule.access {
+                    built = built.with_access(access);
                 }
+                built
             })
             .collect();
         StaticConfig {

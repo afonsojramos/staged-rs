@@ -329,10 +329,7 @@ fn windows_batched_partial_merge_handles_short_and_overlong_prefixed_paths() {
                 let text = fs::read_to_string(f).expect("read file");
                 fs::write(f, text.replace("STAGED", "FORMATTED")).expect("write file");
             }
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
     struct DeepResolver;

@@ -356,11 +356,14 @@ fn task_env_distinguishes_empty_from_unset_and_preserves_custom_path() {
     fs::write(
         &custom_tool,
         format!(
-            "#!/bin/sh\nprintf 'empty=%s|unset=%s|path_has_custom=%s|path_has_nm=%s' \
+            "#!/bin/sh\n\
+             case \":$PATH:\" in *\":{custom}:\"*) has_custom=yes ;; *) has_custom=no ;; esac\n\
+             case \":$PATH:\" in *\"node_modules/.bin\"*) has_nm=yes ;; *) has_nm=no ;; esac\n\
+             printf 'empty=%s|unset=%s|path_has_custom=%s|path_has_nm=%s' \
              \"${{STAGED_EMPTY+set}}:${{STAGED_EMPTY-}}\" \
              \"${{PATH_CHECK_UNSET+set}}\" \
-             \"$(case \":$PATH:\" in *\":{custom}:\"*) echo yes ;; *) echo no ;; esac)\" \
-             \"$(case \":$PATH:\" in *\"node_modules/.bin\"*) echo yes ;; *) echo no ;; esac)\" \
+             \"$has_custom\" \
+             \"$has_nm\" \
              > {}\n",
             quote(&marker),
             custom = custom_bin.display(),

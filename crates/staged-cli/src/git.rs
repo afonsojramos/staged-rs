@@ -7,6 +7,234 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use staged_core::{CancelToken, ProcessOutput, ProcessTree};
 
+/// Base ref and concrete commit range resolved for `--diff-base`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDiffBase {
+    /// Human-readable ref that was selected (for example `origin/main` or `main`).
+    pub base_ref: String,
+    /// Unambiguous `<merge-base-oid>..HEAD` range passed to `FileSelection::Diff`.
+    pub range: String,
+}
+
+/// Resolve `--diff-base [REF]` into a `<merge-base>..HEAD` range.
+pub fn resolve_diff_base(
+    cwd: &Path,
+    explicit_repo_root: Option<&Path>,
+    explicit_base: Option<&str>,
+    cancel: &CancelToken,
+) -> Result<ResolvedDiffBase, String> {
+    let env_vars = [
+        ("GITHUB_BASE_REF", std::env::var("GITHUB_BASE_REF").ok()),
+        (
+            "CI_MERGE_REQUEST_TARGET_BRANCH_NAME",
+            std::env::var("CI_MERGE_REQUEST_TARGET_BRANCH_NAME").ok(),
+        ),
+    ];
+    resolve_diff_base_with_env(cwd, explicit_repo_root, explicit_base, &env_vars, cancel)
+}
+
+fn resolve_diff_base_with_env(
+    cwd: &Path,
+    explicit_repo_root: Option<&Path>,
+    explicit_base: Option<&str>,
+    ci_env: &[(&str, Option<String>)],
+    cancel: &CancelToken,
+) -> Result<ResolvedDiffBase, String> {
+    let dir = explicit_repo_root.unwrap_or(cwd);
+    let stop = AtomicBool::new(false);
+
+    // Ensure we are inside a Git repository before probing refs.
+    run_cancellable(dir, &["rev-parse", "--git-dir"], &stop, cancel).map_err(|err| {
+        if cancel.is_cancelled() {
+            err
+        } else {
+            format!("cannot resolve `--diff-base`: not inside a Git repository ({err})")
+        }
+    })?;
+
+    if resolve_commit_ref(dir, "HEAD", &stop, cancel)?.is_none() {
+        return Err("cannot resolve `--diff-base`: repository has no commits yet".to_owned());
+    }
+
+    let (display_ref, verified_ref) = match explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let base = validate_base_ref(raw, "--diff-base")?;
+            if resolve_commit_ref(dir, base, &stop, cancel)?.is_none() {
+                return Err(format!(
+                    "diff base `{base}` does not resolve to a commit in this repository"
+                ));
+            }
+            (base.to_owned(), base.to_owned())
+        }
+        None => detect_base_ref(dir, ci_env, &stop, cancel)?,
+    };
+
+    let base_commit = format!("{verified_ref}^{{commit}}");
+    let merge_base_output =
+        run_cancellable_output(dir, &["merge-base", &base_commit, "HEAD"], &stop, cancel)?;
+    if !merge_base_output.status.success() {
+        return Err(format!(
+            "could not find a merge base between `{display_ref}` and `HEAD` (shallow clone or unrelated histories). Fetch more history (for example: `actions/checkout` with `fetch-depth: 0`) or pass `--diff` explicitly."
+        ));
+    }
+    let merge_base = String::from_utf8_lossy(&merge_base_output.stdout)
+        .trim()
+        .to_owned();
+    if merge_base.is_empty() || merge_base.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "unexpected `git merge-base` output for `{display_ref}` and `HEAD`"
+        ));
+    }
+
+    Ok(ResolvedDiffBase {
+        base_ref: display_ref,
+        range: format!("{merge_base}..HEAD"),
+    })
+}
+
+fn detect_base_ref(
+    dir: &Path,
+    ci_env: &[(&str, Option<String>)],
+    stop: &AtomicBool,
+    cancel: &CancelToken,
+) -> Result<(String, String), String> {
+    for (env_name, value) in ci_env {
+        let Some(raw) = value.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let base = validate_base_ref(raw, env_name)?;
+        let candidates: Vec<(String, String)> = if base.starts_with("refs/") {
+            vec![(base.to_owned(), base.to_owned())]
+        } else if base.starts_with("origin/") {
+            vec![
+                (base.to_owned(), format!("refs/remotes/{base}")),
+                (base.to_owned(), base.to_owned()),
+            ]
+        } else {
+            vec![
+                (
+                    format!("origin/{base}"),
+                    format!("refs/remotes/origin/{base}"),
+                ),
+                (base.to_owned(), format!("refs/heads/{base}")),
+                (base.to_owned(), base.to_owned()),
+            ]
+        };
+        for (display, full_ref) in candidates {
+            if resolve_commit_ref(dir, &full_ref, stop, cancel)?.is_some() {
+                return Ok((display, full_ref));
+            }
+        }
+        return Err(format!(
+            "could not resolve base branch `{base}` from `{env_name}` (tried `origin/{base}` and `{base}`). Fetch the base branch in CI first (for example: `git fetch origin {base}` or `actions/checkout` with `fetch-depth: 0`)."
+        ));
+    }
+
+    // Fall back to `refs/remotes/origin/HEAD`, then common default branches.
+    let sym = run_cancellable_output(
+        dir,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+        stop,
+        cancel,
+    )?;
+    if sym.status.success() {
+        let candidate = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
+        if let Ok(valid) = validate_base_ref(&candidate, "refs/remotes/origin/HEAD") {
+            let full = format!("refs/remotes/{valid}");
+            if resolve_commit_ref(dir, &full, stop, cancel)?.is_some() {
+                return Ok((valid.to_owned(), full));
+            }
+            if resolve_commit_ref(dir, valid, stop, cancel)?.is_some() {
+                return Ok((valid.to_owned(), valid.to_owned()));
+            }
+        }
+    }
+
+    for (display, full_ref) in [
+        ("origin/main", "refs/remotes/origin/main"),
+        ("origin/master", "refs/remotes/origin/master"),
+        ("main", "refs/heads/main"),
+        ("master", "refs/heads/master"),
+    ] {
+        if resolve_commit_ref(dir, full_ref, stop, cancel)?.is_some() {
+            return Ok((display.to_owned(), full_ref.to_owned()));
+        }
+    }
+
+    Err(
+        "could not auto-detect a diff base (checked GITHUB_BASE_REF, CI_MERGE_REQUEST_TARGET_BRANCH_NAME, origin/HEAD, origin/main, origin/master, main, master). Pass an explicit ref with `--diff-base <REF>`."
+            .to_owned(),
+    )
+}
+
+fn validate_base_ref<'a>(raw: &'a str, source: &str) -> Result<&'a str, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("invalid empty diff base ({source})"));
+    }
+    if trimmed.contains("..") {
+        return Err(format!(
+            "invalid diff base `{trimmed}` ({source}): pass a single ref to `--diff-base`, or pass a commit range to `--diff`"
+        ));
+    }
+    if trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '"')
+    {
+        return Err(format!(
+            "invalid diff base `{trimmed}` ({source}): ref must not start with `-` or contain whitespace, quotes, or control characters"
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn resolve_commit_ref(
+    root: &Path,
+    ref_name: &str,
+    stop: &AtomicBool,
+    cancel: &CancelToken,
+) -> Result<Option<String>, String> {
+    let spec = format!("{ref_name}^{{commit}}");
+    let output = run_cancellable_output(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &spec,
+        ],
+        stop,
+        cancel,
+    )?;
+    if output.status.success() {
+        let oid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !oid.is_empty() {
+            return Ok(Some(oid));
+        }
+    }
+    Ok(None)
+}
+
+fn run_cancellable_output(
+    root: &Path,
+    args: &[&str],
+    stop: &AtomicBool,
+    cancel: &CancelToken,
+) -> Result<Output, String> {
+    let mut cmd = command(root, args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    run_tree_cancellable(cmd, None, stop, cancel)
+}
+
 /// Runs Git in `root`. A path in `args` is never a pattern.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn run(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -97,6 +325,7 @@ fn command(root: &Path, args: &[&str]) -> Command {
     command
         .current_dir(root)
         .env("GIT_LITERAL_PATHSPECS", "1")
+        .args(["-c", "core.quotepath=false"])
         .args(args);
     command
 }
@@ -190,5 +419,99 @@ mod tests {
         assert!(error.starts_with("`git no-such-command` failed"), "{error}");
         // The rest is from Git, in the language of the user.
         assert_eq!(error.matches("no-such-command").count(), 2, "{error}");
+    }
+
+    #[test]
+    fn resolve_diff_base_auto_detects_ci_env_origin_head_and_fallbacks() {
+        let work = std::env::temp_dir().join(format!("staged-diff-base-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).unwrap();
+
+        run(&work, &["init", "-q", "-b", "trunk"]).unwrap();
+        run(&work, &["config", "user.name", "Test"]).unwrap();
+        run(&work, &["config", "user.email", "test@example.com"]).unwrap();
+        run(&work, &["config", "commit.gpgsign", "false"]).unwrap();
+        fs::write(work.join("base.txt"), "base\n").unwrap();
+        run(&work, &["add", "base.txt"]).unwrap();
+        run(&work, &["commit", "-q", "-m", "init"]).unwrap();
+        let base_oid = String::from_utf8_lossy(&run(&work, &["rev-parse", "HEAD"]).unwrap())
+            .trim()
+            .to_owned();
+        run(
+            &work,
+            &["update-ref", "refs/remotes/origin/trunk", &base_oid],
+        )
+        .unwrap();
+        run(
+            &work,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/trunk",
+            ],
+        )
+        .unwrap();
+
+        run(&work, &["checkout", "-q", "-b", "feature"]).unwrap();
+        fs::write(work.join("feat.txt"), "feat\n").unwrap();
+        run(&work, &["add", "feat.txt"]).unwrap();
+        run(&work, &["commit", "-q", "-m", "feat"]).unwrap();
+
+        let cancel = CancelToken::new();
+
+        // 1. Empty GITHUB_BASE_REF (as on GitHub Actions `push`) falls through to `origin/HEAD`.
+        let detected = resolve_diff_base_with_env(
+            &work,
+            None,
+            None,
+            &[
+                ("GITHUB_BASE_REF", Some(String::new())),
+                ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", None),
+            ],
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(detected.base_ref, "origin/trunk");
+        assert_eq!(detected.range, format!("{base_oid}..HEAD"));
+
+        // 2. Non-empty GITHUB_BASE_REF resolves `origin/<ref>`.
+        let from_gh = resolve_diff_base_with_env(
+            &work,
+            None,
+            None,
+            &[
+                ("GITHUB_BASE_REF", Some("trunk".to_owned())),
+                ("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", None),
+            ],
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(from_gh.base_ref, "origin/trunk");
+        assert_eq!(from_gh.range, format!("{base_oid}..HEAD"));
+
+        // 3. Missing GITHUB_BASE_REF fails with a fetch hint rather than silently guessing.
+        let missing = resolve_diff_base_with_env(
+            &work,
+            None,
+            None,
+            &[("GITHUB_BASE_REF", Some("release-99".to_owned()))],
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(missing.contains("GITHUB_BASE_REF"), "{missing}");
+        assert!(missing.contains("fetch"), "{missing}");
+
+        // 4. Explicit ref works and rejects option-like or range values.
+        let explicit =
+            resolve_diff_base_with_env(&work, None, Some("trunk"), &[], &cancel).unwrap();
+        assert_eq!(explicit.base_ref, "trunk");
+        assert_eq!(explicit.range, format!("{base_oid}..HEAD"));
+
+        assert!(resolve_diff_base_with_env(&work, None, Some("--evil"), &[], &cancel).is_err());
+        assert!(
+            resolve_diff_base_with_env(&work, None, Some("trunk..HEAD"), &[], &cancel).is_err()
+        );
+
+        let _ = fs::remove_dir_all(&work);
     }
 }

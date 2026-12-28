@@ -65,7 +65,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser};
 use staged_core::{
     BackupMode, CacheMode, CancelToken, ChangePolicy, CommandResolver, FileSelection, HideMode,
-    RunOptions, RunStatus, StaticRules,
+    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRules,
 };
 
 use crate::config::{LoadOptions, load_explicit_config};
@@ -94,6 +94,84 @@ impl CliResolver {
             Self::Program(program) => vec![program.config_path(repo_root)],
             Self::Discovered(discovered) => discovered.impure_config_paths(repo_root),
         }
+    }
+}
+
+/// Thin wrapper that applies `--only` and `--skip` rule filters uniformly across static,
+/// explicit JS/TS, and discovered monorepo resolvers in both `run` and `--dry-run`.
+struct FilteredResolver {
+    inner: CliResolver,
+    only: Vec<String>,
+    skip: Vec<String>,
+}
+
+impl FilteredResolver {
+    fn new(inner: CliResolver, only: Vec<String>, skip: Vec<String>) -> Self {
+        Self { inner, only, skip }
+    }
+
+    fn impure_config_paths(&self, repo_root: &Path) -> Vec<String> {
+        self.inner.impure_config_paths(repo_root)
+    }
+
+    fn keeps(&self, label: &str) -> bool {
+        let matches_any = |filters: &[String]| {
+            filters
+                .iter()
+                .any(|filter| label_matches_filter(label, filter))
+        };
+        if !self.only.is_empty() && !matches_any(&self.only) {
+            return false;
+        }
+        if !self.skip.is_empty() && matches_any(&self.skip) {
+            return false;
+        }
+        true
+    }
+}
+
+fn label_matches_filter(label: &str, filter: &str) -> bool {
+    if label == filter {
+        return true;
+    }
+    // Discovered monorepo configs prefix task labels with `<dir>: <rule>`.
+    label
+        .split_once(": ")
+        .is_some_and(|(_, rule_name)| rule_name == filter)
+}
+
+impl CommandResolver for FilteredResolver {
+    fn is_pure(&self) -> bool {
+        self.inner.as_resolver().is_pure()
+    }
+
+    fn is_pure_for(&self, ctx: &ResolveContext<'_>) -> bool {
+        self.inner.as_resolver().is_pure_for(ctx)
+    }
+
+    fn started(&self, repo_root: &Path, cancel: &CancelToken) {
+        self.inner.as_resolver().started(repo_root, cancel);
+    }
+
+    fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+        let mut tasks = self.inner.as_resolver().resolve(ctx)?;
+        if !self.only.is_empty() || !self.skip.is_empty() {
+            tasks.retain(|task| self.keeps(&task.label));
+        }
+        Ok(tasks)
+    }
+
+    fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+        self.inner.as_resolver().finished(succeeded)
+    }
+}
+
+fn parse_rule_filter(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Err("rule filter name cannot be empty".to_owned())
+    } else {
+        Ok(trimmed.to_owned())
     }
 }
 
@@ -214,12 +292,44 @@ struct Cli {
 
     /// Override the default staged file lookup with a `git diff` range (e.g. `origin/main...HEAD`).
     /// Implies `--no-stash`.
-    #[arg(long = "diff")]
+    #[arg(long = "diff", conflicts_with = "diff_base")]
     diff: Option<String>,
+
+    /// Diff against a merge base (`<base>...HEAD`) for CI/PR checks. Auto-detects the base ref
+    /// from `GITHUB_BASE_REF`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, `origin/HEAD`, or common
+    /// default branches when no ref is given. Implies `--no-stash`.
+    #[arg(
+        long = "diff-base",
+        value_name = "REF",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["all", "diff"]
+    )]
+    diff_base: Option<String>,
 
     /// Override the default `--diff-filter=ACMR` for `git diff` (staged or `--diff` mode).
     #[arg(long = "diff-filter")]
     diff_filter: Option<String>,
+
+    /// Run only rules matching these names or glob keys (repeatable or comma-separated).
+    #[arg(
+        long = "only",
+        value_name = "RULE",
+        value_delimiter = ',',
+        value_parser = parse_rule_filter,
+        action = clap::ArgAction::Append
+    )]
+    only: Vec<String>,
+
+    /// Skip rules matching these names or glob keys (repeatable or comma-separated).
+    #[arg(
+        long = "skip",
+        value_name = "RULE",
+        value_delimiter = ',',
+        value_parser = parse_rule_filter,
+        action = clap::ArgAction::Append
+    )]
+    skip: Vec<String>,
 
     /// Fail with exit code 1 if any task changes a tracked file.
     #[arg(long = "fail-on-changes", overrides_with = "no_fail_on_changes")]
@@ -390,6 +500,28 @@ fn main() -> ExitCode {
         return ExitCode::from(1);
     }
 
+    let resolved_diff_base = match cli.diff_base.as_deref() {
+        Some(raw) => {
+            let explicit = (!raw.trim().is_empty()).then_some(raw);
+            match git::resolve_diff_base(
+                &effective_cwd,
+                cli.repo_root.as_deref(),
+                explicit,
+                &cancel,
+            ) {
+                Ok(resolved) => Some(resolved),
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        return ExitCode::from(130);
+                    }
+                    say!("staged: {err}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        None => None,
+    };
+
     let hide_partially_staged = if cli.no_hide_partially_staged || cli.hide_unstaged || cli.hide_all
     {
         false
@@ -399,7 +531,7 @@ fn main() -> ExitCode {
         let _ = cli.hide_partially_staged;
         true
     };
-    let has_diff = cli.diff.is_some();
+    let has_diff = cli.diff.is_some() || resolved_diff_base.is_some();
     let stash = cli.stash || !(cli.no_stash || cli.all || has_diff);
     // lint-staged keeps a `--fail-on-changes` run's fixes in the working tree for review unless
     // `--revert` is passed, and disables revert whenever backup stash is disabled. `--check` never
@@ -419,8 +551,10 @@ fn main() -> ExitCode {
     };
 
     if !cli.dry_run && !stash {
-        let reason = if has_diff {
+        let reason = if cli.diff.is_some() {
             "--diff"
+        } else if resolved_diff_base.is_some() {
+            "--diff-base"
         } else if cli.all {
             "--all"
         } else {
@@ -451,6 +585,18 @@ fn main() -> ExitCode {
     } else if let Some(range) = cli.diff {
         FileSelection::Diff {
             range,
+            diff_filter: cli.diff_filter,
+        }
+    } else if let Some(resolved) = resolved_diff_base {
+        if cli.debug && !cli.quiet {
+            say!(
+                "staged: resolved --diff-base `{}` to `{}`",
+                resolved.base_ref,
+                resolved.range
+            );
+        }
+        FileSelection::Diff {
+            range: resolved.range,
             diff_filter: cli.diff_filter,
         }
     } else {
@@ -537,7 +683,7 @@ fn main() -> ExitCode {
         },
     });
 
-    let resolver = if let Some(rules) = explicit_rules {
+    let inner_resolver = if let Some(rules) = explicit_rules {
         CliResolver::Static(rules)
     } else if let Some(path) = program {
         CliResolver::Program(ExplicitProgramResolver::new(path, options.relative, load))
@@ -549,6 +695,7 @@ fn main() -> ExitCode {
             explicit_cwd,
         ))
     };
+    let resolver = FilteredResolver::new(inner_resolver, cli.only, cli.skip);
 
     if cli.dry_run {
         let selection = match &options.selection {
@@ -556,7 +703,7 @@ fn main() -> ExitCode {
             FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
             _ => reporter::SelectionKind::Staged,
         };
-        return match staged_core::plan(&options, resolver.as_resolver(), &cancel) {
+        return match staged_core::plan(&options, &resolver, &cancel) {
             Ok(plan) => {
                 if plan.cancelled {
                     return ExitCode::from(130);
@@ -578,7 +725,7 @@ fn main() -> ExitCode {
         };
     }
 
-    let result = staged_core::run(&options, resolver.as_resolver(), &reporter, &cancel);
+    let result = staged_core::run(&options, &resolver, &reporter, &cancel);
     reporter.flush();
     match result {
         Ok(outcome) => match outcome.status {
@@ -623,4 +770,58 @@ fn colors_enabled() -> bool {
         || std::env::var_os("NODE_DISABLE_COLORS").is_some()
         || std::env::var_os("TERM").is_some_and(|term| term == "dumb");
     !disabled && std::io::stdout().is_terminal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_repeatable_only_skip_and_optional_diff_base() {
+        let cli = Cli::try_parse_from([
+            "staged",
+            "--only",
+            "lint",
+            "--only",
+            "format, typecheck",
+            "--skip",
+            "typecheck",
+            "--skip",
+            "docs",
+            "--diff-base",
+            "--check",
+        ])
+        .unwrap();
+        assert_eq!(cli.only, vec!["lint", "format", "typecheck"]);
+        assert_eq!(cli.skip, vec!["typecheck", "docs"]);
+        assert_eq!(cli.diff_base.as_deref(), Some(""));
+        assert!(cli.check);
+
+        let explicit = Cli::try_parse_from(["staged", "--diff-base", "origin/main"]).unwrap();
+        assert_eq!(explicit.diff_base.as_deref(), Some("origin/main"));
+
+        let eq_form = Cli::try_parse_from(["staged", "--diff-base=main"]).unwrap();
+        assert_eq!(eq_form.diff_base.as_deref(), Some("main"));
+
+        // Conflicts with `--all` and `--diff`, and rejects empty filter names.
+        assert!(Cli::try_parse_from(["staged", "--diff-base", "--all"]).is_err());
+        assert!(Cli::try_parse_from(["staged", "--diff-base", "--diff", "a..b"]).is_err());
+        assert!(Cli::try_parse_from(["staged", "--only", ""]).is_err());
+        assert!(Cli::try_parse_from(["staged", "--skip", "   "]).is_err());
+    }
+
+    #[test]
+    fn label_filter_matches_exact_and_monorepo_rule_names() {
+        assert!(label_matches_filter("lint", "lint"));
+        assert!(label_matches_filter("packages/web: lint", "lint"));
+        assert!(label_matches_filter(
+            "packages/web: lint",
+            "packages/web: lint"
+        ));
+        assert!(!label_matches_filter("packages/web: lint", "format"));
+        assert!(!label_matches_filter(
+            "packages/api: lint",
+            "packages/web: lint"
+        ));
+    }
 }

@@ -2648,3 +2648,181 @@ fn dry_run_signal_during_cache_scan_exits_130_without_plan() {
     );
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn only_and_skip_filter_single_and_monorepo_rules_in_run_and_dry_run() {
+    let repo = temp_repo("only-skip-rules");
+    fs::create_dir_all(repo.join("packages/web")).unwrap();
+    fs::create_dir_all(repo.join("packages/api")).unwrap();
+    let log_file = repo.join(".git/ran.log");
+    let log_path = log_file.to_string_lossy().replace('\\', "/");
+
+    let make_cfg = |tag: &str| {
+        format!(
+            r#"{{
+  "lint": {{ "files": "*.txt", "check": "sh -c 'echo {tag}:lint >> {log_path}'" }},
+  "format": {{ "files": "*.txt", "check": "sh -c 'echo {tag}:format >> {log_path}'" }},
+  "typecheck": {{ "files": "*.txt", "check": "sh -c 'echo {tag}:typecheck >> {log_path}'" }}
+}}"#
+        )
+    };
+    fs::write(repo.join("packages/web/staged.json"), make_cfg("web")).unwrap();
+    fs::write(repo.join("packages/api/staged.json"), make_cfg("api")).unwrap();
+    fs::write(repo.join("packages/web/a.txt"), "web\n").unwrap();
+    fs::write(repo.join("packages/api/b.txt"), "api\n").unwrap();
+    run_git(
+        &repo,
+        &[
+            "add",
+            "packages/web/staged.json",
+            "packages/api/staged.json",
+            "packages/web/a.txt",
+            "packages/api/b.txt",
+        ],
+    );
+
+    // 1. `--dry-run --only lint,format --skip format` keeps only `lint` in both packages.
+    let dry = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--dry-run", "--only", "lint,format", "--skip", "format"])
+        .output()
+        .unwrap();
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(dry.status.success(), "{dry_err}");
+    assert!(dry_err.contains("packages/web: lint"), "{dry_err}");
+    assert!(dry_err.contains("packages/api: lint"), "{dry_err}");
+    assert!(!dry_err.contains("format"), "{dry_err}");
+    assert!(!dry_err.contains("typecheck"), "{dry_err}");
+
+    // 2. Qualified `--only "packages/web: lint"` targets only that package's rule.
+    let run_one = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--only", "packages/web: lint"])
+        .output()
+        .unwrap();
+    assert!(
+        run_one.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_one.stderr)
+    );
+    let logged = fs::read_to_string(&log_file).unwrap();
+    assert_eq!(logged.trim(), "web:lint");
+
+    // 3. `--skip format --skip typecheck` runs `lint` across both packages.
+    let _ = fs::remove_file(&log_file);
+    let run_skip = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--skip", "format", "--skip", "typecheck"])
+        .output()
+        .unwrap();
+    assert!(
+        run_skip.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run_skip.stderr)
+    );
+    let mut lines: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    lines.sort();
+    assert_eq!(lines, vec!["api:lint", "web:lint"]);
+
+    // 4. `--only` matching nothing exits cleanly as no matching tasks.
+    let none = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--only", "nonexistent"])
+        .output()
+        .unwrap();
+    assert!(
+        none.status.success(),
+        "{}",
+        String::from_utf8_lossy(&none.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn diff_base_auto_detects_ci_branch_and_runs_check_on_changed_files_only() {
+    let repo = temp_repo("diff-base");
+
+    let seen_file = repo.join(".git/seen.txt");
+    let seen_path = seen_file.to_string_lossy().replace('\\', "/");
+    fs::write(
+        repo.join("staged.json"),
+        format!(
+            r#"{{
+  "check": {{
+    "files": "*.txt",
+    "check": "sh -c 'for f in \"$@\"; do echo \"$f\" >> {seen_path}; done' sh"
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+    fs::write(repo.join("untouched.txt"), "base\n").unwrap();
+    run_git(&repo, &["add", "staged.json", "untouched.txt"]);
+    run_git(&repo, &["commit", "-q", "-m", "initial"]);
+    let base_oid = run_git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    run_git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/main", &base_oid],
+    );
+    run_git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+        ],
+    );
+
+    run_git(&repo, &["checkout", "-q", "-b", "pr-branch"]);
+    fs::write(repo.join("changed.txt"), "pr\n").unwrap();
+    run_git(&repo, &["add", "changed.txt"]);
+    run_git(&repo, &["commit", "-q", "-m", "pr change"]);
+
+    // 1. Auto-detect via `GITHUB_BASE_REF=main`.
+    let out = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .env("GITHUB_BASE_REF", "main")
+        .env_remove("CI_MERGE_REQUEST_TARGET_BRANCH_NAME")
+        .args(["--check", "--diff-base", "--relative"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&seen_file).unwrap().trim(),
+        "changed.txt"
+    );
+
+    // 2. Explicit `--diff-base origin/main --dry-run` works even when CI env vars are unset.
+    let dry = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .env_remove("GITHUB_BASE_REF")
+        .env_remove("CI_MERGE_REQUEST_TARGET_BRANCH_NAME")
+        .args(["--dry-run", "--diff-base", "origin/main"])
+        .output()
+        .unwrap();
+    let dry_err = String::from_utf8_lossy(&dry.stderr);
+    assert!(dry.status.success(), "{dry_err}");
+    assert!(dry_err.contains("changed.txt"), "{dry_err}");
+    assert!(!dry_err.contains("untouched.txt"), "{dry_err}");
+
+    // 3. Unknown explicit `--diff-base` exits 1 with clear error.
+    let bad = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--diff-base", "does-not-exist"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(bad_err.contains("does-not-exist"), "{bad_err}");
+
+    let _ = fs::remove_dir_all(&repo);
+}

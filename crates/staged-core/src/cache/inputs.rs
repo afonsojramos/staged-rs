@@ -32,13 +32,16 @@ use crate::resolver::{ResolvedTask, TaskAction};
 /// (before any task runs, or after all writers finish).
 pub(crate) struct InputsSnapshot {
     listing: RepoListing,
+    /// Only populate the shared content hash map when multiple `inputs` tasks can reuse it.
+    cache_contents: bool,
     contents: RwLock<HashMap<PathBuf, Option<ContentDigest>>>,
 }
 
 impl InputsSnapshot {
-    pub(crate) fn from_listing(listing: RepoListing) -> Self {
+    pub(crate) fn from_listing(listing: RepoListing, cache_contents: bool) -> Self {
         Self {
             listing,
+            cache_contents,
             contents: RwLock::new(HashMap::new()),
         }
     }
@@ -47,22 +50,56 @@ impl InputsSnapshot {
         &self.listing.listed
     }
 
-    fn content_of(&self, path: &Path) -> Option<ContentDigest> {
-        if let Some(cached) = self
-            .contents
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(path)
-        {
-            return cached.clone();
+    /// Hash a chunk of file paths, acquiring the shared map at most once for reads and once for
+    /// writes across the entire chunk (and bypassing the map altogether when `cache_contents` is
+    /// false).
+    fn contents_of_chunk(
+        &self,
+        paths: &[PathBuf],
+        cancel: Option<&CancelToken>,
+    ) -> Digested<Vec<Option<ContentDigest>>> {
+        if !self.cache_contents {
+            let mut results = Vec::with_capacity(paths.len());
+            for path in paths {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(NoDigest::Cancelled);
+                }
+                results.push(ContentDigest::read(path));
+            }
+            return Ok(results);
         }
-        let computed = ContentDigest::read(path);
-        self.contents
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(path.to_path_buf())
-            .or_insert_with(|| computed.clone());
-        computed
+
+        let mut results: Vec<Option<Option<ContentDigest>>> = vec![None; paths.len()];
+        let mut missing = Vec::new();
+        {
+            let map = self.contents.read().unwrap_or_else(PoisonError::into_inner);
+            for (idx, path) in paths.iter().enumerate() {
+                if let Some(cached) = map.get(path) {
+                    results[idx] = Some(cached.clone());
+                } else {
+                    missing.push(idx);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let mut computed = Vec::with_capacity(missing.len());
+            for &idx in &missing {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(NoDigest::Cancelled);
+                }
+                let digest = ContentDigest::read(&paths[idx]);
+                results[idx] = Some(digest.clone());
+                computed.push((idx, digest));
+            }
+            let mut map = self
+                .contents
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, digest) in computed {
+                map.entry(paths[idx].clone()).or_insert(digest);
+            }
+        }
+        Ok(results.into_iter().map(Option::unwrap).collect())
     }
 }
 
@@ -84,6 +121,7 @@ pub(crate) struct InputsCache<'a> {
     pub fails_on: [bool; 2],
     pub store: &'a Store,
     pub cancel: Option<&'a CancelToken>,
+    share_contents: bool,
     pub results: Mutex<Results>,
     shared: RwLock<SharedSlot>,
     /// Serializes concurrent `RepoListing::capture` calls on a cold shared slot so a parallel
@@ -130,6 +168,7 @@ impl<'a> InputsCache<'a> {
         fails_on: [bool; 2],
         store: &'a Store,
         initial: Option<Arc<InputsSnapshot>>,
+        share_contents: bool,
         cancel: Option<&'a CancelToken>,
     ) -> Self {
         Self {
@@ -142,6 +181,7 @@ impl<'a> InputsCache<'a> {
             fails_on,
             store,
             cancel,
+            share_contents,
             results: Mutex::default(),
             shared: RwLock::new(SharedSlot {
                 epoch: 0,
@@ -265,7 +305,7 @@ impl<'a> InputsCache<'a> {
             }
             return because("Git could not list the files");
         };
-        let fresh = Arc::new(InputsSnapshot::from_listing(listing));
+        let fresh = Arc::new(InputsSnapshot::from_listing(listing, self.share_contents));
         let mut slot = self.shared.write().unwrap_or_else(PoisonError::into_inner);
         if slot.active_writers == 0 && slot.epoch == captured_epoch {
             Ok(Some(Arc::clone(slot.snapshot.get_or_insert(fresh))))
@@ -340,16 +380,22 @@ impl<'a> InputsCache<'a> {
         let files: Vec<String> = files.into_iter().collect();
         let parts = in_chunks(&files, 64, |chunk| {
             let mut part = Digest::new();
-            for file in chunk {
-                if self.cancel.is_some_and(CancelToken::is_cancelled) {
-                    return Err(NoDigest::Cancelled);
+            let full_paths: Vec<PathBuf> =
+                chunk.iter().map(|file| self.repo_root.join(file)).collect();
+            let contents = if let Some(snap) = snapshot {
+                snap.contents_of_chunk(&full_paths, self.cancel)?
+            } else {
+                let mut out = Vec::with_capacity(full_paths.len());
+                for full_path in &full_paths {
+                    if self.cancel.is_some_and(CancelToken::is_cancelled) {
+                        return Err(NoDigest::Cancelled);
+                    }
+                    out.push(ContentDigest::read(full_path));
                 }
+                out
+            };
+            for (file, content) in chunk.iter().zip(contents) {
                 part.field(file);
-                let full_path = self.repo_root.join(file);
-                let content = match snapshot {
-                    Some(snap) => snap.content_of(&full_path),
-                    None => ContentDigest::read(&full_path),
-                };
                 let Some(content) = content else {
                     return because(format!("`{file}` cannot be read as a file"));
                 };
@@ -538,12 +584,29 @@ impl Selection<'_> {
             };
         }
         // A file can have been replaced with a link, whatever the index says. One that counts is read
-        // later, and then a directory is noticed.
-        if !file.is_symlink && file.is_tracked && self.inputs.covers(name) {
-            self.add(name);
-        } else if !self.passes_over_link(name)? {
-            self.add(name);
-            if self.is_searched_by_name(name) && self.is_link_to_directory(name) {
+        // later, and then a directory is noticed. Check pure pattern predicates before touching the
+        // filesystem so unrelated entries never pay an `lstat`.
+        let covered = self.inputs.covers(name);
+        if covered {
+            if (!file.is_symlink && file.is_tracked) || !self.is_link_to_directory(name) {
+                self.add_covered(name);
+            } else if !self.inputs.excludes_directory(name) {
+                if self.any_reaches_into(name) {
+                    return because(format!("`{name}` is a symbolic link to a directory"));
+                }
+                self.add_covered(name);
+                if self.is_searched_by_name(name) {
+                    self.links.push(name.to_owned());
+                }
+            }
+        } else {
+            let reaches = self.any_reaches_into(name);
+            let searched =
+                !reaches && self.is_searched_by_name(name) && !self.inputs.excludes_directory(name);
+            if (reaches || searched) && self.is_link_to_directory(name) {
+                if reaches {
+                    return because(format!("`{name}` is a symbolic link to a directory"));
+                }
                 self.links.push(name.to_owned());
             }
         }
@@ -557,8 +620,12 @@ impl Selection<'_> {
         }
         let name = self.name(entry)?.into_owned();
         let Some(dir) = name.strip_suffix('/') else {
-            if !self.passes_over_link(&name)? {
-                self.add(&name);
+            if self.inputs.covers(&name) {
+                if !self.passes_over_link(&name)? {
+                    self.add_covered(&name);
+                }
+            } else if self.any_reaches_into(&name) {
+                let _ = self.passes_over_link(&name)?;
             }
             return Ok(());
         };
@@ -591,7 +658,8 @@ impl Selection<'_> {
                 return because(format!("a file name in `{dir}` is not valid UTF-8"));
             };
             let path = format!("{dir}/{name}");
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let file_type = entry.file_type().ok();
+            if file_type.is_some_and(|kind| kind.is_dir()) {
                 if name != ".git"
                     && pattern.kind.searches_ignored(&path)
                     && !self.inputs.excludes_directory(&path)
@@ -600,7 +668,8 @@ impl Selection<'_> {
                 }
                 continue;
             }
-            if !self.passes_over_link(&path)?
+            let is_symlink = file_type.is_none_or(|kind| kind.is_symlink());
+            if (!is_symlink || !self.passes_over_link(&path)?)
                 && pattern.kind.covers(&path)
                 && !self.inputs.excludes(&path)
             {
@@ -611,12 +680,13 @@ impl Selection<'_> {
         Ok(())
     }
 
-    fn add(&mut self, name: &str) {
-        if !self.inputs.covers(name) {
-            return;
-        }
-        for (matched, pattern) in self.matched.iter_mut().zip(&self.inputs.include) {
-            *matched |= pattern.kind.covers(name);
+    fn add_covered(&mut self, name: &str) {
+        if self.matched.len() == 1 {
+            self.matched[0] = true;
+        } else {
+            for (matched, pattern) in self.matched.iter_mut().zip(&self.inputs.include) {
+                *matched |= pattern.kind.covers(name);
+            }
         }
         self.files.insert(name.to_owned());
     }
@@ -726,6 +796,7 @@ mod tests {
             [false, false],
             &store,
             None,
+            true,
             None,
         );
 

@@ -115,6 +115,7 @@ pub(crate) fn chunk_files(
 /// Shared inputs for running the actions of one run.
 pub(crate) struct ExecContext<'a> {
     pub repo_root: &'a Path,
+    pub canonical_root: &'a Path,
     pub default_cwd: &'a Path,
     pub max_arg_length: usize,
     pub continue_on_error: bool,
@@ -319,13 +320,14 @@ fn spawn_and_wait_cancellable(
 ) -> std::io::Result<SpawnWaitResult> {
     let ExecContext {
         repo_root,
+        canonical_root,
         task_env,
         cancel,
         abort,
         index_lock,
         ..
     } = *ctx;
-    let bin_dirs = collect_node_modules_bins(cwd, repo_root);
+    let bin_dirs = collect_node_modules_bins(cwd, repo_root, Some(canonical_root));
     let (resolved_program, augmented_path) =
         resolve_program_and_path(&spec.program, &bin_dirs, task_env);
 
@@ -580,9 +582,19 @@ fn poll_interval(elapsed: Duration) -> Duration {
 
 /// Collect existing `node_modules/.bin` directories walking upward from `cwd` through `repo_root`
 /// (nearest first), matching npm/pnpm/yarn and `lint-staged` executable discovery.
-fn collect_node_modules_bins(cwd: &Path, repo_root: &Path) -> Vec<PathBuf> {
+fn collect_node_modules_bins(
+    cwd: &Path,
+    repo_root: &Path,
+    canonical_root: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut bins = Vec::new();
-    let canonical_root = std::fs::canonicalize(repo_root).ok();
+    let owned_canonical;
+    let canonical_root = if let Some(root) = canonical_root {
+        Some(root)
+    } else {
+        owned_canonical = std::fs::canonicalize(repo_root).ok();
+        owned_canonical.as_deref()
+    };
     let mut cur = Some(cwd);
     while let Some(dir) = cur {
         let candidate = dir.join("node_modules").join(".bin");
@@ -590,9 +602,9 @@ fn collect_node_modules_bins(cwd: &Path, repo_root: &Path) -> Vec<PathBuf> {
             bins.push(candidate);
         }
         if dir == repo_root
-            || canonical_root
-                .as_ref()
-                .is_some_and(|root| std::fs::canonicalize(dir).ok().as_ref() == Some(root))
+            || canonical_root.is_some_and(|root| {
+                dir == root || std::fs::canonicalize(dir).ok().as_deref() == Some(root)
+            })
         {
             break;
         }
@@ -697,7 +709,7 @@ pub(crate) fn program_file(
         .into_iter()
         .flat_map(std::env::split_paths)
         .filter(|d| !d.as_os_str().is_empty());
-    collect_node_modules_bins(cwd, repo_root)
+    collect_node_modules_bins(cwd, repo_root, None)
         .into_iter()
         .chain(path_dirs)
         .find_map(|dir| find_executable_in_dir(&dir, program))

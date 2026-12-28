@@ -11,7 +11,7 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use crate::cache::Store;
-use crate::cache::plan::{CacheEnv, CachePlan, hidden_paths};
+use crate::cache::plan::{CacheEnv, CachePlan, CachePlanMode, hidden_paths};
 use crate::exec::{DEFAULT_MAX_ARG_LENGTH, ExecContext};
 use crate::git::changes::TaskChanges;
 use crate::git::inspect::{self, RepoLock, RepoSnapshot};
@@ -273,6 +273,7 @@ pub fn plan(
         CacheEnv::read_only(&git, &snapshot, cancel),
         &planned,
         max_arg_length,
+        CachePlanMode::AllTasks,
         &NoopEventSink,
     );
     if cancel.is_cancelled() {
@@ -474,6 +475,9 @@ struct Work {
     targeted: BTreeSet<String>,
     /// To remember the tasks, when they all passed.
     plan: Option<CachePlan>,
+    /// Digests of `inputs` tasks that finished in an uncancelled run, recorded once post-task
+    /// changes are known (before settling or rolling back).
+    inputs_results: Option<crate::cache::inputs::Results>,
 }
 
 /// Why a run is over.
@@ -531,6 +535,7 @@ impl Stop {
             results: Vec::new(),
             targeted: BTreeSet::new(),
             plan: None,
+            inputs_results: None,
         }
     }
 }
@@ -545,9 +550,17 @@ impl Run<'_> {
             stop,
             results,
             targeted,
-            plan,
+            mut plan,
+            mut inputs_results,
         } = self.work(session, resolver_guard)?;
-        let outcome = self.end(session, stop, &targeted, results)?;
+        let outcome = self.end(
+            session,
+            stop,
+            &targeted,
+            results,
+            plan.as_mut(),
+            &mut inputs_results,
+        )?;
         if let Some(mut plan) = plan
             && outcome.status == RunStatus::Success
         {
@@ -606,6 +619,7 @@ impl Run<'_> {
                 CacheEnv::from_session(session),
                 &tasks,
                 self.max_arg_length,
+                CachePlanMode::ShortCircuit,
                 sink,
             );
             if self.cancel.is_cancelled() {
@@ -645,6 +659,7 @@ impl Run<'_> {
                         CacheEnv::from_session(session),
                         &tasks,
                         self.max_arg_length,
+                        CachePlanMode::ShortCircuit,
                         sink,
                     );
                     if self.cancel.is_cancelled() {
@@ -779,6 +794,7 @@ impl Run<'_> {
             let index_lock = session.index_lock();
             let exec = ExecContext {
                 repo_root: &session.snapshot().repo_root,
+                canonical_root: &session.snapshot().canonical_root,
                 default_cwd: &options.cwd,
                 max_arg_length: self.max_arg_length,
                 continue_on_error: options.continue_on_error,
@@ -816,10 +832,16 @@ impl Run<'_> {
         if done.cancelled || done.any_failed {
             session.remove_lock_of_killed_task();
         }
-        if let Some(results) = inputs_cache.map(|cache| cache.results) {
-            let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-            plan.record_inputs(options, session, results);
-        }
+        let inputs_results = (!done.cancelled)
+            .then(|| {
+                inputs_cache.map(|cache| {
+                    cache
+                        .results
+                        .into_inner()
+                        .unwrap_or_else(PoisonError::into_inner)
+                })
+            })
+            .flatten();
 
         let stop = if done.cancelled {
             Stop::Cancelled {
@@ -842,6 +864,7 @@ impl Run<'_> {
             results: done.results,
             targeted: tasks.iter().flat_map(|task| &task.files).cloned().collect(),
             plan: (!all_cached).then_some(plan),
+            inputs_results,
         })
     }
 
@@ -885,6 +908,8 @@ impl Run<'_> {
         stop: Stop,
         targeted: &BTreeSet<String>,
         task_results: Vec<TaskResult>,
+        mut plan: Option<&mut CachePlan>,
+        inputs_results: &mut Option<crate::cache::inputs::Results>,
     ) -> Result<RunOutcome, EngineError> {
         if !matches!(stop, Stop::Idle(_)) || session.needs_cleanup() {
             session.start_to_end();
@@ -892,10 +917,25 @@ impl Run<'_> {
         let fate = self.fate(&stop);
         let passed = matches!(stop, Stop::Passed | Stop::Cached);
         let ran_tasks = !matches!(stop, Stop::Cached | Stop::Idle(_));
-        let ended = match self.end_with(session, fate, passed, ran_tasks, targeted) {
+        let ended = match self.end_with(
+            session,
+            fate,
+            passed,
+            ran_tasks,
+            targeted,
+            plan.as_deref_mut(),
+            inputs_results,
+        ) {
             // Git dropped its index since the last look. Nothing is staged yet, so end like that.
             Err(GitError::IndexDiscarded(index)) if !matches!(stop, Stop::IndexDiscarded(_)) => {
-                return self.end(session, Stop::IndexDiscarded(index), targeted, task_results);
+                return self.end(
+                    session,
+                    Stop::IndexDiscarded(index),
+                    targeted,
+                    task_results,
+                    plan,
+                    inputs_results,
+                );
             }
             ended => ended,
         };
@@ -929,6 +969,7 @@ impl Run<'_> {
 
     /// Keep or undo what the tasks changed. When all tasks passed, what they changed can still make
     /// the run fail, and then its fate is another one.
+    #[allow(clippy::too_many_arguments)]
     fn end_with(
         &self,
         session: &mut GitSession,
@@ -936,6 +977,8 @@ impl Run<'_> {
         passed: bool,
         ran_tasks: bool,
         targeted: &BTreeSet<String>,
+        plan: Option<&mut CachePlan>,
+        inputs_results: &mut Option<crate::cache::inputs::Results>,
     ) -> Result<Ended, GitError> {
         let &Self { options, sink, .. } = self;
         let mut ended = Ended::default();
@@ -952,6 +995,13 @@ impl Run<'_> {
             ended.modified_files = session.part_of_commit(&changes.files(), targeted);
         } else if checks_changes || (fate == Fate::Kept && session.is_hidden()) {
             changes = session.task_changes()?;
+        }
+
+        // Record `inputs` results once post-task changes are known (reusing `changes` above so
+        // `--check` / `--fail-on-changes` never runs `git diff --name-only` twice) and before
+        // settling or rolling back.
+        if let (Some(plan), Some(results)) = (plan, inputs_results.take()) {
+            plan.record_inputs(options, session, results);
         }
 
         if checks_changes {

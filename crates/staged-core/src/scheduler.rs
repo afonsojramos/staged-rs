@@ -142,10 +142,12 @@ impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.abort.store(true, Ordering::Release);
-            if self.is_writer
-                && let Some(cache) = self.inputs
-            {
-                cache.end_writer();
+            if let Some(cache) = self.inputs {
+                if self.is_writer {
+                    cache.end_writer();
+                } else {
+                    cache.invalidate();
+                }
             }
             let mut guard = self
                 .state
@@ -275,9 +277,10 @@ pub(crate) fn run_tasks(
                                 break (idx, guard.is_last_round || others_done, is_writer);
                             }
                             if guard.in_flight == 0 && !guard.late.is_empty() {
-                                if let Some(cache) = inputs {
-                                    cache.invalidate();
-                                }
+                                // Every task that actually executed already invalidated the
+                                // snapshot (via `end_writer()`, `finished()`, or `invalidate()`).
+                                // If only warm checks ran and deferred into `late`, the shared
+                                // snapshot is already strictly post-execution and can be reused.
                                 guard.ready = std::mem::take(&mut guard.late);
                                 guard.is_last_round = true;
                                 cv_ref.notify_all();
@@ -625,6 +628,7 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
                 ctx.repo_paths,
                 ctx.repo_to_file,
                 exec.repo_root,
+                exec.canonical_root,
                 cwd,
                 exec.default_cwd,
                 ctx.relative_paths,
@@ -648,6 +652,7 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
                 ctx.repo_paths,
                 ctx.repo_to_file,
                 exec.repo_root,
+                exec.canonical_root,
                 callback_cwd,
                 exec.default_cwd,
                 ctx.relative_paths,
@@ -708,17 +713,13 @@ fn format_command_files(
     repo_paths: &[&str],
     repo_to_file: &HashMap<&str, &StagedFile>,
     repo_root: &Path,
+    canonical_root: &Path,
     cmd_cwd: &Path,
     default_cwd: &Path,
     relative_paths: bool,
 ) -> Vec<String> {
     let canonical_cmd_cwd = if relative_paths && cmd_cwd != default_cwd {
         Some(std::fs::canonicalize(cmd_cwd).unwrap_or_else(|_| cmd_cwd.to_path_buf()))
-    } else {
-        None
-    };
-    let canonical_root = if canonical_cmd_cwd.is_some() {
-        Some(std::fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()))
     } else {
         None
     };
@@ -729,8 +730,8 @@ fn format_command_files(
             if let Some(staged) = repo_to_file.get(repo_path) {
                 if !relative_paths {
                     staged.abs_path.to_string_lossy().into_owned()
-                } else if let (Some(ccwd), Some(croot)) = (&canonical_cmd_cwd, &canonical_root) {
-                    relative_slash_path(&croot.join(repo_path), ccwd)
+                } else if let Some(ccwd) = &canonical_cmd_cwd {
+                    relative_slash_path(&canonical_root.join(repo_path), ccwd)
                 } else {
                     staged.cwd_rel_path.clone()
                 }

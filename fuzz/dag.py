@@ -182,6 +182,27 @@ def failed_rules(output):
     return names
 
 
+def parse_dry_run(output):
+    """Parse planned rule labels, definite `[cached]` hits, unusable inputs, and `waits for:` deps."""
+    planned = set()
+    definite_hits = set()
+    unusable = set()
+    waits_for = []
+    for line in output.splitlines():
+        if line.startswith("  ") and not line.startswith("    ") and " [" in line:
+            label, rest = line[2:].split(" [", 1)
+            label = label.strip()
+            planned.add(label)
+            if " [cached]" in rest:
+                definite_hits.add(label)
+            if " [not cached:" in rest:
+                unusable.add(label)
+        elif line.startswith("    waits for: "):
+            deps = [dep.strip() for dep in line.split("    waits for: ", 1)[1].split(",")]
+            waits_for.extend(dep for dep in deps if dep)
+    return planned, definite_hits, unusable, waits_for
+
+
 class Repo:
     def __init__(self, seed, base, staged):
         self.rng = random.Random(seed)
@@ -423,6 +444,40 @@ class Repo:
             flags = list(self.rng.choice(FLAGS))
         staged_before = set(git(self.dir, "diff", "--cached", "--name-only").splitlines())
         before_refs, before_run_dirs = self.backup_artifacts(self.dir)
+        state_before_dry = self.state(self.dir)
+        dry_code, dry_output = self.run(self.dir, ["--dry-run", *flags])
+        totals["dry_runs"] += 1
+        if dry_code != 0:
+            return self.problem(
+                number,
+                f"--dry-run exited {dry_code}",
+                flags,
+                dry_output,
+                "",
+            )
+        if self.state(self.dir) != state_before_dry or self.backup_artifacts(self.dir) != (
+            before_refs,
+            before_run_dirs,
+        ):
+            return self.problem(
+                number,
+                "--dry-run mutated repository state or backup artifacts",
+                flags,
+                dry_output,
+                "",
+            )
+        dry_planned, dry_hits, dry_unusable, dry_deps = parse_dry_run(dry_output)
+        missing_deps = [dep for dep in dry_deps if dep not in dry_planned]
+        if missing_deps:
+            return self.problem(
+                number,
+                f"--dry-run waits_for references unknown rule(s): {missing_deps}",
+                flags,
+                dry_output,
+                "",
+            )
+        totals["dry_hits"] += len(dry_hits)
+
         copy_repo(self.dir, self.copy)
         self.log.append(f"run {' '.join(flags) or '<default>'}")
 
@@ -475,6 +530,27 @@ class Repo:
                 f"new leftover backup artifacts: refs={sorted(new_refs)}, run_dirs={sorted(new_run_dirs)}",
                 flags,
                 output,
+                control_output,
+            )
+
+        # Invariant 0 (Dry-run parity): definite `[cached]` hits predicted by `--dry-run` must be
+        # skipped by the actual run, and `[not cached: ...]` tasks must never be skipped.
+        missed_dry_hits = dry_hits - skips
+        if missed_dry_hits:
+            return self.problem(
+                number,
+                f"--dry-run predicted definite [cached] for {sorted(missed_dry_hits)} but run did not skip them",
+                flags,
+                f"=== dry-run ===\n{dry_output}\n=== run ===\n{output}",
+                control_output,
+            )
+        skipped_unusable = dry_unusable & skips
+        if skipped_unusable:
+            return self.problem(
+                number,
+                f"--dry-run predicted unusable inputs for {sorted(skipped_unusable)} but run skipped them",
+                flags,
+                f"=== dry-run ===\n{dry_output}\n=== run ===\n{output}",
                 control_output,
             )
 
@@ -620,7 +696,8 @@ def main():
     report(
         options,
         problems,
-        f"{totals['runs']} concurrent multi-rule runs matched serial --no-cache. "
+        f"{totals['runs']} concurrent multi-rule runs matched serial --no-cache "
+        f"({totals['dry_runs']} dry-runs verified, {totals['dry_hits']} definite dry-run cache hits). "
         f"{totals['skips']} check skips across {totals['skipped_runs']} runs, "
         f"{totals['failed']} failed, {totals['side_fx_caught']} undeclared side-effect failures caught",
     )

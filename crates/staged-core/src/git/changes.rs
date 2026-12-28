@@ -1,9 +1,12 @@
 //! Finds out what the tasks changed.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom};
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use super::inspect::Status;
@@ -11,7 +14,7 @@ use super::session::GitSession;
 use super::settle::apply_executable_bit;
 use super::vault::{create_symlink_exact, remove_worktree_deleted_safe};
 use super::{Git, GitError, join_scoped};
-use crate::hash::{hash_bytes, hash_reader};
+use crate::hash::{Sha256, hash_bytes, hash_reader};
 
 /// What the tasks of a run changed.
 #[derive(Debug, Default)]
@@ -57,11 +60,32 @@ pub(super) type Fingerprint = (u64, [u8; 32], bool);
 /// Used as a fallback baseline when an unmerged index cannot form a tree with `git write-tree`.
 pub(super) type IndexEntries = HashMap<String, Vec<(String, String, u8)>>;
 
+/// Pre-resolve file saves up to 256 KiB stay inline in memory; larger files stream to a private
+/// temporary copy on disk so saving a large binary never buffers unbounded bytes in RAM.
+const INLINE_SAVE_LIMIT: u64 = 256 * 1024;
+
+static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub(super) struct SpilledFile {
+    path: PathBuf,
+}
+
+impl Drop for SpilledFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 /// Recoverable on-disk state of a tracked path captured right before an impure resolver runs.
 #[derive(Debug, Clone)]
 pub(super) enum SavedEntry {
-    File {
+    InlineFile {
         bytes: Vec<u8>,
+        executable: bool,
+    },
+    SpilledFile {
+        copy: Arc<SpilledFile>,
         executable: bool,
     },
     Symlink {
@@ -73,31 +97,82 @@ pub(super) enum SavedEntry {
 }
 
 impl SavedEntry {
-    fn capture(path: &Path) -> Option<Self> {
+    /// Capture both the recoverable entry and its deterministic fingerprint in a single pass.
+    fn capture(path: &Path, spill_dir: &Path) -> Option<(Self, Option<Fingerprint>)> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Some(Self::Deleted),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Some((Self::Deleted, None)),
             Err(_) => return None,
         };
         if meta.file_type().is_symlink() {
             let target = fs::read_link(path).ok()?;
-            Some(Self::Symlink {
-                target,
-                #[cfg(windows)]
-                is_symlink_dir: {
-                    use std::os::windows::fs::FileTypeExt;
-                    meta.file_type().is_symlink_dir()
+            let raw = target.as_os_str().as_encoded_bytes();
+            let fp = Some((raw.len() as u64, hash_bytes(raw), false));
+            Some((
+                Self::Symlink {
+                    target,
+                    #[cfg(windows)]
+                    is_symlink_dir: {
+                        use std::os::windows::fs::FileTypeExt;
+                        meta.file_type().is_symlink_dir()
+                    },
                 },
-            })
+                fp,
+            ))
         } else if meta.file_type().is_file() {
-            let bytes = fs::read(path).ok()?;
-            Some(Self::File {
-                bytes,
-                executable: is_executable(&meta),
-            })
+            let executable = is_executable(&meta);
+            if meta.len() <= INLINE_SAVE_LIMIT {
+                let bytes = fs::read(path).ok()?;
+                let fp = Some((bytes.len() as u64, hash_bytes(&bytes), executable));
+                Some((Self::InlineFile { bytes, executable }, fp))
+            } else {
+                Self::capture_spilled(path, spill_dir, executable)
+            }
         } else {
             None
         }
+    }
+
+    fn capture_spilled(
+        path: &Path,
+        spill_dir: &Path,
+        executable: bool,
+    ) -> Option<(Self, Option<Fingerprint>)> {
+        let mut src = fs::File::open(path).ok()?;
+        let pid = std::process::id();
+        let (tmp_path, mut dst) = loop {
+            let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = spill_dir.join(format!(".staged-save-{pid}-{seq}.tmp"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            match opts.open(&candidate) {
+                Ok(file) => break (candidate, file),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(_) => return None,
+            }
+        };
+        // Guard immediately so a mid-copy I/O error removes the partial temp file on drop.
+        let copy = Arc::new(SpilledFile { path: tmp_path });
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 16 * 1024];
+        let mut total = 0u64;
+        loop {
+            match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    dst.write_all(&buf[..n]).ok()?;
+                    total += n as u64;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                Err(_) => return None,
+            }
+        }
+        drop(dst);
+        let fp = Some((total, hasher.finalize(), executable));
+        Some((Self::SpilledFile { copy, executable }, fp))
     }
 
     pub(super) fn restore_to(&self, repo_root: &Path, rel: &str) -> std::io::Result<()> {
@@ -107,14 +182,15 @@ impl SavedEntry {
                 remove_worktree_deleted_safe(repo_root, rel);
                 Ok(())
             }
-            Self::File { bytes, executable } => {
-                if let Some(parent) = abs.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if fs::symlink_metadata(&abs).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                    fs::remove_file(&abs)?;
-                }
+            Self::InlineFile { bytes, executable } => {
+                prepare_regular_restore(&abs)?;
                 fs::write(&abs, bytes)?;
+                apply_executable_bit(&abs, *executable);
+                Ok(())
+            }
+            Self::SpilledFile { copy, executable } => {
+                prepare_regular_restore(&abs)?;
+                fs::copy(&copy.path, &abs)?;
                 apply_executable_bit(&abs, *executable);
                 Ok(())
             }
@@ -142,6 +218,16 @@ impl SavedEntry {
     }
 }
 
+fn prepare_regular_restore(abs: &Path) -> std::io::Result<()> {
+    if let Some(parent) = abs.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::symlink_metadata(abs).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        fs::remove_file(abs)?;
+    }
+    Ok(())
+}
+
 /// Concurrent save to a tracked path observed after backup/hiding and right before an impure
 /// resolver runs, together with recoverable content so rollback never loses it.
 #[derive(Debug, Clone)]
@@ -151,19 +237,37 @@ pub(super) struct PreResolveSave {
     pub(super) is_hidden: bool,
 }
 
+#[derive(Debug, Clone)]
+enum WatchedKind {
+    /// Unhidden file that already had unstaged edits before the run started.
+    ExistingEdit,
+    /// Other pre-existing dirty entry (for example `worktree_deleted`, `intent_to_add`, or a
+    /// filter-reported path) recorded so `snapshot_pre_task_worktree` distinguishes it from
+    /// resolver mutations under `changes_count`.
+    ExistingDirty,
+    /// Concurrent save observed between backup/hiding and `resolve()`, with recoverable content so
+    /// neither resolver mutations nor rollback can lose it.
+    ResolveSave {
+        content: SavedEntry,
+        is_hidden: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct WatchedPath {
+    fingerprint: Option<Fingerprint>,
+    kind: WatchedKind,
+}
+
 /// What to compare with after code of a resolver ran.
 #[derive(Debug)]
 pub(super) struct ResolverWatch {
-    /// Files with unstaged edits that are not hidden, with their content.
-    pub(super) edits: Vec<(String, Option<Fingerprint>)>,
-    /// Tracked files that already differed from the index right before the resolver ran, with
-    /// their pre-resolve fingerprints. Used when `changes_count` is true to distinguish pre-resolve
-    /// edits from files modified by resolver code.
-    pre_resolve_dirty: Option<HashMap<String, Option<Fingerprint>>>,
-    /// Concurrent saves to tracked paths observed between backup/hiding and `resolve()`, stored
-    /// with recoverable content so neither change detection, resolver mutations, nor rollback can
-    /// erase them.
-    pre_resolve_saves: HashMap<String, PreResolveSave>,
+    /// Single unified map of every tracked path watched across `resolve()`: pre-resolve saves,
+    /// pre-existing unhidden unstaged edits, and (when `changes_count` is true) any other
+    /// pre-existing dirty paths. Each watched path is fingerprinted at most once.
+    watched: HashMap<String, WatchedPath>,
+    /// Whether `worktree_changes()` succeeded when capturing `watched`.
+    dirty_snapshot_available: bool,
     /// Pre-resolve index baseline captured when staged changes count or when hidden files need
     /// merge detection for resolver self-staging (`git add`).
     pre_resolve_index_tree: Option<String>,
@@ -237,14 +341,14 @@ impl GitSession {
                 .as_ref()
                 .filter(|it| it.changes_count)
             {
-                match &watch.pre_resolve_dirty {
-                    Some(pre_resolve) => {
-                        if pre_resolve.get(&path) != Some(&fingerprint) {
-                            continue;
-                        }
+                if watch.dirty_snapshot_available {
+                    if watch.watched.get(&path).map(|entry| &entry.fingerprint)
+                        != Some(&fingerprint)
+                    {
+                        continue;
                     }
-                    None if !self.had_edits(&path) => continue,
-                    None => {}
+                } else if !self.had_edits(&path) {
+                    continue;
                 }
             }
             map.insert(path, fingerprint);
@@ -284,33 +388,24 @@ impl GitSession {
     /// resolver code are tracked too.
     pub(crate) fn watch_resolver(&mut self, changes_count: bool, record_index: bool) {
         let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
-        let edits: Vec<(String, Option<Fingerprint>)> = self
-            .snapshot
-            .status
-            .unstaged_tracked
-            .iter()
-            .filter(|path| !hidden.contains(path.as_str()))
-            .map(|path| {
-                let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(path));
-                (path.clone(), fingerprint)
-            })
-            .collect();
-
+        let spill_dir = self
+            .backup()
+            .map_or(&self.snapshot.git_dir, |backup| &backup.run_dir);
         let dirty_now = self.worktree_changes().ok();
-        let mut pre_resolve_saves = HashMap::new();
+        let dirty_snapshot_available = dirty_now.is_some();
+        let mut watched: HashMap<String, WatchedPath> = HashMap::new();
+
         let mut record_save = |path: &str, is_hidden: bool| {
-            if pre_resolve_saves.contains_key(path) {
+            if watched.contains_key(path) {
                 return;
             }
             let abs = self.snapshot.repo_root.join(path);
-            if let Some(content) = SavedEntry::capture(&abs) {
-                let fingerprint = file_fingerprint(&abs);
-                pre_resolve_saves.insert(
+            if let Some((content, fingerprint)) = SavedEntry::capture(&abs, spill_dir) {
+                watched.insert(
                     path.to_owned(),
-                    PreResolveSave {
+                    WatchedPath {
                         fingerprint,
-                        content,
-                        is_hidden,
+                        kind: WatchedKind::ResolveSave { content, is_hidden },
                     },
                 );
             }
@@ -357,19 +452,33 @@ impl GitSession {
             }
         }
 
-        let pre_resolve_dirty = changes_count
-            .then(|| {
-                dirty_now.map(|paths| {
-                    paths
-                        .into_iter()
-                        .map(|path| {
-                            let fp = file_fingerprint(&self.snapshot.repo_root.join(&path));
-                            (path, fp)
-                        })
-                        .collect()
-                })
-            })
-            .flatten();
+        // Record remaining pre-existing unhidden unstaged edits without re-hashing paths already
+        // captured above.
+        for path in &self.snapshot.status.unstaged_tracked {
+            if !hidden.contains(path.as_str())
+                && let Entry::Vacant(slot) = watched.entry(path.clone())
+            {
+                let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(path));
+                slot.insert(WatchedPath {
+                    fingerprint,
+                    kind: WatchedKind::ExistingEdit,
+                });
+            }
+        }
+        // Under `changes_count`, also record any remaining pre-existing dirty entries (for example
+        // `worktree_deleted` or `intent_to_add`) so `snapshot_pre_task_worktree` distinguishes
+        // them from resolver mutations.
+        if changes_count && let Some(paths) = dirty_now {
+            for path in paths {
+                if let Entry::Vacant(slot) = watched.entry(path) {
+                    let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(slot.key()));
+                    slot.insert(WatchedPath {
+                        fingerprint,
+                        kind: WatchedKind::ExistingDirty,
+                    });
+                }
+            }
+        }
 
         let track_index = self.is_hidden()
             || (changes_count && record_index)
@@ -394,9 +503,8 @@ impl GitSession {
                 (None, None, None)
             };
         self.baseline.resolver = Some(ResolverWatch {
-            edits,
-            pre_resolve_dirty,
-            pre_resolve_saves,
+            watched,
+            dirty_snapshot_available,
             pre_resolve_index_tree,
             pre_resolve_index_entries,
             pre_resolve_index_checksum,
@@ -415,24 +523,38 @@ impl GitSession {
     /// Whether `path` was saved concurrently before an impure resolver ran (for example during
     /// `BackupCreated` or `UnstagedHidden`) and still has its exact pre-resolve on-disk content.
     pub(crate) fn is_unchanged_pre_resolve_save(&self, path: &str) -> bool {
-        let Some(save) = self
+        let Some(entry) = self
             .baseline
             .resolver
             .as_ref()
-            .and_then(|watch| watch.pre_resolve_saves.get(path))
+            .and_then(|watch| watch.watched.get(path))
         else {
             return false;
         };
-        save.fingerprint == file_fingerprint(&self.snapshot.repo_root.join(path))
+        matches!(entry.kind, WatchedKind::ResolveSave { .. })
+            && entry.fingerprint == file_fingerprint(&self.snapshot.repo_root.join(path))
     }
 
     /// Clone all concurrent pre-resolve saves captured before an impure resolver ran.
     pub(super) fn pre_resolve_saves(&self) -> HashMap<String, PreResolveSave> {
-        self.baseline
-            .resolver
-            .as_ref()
-            .map(|watch| watch.pre_resolve_saves.clone())
-            .unwrap_or_default()
+        let Some(watch) = self.baseline.resolver.as_ref() else {
+            return HashMap::new();
+        };
+        watch
+            .watched
+            .iter()
+            .filter_map(|(path, entry)| match &entry.kind {
+                WatchedKind::ResolveSave { content, is_hidden } => Some((
+                    path.clone(),
+                    PreResolveSave {
+                        fingerprint: entry.fingerprint,
+                        content: content.clone(),
+                        is_hidden: *is_hidden,
+                    },
+                )),
+                WatchedKind::ExistingEdit | WatchedKind::ExistingDirty => None,
+            })
+            .collect()
     }
 
     /// Hidden paths that received a concurrent save before an impure resolver ran.
@@ -441,9 +563,17 @@ impl GitSession {
             return Vec::new();
         };
         watch
-            .pre_resolve_saves
+            .watched
             .iter()
-            .filter(|(_, save)| save.is_hidden)
+            .filter(|(_, entry)| {
+                matches!(
+                    entry.kind,
+                    WatchedKind::ResolveSave {
+                        is_hidden: true,
+                        ..
+                    }
+                )
+            })
             .map(|(path, _)| path.clone())
             .collect()
     }
@@ -454,9 +584,11 @@ impl GitSession {
         let Some(watch) = self.baseline.resolver.as_ref() else {
             return Ok(());
         };
-        for (path, save) in &watch.pre_resolve_saves {
-            if file_fingerprint(&self.snapshot.repo_root.join(path)) != save.fingerprint {
-                save.content.restore_to(&self.snapshot.repo_root, path)?;
+        for (path, entry) in &watch.watched {
+            if let WatchedKind::ResolveSave { content, .. } = &entry.kind
+                && file_fingerprint(&self.snapshot.repo_root.join(path)) != entry.fingerprint
+            {
+                content.restore_to(&self.snapshot.repo_root, path)?;
             }
         }
         Ok(())
@@ -464,24 +596,24 @@ impl GitSession {
 
     /// Files with unstaged edits or pre-resolve saves that changed since [`Self::watch_resolver`].
     pub(crate) fn edits_changed_by_resolver(&self) -> Vec<String> {
-        let mut changed = Vec::new();
-        let mut seen = HashSet::new();
-        if let Some(watch) = self.baseline.resolver.as_ref() {
-            for (path, before) in &watch.edits {
-                if *before != file_fingerprint(&self.snapshot.repo_root.join(path))
-                    && seen.insert(path.clone())
-                {
-                    changed.push(path.clone());
-                }
-            }
-            for (path, save) in &watch.pre_resolve_saves {
-                if save.fingerprint != file_fingerprint(&self.snapshot.repo_root.join(path))
-                    && seen.insert(path.clone())
-                {
-                    changed.push(path.clone());
-                }
-            }
-        }
+        let Some(watch) = self.baseline.resolver.as_ref() else {
+            return Vec::new();
+        };
+        let mut changed: Vec<String> = watch
+            .watched
+            .iter()
+            .filter(|(_, entry)| {
+                matches!(
+                    entry.kind,
+                    WatchedKind::ExistingEdit | WatchedKind::ResolveSave { .. }
+                )
+            })
+            .filter(|(path, entry)| {
+                entry.fingerprint != file_fingerprint(&self.snapshot.repo_root.join(path))
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        changed.sort();
         changed
     }
 
@@ -557,9 +689,10 @@ impl GitSession {
         // `watch_resolver`.
         if let Some(watch) = self.baseline.resolver.as_ref() {
             let mut seen: HashSet<String> = unstaged.iter().chain(&self_staged).cloned().collect();
-            for (path, save) in &watch.pre_resolve_saves {
-                if !seen.contains(path)
-                    && save.fingerprint != file_fingerprint(&self.snapshot.repo_root.join(path))
+            for (path, entry) in &watch.watched {
+                if matches!(entry.kind, WatchedKind::ResolveSave { .. })
+                    && !seen.contains(path)
+                    && entry.fingerprint != file_fingerprint(&self.snapshot.repo_root.join(path))
                 {
                     seen.insert(path.clone());
                     unstaged.push(path.clone());

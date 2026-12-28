@@ -1069,7 +1069,12 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    ))]
     #[test]
     fn has_stopped_reports_child_stop_once_and_allows_reaping_after_continue() {
         let mut command = Command::new("sh");

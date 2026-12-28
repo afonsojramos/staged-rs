@@ -3488,6 +3488,67 @@ fn impure_resolver_clobbering_pre_resolve_save_fails_and_restores_saved_bytes() 
             );
         }
     }
+
+    // Large (>256 KiB) pre-resolve save spills to a private temp file on disk rather than
+    // buffering in RAM, restores byte-for-byte after resolver clobber, and leaves no temp leak.
+    {
+        struct SaveLargeSink {
+            root: PathBuf,
+            payload: Vec<u8>,
+        }
+        impl EventSink for SaveLargeSink {
+            fn on_event(&self, event: Event<'_>) {
+                if matches!(event, Event::BackupCreated { .. }) {
+                    fs::write(self.root.join("notes.md"), &self.payload).unwrap();
+                }
+            }
+        }
+
+        let fx = Fixture::new("clobber-pre-resolve-spilled-large");
+        fx.write("a.ts", "v1\n");
+        fx.write("notes.md", "small-base\n");
+        fx.commit(&["a.ts", "notes.md"]);
+        fx.write("a.ts", "v2\n");
+        fx.git(&["add", "a.ts"]);
+
+        let large_payload: Vec<u8> = (0usize..(300 * 1024))
+            .map(|i| b'A' + u8::try_from(i % 26).unwrap())
+            .collect();
+        let check = fx.tool("clobber_large", "true");
+        let resolver = ClobberResolver {
+            cmd: check,
+            mutation: Mutation::Overwrite,
+        };
+        let sink = SaveLargeSink {
+            root: fx.root.clone(),
+            payload: large_payload.clone(),
+        };
+        let options = RunOptions::new(&fx.root).with_change_policy(ChangePolicy::FailOnAny);
+        let err = staged_core::run(&options, &resolver, &sink, &CancelToken::new())
+            .expect_err("resolver clobbering large spilled save must fail");
+        assert!(
+            matches!(
+                err,
+                staged_core::EngineError::Resolve(ResolveError::ChangedEdits(ref paths))
+                    if paths.contains("notes.md")
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            fs::read(fx.root.join("notes.md")).unwrap(),
+            large_payload,
+            "spilled large save must be restored byte-for-byte"
+        );
+        let leftover_spills: Vec<_> = fs::read_dir(fx.root.join(".git"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".staged-save-"))
+            .collect();
+        assert!(
+            leftover_spills.is_empty(),
+            "spilled temp files must be cleaned up: {leftover_spills:?}"
+        );
+    }
 }
 
 #[test]

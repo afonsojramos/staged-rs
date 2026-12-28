@@ -2517,6 +2517,7 @@ fn parent_dir_config_inputs_resolve_inside_and_outside_repo_soundly() {
     run_git(&["config", "user.name", "Test"]);
     run_git(&["config", "user.email", "t@e.com"]);
     run_git(&["config", "commit.gpgsign", "false"]);
+    run_git(&["config", "core.autocrlf", "false"]);
     fs::write(parent.join("shared.json"), "{\"v\":1}\n").unwrap();
     fs::write(sub.join("a.ts"), "v1\n").unwrap();
     run_git(&["add", "a.ts"]);
@@ -3592,7 +3593,7 @@ fn rollback_preserves_pre_resolve_gitattributes_and_recreated_deleted_file() {
             if matches!(event, Event::BackupCreated { .. }) {
                 fs::write(
                     self.root.join(".gitattributes"),
-                    "* text=auto\n# saved-at-backup\n",
+                    "*.bin binary\n# saved-at-backup\n",
                 )
                 .unwrap();
                 fs::write(self.root.join("removed.txt"), &self.recreated_text).unwrap();
@@ -3607,7 +3608,7 @@ fn rollback_preserves_pre_resolve_gitattributes_and_recreated_deleted_file() {
         let fx = Fixture::new(&format!("rollback-attrs-deleted-{label}"));
         fx.write("a.ts", "v1\n");
         fx.write("other.ts", "clean\n");
-        fx.write(".gitattributes", "* text=auto\n");
+        fx.write(".gitattributes", "*.bin binary\n");
         fx.write("removed.txt", "original-removed\n");
         fx.commit(&["a.ts", "other.ts", ".gitattributes", "removed.txt"]);
 
@@ -3648,7 +3649,7 @@ fn rollback_preserves_pre_resolve_gitattributes_and_recreated_deleted_file() {
         );
         assert_eq!(
             fs::read_to_string(fx.root.join(".gitattributes")).unwrap(),
-            "* text=auto\n# saved-at-backup\n",
+            "*.bin binary\n# saved-at-backup\n",
             "{label}: .gitattributes pre-resolve save must not be overwritten early"
         );
         assert_eq!(

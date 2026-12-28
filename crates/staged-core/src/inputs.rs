@@ -1056,8 +1056,12 @@ mod tests {
             assert!(error.contains(message), "{patterns:?}: {error}");
         }
         let outside = inputs("", &["../shared/x.json"]).unwrap();
-        let expected = Path::new("/no/such/shared/x.json");
-        assert!(matches!(&outside.include[0].kind, Kind::Outside(file) if file == expected));
+        let expected = std::path::absolute(Path::new("/no/such/shared/x.json")).unwrap();
+        assert!(
+            matches!(&outside.include[0].kind, Kind::Outside(file) if file == &expected),
+            "expected {expected:?}, got {:?}",
+            outside.include[0].kind
+        );
     }
 
     #[test]
@@ -1125,16 +1129,23 @@ mod tests {
         // A single sibling file next to the parent config is Outside, never Inside.
         let sibling =
             Inputs::parse(root, parent, vec!["parent_shared.json".into()], false).unwrap();
+        let expected_sibling =
+            std::path::absolute(Path::new("/workspace/parent/parent_shared.json")).unwrap();
         assert!(
-            matches!(&sibling.include[0].kind, Kind::Outside(p) if p == Path::new("/workspace/parent/parent_shared.json"))
+            matches!(&sibling.include[0].kind, Kind::Outside(p) if p == &expected_sibling),
+            "expected {expected_sibling:?}, got {:?}",
+            sibling.include[0].kind
         );
         assert!(!sibling.covers("parent_shared.json"));
 
         // `../a.ts` from `/workspace/parent` points to `/workspace/a.ts`, NEVER wrapping back
         // into `/workspace/parent/sub/a.ts`.
         let above_parent = Inputs::parse(root, parent, vec!["../a.ts".into()], false).unwrap();
+        let expected_above = std::path::absolute(Path::new("/workspace/a.ts")).unwrap();
         assert!(
-            matches!(&above_parent.include[0].kind, Kind::Outside(p) if p == Path::new("/workspace/a.ts"))
+            matches!(&above_parent.include[0].kind, Kind::Outside(p) if p == &expected_above),
+            "expected {expected_above:?}, got {:?}",
+            above_parent.include[0].kind
         );
         assert!(!above_parent.covers("a.ts"));
 

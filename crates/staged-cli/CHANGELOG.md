@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.4.0](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.3.2...staged-cli-v0.4.0) (2026-12-28)
+
+
+### ⚠ BREAKING CHANGES
+
+* **core:** ProcessTree::child() is removed in favor of take_stdin(), take_stdout(), take_stderr(), and id(); RecoveryInfo replaces flat backup fields with backup: Option<PreservedBackup>; InterruptedBackup::backup_ref is now Option<BackupRef>; staged_core::plan() takes &CancelToken; CacheStatus is no longer Copy and adds Unusable(String).
+* **core:** RunOptions now uses typed FileSelection, BackupMode, HideMode, and ChangePolicy enums with RunOptions::new() and builder methods, TaskCallback::run and ResolveContext::new accept CancelToken, Event::InterruptedRunFound carries InterruptedBackup, and Git/GitSession are crate-internal.
+
+### Features
+
+* **cli:** add colored buffered reporter, JSON schema, --dry-run, and --clear-cache ([#33](https://github.com/afonsojramos/staged-rs/issues/33)) ([b504471](https://github.com/afonsojramos/staged-rs/commit/b50447167cc73f4121b9287e0284b673516b8bcc))
+
+
+### Bug Fixes
+
+* **core:** harden pipe-thread cleanup and add concurrent DAG fuzzer ([#38](https://github.com/afonsojramos/staged-rs/issues/38)) ([ab7f9d9](https://github.com/afonsojramos/staged-rs/commit/ab7f9d9dc875db7c2021b8d832dde0871d4c8a69))
+* **core:** harden process-tree cleanup, Windows shield, and UTF-8 handling ([#32](https://github.com/afonsojramos/staged-rs/issues/32)) ([bc378b0](https://github.com/afonsojramos/staged-rs/commit/bc378b058b9b315f7774a3167e0c6d98e35522aa))
+
+
+### Performance Improvements
+
+* **core:** share inputs snapshot, add zero-alloc glob fast path, and stream SHA-256 I/O ([#34](https://github.com/afonsojramos/staged-rs/issues/34)) ([1ac3fa6](https://github.com/afonsojramos/staged-rs/commit/1ac3fa6c436e12f7f8d3b55b73281dba7b0692c7))
+
+
+### Code Refactoring
+
+* **core:** harden public API, caching, lifecycle, and CLI diagnostics ([#37](https://github.com/afonsojramos/staged-rs/issues/37)) ([382ee8a](https://github.com/afonsojramos/staged-rs/commit/382ee8aef80bcb1f9d8ed66ccaad80bb60fa81de))
+* **core:** zero-dep staged-core, typed RunOptions, and unified config validation ([#36](https://github.com/afonsojramos/staged-rs/issues/36)) ([ea4dbb1](https://github.com/afonsojramos/staged-rs/commit/ea4dbb104b1273485407ac79615eb8f5bd9a8073))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.3.2 to 0.4.0
+
 ## [0.3.2](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.3.1...staged-cli-v0.3.2) (2026-12-26)
 
 

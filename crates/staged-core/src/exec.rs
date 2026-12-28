@@ -364,7 +364,7 @@ fn spawn_and_wait_cancellable(
     } = *ctx;
     let bin_dirs = collect_node_modules_bins(cwd, repo_root, Some(canonical_root));
     let (resolved_program, augmented_path) =
-        resolve_program_and_path(&spec.program, &bin_dirs, task_env);
+        resolve_program_and_path(&spec.program, cwd, &bin_dirs, task_env);
 
     let mut cmd = Command::new(&resolved_program);
     cmd.current_dir(cwd)
@@ -713,12 +713,16 @@ pub(crate) fn is_env_key_eq(key: &OsStr, expected_ascii: &str) -> bool {
     }
 }
 
-/// Effective `PATH` after applying `task_env` overrides, plus whether `task_env` touched `PATH`.
-fn effective_path(task_env: &[(OsString, Option<OsString>)]) -> (Option<OsString>, bool) {
+/// Effective value of `key_ascii` after applying `task_env` overrides (last-entry-wins,
+/// case-insensitive on Windows), plus whether `task_env` explicitly touched the key.
+fn effective_env(
+    task_env: &[(OsString, Option<OsString>)],
+    key_ascii: &str,
+) -> (Option<OsString>, bool) {
     let mut overridden = false;
     let mut last: Option<&OsStr> = None;
     for (key, value) in task_env {
-        if is_env_key_eq(key, "PATH") {
+        if is_env_key_eq(key, key_ascii) {
             overridden = true;
             last = value.as_deref();
         }
@@ -726,19 +730,73 @@ fn effective_path(task_env: &[(OsString, Option<OsString>)]) -> (Option<OsString
     if overridden {
         (last.map(OsStr::to_os_string), true)
     } else {
-        (std::env::var_os("PATH"), false)
+        (std::env::var_os(key_ascii), false)
     }
 }
 
-/// Resolve bare program names against `node_modules/.bin` first, then the effective `PATH`
-/// (avoiding `posix_spawnp` ignoring the child's modified `PATH` on Unix, and handling
-/// `.cmd`/`.exe` on Windows) while also returning an augmented `PATH` for child sub-processes.
+/// Split `base_path` into concrete search directories resolved against the task's working
+/// directory `cwd`. Preserves POSIX Unix empty-segment (`:` -> `cwd`) semantics when `base_path`
+/// is non-empty, skips empty segments on Windows (`;;`), and treats completely empty `PATH=""` as
+/// searching no directories.
+fn search_path_dirs(cwd: &Path, base_path: &OsStr) -> Vec<PathBuf> {
+    if base_path.is_empty() {
+        return Vec::new();
+    }
+    let mut dirs = Vec::new();
+    for entry in std::env::split_paths(base_path) {
+        if entry.as_os_str().is_empty() {
+            #[cfg(unix)]
+            dirs.push(cwd.to_path_buf());
+        } else if entry.is_relative() {
+            dirs.push(cwd.join(entry));
+        } else {
+            dirs.push(entry);
+        }
+    }
+    dirs
+}
+
+/// Shared executable lookup used by both command spawning and cache program hashing.
+fn find_program_in_dirs(
+    program: &str,
+    cwd: &Path,
+    bin_dirs: &[PathBuf],
+    base_path: Option<&OsStr>,
+    task_env: &[(OsString, Option<OsString>)],
+) -> Option<PathBuf> {
+    if program.contains('/') || program.contains('\\') {
+        let path = cwd.join(program);
+        let found = path
+            .parent()
+            .zip(path.file_name().and_then(|name| name.to_str()))
+            .and_then(|(dir, name)| find_executable_in_dir(dir, name, task_env));
+        return Some(found.unwrap_or(path));
+    }
+    for dir in bin_dirs {
+        if let Some(found) = find_executable_in_dir(dir, program, task_env) {
+            return Some(found);
+        }
+    }
+    if let Some(existing) = base_path {
+        for dir in search_path_dirs(cwd, existing) {
+            if let Some(found) = find_executable_in_dir(&dir, program, task_env) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve bare program names (and Windows path-qualified commands honoring overridden `PATHEXT`)
+/// against `node_modules/.bin` first, then the effective `PATH` relative to the task's working
+/// directory `cwd`, while returning an augmented `PATH` for child subprocesses.
 fn resolve_program_and_path(
     program: &str,
+    cwd: &Path,
     bin_dirs: &[PathBuf],
     task_env: &[(OsString, Option<OsString>)],
 ) -> (OsString, Option<OsString>) {
-    let (base_path, path_overridden) = effective_path(task_env);
+    let (base_path, path_overridden) = effective_env(task_env, "PATH");
     let augmented_path = if bin_dirs.is_empty() {
         None
     } else {
@@ -751,23 +809,21 @@ fn resolve_program_and_path(
         std::env::join_paths(entries).ok()
     };
 
+    let abs_cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let has_separator = program.contains('/') || program.contains('\\');
     if !has_separator {
-        for dir in bin_dirs {
-            if let Some(found) = find_executable_in_dir(dir, program) {
-                return (found.into_os_string(), augmented_path);
-            }
-        }
-        if (cfg!(windows) || path_overridden)
-            && let Some(ref existing) = base_path
-            && !existing.is_empty()
+        let search_path = (cfg!(windows) || path_overridden)
+            .then_some(base_path.as_deref())
+            .flatten();
+        if let Some(found) =
+            find_program_in_dirs(program, &abs_cwd, bin_dirs, search_path, task_env)
         {
-            for dir in std::env::split_paths(existing).filter(|d| !d.as_os_str().is_empty()) {
-                if let Some(found) = find_executable_in_dir(&dir, program) {
-                    return (found.into_os_string(), augmented_path);
-                }
-            }
+            return (found.into_os_string(), augmented_path);
         }
+    } else if cfg!(windows)
+        && let Some(found) = find_program_in_dirs(program, &abs_cwd, &[], None, task_env)
+    {
+        return (found.into_os_string(), augmented_path);
     }
 
     (OsString::from(program), augmented_path)
@@ -780,30 +836,18 @@ pub(crate) fn program_file(
     repo_root: &Path,
     task_env: &[(OsString, Option<OsString>)],
 ) -> Option<PathBuf> {
-    if program.contains('/') || program.contains('\\') {
-        let path = cwd.join(program);
-        // On Windows this adds the extension.
-        let found = path
-            .parent()
-            .zip(path.file_name().and_then(|name| name.to_str()))
-            .and_then(|(dir, name)| find_executable_in_dir(dir, name));
-        return Some(found.unwrap_or(path));
-    }
-    let (base_path, _) = effective_path(task_env);
-    let path_dirs = base_path
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .filter(|d| !d.as_os_str().is_empty());
-    collect_node_modules_bins(cwd, repo_root, None)
-        .into_iter()
-        .chain(path_dirs)
-        .find_map(|dir| find_executable_in_dir(&dir, program))
+    let abs_cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let (base_path, _) = effective_env(task_env, "PATH");
+    let bin_dirs = collect_node_modules_bins(&abs_cwd, repo_root, None);
+    find_program_in_dirs(program, &abs_cwd, &bin_dirs, base_path.as_deref(), task_env)
 }
 
 #[cfg(unix)]
-fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+fn find_executable_in_dir(
+    dir: &Path,
+    program: &str,
+    _task_env: &[(OsString, Option<OsString>)],
+) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let candidate = dir.join(program);
     let meta = std::fs::metadata(&candidate).ok()?;
@@ -815,9 +859,25 @@ fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
-    let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_owned());
-    let pathext_entries: Vec<&str> = pathext.split(';').filter(|e| !e.is_empty()).collect();
+fn effective_pathext(task_env: &[(OsString, Option<OsString>)]) -> Vec<String> {
+    let raw = effective_env(task_env, "PATHEXT")
+        .0
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_owned());
+    raw.split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(windows)]
+fn find_executable_in_dir(
+    dir: &Path,
+    program: &str,
+    task_env: &[(OsString, Option<OsString>)],
+) -> Option<PathBuf> {
+    let pathext_entries = effective_pathext(task_env);
     // npm installs an extensionless POSIX shell script (e.g. `node_modules/.bin/eslint`) beside
     // `eslint.cmd`. Prefer runnable `PATHEXT` entries unless `program` already carries one.
     let program_has_pathext = Path::new(program).extension().is_some_and(|ext| {
@@ -842,7 +902,11 @@ fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn find_executable_in_dir(dir: &Path, program: &str) -> Option<PathBuf> {
+fn find_executable_in_dir(
+    dir: &Path,
+    program: &str,
+    _task_env: &[(OsString, Option<OsString>)],
+) -> Option<PathBuf> {
     let candidate = dir.join(program);
     candidate.is_file().then_some(candidate)
 }
@@ -1035,7 +1099,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("my-tool"), "#!/bin/sh\nexit 1\n").unwrap();
         std::fs::write(dir.join("my-tool.cmd"), "@ECHO OFF\r\n").unwrap();
-        let found = find_executable_in_dir(&dir, "my-tool").expect("should find .cmd");
+        let found = find_executable_in_dir(&dir, "my-tool", &[]).expect("should find .cmd");
         assert!(
             found
                 .file_name()
@@ -1045,6 +1109,72 @@ mod tests {
             "expected my-tool.cmd, got {}",
             found.display()
         );
+        // Reversed PATHEXT override in `task_env` must win over the host default order.
+        std::fs::write(dir.join("my-tool.exe"), "MZ").unwrap();
+        let cmd_first = vec![(OsString::from("pathext"), Some(OsString::from(".CMD;.EXE")))];
+        let found_cmd =
+            find_executable_in_dir(&dir, "my-tool", &cmd_first).expect("should honor PATHEXT");
+        assert!(
+            found_cmd
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("my-tool.cmd"),
+            "expected my-tool.cmd with reversed PATHEXT, got {}",
+            found_cmd.display()
+        );
+        let exe_first = vec![(OsString::from("PATHEXT"), Some(OsString::from(".EXE;.CMD")))];
+        let found_exe =
+            find_executable_in_dir(&dir, "my-tool", &exe_first).expect("should honor PATHEXT");
+        assert!(
+            found_exe
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case("my-tool.exe"),
+            "expected my-tool.exe with .EXE;.CMD PATHEXT, got {}",
+            found_exe.display()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_and_empty_path_entries_resolve_against_task_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("staged-rel-path-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pkg = dir.join("pkg");
+        let pkg_bin = pkg.join("bin");
+        std::fs::create_dir_all(&pkg_bin).unwrap();
+        let rel_tool = pkg_bin.join("my-local-tool");
+        std::fs::write(&rel_tool, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&rel_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd_tool = pkg.join("cwd-only-tool");
+        std::fs::write(&cwd_tool, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cwd_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rel_env = vec![(OsString::from("PATH"), Some(OsString::from("bin:/usr/bin")))];
+        let (spawned, _) = resolve_program_and_path("my-local-tool", &pkg, &[], &rel_env);
+        assert_eq!(PathBuf::from(&spawned), rel_tool);
+        assert_eq!(
+            program_file("my-local-tool", &pkg, &dir, &rel_env).as_deref(),
+            Some(rel_tool.as_path())
+        );
+
+        let empty_seg_env = vec![(OsString::from("PATH"), Some(OsString::from(":/usr/bin")))];
+        let (spawned_cwd, _) = resolve_program_and_path("cwd-only-tool", &pkg, &[], &empty_seg_env);
+        assert_eq!(PathBuf::from(&spawned_cwd), cwd_tool);
+        assert_eq!(
+            program_file("cwd-only-tool", &pkg, &dir, &empty_seg_env).as_deref(),
+            Some(cwd_tool.as_path())
+        );
+
+        // Completely empty PATH="" must not fall back to cwd.
+        let empty_path = vec![(OsString::from("PATH"), Some(OsString::from("")))];
+        assert_eq!(program_file("cwd-only-tool", &pkg, &dir, &empty_path), None);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

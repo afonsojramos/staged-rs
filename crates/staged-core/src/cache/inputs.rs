@@ -434,6 +434,9 @@ impl<'a> InputsCache<'a> {
             match &pattern.kind {
                 // Any directory on the way can be a link that leads back to a hidden file.
                 Kind::Outside(_) if !hidden.is_empty() => return Err(NoDigest::BlockedByHidden),
+                Kind::Outside(file) if !file.is_absolute() => {
+                    return because(format!("`{text}` cannot be resolved to an absolute path"));
+                }
                 Kind::Outside(file) if file.is_dir() => {
                     return because(format!("`{text}` is a directory outside the repository"));
                 }

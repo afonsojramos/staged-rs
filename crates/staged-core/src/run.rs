@@ -760,7 +760,10 @@ impl Run<'_> {
         hidden: &[String],
         resolver_guard: &mut ResolverGuard<'_>,
     ) -> Result<ImpureResolve, ResolveError> {
-        session.watch_resolver(self.options.change_policy.fails_on_changes());
+        session.watch_resolver(
+            self.options.change_policy.fails_on_changes(),
+            self.options.change_policy.fails_on_staged_changes(),
+        );
         let resolved = self.resolver.resolve(&self.context(session, hidden));
         if self.cancel.is_cancelled() {
             resolver_guard.finish_ignored();
@@ -1047,10 +1050,23 @@ impl Run<'_> {
         }
 
         if checks_changes {
-            let refused = if options.change_policy.fails_on_staged_changes() {
-                changes.paths()
+            let unstaged: Vec<String> = if phase == EndPhase::AllCached {
+                // On an all-cached run no task executed; exclude files that already held their
+                // exact on-disk content before `resolve()` (such as a concurrent save to a hidden
+                // file during `UnstagedHidden`) so `settle()` merges them instead of refusing.
+                changes
+                    .unstaged
+                    .iter()
+                    .filter(|path| !session.is_unchanged_pre_resolve_save(path))
+                    .cloned()
+                    .collect()
             } else {
-                session.part_of_commit(&changes.unstaged, targeted)
+                changes.unstaged.clone()
+            };
+            let refused = if options.change_policy.fails_on_staged_changes() {
+                changes.paths_with_unstaged(&unstaged)
+            } else {
+                session.part_of_commit(&unstaged, targeted)
             };
             if !refused.is_empty() {
                 ended.modified_files = refused;

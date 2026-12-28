@@ -416,9 +416,11 @@ pub trait CommandResolver: Send + Sync {
 
     /// Called whenever [`Self::started`] ran, before the run keeps or undoes changes and before
     /// releasing the worktree lock (including on zero staged files, inspection errors, panics, and
-    /// [`crate::plan()`]). `succeeded` is `true` only when the run (or plan) completed without
-    /// failure or cancellation. A resolver that runs code of the user must shut it down here so
-    /// nothing writes after rollback. An error fails the run.
+    /// [`crate::plan()`]). `succeeded` reflects whether resolution and task execution succeeded up
+    /// to resolver teardown (before post-teardown settlement checks such as `ChangePolicy`,
+    /// empty-commit rejection, merge conflicts, or a discarded index). Callers that need the final
+    /// run status should inspect [`crate::RunOutcome::status`]. A resolver that runs code of the
+    /// user must shut it down here so nothing writes after rollback. An error fails the run.
     ///
     /// Stateful resolvers that retain per-run state (such as a child worker process) should either
     /// reset in `finished` or be constructed fresh per [`crate::run()`] / [`crate::plan()`] call.

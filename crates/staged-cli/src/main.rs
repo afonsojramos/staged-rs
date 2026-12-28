@@ -418,34 +418,32 @@ fn main() -> ExitCode {
         colors_enabled()
     };
 
+    if !cli.dry_run && !stash {
+        let reason = if has_diff {
+            "--diff"
+        } else if cli.all {
+            "--all"
+        } else {
+            "--no-stash"
+        };
+        reporter::warn(
+            cli.quiet,
+            format_args!(
+                "⚠ Skipping backup because `{reason}` was used. This might result in data loss."
+            ),
+        );
+    }
     if cli.cache && (cli.all || has_diff) {
         reporter::warn(
             cli.quiet,
             "⚠ With `--all` or `--diff`, only rules with `inputs` are skipped, also with `--cache`.",
         );
     }
-    if !cli.dry_run {
-        if !stash {
-            let reason = if has_diff {
-                "--diff"
-            } else if cli.all {
-                "--all"
-            } else {
-                "--no-stash"
-            };
-            reporter::warn(
-                cli.quiet,
-                format_args!(
-                    "⚠ Skipping backup because `{reason}` was used. This might result in data loss."
-                ),
-            );
-        }
-        if cli.no_hide_partially_staged && !cli.hide_unstaged && !cli.hide_all {
-            reporter::warn(
-                cli.quiet,
-                "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used.",
-            );
-        }
+    if !cli.dry_run && cli.no_hide_partially_staged && !cli.hide_unstaged && !cli.hide_all {
+        reporter::warn(
+            cli.quiet,
+            "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used.",
+        );
     }
 
     let selection = if cli.all {

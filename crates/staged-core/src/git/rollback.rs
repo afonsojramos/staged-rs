@@ -110,8 +110,15 @@ impl GitSession {
                 }
             }
             let deleted: HashSet<&String> = self.snapshot.status.worktree_deleted.iter().collect();
-            to_restore.retain(|path| !deleted.contains(path));
-            unsure.retain(|path| !deleted.contains(path));
+            let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
+            // Preserve unhidden tracked files saved concurrently before an impure resolver ran
+            // (for example during `BackupCreated`) if neither the resolver nor any task touched
+            // them since.
+            let keep_pre_resolve = |path: &String| {
+                !hidden.contains(path.as_str()) && self.is_unchanged_pre_resolve_save(path)
+            };
+            to_restore.retain(|path| !deleted.contains(path) && !keep_pre_resolve(path));
+            unsure.retain(|path| !deleted.contains(path) && !keep_pre_resolve(path));
 
             // When a signal hits the whole process group, Git deletes its temporary index before this
             // rollback runs. No commit is left that needs it, so restore only the working tree.

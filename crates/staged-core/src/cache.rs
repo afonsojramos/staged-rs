@@ -665,10 +665,9 @@ fn command(
     digest.field([u8::from(spec.append_files)]);
     let cwd = std::path::absolute(command_cwd(spec, repo_root, default_cwd)).ok()?;
     digest.field(cwd.as_os_str().as_encoded_bytes());
-    if let Some(program) = program_file(&spec.program, &cwd, repo_root, task_env) {
-        digest.field(program.as_os_str().as_encoded_bytes());
-        digest.stat(fs::metadata(&program).ok().as_ref());
-    }
+    let program = program_file(&spec.program, &cwd, repo_root, task_env)?;
+    digest.field(program.as_os_str().as_encoded_bytes());
+    digest.stat(fs::metadata(&program).ok().as_ref());
     Some(())
 }
 

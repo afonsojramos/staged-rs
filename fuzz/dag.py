@@ -621,13 +621,26 @@ class Repo:
             if "check_b" in (skips & control_failures) and (
                 code == 0 or "--continue-on-error" in flags
             ):
-                return self.problem(
-                    number,
-                    "skipped failing check_b despite undeclared side-effect write",
-                    flags,
-                    output,
-                    control_output,
+                # `side_fx` writes `BAD_GEN` only when `MAKE_BAD` is in `src/trigger.txt`;
+                # otherwise it repairs `shared/gen.ts` to `OK_GEN`, so running `side_fx` before
+                # `check_b`'s late check can legitimately clean a staged `BAD` edit that failed
+                # in serial declaration order. Re-run `check_b` against the final `self.dir` state
+                # to verify whether skipping `check_b` actually missed a failure.
+                env = dict(os.environ, DAG_FUZZ_ROOT=str(self.dir))
+                probe = subprocess.run(
+                    [sys.executable, SCRIPT, "--worker", "check_b"],
+                    cwd=self.dir,
+                    env=env,
+                    capture_output=True,
                 )
+                if probe.returncode != 0:
+                    return self.problem(
+                        number,
+                        "skipped failing check_b despite undeclared side-effect write",
+                        flags,
+                        output,
+                        control_output,
+                    )
             return None
 
         # Invariant 2 (Exit parity): deterministic runs must agree on pass/fail exit code.

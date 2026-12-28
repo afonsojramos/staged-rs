@@ -569,19 +569,47 @@ fn escape_brackets(text: &str) -> String {
 }
 
 /// Normalize `(repo_root, dir)` into matching clean paths with no embedded `..` components.
-/// Uses `fs::canonicalize` only when both paths resolve on disk so symlink differences (such as
-/// macOS `/var` vs `/private/var`) stay aligned; otherwise normalizes lexically.
+/// Uses `fs::canonicalize` directly when both exist (preserving real symlinks), otherwise anchors
+/// both paths to the same absolute coordinate system, strips Windows verbatim prefixes, cleans
+/// lexically, and re-attempts canonicalization if both normalized paths now exist on disk.
 fn normalize_pair(repo_root: &Path, dir: &Path) -> (PathBuf, PathBuf) {
     if let (Ok(canon_root), Ok(canon_dir)) =
         (std::fs::canonicalize(repo_root), std::fs::canonicalize(dir))
     {
-        (
+        return (
             strip_windows_verbatim_prefix(&canon_root),
             strip_windows_verbatim_prefix(&canon_dir),
-        )
-    } else {
-        (normalize_lexical(repo_root), normalize_lexical(dir))
+        );
     }
+    let anchor = |path: &Path| {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let cleaned = normalize_lexical(&strip_windows_verbatim_prefix(&abs));
+        canonicalize_best_effort(&cleaned)
+    };
+    (anchor(repo_root), anchor(dir))
+}
+
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return strip_windows_verbatim_prefix(&canon);
+    }
+    let mut missing_tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        missing_tail.push(name.to_os_string());
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = strip_windows_verbatim_prefix(&canon_parent);
+            for part in missing_tail.into_iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
 }
 
 fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
@@ -603,11 +631,15 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
                     out.push(comp);
                 }
-            }
+            },
             other => out.push(other),
         }
     }
@@ -1043,5 +1075,41 @@ mod tests {
                 .contains("more than one file outside the repository"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn normalize_lexical_preserves_consecutive_parent_dirs_and_anchors_missing_segments() {
+        assert_eq!(
+            normalize_lexical(Path::new("../../missing")),
+            PathBuf::from("../../missing")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("/a/../../b")),
+            PathBuf::from("/b")
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "staged-inputs-missing-segment-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let missing_parent = base.join("missing").join("..");
+
+        let parsed =
+            Inputs::parse(&repo, &missing_parent, vec!["./shared.json".into()], false).unwrap();
+        let expected_outside = canonicalize_best_effort(&base).join("shared.json");
+        assert!(
+            matches!(&parsed.include[0].kind, Kind::Outside(p) if p.is_absolute() && p == &expected_outside),
+            "expected absolute outside path {expected_outside:?}, got {:?}",
+            parsed.include[0].kind
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

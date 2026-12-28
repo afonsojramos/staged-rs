@@ -27,11 +27,14 @@ impl TaskChanges {
         self.unstaged.is_empty() && self.index.is_empty()
     }
 
-    /// Every path that is not as it was, on disk or in the index.
-    pub fn paths(&self) -> Vec<String> {
-        let unstaged: HashSet<&String> = self.unstaged.iter().collect();
-        let staged = self.index.iter().filter(|path| !unstaged.contains(path));
-        self.unstaged.iter().chain(staged).cloned().collect()
+    /// Combine a filtered `unstaged` list with any index changes, without duplicates.
+    pub fn paths_with_unstaged(&self, unstaged: &[String]) -> Vec<String> {
+        let unstaged_set: HashSet<&String> = unstaged.iter().collect();
+        let staged = self
+            .index
+            .iter()
+            .filter(|path| !unstaged_set.contains(path));
+        unstaged.iter().chain(staged).cloned().collect()
     }
 
     /// Every tracked file that is not as it was.
@@ -55,8 +58,14 @@ pub(super) struct ResolverWatch {
     pub(super) edits: Vec<(String, Option<Fingerprint>)>,
     /// Tracked files that already differed from the index right before the resolver ran, with
     /// their pre-resolve fingerprints. Used when `changes_count` is true to distinguish pre-resolve
-    /// concurrent saves (for example during `BackupCreated`) from files modified by resolver code.
+    /// concurrent saves (for example during `BackupCreated` or `UnstagedHidden`) from files
+    /// modified by resolver code, and to preserve unhidden pre-resolve saves during rollback.
     pre_resolve_dirty: Option<HashMap<String, Option<Fingerprint>>>,
+    /// Pre-resolve index tree and checksum captured when staged changes count (`FailOnAny`) so
+    /// edits that resolver code stages itself (for example `git add`) are detected even when all
+    /// tasks hit the cache.
+    pre_resolve_index_tree: Option<String>,
+    pre_resolve_index_checksum: Option<Vec<u8>>,
     changes_count: bool,
 }
 
@@ -72,7 +81,16 @@ impl GitSession {
         &mut self,
         record_index: bool,
     ) -> Result<(), GitError> {
-        self.baseline.index_tree = match self.backup() {
+        let pre_resolve_index = record_index
+            .then(|| {
+                self.baseline
+                    .resolver
+                    .as_ref()
+                    .and_then(|watch| watch.pre_resolve_index_tree.clone())
+            })
+            .flatten();
+        let has_pre_resolve_index = pre_resolve_index.is_some();
+        self.baseline.index_tree = pre_resolve_index.or_else(|| match self.backup() {
             Some(backup) => Some(backup.orig_index_tree.clone()),
             // Fails for an index with conflicts, which only `--diff` accepts.
             None if record_index
@@ -82,7 +100,7 @@ impl GitSession {
                 self.write_tree().ok()
             }
             None => None,
-        };
+        });
         let before = self.worktree_changes()?;
         let mut map = HashMap::with_capacity(before.len());
         let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
@@ -113,8 +131,18 @@ impl GitSession {
             map.insert(path, fingerprint);
         }
         self.baseline.fingerprints = Some(map);
-        // Last, because `git diff` can write the index to remember what it found on disk.
-        self.baseline.index_checksum = index_checksum(&self.snapshot.index_file);
+        // When `record_index` captured the index before an impure resolver ran, keep the
+        // pre-resolve checksum so resolver `git add` changes never get masked by the checksum
+        // shortcut in `index_changes()`. Otherwise take it last because `git diff` can refresh
+        // the index stat cache.
+        self.baseline.index_checksum = if has_pre_resolve_index {
+            self.baseline
+                .resolver
+                .as_ref()
+                .and_then(|watch| watch.pre_resolve_index_checksum.clone())
+        } else {
+            index_checksum(&self.snapshot.index_file)
+        };
         Ok(())
     }
 
@@ -132,8 +160,9 @@ impl GitSession {
     }
 
     /// Remember the unstaged edits that are not hidden, before code of a resolver runs. With
-    /// `changes_count`, the files that it changes count as changed by the tasks.
-    pub(crate) fn watch_resolver(&mut self, changes_count: bool) {
+    /// `changes_count`, the files that it changes count as changed by the tasks; with
+    /// `record_index`, index mutations (such as `git add`) made by resolver code are tracked too.
+    pub(crate) fn watch_resolver(&mut self, changes_count: bool, record_index: bool) {
         let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
         let edits = self.snapshot.status.unstaged_tracked.iter();
         let edits = edits.filter(|path| !hidden.contains(path.as_str()));
@@ -154,9 +183,24 @@ impl GitSession {
                 })
             })
             .flatten();
+        let (pre_resolve_index_tree, pre_resolve_index_checksum) = if changes_count && record_index
+        {
+            let tree = self
+                .backup()
+                .map(|backup| backup.orig_index_tree.clone())
+                .or_else(|| self.write_tree().ok());
+            // Capture the checksum AFTER `worktree_changes()` above so any stat refresh during
+            // `watch_resolver` is already reflected in the baseline checksum.
+            let checksum = index_checksum(&self.snapshot.index_file);
+            (tree, checksum)
+        } else {
+            (None, None)
+        };
         self.baseline.resolver = Some(ResolverWatch {
             edits: edits.collect(),
             pre_resolve_dirty,
+            pre_resolve_index_tree,
+            pre_resolve_index_checksum,
             changes_count,
         });
     }
@@ -167,6 +211,24 @@ impl GitSession {
             .resolver
             .as_ref()
             .is_some_and(|watch| watch.changes_count)
+    }
+
+    /// Whether `path` already had its exact current on-disk content right before an impure
+    /// resolver ran (for example a concurrent save made during `BackupCreated` or
+    /// `UnstagedHidden`).
+    pub(crate) fn is_unchanged_pre_resolve_save(&self, path: &str) -> bool {
+        let Some(pre_resolve) = self
+            .baseline
+            .resolver
+            .as_ref()
+            .and_then(|watch| watch.pre_resolve_dirty.as_ref())
+        else {
+            return false;
+        };
+        let Some(before) = pre_resolve.get(path) else {
+            return false;
+        };
+        *before == file_fingerprint(&self.snapshot.repo_root.join(path))
     }
 
     /// Files with unstaged edits that changed since [`Self::watch_resolver`].

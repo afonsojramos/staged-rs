@@ -9,9 +9,8 @@
 //! - A pattern that cannot be split into directories is an error in the config.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use crate::git::inspect::relative_slash_path;
 use crate::glob::{GlobError, GlobPattern};
 use crate::resolver::ResolveError;
 
@@ -19,7 +18,10 @@ use crate::resolver::ResolveError;
 /// them changes; see [`CacheMode::Inputs`](crate::CacheMode::Inputs).
 #[derive(Debug, Clone)]
 pub struct Inputs {
-    /// Directory that the patterns are relative to.
+    /// Clean absolute repository root matching [`Self::dir`]'s path form.
+    pub(crate) repo_root: PathBuf,
+    /// Clean absolute directory that the patterns are relative to (may be outside `repo_root`,
+    /// for example when a submodule uses a parent repository's config).
     pub(crate) dir: PathBuf,
     pub(crate) include: Vec<InputPattern>,
     pub(crate) exclude: Vec<InputPattern>,
@@ -109,10 +111,10 @@ impl Inputs {
         patterns: Vec<String>,
         ignore_case: bool,
     ) -> Result<Self, ResolveError> {
-        let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
-        let dir_in_repo = relative_slash_path(&canonical(dir), &canonical(repo_root));
+        let (norm_root, norm_dir) = normalize_pair(repo_root, dir);
         let mut inputs = Self {
-            dir: repo_root.join(&dir_in_repo),
+            repo_root: norm_root,
+            dir: norm_dir,
             include: Vec::new(),
             exclude: Vec::new(),
         };
@@ -129,7 +131,7 @@ impl Inputs {
                 ignore_case: ignore_case && !is_exception,
             };
             let pattern = exception.as_deref().unwrap_or(&text);
-            let kind = Kind::parse(repo_root, &inputs.dir, pattern, reading)
+            let kind = Kind::parse(&inputs.repo_root, &inputs.dir, pattern, reading)
                 .map_err(|reason| invalid(&text, &reason))?;
             let list = if is_exception {
                 &mut inputs.exclude
@@ -215,7 +217,18 @@ impl Kind {
         }
         let Some(base) = repo_path(&path, repo_root) else {
             return match rest {
-                [name] if !name.contains(SPECIAL_CHARACTERS) => Ok(Self::Outside(path.join(name))),
+                [name] if !name.contains(SPECIAL_CHARACTERS) => {
+                    let joined = path.join(name);
+                    if let Some(base) = repo_path(&joined, repo_root) {
+                        Ok(Self::Inside(InputGlob {
+                            base,
+                            rest: None,
+                            ignore_case: reading.ignore_case,
+                        }))
+                    } else {
+                        Ok(Self::Outside(joined))
+                    }
+                }
                 _ => Err("it selects more than one file outside the repository".into()),
             };
         };
@@ -555,13 +568,63 @@ fn escape_brackets(text: &str) -> String {
     escaped
 }
 
+/// Normalize `(repo_root, dir)` into matching clean paths with no embedded `..` components.
+/// Uses `fs::canonicalize` only when both paths resolve on disk so symlink differences (such as
+/// macOS `/var` vs `/private/var`) stay aligned; otherwise normalizes lexically.
+fn normalize_pair(repo_root: &Path, dir: &Path) -> (PathBuf, PathBuf) {
+    if let (Ok(canon_root), Ok(canon_dir)) =
+        (std::fs::canonicalize(repo_root), std::fs::canonicalize(dir))
+    {
+        (
+            strip_windows_verbatim_prefix(&canon_root),
+            strip_windows_verbatim_prefix(&canon_dir),
+        )
+    } else {
+        (normalize_lexical(repo_root), normalize_lexical(dir))
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(plain) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(plain);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// `path` relative to the repository root, or `None` when it is outside.
 pub(crate) fn repo_path(path: &Path, repo_root: &Path) -> Option<String> {
     let rest = path.strip_prefix(repo_root).ok()?;
-    let names: Vec<Cow<'_, str>> = rest
-        .components()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .collect();
+    let mut names: Vec<Cow<'_, str>> = Vec::new();
+    for part in rest.components() {
+        match part {
+            Component::Normal(s) => names.push(s.to_string_lossy()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
     Some(names.join("/"))
 }
 
@@ -940,5 +1003,45 @@ mod tests {
                 "{pattern} ignored: {dir}"
             );
         }
+    }
+
+    #[test]
+    fn config_above_repo_root_normalizes_inside_and_outside_paths_accurately() {
+        let root = Path::new("/workspace/parent/sub");
+        let parent = Path::new("/workspace/parent");
+
+        // Pattern entering the repository from a parent config matches files inside `sub`.
+        let sub_file = Inputs::parse(root, parent, vec!["sub/src/a.ts".into()], false).unwrap();
+        assert!(sub_file.covers("src/a.ts"));
+        assert!(!sub_file.covers("src/b.ts"));
+
+        // Naming the repo directory itself covers everything inside it.
+        let whole_sub = Inputs::parse(root, parent, vec!["sub".into()], false).unwrap();
+        assert!(whole_sub.covers("src/a.ts"));
+        assert!(whole_sub.covers("a.ts"));
+
+        // A single sibling file next to the parent config is Outside, never Inside.
+        let sibling =
+            Inputs::parse(root, parent, vec!["parent_shared.json".into()], false).unwrap();
+        assert!(
+            matches!(&sibling.include[0].kind, Kind::Outside(p) if p == Path::new("/workspace/parent/parent_shared.json"))
+        );
+        assert!(!sibling.covers("parent_shared.json"));
+
+        // `../a.ts` from `/workspace/parent` points to `/workspace/a.ts`, NEVER wrapping back
+        // into `/workspace/parent/sub/a.ts`.
+        let above_parent = Inputs::parse(root, parent, vec!["../a.ts".into()], false).unwrap();
+        assert!(
+            matches!(&above_parent.include[0].kind, Kind::Outside(p) if p == Path::new("/workspace/a.ts"))
+        );
+        assert!(!above_parent.covers("a.ts"));
+
+        // Multi-file wildcards outside the repo are rejected.
+        let err = Inputs::parse(root, parent, vec!["*.ts".into()], false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("more than one file outside the repository"),
+            "{err}"
+        );
     }
 }

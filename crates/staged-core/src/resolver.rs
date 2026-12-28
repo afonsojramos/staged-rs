@@ -343,9 +343,20 @@ pub struct ResolvedTask {
 impl ResolvedTask {
     /// A task that says nothing about what it does to `files`, like a lint-staged rule.
     pub fn new(label: impl Into<String>, steps: Vec<Vec<TaskAction>>, files: Vec<String>) -> Self {
+        let access = Access::guess(&steps, &files);
+        Self::with_access(label, steps, files, access)
+    }
+
+    /// A task with an explicit [`Access`] declaration (avoids guessing from command strings).
+    pub fn with_access(
+        label: impl Into<String>,
+        steps: Vec<Vec<TaskAction>>,
+        files: Vec<String>,
+        access: Access,
+    ) -> Self {
         Self {
             label: label.into(),
-            access: Access::guess(&steps, &files),
+            access,
             steps,
             files,
             inputs: None,
@@ -450,10 +461,10 @@ impl StaticRule {
             .iter()
             .map(|step| step.iter().cloned().map(TaskAction::Command).collect())
             .collect();
-        let mut task = ResolvedTask::new(self.label.clone(), steps, files);
-        if let Some(access) = self.access {
-            task.access = access;
-        }
+        let mut task = match self.access {
+            Some(access) => ResolvedTask::with_access(self.label.clone(), steps, files, access),
+            None => ResolvedTask::new(self.label.clone(), steps, files),
+        };
         if !self.inputs.is_empty() {
             task.inputs = Some(Inputs::new(repo_root, dir, self.inputs.clone())?);
         }

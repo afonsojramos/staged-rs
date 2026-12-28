@@ -1020,10 +1020,10 @@ impl LoadedJsConfig {
             return Ok(None);
         }
         let rule = &self.rules[index];
-        let mut task = ResolvedTask::new(rule.label.clone(), steps, files);
-        if let Some(access) = rule.access {
-            task.access = access;
-        }
+        let mut task = match rule.access {
+            Some(access) => ResolvedTask::with_access(rule.label.clone(), steps, files, access),
+            None => ResolvedTask::new(rule.label.clone(), steps, files),
+        };
         if !rule.inputs.is_empty() {
             let dir = dir.unwrap_or(ctx.cwd);
             task.inputs = Some(Inputs::new(ctx.repo_root, dir, rule.inputs.clone())?);

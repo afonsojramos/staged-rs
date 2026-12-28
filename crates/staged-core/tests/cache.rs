@@ -2432,3 +2432,250 @@ fn backup_created_and_command_finished_edits_cannot_poison_inputs_cache() {
     );
     assert_eq!(fx.runs("validate"), 2);
 }
+
+#[test]
+fn parent_dir_config_inputs_resolve_inside_and_outside_repo_soundly() {
+    struct ParentResolver {
+        config_dir: PathBuf,
+        inputs: Vec<String>,
+    }
+    impl CommandResolver for ParentResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let mut task = ResolvedTask::with_access(
+                "chk",
+                vec![vec![TaskAction::Command(CommandSpec::new("true", vec![]))]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                &self.config_dir,
+                self.inputs.clone(),
+            )?);
+            Ok(vec![task])
+        }
+    }
+
+    let parent = std::env::temp_dir().join(format!("staged-parent-inputs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&parent);
+    let sub = parent.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&sub)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "user.email", "t@e.com"]);
+    run_git(&["config", "commit.gpgsign", "false"]);
+    fs::write(parent.join("shared.json"), "{\"v\":1}\n").unwrap();
+    fs::write(sub.join("a.ts"), "v1\n").unwrap();
+    run_git(&["add", "a.ts"]);
+    run_git(&["commit", "-m", "init"]);
+    fs::write(sub.join("a.ts"), "v2\n").unwrap();
+    run_git(&["add", "a.ts"]);
+
+    let options = RunOptions::new(&sub).with_cache(CacheMode::Inputs);
+    let resolver = ParentResolver {
+        config_dir: parent.clone(),
+        inputs: vec!["sub/a.ts".into(), "shared.json".into()],
+    };
+
+    // Run 1 misses and caches; Run 2 hits cache.
+    let r1 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(r1.status, RunStatus::Success);
+    assert_eq!(cached(&r1), [false]);
+    let r2 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(r2.status, RunStatus::Success);
+    assert_eq!(cached(&r2), [true]);
+
+    // Modifying `shared.json` outside `sub` invalidates the cache.
+    fs::write(parent.join("shared.json"), "{\"v\":2}\n").unwrap();
+    let r3 = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(r3.status, RunStatus::Success);
+    assert_eq!(cached(&r3), [false]);
+
+    // `../a.ts` from `parent` refers to `<parent>/../a.ts` (missing), NOT `sub/a.ts`.
+    let bad_resolver = ParentResolver {
+        config_dir: parent.clone(),
+        inputs: vec!["../a.ts".into()],
+    };
+    let plan = staged_core::plan(&options, &bad_resolver, &CancelToken::new()).unwrap();
+    assert!(
+        matches!(
+            &plan.tasks[0].cache_status,
+            staged_core::CacheStatus::Unusable(reason) if reason.contains("matches no file")
+        ),
+        "unexpected cache_status: {:?}",
+        plan.tasks[0].cache_status
+    );
+
+    let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn impure_cache_hit_enforces_change_policy_on_resolver_mutations_but_allows_pre_resolve_saves() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct MutatingImpureResolver {
+        cmd: String,
+        mutate_other: AtomicBool,
+    }
+    impl CommandResolver for MutatingImpureResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            if self.mutate_other.load(Ordering::Acquire) {
+                fs::write(ctx.repo_root.join("other.ts"), "MUTATED_BY_RESOLVER\n").unwrap();
+            }
+            let mut task = ResolvedTask::with_access(
+                "check",
+                vec![vec![TaskAction::Command(
+                    CommandSpec::parse_command_string(&self.cmd).unwrap(),
+                )]],
+                vec!["a.ts".to_owned()],
+                Access::Reads,
+            );
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.ts".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+    struct PreResolveSave(PathBuf);
+    impl EventSink for PreResolveSave {
+        fn on_event(&self, event: Event<'_>) {
+            if matches!(event, Event::BackupCreated { .. }) {
+                fs::write(self.0.join("notes.md"), "saved-before-resolve\n").unwrap();
+            }
+        }
+    }
+
+    let fx = Fixture::new("impure-cached-check-policy");
+    fx.write("a.ts", "v1\n");
+    fx.write("other.ts", "clean\n");
+    fx.write("notes.md", "original\n");
+    fx.commit(&["a.ts", "other.ts", "notes.md"]);
+    fx.write("a.ts", "v2\n");
+    fx.git(&["add", "a.ts"]);
+
+    let check = fx.tool("impure_policy_chk", "true");
+    let resolver = MutatingImpureResolver {
+        cmd: check,
+        mutate_other: AtomicBool::new(false),
+    };
+    let options = RunOptions::new(&fx.root)
+        .with_cache(CacheMode::Inputs)
+        .with_change_policy(ChangePolicy::FailOnAny);
+
+    // Run 1 warms the cache under --check.
+    let first = staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(first.status, RunStatus::Success);
+    assert_eq!(fx.runs("impure_policy_chk"), 1);
+
+    // Run 2 hits cache while the resolver mutates `other.ts`: must fail and roll back `other.ts`.
+    resolver.mutate_other.store(true, Ordering::Release);
+    let second =
+        staged_core::run(&options, &resolver, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(second.status, RunStatus::FailedOnChanges);
+    assert_eq!(second.modified_files, ["other.ts"]);
+    assert_eq!(fx.runs("impure_policy_chk"), 1);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("other.ts")).unwrap(),
+        "clean\n"
+    );
+
+    // Run 3: a concurrent save to `notes.md` during `BackupCreated` (before resolve) with a
+    // clean resolver must still pass and keep `notes.md` intact.
+    resolver.mutate_other.store(false, Ordering::Release);
+    let third = staged_core::run(
+        &options,
+        &resolver,
+        &PreResolveSave(fx.root.clone()),
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(third.status, RunStatus::Success);
+    assert_eq!(
+        fs::read_to_string(fx.root.join("notes.md")).unwrap(),
+        "saved-before-resolve\n"
+    );
+}
+
+#[test]
+fn callback_with_inputs_reports_unusable_in_run_and_plan() {
+    struct OkCallback;
+    impl TaskCallback for OkCallback {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
+            CallbackResult {
+                success: true,
+                output: String::new(),
+            }
+        }
+    }
+    struct CallbackWithInputs;
+    impl CommandResolver for CallbackWithInputs {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let steps = vec![vec![TaskAction::Callback {
+                title: "js-check".into(),
+                cwd: None,
+                callback: Arc::new(OkCallback),
+            }]];
+            let mut task =
+                ResolvedTask::with_access("cb", steps, vec!["a.txt".to_owned()], Access::Reads);
+            task.inputs = Some(staged_core::Inputs::new(
+                ctx.repo_root,
+                ctx.cwd,
+                vec!["a.txt".to_owned()],
+            )?);
+            Ok(vec![task])
+        }
+    }
+    #[derive(Default)]
+    struct UnusableSink(Mutex<Vec<String>>);
+    impl EventSink for UnusableSink {
+        fn on_event(&self, event: Event<'_>) {
+            if let Event::InputsUnusable { reason, .. } = event {
+                self.0.lock().unwrap().push(reason.to_owned());
+            }
+        }
+    }
+
+    let fx = Fixture::new("callback-inputs-unusable");
+    let options = RunOptions::new(&fx.root).with_cache(CacheMode::Inputs);
+    let plan = staged_core::plan(&options, &CallbackWithInputs, &CancelToken::new()).unwrap();
+    assert!(
+        matches!(
+            &plan.tasks[0].cache_status,
+            staged_core::CacheStatus::Unusable(reason) if reason.contains("callback")
+        ),
+        "expected Unusable, got {:?}",
+        plan.tasks[0].cache_status
+    );
+
+    let sink = UnusableSink::default();
+    let outcome =
+        staged_core::run(&options, &CallbackWithInputs, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(cached(&outcome), [false]);
+    assert!(
+        sink.0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|reason| reason.contains("callback")),
+        "expected Event::InputsUnusable, got {:?}",
+        sink.0.lock().unwrap()
+    );
+}

@@ -940,6 +940,9 @@ impl Run<'_> {
         let &Self { options, sink, .. } = self;
         let mut ended = Ended::default();
 
+        let resolver_watched = session.resolver_watched_changes();
+        let checks_changes =
+            passed && options.change_policy.fails_on_changes() && (ran_tasks || resolver_watched);
         let mut changes = TaskChanges::default();
         if ran_tasks && (passed || fate == Fate::Staged) {
             sink.on_event(Event::ApplyingChanges {
@@ -947,11 +950,11 @@ impl Run<'_> {
             });
             changes = session.task_changes()?;
             ended.modified_files = session.part_of_commit(&changes.files(), targeted);
-        } else if fate == Fate::Kept && session.is_hidden() {
+        } else if checks_changes || (fate == Fate::Kept && session.is_hidden()) {
             changes = session.task_changes()?;
         }
 
-        if passed && ran_tasks && options.change_policy.fails_on_changes() {
+        if checks_changes {
             let refused = if options.change_policy.fails_on_staged_changes() {
                 changes.paths()
             } else {

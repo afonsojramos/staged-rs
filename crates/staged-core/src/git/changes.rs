@@ -53,6 +53,10 @@ pub(super) type Fingerprint = (u64, [u8; 32], bool);
 pub(super) struct ResolverWatch {
     /// Files with unstaged edits that are not hidden, with their content.
     pub(super) edits: Vec<(String, Option<Fingerprint>)>,
+    /// Tracked files that already differed from the index right before the resolver ran, with
+    /// their pre-resolve fingerprints. Used when `changes_count` is true to distinguish pre-resolve
+    /// concurrent saves (for example during `BackupCreated`) from files modified by resolver code.
+    pre_resolve_dirty: Option<HashMap<String, Option<Fingerprint>>>,
     changes_count: bool,
 }
 
@@ -89,15 +93,23 @@ impl GitSession {
             if hidden.contains(path.as_str()) && !self.is_checked_out(&path) {
                 continue;
             }
-            let is_watched = self
+            let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(&path));
+            if let Some(watch) = self
                 .baseline
                 .resolver
                 .as_ref()
-                .is_some_and(|it| it.changes_count);
-            if is_watched && !self.had_edits(&path) {
-                continue;
+                .filter(|it| it.changes_count)
+            {
+                match &watch.pre_resolve_dirty {
+                    Some(pre_resolve) => {
+                        if pre_resolve.get(&path) != Some(&fingerprint) {
+                            continue;
+                        }
+                    }
+                    None if !self.had_edits(&path) => continue,
+                    None => {}
+                }
             }
-            let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(&path));
             map.insert(path, fingerprint);
         }
         self.baseline.fingerprints = Some(map);
@@ -129,10 +141,32 @@ impl GitSession {
             let fingerprint = file_fingerprint(&self.snapshot.repo_root.join(path));
             (path.clone(), fingerprint)
         });
+        let pre_resolve_dirty = changes_count
+            .then(|| {
+                self.worktree_changes().ok().map(|paths| {
+                    paths
+                        .into_iter()
+                        .map(|path| {
+                            let fp = file_fingerprint(&self.snapshot.repo_root.join(&path));
+                            (path, fp)
+                        })
+                        .collect()
+                })
+            })
+            .flatten();
         self.baseline.resolver = Some(ResolverWatch {
             edits: edits.collect(),
+            pre_resolve_dirty,
             changes_count,
         });
+    }
+
+    /// Whether an impure resolver ran under a policy where resolver mutations fail the run.
+    pub(crate) fn resolver_watched_changes(&self) -> bool {
+        self.baseline
+            .resolver
+            .as_ref()
+            .is_some_and(|watch| watch.changes_count)
     }
 
     /// Files with unstaged edits that changed since [`Self::watch_resolver`].

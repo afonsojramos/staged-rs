@@ -68,6 +68,7 @@ impl InputsSnapshot {
 
 struct SharedSlot {
     epoch: u64,
+    active_writers: usize,
     snapshot: Option<Arc<InputsSnapshot>>,
 }
 
@@ -144,6 +145,7 @@ impl<'a> InputsCache<'a> {
             results: Mutex::default(),
             shared: RwLock::new(SharedSlot {
                 epoch: 0,
+                active_writers: 0,
                 snapshot: initial,
             }),
             capture_lock: Mutex::new(()),
@@ -152,6 +154,25 @@ impl<'a> InputsCache<'a> {
 
     pub(crate) fn passed_before(&self, key: &str) -> bool {
         self.store.contains(key)
+    }
+
+    /// Record that a writer task has started and discard any cached snapshot. While any writer is
+    /// active, [`Self::key_shared`] falls back to an unshared fresh listing and never publishes to
+    /// the shared slot.
+    pub(crate) fn begin_writer(&self) {
+        let mut slot = self.shared.write().unwrap_or_else(PoisonError::into_inner);
+        slot.active_writers += 1;
+        slot.epoch = slot.epoch.wrapping_add(1);
+        slot.snapshot = None;
+    }
+
+    /// Record that a writer task has finished and discard any cached snapshot so subsequent
+    /// readers observe the post-write filesystem state.
+    pub(crate) fn end_writer(&self) {
+        let mut slot = self.shared.write().unwrap_or_else(PoisonError::into_inner);
+        slot.active_writers = slot.active_writers.saturating_sub(1);
+        slot.epoch = slot.epoch.wrapping_add(1);
+        slot.snapshot = None;
     }
 
     /// Discard the cached snapshot whenever a task starts or finishes so later checks see fresh
@@ -177,8 +198,9 @@ impl<'a> InputsCache<'a> {
         }
     }
 
-    /// Digest using a shared quiescent snapshot (`git ls-files` + per-file hash cache). Safe only
-    /// when no task that may mutate files is currently running.
+    /// Digest using a shared quiescent snapshot (`git ls-files` + per-file hash cache) when no
+    /// writer is currently active; automatically falls back to an unshared fresh read while any
+    /// writer is in flight.
     pub(crate) fn key_shared(
         &self,
         task: &ResolvedTask,
@@ -191,7 +213,7 @@ impl<'a> InputsCache<'a> {
             return Err(NoDigest::Cancelled);
         }
         let snapshot = self.shared_snapshot()?;
-        self.key_with_snapshot(task, inputs, hidden, Some(&snapshot))
+        self.key_with_snapshot(task, inputs, hidden, snapshot.as_deref())
     }
 
     /// Digest reading directly from Git and disk without sharing or populating the snapshot cache.
@@ -206,24 +228,31 @@ impl<'a> InputsCache<'a> {
         self.key_with_snapshot(task, inputs, hidden, None)
     }
 
-    fn shared_snapshot(&self) -> Digested<Arc<InputsSnapshot>> {
+    fn shared_snapshot(&self) -> Digested<Option<Arc<InputsSnapshot>>> {
         {
             let slot = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+            if slot.active_writers > 0 {
+                return Ok(None);
+            }
             if let Some(existing) = &slot.snapshot {
-                return Ok(Arc::clone(existing));
+                return Ok(Some(Arc::clone(existing)));
             }
         }
         // Single-flight capture: one worker lists the repository while peer readers wait for the
         // populated snapshot instead of each spawning duplicate `git ls-files` processes.
-        // `invalidate()` only touches `self.shared`, so starting a writer never blocks on this lock.
+        // `begin_writer()` / `end_writer()` / `invalidate()` only touch `self.shared`, so starting
+        // a writer never blocks on this lock.
         let _capture = self
             .capture_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let captured_epoch = {
             let slot = self.shared.read().unwrap_or_else(PoisonError::into_inner);
+            if slot.active_writers > 0 {
+                return Ok(None);
+            }
             if let Some(existing) = &slot.snapshot {
-                return Ok(Arc::clone(existing));
+                return Ok(Some(Arc::clone(existing)));
             }
             slot.epoch
         };
@@ -238,11 +267,12 @@ impl<'a> InputsCache<'a> {
         };
         let fresh = Arc::new(InputsSnapshot::from_listing(listing));
         let mut slot = self.shared.write().unwrap_or_else(PoisonError::into_inner);
-        if slot.epoch == captured_epoch {
-            Ok(Arc::clone(slot.snapshot.get_or_insert(fresh)))
+        if slot.active_writers == 0 && slot.epoch == captured_epoch {
+            Ok(Some(Arc::clone(slot.snapshot.get_or_insert(fresh))))
         } else {
-            // Invalidated while capturing: return this listing to the caller without publishing.
-            Ok(fresh)
+            // Invalidated or a writer started while capturing: return this listing to the caller
+            // without publishing it to peer readers.
+            Ok(Some(fresh))
         }
     }
 
@@ -256,15 +286,28 @@ impl<'a> InputsCache<'a> {
         hidden: &HashSet<&str>,
         snapshot: Option<&InputsSnapshot>,
     ) -> Digested<String> {
+        if task
+            .steps
+            .iter()
+            .flatten()
+            .any(|action| matches!(action, TaskAction::Callback { .. }))
+        {
+            return because("task callbacks cannot be cached");
+        }
         let mut digest = Digest::new();
         digest.field(env!("CARGO_PKG_VERSION"));
         digest.environment(self.task_env);
         digest.field(self.fails_on.map(u8::from));
-        for dir in inputs.dir.ancestors() {
-            digest.installation(dir);
-            if dir == self.repo_root {
-                break;
+        if inputs.dir.starts_with(&inputs.repo_root) {
+            for dir in inputs.dir.ancestors() {
+                digest.installation(dir);
+                if dir == inputs.repo_root {
+                    break;
+                }
             }
+        } else {
+            digest.installation(&inputs.dir);
+            digest.installation(&inputs.repo_root);
         }
         // Only a command that gets the file names can tell which files were staged.
         let gets_files = task.steps.iter().flatten().any(|action| match action {
@@ -652,5 +695,61 @@ impl Selection<'_> {
             return because(format!("the file name `{name}` is not valid UTF-8"));
         }
         Ok(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_snapshot_is_disabled_while_any_writer_is_active() {
+        let dir =
+            std::env::temp_dir().join(format!("staged-inputs-writer-slot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-b", "main"]).unwrap();
+        git.run(&["config", "user.name", "Test"]).unwrap();
+        git.run(&["config", "user.email", "t@e.com"]).unwrap();
+        fs::write(dir.join("a.ts"), "v1\n").unwrap();
+        git.run(&["add", "a.ts"]).unwrap();
+        let store = Store::open(&dir.join(".git"));
+        let cache = InputsCache::new(
+            &git,
+            &dir,
+            &dir,
+            false,
+            128 * 1024,
+            &[],
+            [false, false],
+            &store,
+            None,
+            None,
+        );
+
+        // Quiescent capture populates the shared slot.
+        let s1 = cache.shared_snapshot().unwrap().expect("shared snapshot");
+        let s2 = cache.shared_snapshot().unwrap().expect("reused snapshot");
+        assert!(Arc::ptr_eq(&s1, &s2));
+
+        // While a writer is active, `shared_snapshot` returns `None` and leaves the slot empty.
+        cache.begin_writer();
+        assert!(cache.shared_snapshot().unwrap().is_none());
+        assert!(
+            cache
+                .shared
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .snapshot
+                .is_none()
+        );
+
+        // Once the writer ends, sharing resumes with a fresh snapshot.
+        cache.end_writer();
+        let s3 = cache.shared_snapshot().unwrap().expect("fresh snapshot");
+        assert!(!Arc::ptr_eq(&s1, &s3));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

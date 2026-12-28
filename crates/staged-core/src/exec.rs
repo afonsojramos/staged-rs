@@ -1,4 +1,4 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
@@ -118,8 +118,8 @@ pub(crate) struct ExecContext<'a> {
     pub default_cwd: &'a Path,
     pub max_arg_length: usize,
     pub continue_on_error: bool,
-    /// Extra environment variables for every spawned command.
-    pub task_env: &'a [(OsString, OsString)],
+    /// Extra environment variable overrides for every spawned command.
+    pub task_env: &'a [(OsString, Option<OsString>)],
     pub cancel: &'a CancelToken,
     /// Set when another action failed and the run is stopping.
     pub abort: &'a Arc<AtomicBool>,
@@ -326,7 +326,8 @@ fn spawn_and_wait_cancellable(
         ..
     } = *ctx;
     let bin_dirs = collect_node_modules_bins(cwd, repo_root);
-    let (resolved_program, augmented_path) = resolve_program_and_path(&spec.program, &bin_dirs);
+    let (resolved_program, augmented_path) =
+        resolve_program_and_path(&spec.program, &bin_dirs, task_env);
 
     let mut cmd = Command::new(&resolved_program);
     cmd.current_dir(cwd)
@@ -337,10 +338,16 @@ fn spawn_and_wait_cancellable(
         .stderr(Stdio::piped());
 
     for (key, value) in task_env {
-        if value.is_empty() {
-            cmd.env_remove(key);
-        } else {
-            cmd.env(key, value);
+        if augmented_path.is_some() && is_env_key_eq(key, "PATH") {
+            continue;
+        }
+        match value {
+            Some(val) => {
+                cmd.env(key, val);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
         }
     }
     if let Some(path_val) = augmented_path {
@@ -594,16 +601,53 @@ fn collect_node_modules_bins(cwd: &Path, repo_root: &Path) -> Vec<PathBuf> {
     bins
 }
 
-/// Resolve bare program names against `node_modules/.bin` first (avoiding `posix_spawnp` ignoring
-/// the child's modified `PATH` on Unix, and handling `.cmd`/`.exe` on Windows) while also
-/// returning an augmented `PATH` for child sub-processes.
-fn resolve_program_and_path(program: &str, bin_dirs: &[PathBuf]) -> (OsString, Option<OsString>) {
+/// Case-insensitive on Windows, exact on Unix.
+pub(crate) fn is_env_key_eq(key: &OsStr, expected_ascii: &str) -> bool {
+    #[cfg(windows)]
+    {
+        key.to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case(expected_ascii))
+    }
+    #[cfg(not(windows))]
+    {
+        key == OsStr::new(expected_ascii)
+    }
+}
+
+/// Effective `PATH` after applying `task_env` overrides, plus whether `task_env` touched `PATH`.
+fn effective_path(task_env: &[(OsString, Option<OsString>)]) -> (Option<OsString>, bool) {
+    let mut overridden = false;
+    let mut last: Option<&OsStr> = None;
+    for (key, value) in task_env {
+        if is_env_key_eq(key, "PATH") {
+            overridden = true;
+            last = value.as_deref();
+        }
+    }
+    if overridden {
+        (last.map(OsStr::to_os_string), true)
+    } else {
+        (std::env::var_os("PATH"), false)
+    }
+}
+
+/// Resolve bare program names against `node_modules/.bin` first, then the effective `PATH`
+/// (avoiding `posix_spawnp` ignoring the child's modified `PATH` on Unix, and handling
+/// `.cmd`/`.exe` on Windows) while also returning an augmented `PATH` for child sub-processes.
+fn resolve_program_and_path(
+    program: &str,
+    bin_dirs: &[PathBuf],
+    task_env: &[(OsString, Option<OsString>)],
+) -> (OsString, Option<OsString>) {
+    let (base_path, path_overridden) = effective_path(task_env);
     let augmented_path = if bin_dirs.is_empty() {
         None
     } else {
         let mut entries: Vec<PathBuf> = bin_dirs.to_vec();
-        if let Some(existing) = std::env::var_os("PATH") {
-            entries.extend(std::env::split_paths(&existing));
+        if let Some(ref existing) = base_path
+            && !existing.is_empty()
+        {
+            entries.extend(std::env::split_paths(existing));
         }
         std::env::join_paths(entries).ok()
     };
@@ -615,9 +659,11 @@ fn resolve_program_and_path(program: &str, bin_dirs: &[PathBuf]) -> (OsString, O
                 return (found.into_os_string(), augmented_path);
             }
         }
-        #[cfg(windows)]
-        if let Some(existing) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&existing) {
+        if (cfg!(windows) || path_overridden)
+            && let Some(ref existing) = base_path
+            && !existing.is_empty()
+        {
+            for dir in std::env::split_paths(existing).filter(|d| !d.as_os_str().is_empty()) {
                 if let Some(found) = find_executable_in_dir(&dir, program) {
                     return (found.into_os_string(), augmented_path);
                 }
@@ -629,7 +675,12 @@ fn resolve_program_and_path(program: &str, bin_dirs: &[PathBuf]) -> (OsString, O
 }
 
 /// The file that running `program` from `cwd` starts, if it can be found.
-pub(crate) fn program_file(program: &str, cwd: &Path, repo_root: &Path) -> Option<PathBuf> {
+pub(crate) fn program_file(
+    program: &str,
+    cwd: &Path,
+    repo_root: &Path,
+    task_env: &[(OsString, Option<OsString>)],
+) -> Option<PathBuf> {
     if program.contains('/') || program.contains('\\') {
         let path = cwd.join(program);
         // On Windows this adds the extension.
@@ -639,10 +690,16 @@ pub(crate) fn program_file(program: &str, cwd: &Path, repo_root: &Path) -> Optio
             .and_then(|(dir, name)| find_executable_in_dir(dir, name));
         return Some(found.unwrap_or(path));
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
+    let (base_path, _) = effective_path(task_env);
+    let path_dirs = base_path
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|d| !d.as_os_str().is_empty());
     collect_node_modules_bins(cwd, repo_root)
         .into_iter()
-        .chain(std::env::split_paths(&path))
+        .chain(path_dirs)
         .find_map(|dir| find_executable_in_dir(&dir, program))
 }
 

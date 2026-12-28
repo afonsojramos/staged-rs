@@ -78,7 +78,7 @@ pub(crate) struct InputsCache<'a> {
     pub default_cwd: &'a Path,
     pub relative: bool,
     pub max_arg_length: usize,
-    pub task_env: &'a [(OsString, OsString)],
+    pub task_env: &'a [(OsString, Option<OsString>)],
     /// Whether a change to a tracked file fails the run, and whether a staged one does. A pass counts
     /// only in runs with the same settings: a less strict run accepts a check that changes files.
     pub fails_on: [bool; 2],
@@ -126,7 +126,7 @@ impl<'a> InputsCache<'a> {
         default_cwd: &'a Path,
         relative: bool,
         max_arg_length: usize,
-        task_env: &'a [(OsString, OsString)],
+        task_env: &'a [(OsString, Option<OsString>)],
         fails_on: [bool; 2],
         store: &'a Store,
         initial: Option<Arc<InputsSnapshot>>,
@@ -323,6 +323,7 @@ impl<'a> InputsCache<'a> {
             self.default_cwd,
             self.relative,
             self.max_arg_length,
+            self.task_env,
         )
         .ok_or(NoDigest::NotRemembered)?;
 

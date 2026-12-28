@@ -406,13 +406,22 @@ pub trait CommandResolver: Send + Sync {
     /// Called when the run has the lock of the repository, and before it reads the status. From
     /// here on, no other run hides files, so slow work that reads them can start in a thread. It
     /// has to end before [`Self::is_pure_for`] returns, because this run hides files afterwards.
-    fn started(&self, _repo_root: &Path) {}
+    ///
+    /// Use `cancel` to stop background work promptly if the run is cancelled before
+    /// [`Self::resolve`]. Whenever `started` runs, [`Self::finished`] is guaranteed to run before
+    /// rollback or lock release (even on early exits, errors, panics, or [`crate::plan()`]).
+    fn started(&self, _repo_root: &Path, _cancel: &CancelToken) {}
 
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError>;
 
-    /// Called after [`Self::resolve`], when no task runs any more, and before the run keeps or
-    /// undoes changes. `succeeded` says whether the tasks passed. A resolver that runs code of the
-    /// user has to end it here, because it could still change files. An error fails the run.
+    /// Called whenever [`Self::started`] ran, before the run keeps or undoes changes and before
+    /// releasing the worktree lock (including on zero staged files, inspection errors, panics, and
+    /// [`crate::plan()`]). `succeeded` is `true` only when the run (or plan) completed without
+    /// failure or cancellation. A resolver that runs code of the user must shut it down here so
+    /// nothing writes after rollback. An error fails the run.
+    ///
+    /// Stateful resolvers that retain per-run state (such as a child worker process) should either
+    /// reset in `finished` or be constructed fresh per [`crate::run()`] / [`crate::plan()`] call.
     fn finished(&self, _succeeded: bool) -> Result<(), ResolveError> {
         Ok(())
     }

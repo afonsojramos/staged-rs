@@ -37,7 +37,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::CancelToken;
-use crate::exec::{command_cwd, program_file};
+use crate::exec::{command_cwd, is_env_key_eq, program_file};
 use crate::git::backup::BACKUP_REF_PREFIX;
 use crate::git::inspect::RepoSnapshot;
 use crate::git::{Git, join_scoped};
@@ -258,14 +258,14 @@ impl Digest {
     }
 
     /// The variables that commonly change what a tool does, and those that the host sets.
-    fn environment(&mut self, task_env: &[(OsString, OsString)]) {
+    fn environment(&mut self, task_env: &[(OsString, Option<OsString>)]) {
         for key in ENV_KEYS {
             self.os_field(std::env::var_os(key).as_deref());
         }
         for (key, value) in task_env {
-            if !COLOR_KEYS.iter().any(|color| key == color) {
+            if !COLOR_KEYS.iter().any(|color| is_env_key_eq(key, color)) {
                 self.os_field(Some(key));
-                self.os_field(Some(value));
+                self.os_field(value.as_deref());
             }
         }
     }
@@ -415,7 +415,7 @@ impl RunState {
         git: &Git,
         snapshot: &RepoSnapshot,
         visibility: Visibility<'_>,
-        task_env: &[(OsString, OsString)],
+        task_env: &[(OsString, Option<OsString>)],
         prelisted_files: Option<&[u8]>,
         cancel: Option<&CancelToken>,
     ) -> Result<Self, &'static str> {
@@ -532,7 +532,7 @@ impl RunState {
         git: &Git,
         snapshot: &RepoSnapshot,
         visibility: Visibility<'_>,
-        task_env: &[(OsString, OsString)],
+        task_env: &[(OsString, Option<OsString>)],
     ) -> bool {
         // Any write after this returns must leave other file times than the recorded ones.
         if let Ok(since) = SystemTime::now().duration_since(self.newest)
@@ -552,6 +552,7 @@ impl RunState {
         default_cwd: &Path,
         relative: bool,
         max_arg_length: usize,
+        task_env: &[(OsString, Option<OsString>)],
     ) -> Option<String> {
         let mut digest = self.base.clone();
         add_commands(
@@ -562,6 +563,7 @@ impl RunState {
             default_cwd,
             relative,
             max_arg_length,
+            task_env,
         )?;
         Some(digest.finish())
     }
@@ -610,6 +612,7 @@ fn in_chunks<T: Sync, R: Send>(
 }
 
 /// What a task runs, and how. `None` when it runs host code, which cannot be compared.
+#[allow(clippy::too_many_arguments)]
 fn add_commands(
     digest: &mut Digest,
     steps: &[Vec<TaskAction>],
@@ -618,6 +621,7 @@ fn add_commands(
     default_cwd: &Path,
     relative: bool,
     max_arg_length: usize,
+    task_env: &[(OsString, Option<OsString>)],
 ) -> Option<()> {
     digest.field([u8::from(relative)]);
     // Decides how many processes share the files.
@@ -631,7 +635,7 @@ fn add_commands(
             let TaskAction::Command(spec) = action else {
                 return None;
             };
-            command(digest, spec, repo_root, default_cwd)?;
+            command(digest, spec, repo_root, default_cwd, task_env)?;
         }
     }
     Some(())
@@ -651,6 +655,7 @@ fn command(
     spec: &CommandSpec,
     repo_root: &Path,
     default_cwd: &Path,
+    task_env: &[(OsString, Option<OsString>)],
 ) -> Option<()> {
     digest.field("command");
     digest.field(&spec.program);
@@ -660,7 +665,7 @@ fn command(
     digest.field([u8::from(spec.append_files)]);
     let cwd = std::path::absolute(command_cwd(spec, repo_root, default_cwd)).ok()?;
     digest.field(cwd.as_os_str().as_encoded_bytes());
-    if let Some(program) = program_file(&spec.program, &cwd, repo_root) {
+    if let Some(program) = program_file(&spec.program, &cwd, repo_root, task_env) {
         digest.field(program.as_os_str().as_encoded_bytes());
         digest.stat(fs::metadata(&program).ok().as_ref());
     }

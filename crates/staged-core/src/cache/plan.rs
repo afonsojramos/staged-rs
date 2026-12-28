@@ -182,6 +182,7 @@ impl CachePlan {
                         &options.cwd,
                         options.relative,
                         max_arg_length,
+                        &options.task_env,
                     );
                     plan.cached[index] = key.as_ref().is_some_and(|key| plan.store.contains(key));
                     plan.keys[index] = key;

@@ -2,7 +2,6 @@
 //! host callback steps (`{ title, task }` objects), command titles, task environment, and the
 //! repository-root working directory for `git` commands.
 
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -327,10 +326,7 @@ fn task_env_and_git_working_directory() {
         ],
     )]);
     let recorder = Recorder::default();
-    let options = RunOptions::new(repo.root.join("pkg")).with_task_env(vec![(
-        OsString::from("STAGED_TEST_VAR"),
-        OsString::from("from host"),
-    )]);
+    let options = RunOptions::new(repo.root.join("pkg")).with_env("STAGED_TEST_VAR", "from host");
 
     let outcome = staged_core::run(&options, &rules, &recorder, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
@@ -342,6 +338,61 @@ fn task_env_and_git_working_directory() {
         .find(|(title, ..)| title.starts_with("git "))
         .unwrap();
     assert_eq!(git_event.2, "\n");
+}
+
+/// `task_env` distinguishes `Some("")` (set empty) from `None` (unset), and preserves an explicit
+/// `PATH` override even when `node_modules/.bin` exists alongside it.
+#[cfg(unix)]
+#[test]
+fn task_env_distinguishes_empty_from_unset_and_preserves_custom_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = Repo::new("env-empty-and-path");
+    fs::create_dir_all(repo.root.join("node_modules/.bin")).unwrap();
+    let custom_bin = repo.root.join("custom-bin");
+    fs::create_dir_all(&custom_bin).unwrap();
+    let marker = repo.root.join(".git/env-probe");
+    let custom_tool = custom_bin.join("custom-probe-tool");
+    fs::write(
+        &custom_tool,
+        format!(
+            "#!/bin/sh\nprintf 'empty=%s|unset=%s|path_has_custom=%s|path_has_nm=%s' \
+             \"${{STAGED_EMPTY+set}}:${{STAGED_EMPTY-}}\" \
+             \"${{PATH_CHECK_UNSET+set}}\" \
+             \"$(case \":$PATH:\" in *\":{custom}:\"*) echo yes ;; *) echo no ;; esac)\" \
+             \"$(case \":$PATH:\" in *\"node_modules/.bin\"*) echo yes ;; *) echo no ;; esac)\" \
+             > {}\n",
+            quote(&marker),
+            custom = custom_bin.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&custom_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(repo.root.join("a.txt"), "hi\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries = vec![custom_bin];
+    entries.extend(std::env::split_paths(&base_path));
+    let combined_path = std::env::join_paths(entries).unwrap();
+
+    let mut cmd = CommandSpec::new("custom-probe-tool", Vec::new());
+    cmd.append_files = false;
+    let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![cmd])]);
+    let options = repo
+        .options()
+        .with_env("STAGED_EMPTY", "")
+        .with_env("PATH_CHECK_UNSET", "present")
+        .without_env("PATH_CHECK_UNSET")
+        .with_env("PATH", combined_path);
+
+    let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap(),
+        "empty=set:|unset=|path_has_custom=yes|path_has_nm=yes"
+    );
 }
 
 /// While a merge is in progress, lint-staged runs tasks only on files that also differ from
@@ -1360,7 +1411,7 @@ fn a_resolver_is_called_at_the_right_moments() {
         fn is_pure(&self) -> bool {
             false
         }
-        fn started(&self, repo_root: &Path) {
+        fn started(&self, repo_root: &Path, _cancel: &CancelToken) {
             let lock = fs::File::open(repo_root.join(".git/staged.lock")).unwrap();
             assert!(lock.try_lock().is_err(), "the run has the lock");
             self.note("started");
@@ -2180,7 +2231,7 @@ fn resolver_finished_called_on_early_exit_and_errors() {
     }
 
     impl CommandResolver for LifecycleResolver {
-        fn started(&self, _repo_root: &Path) {
+        fn started(&self, _repo_root: &Path, _cancel: &CancelToken) {
             self.started.fetch_add(1, Ordering::Relaxed);
         }
 

@@ -627,20 +627,64 @@ fn edits_to_visible_files_and_options_run_the_task_again() {
     fx.run(&[("*.txt", &format!("{check} --strict"))]);
     let relative = fx.options().with_relative(true);
     run_with(&relative, &[("*.txt", &check)]);
-    let environment = fx
-        .options()
-        .with_task_env(vec![("LINT_MODE".into(), "strict".into())]);
+    let environment = fx.options().with_env("LINT_MODE", "strict");
     run_with(&environment, &[("*.txt", &check)]);
     assert_eq!(fx.runs("check"), 8);
 
     // Color settings differ between a terminal and an IDE, and change nothing else.
-    let colors = fx
-        .options()
-        .with_task_env(vec![("FORCE_COLOR".into(), "true".into())]);
+    let colors = fx.options().with_env("FORCE_COLOR", "true");
     fx.run(&[("*.txt", &check)]);
     let before = fx.runs("check");
     run_with(&colors, &[("*.txt", &check)]);
     assert_eq!(fx.runs("check"), before);
+}
+
+/// Changing a binary resolved from a `task_env` `PATH` override invalidates the cache key.
+#[cfg(unix)]
+#[test]
+fn cache_tracks_binary_resolved_from_task_env_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new("task-env-path-cache");
+    let custom_bin = fx.root.join("custom-bin");
+    fs::create_dir_all(&custom_bin).unwrap();
+    let count_file = fx.root.join(".git/custom-runs");
+    let script = custom_bin.join("my-checker");
+    let write_script = |body: &str| {
+        fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+
+    write_script(&format!("echo x >> {}\nexit 0", count_file.display()));
+
+    let base_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries = vec![custom_bin];
+    entries.extend(std::env::split_paths(&base_path));
+    let combined_path = std::env::join_paths(entries).unwrap();
+
+    let options = fx.options().with_env("PATH", combined_path);
+    assert_eq!(
+        run_with(&options, &[("*.txt", "my-checker")]).status,
+        RunStatus::Success
+    );
+    assert_eq!(
+        run_with(&options, &[("*.txt", "my-checker")]).status,
+        RunStatus::Success
+    );
+    assert_eq!(
+        fs::read_to_string(&count_file).unwrap().lines().count(),
+        1,
+        "second run should hit the cache"
+    );
+
+    // Replace the binary on the overridden PATH with a failing version; cache must miss.
+    write_script(&format!("echo x >> {}\nexit 1", count_file.display()));
+    assert_eq!(
+        run_with(&options, &[("*.txt", "my-checker")]).status,
+        RunStatus::TaskFailed,
+        "modified binary on task_env PATH must invalidate the cache"
+    );
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
 }
 
 /// Each of these ends in a state the task did not check, or did not pass.

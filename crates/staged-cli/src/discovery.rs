@@ -24,8 +24,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use staged_core::{
-    CommandResolver, FilePatterns, ResolveContext, ResolveError, ResolvedTask, TaskAction,
-    relative_slash_path,
+    CancelToken, CommandResolver, FilePatterns, ResolveContext, ResolveError, ResolvedTask,
+    TaskAction, relative_slash_path,
 };
 
 use crate::config::{
@@ -419,9 +419,11 @@ impl CommandResolver for DiscoveredConfigResolver {
         })
     }
 
-    fn started(&self, repo_root: &Path) {
+    fn started(&self, repo_root: &Path, cancel: &CancelToken) {
         let Places { root, start, .. } = Places::new(repo_root, &self.cwd);
-        self.listing.start(root, start, self.load.clone());
+        let mut load = self.load.clone();
+        load.cancel = cancel.clone();
+        self.listing.start(root, start, load);
     }
 
     fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {

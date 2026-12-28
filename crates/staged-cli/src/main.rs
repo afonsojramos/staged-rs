@@ -474,21 +474,19 @@ fn main() -> ExitCode {
             CacheMode::All
         } else {
             CacheMode::Inputs
-        })
-        // Remove the conflicting color env var so inherited `FORCE_COLOR=1` / `NO_COLOR=1` cannot
-        // override the chosen setting or trigger Node's `NO_COLOR ignored` warning.
-        .with_task_env(if colors {
-            vec![
-                ("FORCE_COLOR".into(), "true".into()),
-                ("NO_COLOR".into(), "".into()),
-                ("NODE_DISABLE_COLORS".into(), "".into()),
-            ]
-        } else {
-            vec![
-                ("NO_COLOR".into(), "true".into()),
-                ("FORCE_COLOR".into(), "".into()),
-            ]
         });
+    // Remove the conflicting color env var so inherited `FORCE_COLOR=1` / `NO_COLOR=1` cannot
+    // override the chosen setting or trigger Node's `NO_COLOR ignored` warning.
+    options = if colors {
+        options
+            .with_env("FORCE_COLOR", "true")
+            .without_env("NO_COLOR")
+            .without_env("NODE_DISABLE_COLORS")
+    } else {
+        options
+            .with_env("NO_COLOR", "true")
+            .without_env("FORCE_COLOR")
+    };
     if let Some(repo_root) = cli.repo_root {
         options = options.with_repo_root(repo_root);
     }
@@ -573,8 +571,9 @@ fn main() -> ExitCode {
                 say!("staged: prevented an empty git commit (pass --allow-empty to permit).");
                 ExitCode::from(1)
             }
-            RunStatus::TaskFailed | RunStatus::MergeConflict => ExitCode::from(1),
             RunStatus::Cancelled => ExitCode::from(130),
+            // TaskFailed, MergeConflict, and any future non-success status.
+            _ => ExitCode::from(1),
         },
         Err(err) => {
             say!("staged: {err}");

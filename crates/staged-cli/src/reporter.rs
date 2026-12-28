@@ -403,6 +403,7 @@ impl EventSink for TerminalReporter {
                         RollbackReason::MergeConflict => "merge conflict",
                         RollbackReason::Cancelled => "interrupted",
                         RollbackReason::ResolveFailed => "resolver failure",
+                        _ => "error",
                     };
                     say!("{pfx}{mark} Rolling back working tree and index ({why})...");
                 }

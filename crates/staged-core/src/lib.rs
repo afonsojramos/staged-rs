@@ -105,6 +105,11 @@ pub enum FileSelection {
     All,
     /// Files changed across a `git diff` range such as `"origin/main...HEAD"` (`--diff`).
     /// `diff_filter` defaults to `"ACMR"` when `None`.
+    ///
+    /// Note: `range` is split on whitespace and quotes (matching `lint-staged`'s `--diff` option)
+    /// and forwarded directly as arguments to `git diff`. Embedders accepting untrusted ref names
+    /// should validate them (for example rejecting leading `-` flags or whitespace) before passing
+    /// them here.
     Diff {
         range: String,
         diff_filter: Option<String>,
@@ -265,9 +270,14 @@ pub struct RunOptions {
     pub cache: CacheMode,
     /// Max command-line length before chunking file arguments (24KB Win / 128KB Unix).
     pub max_arg_length: Option<usize>,
-    /// Extra environment variables for every spawned task command, such as `FORCE_COLOR` or
-    /// `NO_COLOR` to match the host's color support.
-    pub task_env: Vec<(OsString, OsString)>,
+    /// Extra environment variable overrides for every spawned task command, such as `FORCE_COLOR`,
+    /// `NO_COLOR`, or a host-managed `PATH`.
+    ///
+    /// `Some(value)` sets the variable (including `Some("")` for an empty value); `None` removes
+    /// the variable from the child environment. Entries are applied in order, so later entries for
+    /// the same key win. Any `node_modules/.bin` directories between the task's cwd and
+    /// `repo_root` are prepended ahead of the effective `PATH`.
+    pub task_env: Vec<(OsString, Option<OsString>)>,
 }
 
 impl Default for RunOptions {
@@ -356,8 +366,20 @@ impl RunOptions {
         self
     }
 
-    pub fn with_task_env(mut self, task_env: Vec<(OsString, OsString)>) -> Self {
+    pub fn with_task_env(mut self, task_env: Vec<(OsString, Option<OsString>)>) -> Self {
         self.task_env = task_env;
+        self
+    }
+
+    /// Set one environment variable on every spawned task command (preserving earlier overrides).
+    pub fn with_env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.task_env.push((key.into(), Some(value.into())));
+        self
+    }
+
+    /// Remove one environment variable from every spawned task command.
+    pub fn without_env(mut self, key: impl Into<OsString>) -> Self {
+        self.task_env.push((key.into(), None));
         self
     }
 
@@ -368,6 +390,7 @@ impl RunOptions {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RunStatus {
     Success,
     NoStagedFiles,

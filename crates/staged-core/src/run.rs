@@ -144,7 +144,7 @@ pub fn plan(
         });
     }
     let mut resolver_guard = ResolverGuard::new(resolver);
-    resolver.started(&repo_root);
+    resolver.started(&repo_root, cancel);
 
     let snapshot = inspect_repo(options, repo_root, git_dir, true)?;
     let repo_root_out = snapshot.repo_root.clone();
@@ -378,7 +378,7 @@ pub fn run(
     // Construct the guard before `started()` so a panic during startup or inspection still calls
     // `finished(false)` while `lock` is held.
     let resolver_guard = ResolverGuard::new(resolver);
-    resolver.started(&repo_root);
+    resolver.started(&repo_root, cancel);
 
     let snapshot = inspect_repo(options, repo_root, git_dir, false)?;
     sink.on_event(Event::RepoInspected {

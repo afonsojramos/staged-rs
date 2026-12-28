@@ -13,13 +13,12 @@
 
 use std::io::{self, Read, Write as _};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::join_scoped;
 use crate::CancelToken;
 use crate::platform::unix::{
     SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGTERM, has_stopped, own_group, signal_group,
@@ -183,38 +182,59 @@ impl Shield {
         stdin: Option<&[u8]>,
         is_shielded: bool,
     ) -> io::Result<(Output, Option<Reason>)> {
-        let mut child = command.spawn()?;
-        let group = child.id();
-        if is_shielded {
-            self.running().push(Running {
-                group,
-                since: Instant::now(),
-                ended: None,
-            });
-        }
-        let input = child.stdin.take().zip(stdin);
-        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        let (stdout, stderr) = thread::scope(|scope| {
-            if let Some((mut pipe, bytes)) = input {
-                scope.spawn(move || {
-                    let _ = pipe.write_all(bytes);
-                });
-            }
-            let stdout = stdout.map(|pipe| scope.spawn(|| read(pipe)));
+        self.output_once_with_limit(command, stdin, is_shielded, usize::MAX)
+    }
+
+    fn output_once_with_limit(
+        &self,
+        command: &mut Command,
+        stdin: Option<&[u8]>,
+        is_shielded: bool,
+        mut spawns_left: usize,
+    ) -> io::Result<(Output, Option<Reason>)> {
+        let child = command.spawn()?;
+        let active = ActiveChild::new(self, child, is_shielded);
+        let (stdout, stderr, active) = thread::scope(|scope| -> io::Result<_> {
+            // Keep `active` owned inside the scope so any thread-spawn failure or unwind kills
+            // and reaps the child (closing all pipe ends and clearing `self.running`) BEFORE
+            // `thread::scope` joins already-spawned pipe workers.
+            let mut active = active;
+            let child = active.child.as_mut().expect("child still active");
+            let input = child.stdin.take().zip(stdin);
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+
+            let writer = match input {
+                Some((mut pipe, bytes)) => {
+                    Some(spawn_limited(scope, &mut spawns_left, move || {
+                        let _ = pipe.write_all(bytes);
+                    })?)
+                }
+                None => None,
+            };
+            let out_handle = match stdout {
+                Some(pipe) => Some(spawn_limited(scope, &mut spawns_left, move || read(pipe))?),
+                None => None,
+            };
             let stderr = stderr.map_or_else(|| Ok(Vec::new()), read);
-            (stdout.map_or_else(|| Ok(Vec::new()), join_scoped), stderr)
-        });
-        // Once somebody has waited for the child, another process can get its ID.
-        let mut running = self.running();
-        let at = running.iter().position(|running| running.group == group);
-        let ended = at.and_then(|at| running.swap_remove(at).ended);
-        drop(running);
+            let stdout = match out_handle {
+                Some(handle) => handle
+                    .join()
+                    .map_err(|_| io::Error::other("shield stdout reader thread panicked"))?,
+                None => Ok(Vec::new()),
+            };
+            if let Some(writer) = writer {
+                let _ = writer.join();
+            }
+            Ok((stdout, stderr, active))
+        })?;
+        let (status, ended) = active.finish()?;
         let output = Output {
-            status: child.wait()?,
+            status,
             stdout: stdout?,
             stderr: stderr?,
         };
-        Ok((output, ended.map(|(_, reason)| reason)))
+        Ok((output, ended))
     }
 
     fn running(&self) -> MutexGuard<'_, Vec<Running>> {
@@ -265,6 +285,78 @@ impl Shield {
             signal_group(group, SIGCONT);
         }
     }
+}
+
+struct ActiveChild<'a> {
+    shield: &'a Shield,
+    child: Option<Child>,
+    group: u32,
+    is_shielded: bool,
+}
+
+impl<'a> ActiveChild<'a> {
+    fn new(shield: &'a Shield, child: Child, is_shielded: bool) -> Self {
+        let group = child.id();
+        if is_shielded {
+            shield.running().push(Running {
+                group,
+                since: Instant::now(),
+                ended: None,
+            });
+        }
+        Self {
+            shield,
+            child: Some(child),
+            group,
+            is_shielded,
+        }
+    }
+
+    fn take_running_reason(&self) -> Option<Reason> {
+        let mut running = self.shield.running();
+        let at = running
+            .iter()
+            .position(|running| running.group == self.group);
+        at.and_then(|at| running.swap_remove(at).ended)
+            .map(|(_, reason)| reason)
+    }
+
+    fn finish(mut self) -> io::Result<(ExitStatus, Option<Reason>)> {
+        // Once somebody has waited for the child, another process can get its ID.
+        let ended = self.take_running_reason();
+        let mut child = self.child.take().expect("child still active");
+        Ok((child.wait()?, ended))
+    }
+}
+
+impl Drop for ActiveChild<'_> {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = self.take_running_reason();
+            if self.is_shielded {
+                signal_group(self.group, SIGKILL);
+            } else {
+                let _ = child.kill();
+            }
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_limited<'scope, 'env, F, T>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    spawns_left: &mut usize,
+    f: F,
+) -> io::Result<thread::ScopedJoinHandle<'scope, T>>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    if *spawns_left == 0 {
+        return Err(io::Error::other("simulated thread spawn failure"));
+    }
+    *spawns_left -= 1;
+    thread::Builder::new().spawn_scoped(scope, f)
 }
 
 fn read(mut pipe: impl Read) -> io::Result<Vec<u8>> {
@@ -406,5 +498,50 @@ mod tests {
             second_shares,
             "second concurrent caller must observe terminal fallback after Once completes"
         );
+    }
+
+    #[test]
+    fn pipe_thread_spawn_failure_kills_child_and_clears_running_entry() {
+        let cancel = CancelToken::new();
+        let shield = Shield::raise(&cancel);
+        let pid_file = new_file("spawn-fail-pid");
+        let big_stdin = vec![b'x'; 512 * 1024];
+
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            &format!("echo $$ > '{}'; exec sleep 30", pid_file.display()),
+        ])
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        // Allow stdin writer (1), fail stdout reader (2).
+        let err = shield
+            .output_once_with_limit(&mut cmd, Some(&big_stdin), true, 1)
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "pipe spawn failure hung instead of killing child"
+        );
+        assert!(
+            err.to_string().contains("simulated thread spawn failure"),
+            "{err}"
+        );
+        assert!(
+            shield.running().is_empty(),
+            "failed setup must remove child from shield.running()"
+        );
+        if let Ok(pid_text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_text.trim().parse::<i32>()
+        {
+            assert!(
+                !crate::platform::unix::process_exists(pid),
+                "hung child {pid} must be killed and reaped"
+            );
+        }
+        let _ = std::fs::remove_file(&pid_file);
     }
 }

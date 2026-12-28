@@ -13,7 +13,6 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::join_scoped;
 use crate::CancelToken;
 use crate::exec::ProcessTree;
 
@@ -54,17 +53,26 @@ impl Shield {
         let started = Instant::now();
 
         // Keep `tree` owned inside `thread::scope` so that if spawning a reader/writer thread
-        // panics or `try_wait` returns early, `tree` drops and terminates the Job Object before
+        // fails or `try_wait` returns early, `tree` drops and terminates the Job Object before
         // `thread::scope` joins any pipe threads.
-        let (timed_out, status, stdout, stderr) = thread::scope(|scope| {
+        let (timed_out, status, stdout, stderr) = thread::scope(|scope| -> io::Result<_> {
             let mut tree = tree;
-            if let Some((mut pipe, bytes)) = input {
-                scope.spawn(move || {
-                    let _ = pipe.write_all(bytes);
-                });
-            }
-            let out_handle = stdout.map(|pipe| scope.spawn(|| read(pipe)));
-            let err_handle = stderr.map(|pipe| scope.spawn(|| read(pipe)));
+            let writer = match input {
+                Some((mut pipe, bytes)) => {
+                    Some(thread::Builder::new().spawn_scoped(scope, move || {
+                        let _ = pipe.write_all(bytes);
+                    })?)
+                }
+                None => None,
+            };
+            let out_handle = match stdout {
+                Some(pipe) => Some(thread::Builder::new().spawn_scoped(scope, move || read(pipe))?),
+                None => None,
+            };
+            let err_handle = match stderr {
+                Some(pipe) => Some(thread::Builder::new().spawn_scoped(scope, move || read(pipe))?),
+                None => None,
+            };
 
             let mut timed_out = false;
             let status = loop {
@@ -81,9 +89,22 @@ impl Shield {
                 thread::sleep(interval);
             };
 
-            let stdout = out_handle.map_or_else(|| Ok(Vec::new()), join_scoped);
-            let stderr = err_handle.map_or_else(|| Ok(Vec::new()), join_scoped);
-            Ok::<_, io::Error>((timed_out, status, stdout, stderr))
+            let stdout = match out_handle {
+                Some(handle) => handle
+                    .join()
+                    .map_err(|_| io::Error::other("shield stdout reader thread panicked"))?,
+                None => Ok(Vec::new()),
+            };
+            let stderr = match err_handle {
+                Some(handle) => handle
+                    .join()
+                    .map_err(|_| io::Error::other("shield stderr reader thread panicked"))?,
+                None => Ok(Vec::new()),
+            };
+            if let Some(writer) = writer {
+                let _ = writer.join();
+            }
+            Ok((timed_out, status, stdout, stderr))
         })?;
 
         if timed_out {

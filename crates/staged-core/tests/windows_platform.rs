@@ -457,3 +457,29 @@ fn windows_batched_partial_merge_handles_short_and_overlong_prefixed_paths() {
         );
     }
 }
+
+#[test]
+fn windows_process_tree_resumes_repeated_spawns_cleanly() {
+    use staged_core::{ProcessOutput, ProcessTree};
+
+    let started = Instant::now();
+    for _ in 0..20 {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit", "0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let tree = ProcessTree::spawn(&mut cmd).expect("spawn cmd inside Job Object");
+        match tree
+            .collect_output(None, None, |_| false)
+            .expect("collect output")
+        {
+            ProcessOutput::Exited(output) => assert!(output.status.success(), "{output:?}"),
+            other => panic!("unexpected ProcessOutput: {other:?}"),
+        }
+    }
+    eprintln!(
+        "windows ProcessTree spawn+attach+resume x20 elapsed: {:?}",
+        started.elapsed()
+    );
+}

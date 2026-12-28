@@ -251,6 +251,8 @@ pub(crate) mod windows {
             len: u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn GetModuleHandleW(module_name: *const u16) -> isize;
+        fn GetProcAddress(module: isize, proc_name: *const u8) -> *const core::ffi::c_void;
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
         fn Thread32First(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
         fn Thread32Next(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
@@ -370,7 +372,59 @@ pub(crate) mod windows {
         }
     }
 
+    type NtResumeProcessFn = unsafe extern "system" fn(isize) -> i32;
+
+    fn nt_resume_process() -> Option<NtResumeProcessFn> {
+        use std::sync::OnceLock;
+        static FN: OnceLock<Option<NtResumeProcessFn>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            const NTDLL_W: [u16; 10] = [
+                b'n' as u16,
+                b't' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            // SAFETY: `ntdll.dll` stays loaded for the lifetime of every Windows user-mode
+            // process, and `NtResumeProcess` has the `extern "system" fn(HANDLE) -> NTSTATUS`
+            // signature. If absent, callers fall back to `CreateToolhelp32Snapshot`.
+            unsafe {
+                let module = GetModuleHandleW(NTDLL_W.as_ptr());
+                if module == 0 {
+                    return None;
+                }
+                let addr = GetProcAddress(module, b"NtResumeProcess\0".as_ptr());
+                if addr.is_null() {
+                    return None;
+                }
+                Some(std::mem::transmute::<
+                    *const core::ffi::c_void,
+                    NtResumeProcessFn,
+                >(addr))
+            }
+        })
+    }
+
     pub(crate) fn resume_process(child: &mut Child) -> io::Result<()> {
+        // Fast O(1) resume via `NtResumeProcess` instead of snapshotting every thread on the
+        // system with `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)` on every child spawn.
+        if let Some(nt_resume) = nt_resume_process() {
+            // SAFETY: `child.as_raw_handle()` is an owned process handle created by
+            // `CreateProcessW` with `PROCESS_ALL_ACCESS` (including `PROCESS_SUSPEND_RESUME`).
+            let status = unsafe { nt_resume(child.as_raw_handle() as isize) };
+            if status >= 0 {
+                return Ok(());
+            }
+        }
+        resume_process_toolhelp(child)
+    }
+
+    fn resume_process_toolhelp(child: &mut Child) -> io::Result<()> {
         const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
         const THREAD_SUSPEND_RESUME: u32 = 0x0002;
         const INVALID_HANDLE_VALUE: isize = -1;

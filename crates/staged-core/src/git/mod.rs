@@ -391,8 +391,12 @@ impl Git {
                     }
                 };
                 let out = child.wait_with_output();
-                let _ = writer.join();
-                Ok(out?)
+                let writer_res = writer
+                    .join()
+                    .map_err(|_| std::io::Error::other("git stdin writer thread panicked"));
+                let out = out?;
+                writer_res?;
+                Ok(out)
             })
         } else {
             Ok(child.wait_with_output()?)

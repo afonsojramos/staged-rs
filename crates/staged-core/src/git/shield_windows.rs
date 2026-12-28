@@ -55,57 +55,65 @@ impl Shield {
         // Keep `tree` owned inside `thread::scope` so that if spawning a reader/writer thread
         // fails or `try_wait` returns early, `tree` drops and terminates the Job Object before
         // `thread::scope` joins any pipe threads.
-        let (timed_out, status, stdout, stderr) = thread::scope(|scope| -> io::Result<_> {
-            let mut tree = tree;
-            let writer = match input {
-                Some((mut pipe, bytes)) => {
-                    Some(thread::Builder::new().spawn_scoped(scope, move || {
-                        let _ = pipe.write_all(bytes);
-                    })?)
-                }
-                None => None,
-            };
-            let out_handle = match stdout {
-                Some(pipe) => Some(thread::Builder::new().spawn_scoped(scope, move || read(pipe))?),
-                None => None,
-            };
-            let err_handle = match stderr {
-                Some(pipe) => Some(thread::Builder::new().spawn_scoped(scope, move || read(pipe))?),
-                None => None,
-            };
+        let (timed_out, status, stdout, stderr, writer_res) =
+            thread::scope(|scope| -> io::Result<_> {
+                let mut tree = tree;
+                let writer = match input {
+                    Some((mut pipe, bytes)) => {
+                        Some(thread::Builder::new().spawn_scoped(scope, move || {
+                            let _ = pipe.write_all(bytes);
+                        })?)
+                    }
+                    None => None,
+                };
+                let out_handle = match stdout {
+                    Some(pipe) => {
+                        Some(thread::Builder::new().spawn_scoped(scope, move || read(pipe))?)
+                    }
+                    None => None,
+                };
+                let err_handle = match stderr {
+                    Some(pipe) => {
+                        Some(thread::Builder::new().spawn_scoped(scope, move || read(pipe))?)
+                    }
+                    None => None,
+                };
 
-            let mut timed_out = false;
-            let status = loop {
-                if let Some(status) = tree.try_wait()? {
-                    break Ok(status);
-                }
-                if self.timed_out(started) {
-                    self.gave_up.store(true, Ordering::Relaxed);
-                    timed_out = true;
-                    break tree.kill();
-                }
-                let interval = (started.elapsed() / 10)
-                    .clamp(Duration::from_micros(100), Duration::from_millis(10));
-                thread::sleep(interval);
-            };
+                let mut timed_out = false;
+                let status = loop {
+                    if let Some(status) = tree.try_wait()? {
+                        break Ok(status);
+                    }
+                    if self.timed_out(started) {
+                        self.gave_up.store(true, Ordering::Relaxed);
+                        timed_out = true;
+                        break tree.kill();
+                    }
+                    let interval = (started.elapsed() / 10)
+                        .clamp(Duration::from_micros(100), Duration::from_millis(10));
+                    thread::sleep(interval);
+                };
 
-            let stdout = match out_handle {
-                Some(handle) => handle
-                    .join()
-                    .map_err(|_| io::Error::other("shield stdout reader thread panicked"))?,
-                None => Ok(Vec::new()),
-            };
-            let stderr = match err_handle {
-                Some(handle) => handle
-                    .join()
-                    .map_err(|_| io::Error::other("shield stderr reader thread panicked"))?,
-                None => Ok(Vec::new()),
-            };
-            if let Some(writer) = writer {
-                let _ = writer.join();
-            }
-            Ok((timed_out, status, stdout, stderr))
-        })?;
+                let stdout = match out_handle {
+                    Some(handle) => handle
+                        .join()
+                        .map_err(|_| io::Error::other("shield stdout reader thread panicked"))?,
+                    None => Ok(Vec::new()),
+                };
+                let stderr = match err_handle {
+                    Some(handle) => handle
+                        .join()
+                        .map_err(|_| io::Error::other("shield stderr reader thread panicked"))?,
+                    None => Ok(Vec::new()),
+                };
+                let writer_res = match writer {
+                    Some(handle) => handle
+                        .join()
+                        .map_err(|_| io::Error::other("shield stdin writer thread panicked")),
+                    None => Ok(()),
+                };
+                Ok((timed_out, status, stdout, stderr, writer_res))
+            })?;
 
         if timed_out {
             // Closing a Windows Job Object does not guarantee a non-zero exit code across all
@@ -117,6 +125,7 @@ impl Shield {
             ));
         }
 
+        writer_res?;
         Ok(Output {
             status: status?,
             stdout: stdout?,

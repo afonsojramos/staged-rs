@@ -876,22 +876,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn drain_tree_pipes_spawn_failure_kills_hung_child() {
-        let pid_file = std::env::temp_dir().join(format!(
-            "staged-exec-drain-spawn-fail-{}.pid",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&pid_file);
-
         let mut command = Command::new("sh");
         command
-            .args([
-                "-c",
-                &format!("echo $$ > '{}'; exec sleep 30", pid_file.display()),
-            ])
+            .args(["-c", "exec sleep 30"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let tree = ProcessTree::spawn(&mut command).unwrap();
+        let pid = i32::try_from(tree.id()).unwrap();
+        assert!(platform::unix::process_exists(pid));
 
         let started = Instant::now();
         // Allow stdout reader (1), fail stderr reader (2).
@@ -904,14 +897,9 @@ mod tests {
             err.to_string().contains("simulated thread spawn failure"),
             "{err}"
         );
-        if let Ok(pid_text) = std::fs::read_to_string(&pid_file)
-            && let Ok(pid) = pid_text.trim().parse::<i32>()
-        {
-            assert!(
-                !platform::unix::process_exists(pid),
-                "hung child {pid} must be killed and reaped"
-            );
-        }
-        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            !platform::unix::process_exists(pid),
+            "hung child {pid} must be killed and reaped"
+        );
     }
 }

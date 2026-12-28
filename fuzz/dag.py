@@ -280,10 +280,24 @@ class Repo:
                 )
             )
 
+        # Ensure 3 to 7 rules in every generated repository (always at least 1 fixer alongside
+        # `check_a` and `check_b`, and capped at 7 total rules).
+        if not ordered_fixers and not independent:
+            ordered_fixers.append(("fmt_ts", {"files": "*.ts", "fix": worker_cmd("fmt_ts")}))
+
         # Interleave independent rules and checks around the ordered fixer pair while preserving
-        # `fmt_ts` before `lint_ts` (and keeping `fmt_ts` before `check_a` / `lint_ts` order).
+        # `fmt_ts` before `lint_ts`.
         pool = list(independent) + checks
         rng.shuffle(pool)
+        while len(ordered_fixers) + len(pool) > 7:
+            # Drop a non-essential optional rule while keeping `check_a` and `check_b`.
+            drop_idx = next(
+                i for i, (name, _) in enumerate(pool) if name not in ("check_a", "check_b")
+            )
+            dropped_name, _ = pool.pop(drop_idx)
+            if dropped_name == "side_fx":
+                self.has_side_fx = False
+
         combined = []
         fixer_idx = 0
         for item in pool:
@@ -293,6 +307,7 @@ class Repo:
             combined.append(item)
         combined.extend(ordered_fixers[fixer_idx:])
 
+        assert 3 <= len(combined) <= 7, f"expected 3..=7 rules, got {len(combined)}"
         for name, spec in combined:
             rules[name] = spec
         self.rules = rules
@@ -300,6 +315,21 @@ class Repo:
 
     def mutate(self, number):
         rng = self.rng
+        # On repositories with an undeclared cross-file side-effect writer (`side_fx`), dedicate
+        # steps 1 and 2 to deterministically warming `check_b` on clean files and then firing
+        # `MAKE_BAD` through `src/trigger.txt` while all other watched files stay clean.
+        if self.has_side_fx and number == 1:
+            self.write("src/a.ts", "ok\nline2\nwarm-1\nline4\n")
+            git(self.dir, "add", "--", "src/a.ts")
+            self.log.append("warm check_b (step 1)")
+            return
+        if self.has_side_fx and number == 2:
+            self.write("src/trigger.txt", "MAKE_BAD\nline2\nline3\nline4\n")
+            self.write("src/a.ts", "ok\nline2\nwarm-1\nline4\n")
+            git(self.dir, "add", "--", "src/trigger.txt", "src/a.ts")
+            self.log.append("trigger undeclared BAD_GEN while check_b is warm (step 2)")
+            return
+
         if self.failed and rng.random() < 0.75:
             self.repair()
             return
@@ -354,16 +384,27 @@ class Repo:
         self.log.append("repair")
 
     def run(self, directory, args):
-        env = os.environ | {"DAG_FUZZ_ROOT": str(directory), "NO_COLOR": "1"}
+        env = {k: v for k, v in os.environ.items() if k != "FORCE_COLOR"}
+        env["DAG_FUZZ_ROOT"] = str(directory)
+        env["NO_COLOR"] = "1"
         result = subprocess.run(
-            [self.staged, *args],
+            [self.staged, "--no-color", *args],
             cwd=directory,
             env=env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
         )
         return result.returncode, result.stdout + result.stderr
+
+    @staticmethod
+    def backup_artifacts(directory):
+        refs = set(
+            git(directory, "for-each-ref", "--format=%(refname)", "refs/staged-backup/").splitlines()
+        )
+        run_dirs = {p.name for p in (Path(directory) / ".git").glob("staged-run-*")}
+        return refs, run_dirs
 
     @staticmethod
     def state(directory):
@@ -376,8 +417,12 @@ class Repo:
 
     def step(self, number, totals):
         self.mutate(number)
-        flags = list(self.rng.choice(FLAGS))
+        if self.has_side_fx and number in (1, 2):
+            flags = ["--concurrent", "4"]
+        else:
+            flags = list(self.rng.choice(FLAGS))
         staged_before = set(git(self.dir, "diff", "--cached", "--name-only").splitlines())
+        before_refs, before_run_dirs = self.backup_artifacts(self.dir)
         copy_repo(self.dir, self.copy)
         self.log.append(f"run {' '.join(flags) or '<default>'}")
 
@@ -400,29 +445,78 @@ class Repo:
 
         self.failed = control != 0
         skips = skipped_rules(output)
+        concurrent_failures = failed_rules(output)
         control_failures = failed_rules(control_output)
         totals["runs"] += 1
         totals["skips"] += len(skips)
         totals["skipped_runs"] += int(bool(skips))
         totals["failed"] += int(self.failed)
 
-        # Invariant 1 (Soundness): a check that fails in serial `--no-cache` must NEVER be skipped
-        # while the concurrent cached run succeeds.
-        false_skips = skips & control_failures
-        if false_skips and code == 0:
+        # Reject abnormal exits (signals, panics, CLI parse errors) on every path.
+        if code not in (0, 1) or control not in (0, 1):
             return self.problem(
                 number,
-                f"skipped failing check(s) {sorted(false_skips)}",
+                f"abnormal exit code: concurrent={code}, serial={control}",
                 flags,
                 output,
                 control_output,
             )
 
-        # When `side_fx` actually runs and mutates `shared/gen.ts` (undeclared in its `files` glob),
-        # a cold uncached `check_b` can legitimately race with `side_fx` in parallel; once `check_b`
-        # is warm-cached, `is_last_round` deferral MUST catch `BAD_GEN` (checked above).
-        if self.has_side_fx and "src/trigger.txt" in staged_before:
-            if "check_b" in control_failures and code != 0 and "check_b" not in skips:
+        # Backup hygiene: compare refs and run directories before vs after this step so earlier
+        # preserved `--no-revert` conflict backups are not misreported as new leaks. New recovery
+        # artifacts are allowed only on a `--no-revert` merge conflict.
+        after_refs, after_run_dirs = self.backup_artifacts(self.dir)
+        new_refs = after_refs - before_refs
+        new_run_dirs = after_run_dirs - before_run_dirs
+        preserves_conflict = "--no-revert" in flags and "Merge conflict" in output
+        if (new_refs or new_run_dirs) and not preserves_conflict:
+            return self.problem(
+                number,
+                f"new leftover backup artifacts: refs={sorted(new_refs)}, run_dirs={sorted(new_run_dirs)}",
+                flags,
+                output,
+                control_output,
+            )
+
+        side_fx_races_check_b = (
+            self.has_side_fx
+            and "src/trigger.txt" in staged_before
+            and bool(staged_before & {"src/a.ts", "src/b.ts", "src/e.json"})
+        )
+
+        # Invariant 1 (Soundness): a check that failed against the same inputs in serial
+        # `--no-cache` must NEVER be skipped, even if another check also failed.
+        if not side_fx_races_check_b:
+            false_skips = skips & control_failures
+            if false_skips:
+                return self.problem(
+                    number,
+                    f"skipped failing check(s) {sorted(false_skips)}",
+                    flags,
+                    output,
+                    control_output,
+                )
+        else:
+            false_skips_other = (skips - {"check_b"}) & control_failures
+            if false_skips_other:
+                return self.problem(
+                    number,
+                    f"skipped failing check(s) {sorted(false_skips_other)}",
+                    flags,
+                    output,
+                    control_output,
+                )
+            if "check_b" in (skips & control_failures) and (
+                code == 0 or "--continue-on-error" in flags
+            ):
+                return self.problem(
+                    number,
+                    "skipped failing check_b despite undeclared side-effect write",
+                    flags,
+                    output,
+                    control_output,
+                )
+            if "check_b" in concurrent_failures and "check_b" in control_failures:
                 totals["side_fx_caught"] += 1
             return None
 
@@ -447,20 +541,6 @@ class Repo:
                 return self.problem(
                     number,
                     f"repository state differs:\nconcurrent={concurrent_state}\nserial={serial_state}",
-                    flags,
-                    output,
-                    control_output,
-                )
-
-        # Invariant 4 (Clean backup hygiene): no leftover backup refs or run directories unless
-        # `--no-revert` preserved recovery on conflict.
-        if "--no-revert" not in flags:
-            refs = git(self.dir, "for-each-ref", "--format=%(refname)", "refs/staged-backup/").strip()
-            run_dirs = list((self.dir / ".git").glob("staged-run-*"))
-            if refs or run_dirs:
-                return self.problem(
-                    number,
-                    f"leftover backup artifacts: refs={refs!r}, run_dirs={run_dirs}",
                     flags,
                     output,
                     control_output,

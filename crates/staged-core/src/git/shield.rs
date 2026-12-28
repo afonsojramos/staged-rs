@@ -192,43 +192,58 @@ impl Shield {
         is_shielded: bool,
         mut spawns_left: usize,
     ) -> io::Result<(Output, Option<Reason>)> {
-        let child = command.spawn()?;
-        let active = ActiveChild::new(self, child, is_shielded);
-        let (stdout, stderr, active) = thread::scope(|scope| -> io::Result<_> {
-            // Keep `active` owned inside the scope so any thread-spawn failure or unwind kills
-            // and reaps the child (closing all pipe ends and clearing `self.running`) BEFORE
-            // `thread::scope` joins already-spawned pipe workers.
-            let mut active = active;
-            let child = active.child.as_mut().expect("child still active");
-            let input = child.stdin.take().zip(stdin);
-            let stdout = child.stdout.take();
-            let stderr = child.stderr.take();
+        use std::sync::mpsc;
 
-            let writer = match input {
-                Some((mut pipe, bytes)) => {
-                    Some(spawn_limited(scope, &mut spawns_left, move || {
-                        let _ = pipe.write_all(bytes);
-                    })?)
+        // Pre-spawn pipe workers BEFORE starting Git so a thread-spawn failure never leaves a
+        // running child (or a grandchild holding stdin in terminal-fallback shared-group mode)
+        // blocking `thread::scope`'s implicit join.
+        let (stdout, stderr, writer_res, active) = thread::scope(|scope| -> io::Result<_> {
+            let (in_tx, writer) = match stdin {
+                Some(bytes) => {
+                    let (tx, rx) = mpsc::sync_channel::<Option<std::process::ChildStdin>>(1);
+                    let handle = spawn_limited(scope, &mut spawns_left, move || {
+                        if let Ok(Some(mut pipe)) = rx.recv() {
+                            let _ = pipe.write_all(bytes);
+                        }
+                    })?;
+                    (Some(tx), Some(handle))
                 }
-                None => None,
+                None => (None, None),
             };
-            let out_handle = match stdout {
-                Some(pipe) => Some(spawn_limited(scope, &mut spawns_left, move || read(pipe))?),
-                None => None,
-            };
-            let stderr = stderr.map_or_else(|| Ok(Vec::new()), read);
-            let stdout = match out_handle {
+            let (out_tx, out_rx) = mpsc::sync_channel::<Option<std::process::ChildStdout>>(1);
+            let out_handle = spawn_limited(scope, &mut spawns_left, move || match out_rx.recv() {
+                Ok(Some(pipe)) => read(pipe),
+                Ok(None) | Err(_) => Ok(Vec::new()),
+            })?;
+
+            let child = command.spawn()?;
+            // Keep `active` owned inside the scope so any panic or early return kills and reaps
+            // a shielded child (and clears `self.running`) before `thread::scope` joins workers.
+            let mut active = ActiveChild::new(self, child, is_shielded);
+            let child = active.child.as_mut().expect("child still active");
+            let child_stdin = child.stdin.take();
+            let child_stdout = child.stdout.take();
+            let child_stderr = child.stderr.take();
+
+            if let Some(tx) = in_tx {
+                let _ = tx.send(child_stdin);
+            }
+            let _ = out_tx.send(child_stdout);
+
+            let stderr = child_stderr.map_or_else(|| Ok(Vec::new()), read);
+            let stdout = out_handle
+                .join()
+                .map_err(|_| io::Error::other("shield stdout reader thread panicked"))?;
+            let writer_res = match writer {
                 Some(handle) => handle
                     .join()
-                    .map_err(|_| io::Error::other("shield stdout reader thread panicked"))?,
-                None => Ok(Vec::new()),
+                    .map_err(|_| io::Error::other("shield stdin writer thread panicked")),
+                None => Ok(()),
             };
-            if let Some(writer) = writer {
-                let _ = writer.join();
-            }
-            Ok((stdout, stderr, active))
+            Ok((stdout, stderr, writer_res, active))
         })?;
         let (status, ended) = active.finish()?;
+        writer_res?;
         let output = Output {
             status,
             stdout: stdout?,
@@ -501,47 +516,81 @@ mod tests {
     }
 
     #[test]
-    fn pipe_thread_spawn_failure_kills_child_and_clears_running_entry() {
+    fn pipe_thread_spawn_failure_avoids_starting_child_even_in_terminal_fallback() {
         let cancel = CancelToken::new();
         let shield = Shield::raise(&cancel);
-        let pid_file = new_file("spawn-fail-pid");
         let big_stdin = vec![b'x'; 512 * 1024];
 
-        let mut cmd = Command::new("sh");
-        cmd.args([
-            "-c",
-            &format!("echo $$ > '{}'; exec sleep 30", pid_file.display()),
-        ])
-        .process_group(0)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        for is_shielded in [true, false] {
+            let marker = new_file(&format!("spawn-fail-marker-{is_shielded}"));
+            let _ = std::fs::remove_file(&marker);
+            // If the command were spawned before the second worker failed, its background helper
+            // would inherit stdin and block the writer thread in shared-group fallback mode.
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                &format!(
+                    "touch '{}'; (sleep 30) <&0 & exec sleep 30",
+                    marker.display()
+                ),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+            if is_shielded {
+                cmd.process_group(0);
+            }
 
-        let started = Instant::now();
-        // Allow stdin writer (1), fail stdout reader (2).
-        let err = shield
-            .output_once_with_limit(&mut cmd, Some(&big_stdin), true, 1)
-            .unwrap_err();
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "pipe spawn failure hung instead of killing child"
-        );
-        assert!(
-            err.to_string().contains("simulated thread spawn failure"),
-            "{err}"
-        );
+            let started = Instant::now();
+            // Allow stdin writer (1), fail stdout reader (2).
+            let err = shield
+                .output_once_with_limit(&mut cmd, Some(&big_stdin), is_shielded, 1)
+                .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "is_shielded={is_shielded}: pipe spawn failure hung"
+            );
+            assert!(
+                err.to_string().contains("simulated thread spawn failure"),
+                "{err}"
+            );
+            assert!(
+                !marker.exists(),
+                "is_shielded={is_shielded}: child must not be spawned when pipe worker setup fails"
+            );
+            assert!(
+                shield.running().is_empty(),
+                "is_shielded={is_shielded}: failed setup must not leak shield.running()"
+            );
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+
+    #[test]
+    fn active_child_drop_kills_reaps_and_unregisters_unconditionally() {
+        let cancel = CancelToken::new();
+        let shield = Shield::raise(&cancel);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "exec sleep 30"])
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = cmd.spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        let active = ActiveChild::new(&shield, child, true);
+        assert_eq!(shield.running().len(), 1);
+        assert!(crate::platform::unix::process_exists(pid));
+
+        drop(active);
+
         assert!(
             shield.running().is_empty(),
-            "failed setup must remove child from shield.running()"
+            "ActiveChild::drop must remove child from shield.running()"
         );
-        if let Ok(pid_text) = std::fs::read_to_string(&pid_file)
-            && let Ok(pid) = pid_text.trim().parse::<i32>()
-        {
-            assert!(
-                !crate::platform::unix::process_exists(pid),
-                "hung child {pid} must be killed and reaped"
-            );
-        }
-        let _ = std::fs::remove_file(&pid_file);
+        assert!(
+            !crate::platform::unix::process_exists(pid),
+            "ActiveChild::drop must kill and reap child pid {pid}"
+        );
     }
 }

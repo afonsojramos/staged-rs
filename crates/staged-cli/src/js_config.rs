@@ -94,7 +94,7 @@ fn probe_node_version_with(
 
     thread::scope(|scope| {
         let mut tree = tree;
-        let out_handle = scope.spawn(move || {
+        let Ok(out_handle) = thread::Builder::new().spawn_scoped(scope, move || {
             let mut buf = Vec::new();
             if let Some(mut reader) = stdout {
                 let mut chunk = [0u8; 256];
@@ -109,7 +109,10 @@ fn probe_node_version_with(
                 }
             }
             buf
-        });
+        }) else {
+            let _ = tree.kill();
+            return Ok(None);
+        };
 
         let status = loop {
             match tree.try_wait() {
@@ -1276,15 +1279,24 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn probe_node_version_respects_cancellation_and_timeout() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir =
             std::env::temp_dir().join(format!("staged-node-probe-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("fake-node");
-        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Write the executable script from a child shell rather than this multi-threaded test
+        // process so a parallel test's fork() window cannot hold the writable FD open and cause
+        // Linux ETXTBSY when executing `script`.
+        let status = Command::new("sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\nsleep 30\\n' > \"$1\" && chmod +x \"$1\"",
+                "sh",
+            ])
+            .arg(&script)
+            .status()
+            .unwrap();
+        assert!(status.success());
 
         let cancel = CancelToken::new();
         let cancel_bg = cancel.clone();

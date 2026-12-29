@@ -528,25 +528,26 @@ pub(super) fn parse_javascript_for_migration(
     if let Err(err) = validate_raw_js_config(path, raw.clone(), options) {
         return Some(Err(err));
     }
-    let to_specs = |value: RawCommandValue| -> Option<Vec<Vec<CommandSpec>>> {
-        let RawCommandValue::Commands { steps } = value else {
-            return None;
+    let to_specs =
+        |value: RawCommandValue, rule_pass_files: bool| -> Option<Vec<Vec<CommandSpec>>> {
+            let RawCommandValue::Commands { steps } = value else {
+                return None;
+            };
+            let converted: Vec<Vec<CommandSpec>> = steps
+                .into_iter()
+                .map(|step| {
+                    step.into_iter()
+                        .filter_map(|cmd| {
+                            let mut spec = CommandSpec::parse_command_string(&cmd.text)?;
+                            spec.append_files = cmd.append_files && rule_pass_files;
+                            Some(spec)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|step| !step.is_empty())
+                .collect();
+            (!converted.is_empty()).then_some(converted)
         };
-        let converted: Vec<Vec<CommandSpec>> = steps
-            .into_iter()
-            .map(|step| {
-                step.into_iter()
-                    .filter_map(|cmd| {
-                        let mut spec = CommandSpec::parse_command_string(&cmd.text)?;
-                        spec.append_files = cmd.append_files;
-                        Some(spec)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .filter(|step| !step.is_empty())
-            .collect();
-        (!converted.is_empty()).then_some(converted)
-    };
     let mut warnings = Vec::new();
     let mut rules = Vec::with_capacity(raw.entries.len());
     for entry in raw.entries {
@@ -566,12 +567,13 @@ pub(super) fn parse_javascript_for_migration(
                     .into_iter()
                     .map(|p| fix_braces(&p, &mut warnings))
                     .collect();
+                let pass_files = rule.pass_files.unwrap_or(true);
                 rules.push(MigrationRule::Named {
                     name: key,
                     files,
-                    fix: to_specs(rule.fix),
-                    check: to_specs(rule.check),
-                    pass_files: rule.pass_files.unwrap_or(true),
+                    fix: to_specs(rule.fix, pass_files),
+                    check: to_specs(rule.check, pass_files),
+                    pass_files,
                     inputs,
                 });
             }
@@ -579,7 +581,7 @@ pub(super) fn parse_javascript_for_migration(
                 let glob = fix_braces(&key, &mut warnings);
                 rules.push(MigrationRule::LintStaged {
                     glob,
-                    steps: to_specs(value).unwrap_or_default(),
+                    steps: to_specs(value, true).unwrap_or_default(),
                 });
             }
         }

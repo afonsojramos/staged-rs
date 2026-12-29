@@ -223,7 +223,7 @@ pub fn print_cancelled(mode: &str, warnings: &[String]) {
     emit_json(&payload);
 }
 
-pub fn print_init(dry_run: bool, path: &str, source: &str, config: &serde_json::Value) {
+pub fn print_init<T: Serialize>(dry_run: bool, path: &str, source: &str, config: &T) {
     let payload = JsonInitReport {
         schema_version: SCHEMA_VERSION,
         mode: "init",
@@ -417,12 +417,12 @@ struct JsonCancelledReport<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct JsonInitReport<'a> {
+struct JsonInitReport<'a, T: Serialize> {
     schema_version: u32,
     mode: &'static str,
     status: &'static str,
     dry_run: bool,
     path: &'a str,
     source: &'a str,
-    config: &'a serde_json::Value,
+    config: &'a T,
 }

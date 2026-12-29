@@ -416,7 +416,7 @@ pub fn escape_property(s: &str) -> String {
     out
 }
 
-fn sanitize_single_line(s: &str) -> String {
+pub(crate) fn sanitize_single_line(s: &str) -> String {
     let stripped = strip_ansi(s);
     stripped
         .chars()

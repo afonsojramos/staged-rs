@@ -18,8 +18,8 @@ pub(crate) use self::js_validation::{
 };
 use self::js_validation::{parse_javascript, parse_javascript_for_migration};
 use self::static_formats::{
-    LINT_STAGED_KEY, parse_file, parse_file_for_migration, parse_manifest_for_migration,
-    parse_package_manifest, parse_stdin,
+    LINT_STAGED_KEY, manifest_has_staged_key, parse_file, parse_file_for_migration,
+    parse_manifest_for_migration, parse_package_manifest, parse_stdin,
 };
 
 /// Rule filter parsed from `--only` and `--skip`, supporting brace-aware comma lists and
@@ -87,35 +87,83 @@ fn selector_matches(scope_dir: Option<&str>, rule_name: &str, selector: &str) ->
 }
 
 fn split_filter_commas(raw: &str) -> Vec<&str> {
+    let bytes: Vec<(usize, char)> = raw.char_indices().collect();
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
-    let mut in_bracket = false;
+    let mut bracket = false;
+    let mut bracket_first = false;
     let mut escaped = false;
+    let mut i = 0usize;
 
-    for (idx, ch) in raw.char_indices() {
+    while i < bytes.len() {
+        let (byte_idx, ch) = bytes[i];
         if escaped {
             escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if bracket {
+            if let Some(next_i) = skip_posix_bracket_atom(&bytes, i) {
+                bracket_first = false;
+                i = next_i;
+                continue;
+            }
+            if ch == ']' && !bracket_first {
+                bracket = false;
+            } else {
+                bracket_first = false;
+            }
+            i += 1;
             continue;
         }
         match ch {
-            '\\' => escaped = true,
-            '[' if !in_bracket => in_bracket = true,
-            ']' if in_bracket => in_bracket = false,
-            '{' if !in_bracket => brace_depth += 1,
-            '}' if !in_bracket => brace_depth = brace_depth.saturating_sub(1),
-            '(' if !in_bracket => paren_depth += 1,
-            ')' if !in_bracket => paren_depth = paren_depth.saturating_sub(1),
-            ',' if !in_bracket && brace_depth == 0 && paren_depth == 0 => {
-                parts.push(&raw[start..idx]);
-                start = idx + 1;
+            '[' => {
+                bracket = true;
+                bracket_first = true;
+                if i + 1 < bytes.len() && (bytes[i + 1].1 == '!' || bytes[i + 1].1 == '^') {
+                    i += 1;
+                }
+            }
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ',' if brace_depth == 0 && paren_depth == 0 => {
+                parts.push(&raw[start..byte_idx]);
+                start = byte_idx + 1;
             }
             _ => {}
         }
+        i += 1;
     }
     parts.push(&raw[start..]);
     parts
+}
+
+/// Skip POSIX bracket atoms (`[:alpha:]`, `[=a=]`, `[.ch.]`) inside `[...]` so their inner `]`
+/// does not prematurely end bracket mode.
+fn skip_posix_bracket_atom(bytes: &[(usize, char)], i: usize) -> Option<usize> {
+    if i + 4 >= bytes.len() || bytes[i].1 != '[' {
+        return None;
+    }
+    let delim = bytes[i + 1].1;
+    if !matches!(delim, ':' | '=' | '.') {
+        return None;
+    }
+    let rel_end = bytes[i + 2..]
+        .windows(2)
+        .position(|w| w[0].1 == delim && w[1].1 == ']')?;
+    if rel_end == 0 {
+        return None;
+    }
+    Some(i + 2 + rel_end + 2)
 }
 
 /// A rule extracted verbatim for `staged init` migration before `--check` selection discards the
@@ -138,9 +186,9 @@ pub enum MigrationRule {
 
 /// Outcome of inspecting a candidate config file for `staged init`.
 pub enum MigrationSource {
-    /// Manifest contains a `staged` key (and optional `lint-staged` rules).
+    /// Manifest contains a `staged` key (and optional `lint-staged` migration result).
     HasStagedKey {
-        lint_staged: Option<Vec<MigrationRule>>,
+        lint_staged: Option<Result<Vec<MigrationRule>, ConfigError>>,
     },
     /// Static `lint-staged` config or `package.*` `lint-staged` key ready to migrate.
     LintStaged(Vec<MigrationRule>),
@@ -148,6 +196,12 @@ pub enum MigrationSource {
     DynamicProgram,
     /// Manifest without `staged` or `lint-staged` rules.
     Nothing,
+}
+
+/// Whether `path` (`package.json`, `package.yaml`, or `package.yml`) declares a `staged` key,
+/// checked independently of whether any sibling `lint-staged` key is valid.
+pub fn has_staged_key_in_manifest(path: &Path) -> bool {
+    manifest_has_staged_key(path)
 }
 
 /// Inspect `path` for `staged init` using the same parsers and validation rules as runtime

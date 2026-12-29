@@ -431,14 +431,19 @@ fn ordered_into_migration_rules(
                     .into_iter()
                     .map(|p| fix_braces(&p, &mut warnings))
                     .collect();
-                let fix = named
-                    .fix
-                    .map(CommandList::into_steps)
-                    .filter(|steps| !steps.is_empty());
-                let check = named
-                    .check
-                    .map(CommandList::into_steps)
-                    .filter(|steps| !steps.is_empty());
+                let with_pass_files = |commands: Option<CommandList>| {
+                    commands
+                        .map(|list| {
+                            let mut steps = list.into_steps();
+                            for cmd in steps.iter_mut().flatten() {
+                                cmd.append_files &= named.pass_files;
+                            }
+                            steps
+                        })
+                        .filter(|steps| !steps.is_empty())
+                };
+                let fix = with_pass_files(named.fix);
+                let check = with_pass_files(named.check);
                 rules.push(MigrationRule::Named {
                     name: key,
                     files,
@@ -484,10 +489,9 @@ pub(super) fn parse_manifest_for_migration(
     };
 
     if manifest.staged.is_some() {
-        let lint_staged = match manifest.lint_staged {
-            Some(ordered) => Some(ordered_into_migration_rules(path, ordered, options)?),
-            None => None,
-        };
+        let lint_staged = manifest
+            .lint_staged
+            .map(|ordered| ordered_into_migration_rules(path, ordered, options));
         return Ok(MigrationSource::HasStagedKey { lint_staged });
     }
     if let Some(ordered) = manifest.lint_staged {
@@ -496,6 +500,56 @@ pub(super) fn parse_manifest_for_migration(
         )?));
     }
     Ok(MigrationSource::Nothing)
+}
+
+/// Inspect a manifest (`package.json`, `package.yaml`, `package.yml`) strictly for a non-empty
+/// `staged` key, ignoring any invalid sibling `lint-staged` key so the existing-config guard
+/// cannot be bypassed.
+pub(super) fn manifest_has_staged_key(path: &Path) -> bool {
+    #[derive(Default)]
+    struct StagedOnlyManifest {
+        staged: Option<OrderedRules>,
+    }
+
+    impl<'de> Deserialize<'de> for StagedOnlyManifest {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = StagedOnlyManifest;
+                fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    formatter.write_str("a manifest")
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut out = StagedOnlyManifest::default();
+                    while let Some(field) = map.next_key::<String>()? {
+                        if field == STAGED_KEY {
+                            out.staged = map.next_value::<Field>()?.0;
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    Ok(out)
+                }
+            }
+            deserializer.deserialize_map(V)
+        }
+    }
+
+    let Ok(contents) = read(path) else {
+        return false;
+    };
+    if !contents.contains("staged") && !contents.contains('\\') {
+        return false;
+    }
+    let is_yaml = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+    let parsed: Result<StagedOnlyManifest, _> = if is_yaml {
+        from_yaml(&contents)
+    } else {
+        from_json(&contents)
+    };
+    parsed.is_ok_and(|manifest| manifest.staged.is_some())
 }
 
 /// What is wrong with the text of a config.

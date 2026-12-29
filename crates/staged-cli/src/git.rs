@@ -119,7 +119,7 @@ fn detect_base_ref(
                 ]
             };
         for (display, full_ref) in candidates {
-            if let Some(oid) = resolve_commit_ref(dir, &full_ref, stop, cancel)? {
+            if let Some(oid) = resolve_exact_branch_ref(dir, &full_ref, stop, cancel)? {
                 return Ok((display, oid));
             }
         }
@@ -144,7 +144,7 @@ fn detect_base_ref(
         let candidate = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
         if let Ok(valid) = validate_base_ref(&candidate, "refs/remotes/origin/HEAD") {
             let full = format!("refs/remotes/{valid}");
-            if let Some(oid) = resolve_commit_ref(dir, &full, stop, cancel)? {
+            if let Some(oid) = resolve_exact_branch_ref(dir, &full, stop, cancel)? {
                 return Ok((valid.to_owned(), oid));
             }
         }
@@ -156,7 +156,7 @@ fn detect_base_ref(
         ("main", "refs/heads/main"),
         ("master", "refs/heads/master"),
     ] {
-        if let Some(oid) = resolve_commit_ref(dir, full_ref, stop, cancel)? {
+        if let Some(oid) = resolve_exact_branch_ref(dir, full_ref, stop, cancel)? {
             return Ok((display.to_owned(), oid));
         }
     }
@@ -187,6 +187,34 @@ fn validate_base_ref<'a>(raw: &'a str, source: &str) -> Result<&'a str, String> 
         ));
     }
     Ok(trimmed)
+}
+
+/// Resolve an exact branch ref (`refs/heads/...` or `refs/remotes/...`) via `show-ref --verify`
+/// so Git never expands a missing branch name into a tag such as `refs/tags/refs/heads/ghost`.
+fn resolve_exact_branch_ref(
+    root: &Path,
+    full_ref: &str,
+    stop: &AtomicBool,
+    cancel: &CancelToken,
+) -> Result<Option<String>, String> {
+    if !full_ref.starts_with("refs/heads/") && !full_ref.starts_with("refs/remotes/") {
+        return Ok(None);
+    }
+    let output = run_cancellable_output(
+        root,
+        &["show-ref", "--verify", "--hash", full_ref],
+        stop,
+        cancel,
+    )?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let oid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if oid.is_empty() {
+        return Ok(None);
+    }
+    // Peel/verify the exact object ID is a commit.
+    resolve_commit_ref(root, &oid, stop, cancel)
 }
 
 fn resolve_commit_ref(
@@ -496,9 +524,15 @@ mod tests {
         assert!(missing.contains("GITHUB_BASE_REF"), "{missing}");
         assert!(missing.contains("fetch"), "{missing}");
 
-        // 4. CI env var must NOT silently resolve an unrelated tag when no matching branch exists,
+        // 4. CI env var must NOT silently resolve an unrelated tag (including a tag named
+        // `refs/heads/ghost` -> `refs/tags/refs/heads/ghost`) when no matching branch exists,
         // while explicit `--diff-base <tag>` remains allowed.
         run(&work, &["update-ref", "refs/tags/v0.4.0", &base_oid]).unwrap();
+        run(
+            &work,
+            &["update-ref", "refs/tags/refs/heads/ghost", &base_oid],
+        )
+        .unwrap();
         let tag_via_env = resolve_diff_base_with_env(
             &work,
             None,
@@ -508,6 +542,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(tag_via_env.contains("GITHUB_BASE_REF"), "{tag_via_env}");
+
+        let ghost_tag_via_env = resolve_diff_base_with_env(
+            &work,
+            None,
+            None,
+            &[("GITHUB_BASE_REF", Some("ghost".to_owned()))],
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(
+            ghost_tag_via_env.contains("GITHUB_BASE_REF"),
+            "{ghost_tag_via_env}"
+        );
 
         let tag_explicit =
             resolve_diff_base_with_env(&work, None, Some("v0.4.0"), &[], &cancel).unwrap();

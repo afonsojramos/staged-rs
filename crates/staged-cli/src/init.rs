@@ -6,10 +6,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Args;
-use serde::Serialize;
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 use staged_core::{CancelToken, CommandSpec};
 
-use crate::config::{LoadOptions, MigrationRule, MigrationSource, load_for_migration};
+use crate::config::{
+    LoadOptions, MigrationRule, MigrationSource, has_staged_key_in_manifest, load_for_migration,
+};
 use crate::js_text::PackageTypeCache;
 use crate::reporter::{self, OutputFormat, WarningSink};
 
@@ -210,24 +213,18 @@ pub fn run(
         return ExitCode::from(1);
     }
 
-    if !args.force && !dry_run {
-        match find_existing_staged_config(&dir) {
-            Ok(Some(existing)) => {
-                emit_init_error(
-                    format,
-                    &format!(
-                        "`{existing}` already exists (pass `--force` to overwrite or `--dry-run` to preview)."
-                    ),
-                    warnings,
-                );
-                return ExitCode::from(1);
-            }
-            Err(err) if !args.from_tools => {
-                emit_init_error(format, &err, warnings);
-                return ExitCode::from(1);
-            }
-            Ok(None) | Err(_) => {}
-        }
+    if !args.force
+        && !dry_run
+        && let Some(existing) = find_existing_staged_config(&dir)
+    {
+        emit_init_error(
+            format,
+            &format!(
+                "`{existing}` already exists (pass `--force` to overwrite or `--dry-run` to preview)."
+            ),
+            warnings,
+        );
+        return ExitCode::from(1);
     }
 
     let plan = match generate_plan(&dir, args.from_tools) {
@@ -251,28 +248,37 @@ pub fn run(
 
     match format {
         OutputFormat::Json => {
-            let parsed: serde_json::Value =
-                serde_json::from_str(&rendered).expect("rendered staged.json is valid JSON");
-            reporter::json::print_init(dry_run, &dest.display().to_string(), &plan.source, &parsed);
+            // Serialize ordered rule pairs directly so declaration order is never sorted away by
+            // `serde_json::Value`'s `BTreeMap`.
+            reporter::json::print_init(
+                dry_run,
+                &dest.display().to_string(),
+                &plan.source,
+                &OrderedInitConfig(&plan),
+            );
         }
         OutputFormat::Github => {
-            let names: Vec<&str> = plan.rules.iter().map(|(name, _)| name.as_str()).collect();
+            let clean_source = reporter::github::sanitize_single_line(&plan.source);
+            let clean_names: Vec<String> = plan
+                .rules
+                .iter()
+                .map(|(name, _)| reporter::github::sanitize_single_line(name))
+                .collect();
             if dry_run {
                 say_out!(
-                    "::group::staged init: preview ({}, {} rule(s): {})",
-                    plan.source,
+                    "::group::staged init: preview ({clean_source}, {} rule(s): {})",
                     plan.rules.len(),
-                    names.join(", ")
+                    clean_names.join(", ")
                 );
                 reporter::github::emit_quoted_block(&rendered);
                 say_out!("::endgroup::");
             } else if !quiet {
+                let clean_dest =
+                    reporter::github::sanitize_single_line(&dest.display().to_string());
                 say_out!(
-                    "staged init: wrote {} ({}, {} rule(s): {})",
-                    dest.display(),
-                    plan.source,
+                    "staged init: wrote {clean_dest} ({clean_source}, {} rule(s): {})",
                     plan.rules.len(),
-                    names.join(", ")
+                    clean_names.join(", ")
                 );
             }
         }
@@ -323,36 +329,19 @@ fn migration_load_options() -> LoadOptions {
     }
 }
 
-fn find_existing_staged_config(dir: &Path) -> Result<Option<String>, String> {
+fn find_existing_staged_config(dir: &Path) -> Option<String> {
     for name in STAGED_CONFIG_FILES {
         if dir.join(name).is_file() {
-            return Ok(Some((*name).to_owned()));
+            return Some((*name).to_owned());
         }
     }
-    let options = migration_load_options();
     for name in MANIFEST_FILES {
         let path = dir.join(name);
-        if !path.is_file() {
-            continue;
-        }
-        match load_for_migration(&path, &options) {
-            Ok(MigrationSource::HasStagedKey { .. }) => {
-                return Ok(Some(format!("{name} (`staged` key)")));
-            }
-            Ok(
-                MigrationSource::LintStaged(_)
-                | MigrationSource::Nothing
-                | MigrationSource::DynamicProgram,
-            ) => {}
-            Err(err) if err.is_unreadable() => {}
-            Err(err) => {
-                return Err(format!(
-                    "could not inspect `{name}`: {err}. Fix it first or pass `--from-tools`."
-                ));
-            }
+        if path.is_file() && has_staged_key_in_manifest(&path) {
+            return Some(format!("{name} (`staged` key)"));
         }
     }
-    Ok(None)
+    None
 }
 
 fn try_migrate_lint_staged(dir: &Path) -> Result<Option<InitPlan>, String> {
@@ -367,7 +356,7 @@ fn try_migrate_lint_staged(dir: &Path) -> Result<Option<InitPlan>, String> {
             Ok(MigrationSource::Nothing | MigrationSource::HasStagedKey { lint_staged: None }) => {}
             Ok(
                 MigrationSource::HasStagedKey {
-                    lint_staged: Some(rules),
+                    lint_staged: Some(Ok(rules)),
                 }
                 | MigrationSource::LintStaged(rules),
             ) => {
@@ -385,7 +374,10 @@ fn try_migrate_lint_staged(dir: &Path) -> Result<Option<InitPlan>, String> {
                     "found dynamic JS/TS config `{name}`. `staged` runs it directly with no migration needed, or pass `--from-tools` to generate a fresh `staged.json` from installed tools."
                 ));
             }
-            Err(err) => {
+            Ok(MigrationSource::HasStagedKey {
+                lint_staged: Some(Err(err)),
+            })
+            | Err(err) => {
                 return Err(format!(
                     "could not migrate `{name}`: {err}. Fix it first or pass `--from-tools`."
                 ));
@@ -430,13 +422,33 @@ fn convert_migration_rules(
                 let Some(files_val) = FilesValue::from_vec(files.clone()) else {
                     continue;
                 };
+                // Compute effective `passFiles` across all commands on both `fix` and `check`
+                // sides so constant-function JS rules like `check: () => "cmd"` preserve
+                // `passFiles: false`, and reject mixed values that one JSON rule cannot express.
+                let all_cmds: Vec<&CommandSpec> = fix
+                    .iter()
+                    .chain(check.iter())
+                    .flat_map(|steps| steps.iter().flatten())
+                    .collect();
+                let effective_pass_files = if all_cmds.is_empty() {
+                    *pass_files
+                } else {
+                    let all_append = all_cmds.iter().all(|c| c.append_files);
+                    let all_no_append = all_cmds.iter().all(|c| !c.append_files);
+                    if !all_append && !all_no_append {
+                        return Err(format!(
+                            "rule `{name}` in `{source_name}` mixes file-appending commands with zero-arg function commands, which cannot be represented in a single `staged.json` rule. Keep `{source_name}` as-is (`staged` runs it directly), split it manually, or pass `--from-tools`."
+                        ));
+                    }
+                    all_append
+                };
                 out.push((
                     name.clone(),
                     GeneratedRule {
                         files: files_val,
                         fix: fix.as_deref().and_then(CommandValue::from_specs),
                         check: check.as_deref().and_then(CommandValue::from_specs),
-                        pass_files: *pass_files,
+                        pass_files: effective_pass_files,
                         inputs: FilesValue::from_vec(inputs.clone()),
                     },
                 ));
@@ -772,6 +784,12 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
             }
             Some("check") => {
                 let sub_opts = &opts[1..];
+                if sub_opts
+                    .iter()
+                    .any(|a| a == "--no-fix" || a.eq_ignore_ascii_case("--fix=false"))
+                {
+                    return CommandPair::CheckOnly(title);
+                }
                 let fix_flags = [
                     "--fix",
                     "--fix=true",
@@ -786,19 +804,25 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
                     return CommandPair::FixOnly(title);
                 }
                 if sub_opts.iter().any(|a| fix_flags.contains(&a.as_str())) {
-                    if let Some(check) = build_check_without_flags(cmd, &fix_flags) {
+                    // Replace `--fix` with explicit `--no-fix` so project configs with
+                    // `fix = true` cannot still mutate files during `--check`.
+                    if let Some(check) =
+                        build_check_replacing_flags(cmd, &fix_flags, Some("--no-fix"))
+                    {
                         CommandPair::FixAndCheck { fix: title, check }
                     } else {
                         CommandPair::FixOnly(title)
                     }
                 } else {
-                    CommandPair::CheckOnly(title)
+                    // Bare `ruff check` can still apply fixes when `ruff.toml`/`pyproject.toml`
+                    // sets `fix = true`; do not label it read-only without `--no-fix`.
+                    CommandPair::FixOnly(title)
                 }
             }
             _ => CommandPair::FixOnly(title),
         },
         "tsc" => {
-            if opts.iter().any(|a| a == "--noEmit") {
+            if tsc_has_effective_no_emit(opts) {
                 CommandPair::CheckOnly(title)
             } else {
                 CommandPair::FixOnly(title)
@@ -1062,15 +1086,16 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
     if has_cargo {
         detected.push("cargo");
         let is_workspace = cargo_is_workspace(dir);
-        let (fmt_fix, fmt_check, clippy_check) = if is_workspace {
+        // Generate check-only Cargo rules: `cargo fmt` without file scoping rewrites every
+        // unformatted Rust file in the crate/workspace, which would stage unrelated unstaged
+        // drafts during a pre-commit hook.
+        let (fmt_check, clippy_check) = if is_workspace {
             (
-                "cargo fmt --all",
                 "cargo fmt --all -- --check",
                 "cargo clippy --workspace --all-targets -- -D warnings",
             )
         } else {
             (
-                "cargo fmt",
                 "cargo fmt -- --check",
                 "cargo clippy --all-targets -- -D warnings",
             )
@@ -1079,7 +1104,7 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
             unique_name("rustfmt", &mut used),
             GeneratedRule {
                 files: FilesValue::Single("*.rs".to_owned()),
-                fix: Some(CommandValue::Single(fmt_fix.to_owned())),
+                fix: None,
                 check: Some(CommandValue::Single(fmt_check.to_owned())),
                 pass_files: false,
                 inputs: None,
@@ -1126,6 +1151,20 @@ fn read_package_json_deps(dir: &Path) -> HashSet<String> {
     deps
 }
 
+/// Serializer that writes `$schema` first followed by rules in exact declaration order.
+struct OrderedInitConfig<'a>(&'a InitPlan);
+
+impl Serialize for OrderedInitConfig<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.rules.len() + 1))?;
+        map.serialize_entry("$schema", SCHEMA_URL)?;
+        for (name, rule) in &self.0.rules {
+            map.serialize_entry(name, rule)?;
+        }
+        map.end()
+    }
+}
+
 /// Emit 2-space pretty JSON with `$schema` first and exact rule insertion order preserved.
 pub fn render_staged_json(plan: &InitPlan) -> String {
     let mut out = String::from("{\n");
@@ -1139,6 +1178,50 @@ pub fn render_staged_json(plan: &InitPlan) -> String {
     }
     out.push_str("\n}");
     out
+}
+
+/// TypeScript accepts `--noEmit false` / `--noEmit=false` (which still emit files) and `-b` /
+/// `--build` (which write `.tsbuildinfo` / outputs). Only treat `tsc` as read-only when
+/// `--noEmit` is effectively enabled and build mode is absent.
+fn tsc_has_effective_no_emit(opts: &[String]) -> bool {
+    let mut no_emit = false;
+    let mut i = 0usize;
+    while i < opts.len() {
+        let arg = opts[i].as_str();
+        if arg == "-b" || arg == "--build" {
+            return false;
+        }
+        if arg.eq_ignore_ascii_case("--noEmit") {
+            if let Some(next) = opts.get(i + 1)
+                && !next.starts_with('-')
+            {
+                if next.eq_ignore_ascii_case("true") {
+                    no_emit = true;
+                    i += 2;
+                    continue;
+                }
+                if next.eq_ignore_ascii_case("false") {
+                    no_emit = false;
+                    i += 2;
+                    continue;
+                }
+                return false;
+            }
+            no_emit = true;
+        } else if let Some((flag, val)) = arg.split_once('=')
+            && flag.eq_ignore_ascii_case("--noEmit")
+        {
+            if val.eq_ignore_ascii_case("true") {
+                no_emit = true;
+            } else if val.eq_ignore_ascii_case("false") {
+                no_emit = false;
+            } else {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    no_emit
 }
 
 #[cfg(test)]
@@ -1210,7 +1293,34 @@ mod tests {
             check("tsc --noEmit"),
             CommandPair::CheckOnly("tsc --noEmit".into())
         );
+        assert_eq!(
+            check("tsc --noEmit false"),
+            CommandPair::FixOnly("tsc --noEmit false".into())
+        );
+        assert_eq!(
+            check("tsc --noEmit=false"),
+            CommandPair::FixOnly("tsc --noEmit=false".into())
+        );
+        assert_eq!(
+            check("tsc --build --noEmit"),
+            CommandPair::FixOnly("tsc --build --noEmit".into())
+        );
         assert_eq!(check("tsc"), CommandPair::FixOnly("tsc".into()));
+        assert_eq!(
+            check("ruff check --fix"),
+            CommandPair::FixAndCheck {
+                fix: "ruff check --fix".into(),
+                check: "ruff check --no-fix".into()
+            }
+        );
+        assert_eq!(
+            check("ruff check"),
+            CommandPair::FixOnly("ruff check".into())
+        );
+        assert_eq!(
+            check("ruff check --no-fix"),
+            CommandPair::CheckOnly("ruff check --no-fix".into())
+        );
         assert_eq!(
             check("cargo clippy --fix --allow-dirty"),
             CommandPair::FixOnly("cargo clippy --fix --allow-dirty".into())

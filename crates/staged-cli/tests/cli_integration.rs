@@ -3149,7 +3149,7 @@ fn staged_init_migrates_lint_staged_detects_tools_and_protects_existing_configs(
         assert_eq!(preview_json["lint"]["check"], "oxlint");
         assert_eq!(preview_json["types"]["check"], "tsc --noEmit");
         assert_eq!(preview_json["types"]["passFiles"], false);
-        assert_eq!(preview_json["rustfmt"]["fix"], "cargo fmt --all");
+        assert_eq!(preview_json["rustfmt"]["fix"], serde_json::Value::Null);
         assert_eq!(
             preview_json["rustfmt"]["check"],
             "cargo fmt --all -- --check"
@@ -3183,7 +3183,11 @@ fn staged_init_migrates_lint_staged_detects_tools_and_protects_existing_configs(
     assert!(overwrite.status.success());
     let overwritten: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(repo.join("staged.json")).unwrap()).unwrap();
-    assert_eq!(overwritten["rustfmt"]["fix"], "cargo fmt --all");
+    assert_eq!(overwritten["rustfmt"]["fix"], serde_json::Value::Null);
+    assert_eq!(
+        overwritten["rustfmt"]["check"],
+        "cargo fmt --all -- --check"
+    );
 
     // 5. Mixed config preserves explicit named rules verbatim (name, fix, check, inputs, passFiles).
     let mixed_repo = temp_repo("init-mixed");
@@ -3501,7 +3505,14 @@ fn review_regressions_brace_filters_js_skip_scope_selectors_json_and_github_quot
     assert_eq!(ok_init_json["mode"], "init");
     assert_eq!(ok_init_json["status"], "ok");
     assert_eq!(ok_init_json["dryRun"], true);
-    assert_eq!(ok_init_json["config"]["rustfmt"]["fix"], "cargo fmt");
+    assert_eq!(
+        ok_init_json["config"]["rustfmt"]["fix"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        ok_init_json["config"]["rustfmt"]["check"],
+        "cargo fmt -- --check"
+    );
 
     // 5. P2 #12: Literal `::endgroup::` in failing command output is wrapped in `::stop-commands::`
     //    so only one unquoted `::endgroup::` closes the group.
@@ -3601,4 +3612,226 @@ fn format_json_emits_cancelled_report_when_signalled_before_diff_base() {
     assert_eq!(json["status"], "cancelled");
 
     let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn review_r2_regressions_posix_bracket_rust_drafts_js_named_manifest_guard_order_and_github_init() {
+    // 1. P2 #2: POSIX bracket class with comma `[[:alpha:],]*.rs` stays intact in `--only`/`--skip`.
+    let posix_repo = temp_repo("r2-posix-bracket");
+    fs::write(
+        posix_repo.join("staged.json"),
+        r#"{ "[[:alpha:],]*.rs": "false" }"#,
+    )
+    .unwrap();
+    fs::write(posix_repo.join("lib.rs"), "fn main() {}\n").unwrap();
+    run_git(&posix_repo, &["add", "staged.json", "lib.rs"]);
+
+    let only_posix = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&posix_repo)
+        .args(["--only", "[[:alpha:],]*.rs", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(!only_posix.status.success());
+    let only_v: serde_json::Value = serde_json::from_slice(&only_posix.stdout).unwrap();
+    assert_eq!(only_v["status"], "task_failed");
+
+    let skip_posix = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&posix_repo)
+        .args(["--skip", "[[:alpha:],]*.rs", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(skip_posix.status.success());
+    let skip_v: serde_json::Value = serde_json::from_slice(&skip_posix.stdout).unwrap();
+    assert_eq!(skip_v["status"], "no_matching_tasks");
+
+    // 2. P1 #10: Generated Rust `staged.json` is check-only for `rustfmt` so an unrelated
+    //    unstaged draft in another `.rs` file is never rewritten or staged.
+    let rust_repo = temp_repo("r2-rust-draft");
+    fs::create_dir_all(rust_repo.join("src")).unwrap();
+    fs::write(
+        rust_repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(rust_repo.join("src/lib.rs"), "pub mod draft;\n").unwrap();
+    fs::write(rust_repo.join("src/draft.rs"), "pub fn a() {}\n").unwrap();
+    run_git(&rust_repo, &["add", "-A"]);
+    run_git(&rust_repo, &["commit", "-q", "-m", "init"]);
+
+    let init_rust = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&rust_repo)
+        .args(["init", "--from-tools"])
+        .output()
+        .unwrap();
+    assert!(init_rust.status.success());
+
+    // Stage a clean edit to `src/lib.rs`, leave an unformatted unstaged draft in `src/draft.rs`.
+    fs::write(
+        rust_repo.join("src/lib.rs"),
+        "pub mod draft;\npub fn ok() {}\n",
+    )
+    .unwrap();
+    run_git(&rust_repo, &["add", "src/lib.rs"]);
+    let draft_body = "pub   fn   a(   )   {   }\n";
+    fs::write(rust_repo.join("src/draft.rs"), draft_body).unwrap();
+
+    let hook = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&rust_repo)
+        .args(["--only", "rustfmt"])
+        .output()
+        .unwrap();
+    // `cargo fmt -- --check` detects the unformatted file and fails without mutating or staging it.
+    assert!(!hook.status.success());
+    assert_eq!(
+        fs::read_to_string(rust_repo.join("src/draft.rs")).unwrap(),
+        draft_body,
+        "unstaged draft must remain untouched in working tree"
+    );
+    assert_eq!(
+        run_git(&rust_repo, &["show", ":src/draft.rs"]),
+        "pub fn a() {}\n",
+        "unstaged draft must NOT be staged into the index"
+    );
+
+    // 3. P2 #7/#8: Named JS rule using `() => '...'` preserves `passFiles: false` on migration.
+    let named_js_repo = temp_repo("r2-named-js-passfiles");
+    fs::write(
+        named_js_repo.join(".lintstagedrc.cjs"),
+        r#"module.exports = { unit: { files: '*.rs', check: () => "sh -c 'test $# -eq 0' sh" } };"#,
+    )
+    .unwrap();
+    fs::write(named_js_repo.join("a.rs"), "fn main() {}\n").unwrap();
+    run_git(&named_js_repo, &["add", "a.rs"]);
+
+    let init_js = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&named_js_repo)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(
+        init_js.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init_js.stderr)
+    );
+    let migrated_js: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(named_js_repo.join("staged.json")).unwrap())
+            .unwrap();
+    assert_eq!(migrated_js["unit"]["passFiles"], false);
+    let run_migrated = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&named_js_repo)
+        .output()
+        .unwrap();
+    assert!(
+        run_migrated.status.success(),
+        "reloaded migrated named JS rule should pass with 0 args: {}",
+        String::from_utf8_lossy(&run_migrated.stderr)
+    );
+
+    // 4. P2 #9: Valid `staged` key in `package.json` alongside empty `lint-staged: {}` (or behind
+    //    a broken `package.json` in `package.yaml`) blocks `staged init --from-tools` without `--force`.
+    let guard_repo = temp_repo("r2-manifest-guard");
+    fs::write(
+        guard_repo.join("package.json"),
+        r#"{ "staged": { "*.rs": "true" }, "lint-staged": {} }"#,
+    )
+    .unwrap();
+    fs::write(
+        guard_repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    let blocked = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&guard_repo)
+        .args(["init", "--from-tools"])
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(!guard_repo.join("staged.json").exists());
+
+    let broken_first_repo = temp_repo("r2-broken-first-manifest");
+    fs::write(broken_first_repo.join("package.json"), "{ invalid json").unwrap();
+    fs::write(
+        broken_first_repo.join("package.yaml"),
+        "staged:\n  check:\n    files: '*.rs'\n    check: 'true'\n",
+    )
+    .unwrap();
+    fs::write(
+        broken_first_repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    let blocked2 = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&broken_first_repo)
+        .args(["init", "--from-tools"])
+        .output()
+        .unwrap();
+    assert!(!blocked2.status.success());
+    assert!(!broken_first_repo.join("staged.json").exists());
+
+    // 5. P2 #11 & P2 #12: JSON init preview preserves declaration order (`z` before `a`), and
+    //    GitHub init preview sanitizes multiline rule names containing `::endgroup::`.
+    let order_repo = temp_repo("r2-order-and-gh-init");
+    fs::write(
+        order_repo.join(".lintstagedrc.json"),
+        r#"{
+  "z": { "files": "*.txt", "fix": "true" },
+  "a": { "files": "*.txt", "fix": "true" },
+  "bad\n::endgroup::\nrule": { "files": "*.txt", "check": "true" }
+}"#,
+    )
+    .unwrap();
+
+    let json_init = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&order_repo)
+        .args(["--format", "json", "init", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        json_init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_init.stderr)
+    );
+    let json_text = String::from_utf8_lossy(&json_init.stdout);
+    let z_pos = json_text.find("\"z\"").expect("z rule in JSON");
+    let a_pos = json_text.find("\"a\"").expect("a rule in JSON");
+    assert!(
+        z_pos < a_pos,
+        "JSON init preview must preserve rule order (`z` before `a`):\n{json_text}"
+    );
+
+    let gh_init = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&order_repo)
+        .args(["--format", "github", "init", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(gh_init.status.success());
+    let gh_text = String::from_utf8_lossy(&gh_init.stdout);
+    let stop_line = gh_text
+        .lines()
+        .find(|line| line.starts_with("::stop-commands::"))
+        .expect("expected stop-commands wrapper in github init preview");
+    let token = stop_line.strip_prefix("::stop-commands::").unwrap();
+    let resume_line = format!("::{token}::");
+    let mut quoted = false;
+    let mut unquoted_endgroups = 0usize;
+    for line in gh_text.lines() {
+        if line == stop_line {
+            quoted = true;
+        } else if line == resume_line {
+            quoted = false;
+        } else if !quoted && line == "::endgroup::" {
+            unquoted_endgroups += 1;
+        }
+    }
+    assert_eq!(
+        unquoted_endgroups, 1,
+        "multiline rule name broke github init group:\n{gh_text}"
+    );
+
+    let _ = fs::remove_dir_all(&posix_repo);
+    let _ = fs::remove_dir_all(&rust_repo);
+    let _ = fs::remove_dir_all(&named_js_repo);
+    let _ = fs::remove_dir_all(&guard_repo);
+    let _ = fs::remove_dir_all(&broken_first_repo);
+    let _ = fs::remove_dir_all(&order_repo);
 }

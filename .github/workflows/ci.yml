@@ -96,6 +96,9 @@ jobs:
         run: cargo test --workspace
       - name: Build release CLI
         run: cargo build --release -p staged-cli
+      - name: Test release guard script
+        if: runner.os == 'Linux'
+        run: node --test .github/scripts/release-please-guard.test.mjs
       - name: Test npm package (Unix)
         if: runner.os != 'Windows'
         run: node npm/test.mjs target/release/staged

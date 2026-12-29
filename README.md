@@ -22,6 +22,8 @@ Runs your `lint-staged` 17 config as it is, and adds a config format that knows 
   &middot;
   <a href="#configuration">Configuration</a>
   &middot;
+  <a href="#running-in-ci">Running in CI</a>
+  &middot;
   <a href="#cli-reference">CLI reference</a>
   &middot;
   <a href="#embedding-staged-core">Library API</a>
@@ -114,7 +116,7 @@ To run before every commit, invoke `staged` from your `pre-commit` hook:
 staged # with npm: node_modules/.bin/staged
 ```
 
-To run the `check` side of the same rules on pull requests in CI (auto-detecting `GITHUB_BASE_REF`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, or `origin/HEAD` and emitting GitHub Actions check annotations):
+To run the `check` side of the same rules on pull requests (see [Running in CI](#running-in-ci)):
 
 ```sh
 staged --check --diff-base --format github
@@ -363,6 +365,32 @@ There are three differences:
 - In `{**/*.js,*.ts}`, `**/*.js` also matches `a.js`, as it does without the braces. `picomatch` skips the files that are not in a directory.
 - In `../!(dist)/*.js`, `!(dist)` does not match `..`. In `picomatch`, it does.
 - `src/**/!(dist)/**` does not match a file with the name `src`. In `picomatch`, it does.
+
+## Running in CI
+
+Local Git hooks do not run on commits created with `--no-verify`, edits made in the GitHub web editor, automated dependency pull requests, or checkouts without hooks installed. You can enforce the `check` commands from the same `staged.json` or `staged.toml` config in pull request CI:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    # Full history is required so Git can compute the merge base for --diff-base.
+    fetch-depth: 0
+- run: staged --check --diff-base --format github # with npm: npx staged-rs --check --diff-base --format github
+```
+
+`--diff-base` resolves the merge base against `GITHUB_BASE_REF`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, or `origin/HEAD`, then checks only files changed on the branch. `--check` runs each rule's `check` command instead of `fix` and fails if a task modifies tracked files. `--format github` groups task logs and prints GitHub Actions annotations on failure.
+
+### When it helps
+
+- **One config for hooks and CI.** File globs, exclusions, and commands live in `staged.json` instead of a second copy in workflow YAML.
+- **Large or older repositories.** If checking the whole repository fails on existing lint debt or takes minutes, `--diff-base` checks only files changed in the pull request. You avoid writing shell pipelines around `git diff` and `xargs`, which break on spaces, deleted files, `ARG_MAX` limits, and nested configs.
+- **Repositories with several languages or packages.** A pull request that edits only `docs/` runs only rules matching `docs/`. A pull request that touches several packages runs each package's closest config in parallel without manual path filters.
+
+### When to run tools directly instead
+
+- **Small, fast repositories.** If `biome check .` or `cargo clippy` checks the whole repository in a few seconds, run it directly.
+- **Cross-file typechecks and test suites.** A changed-file list cannot tell whether an edit in one file broke a caller in another file. Run `tsc`, `cargo test`, and `pytest` across the project or with a build-graph tool instead.
+- **Linter or config upgrades.** A pull request that edits a linter config or bumps a tool version can introduce findings in untouched files that a diff-scoped check does not inspect.
 
 ## CLI reference
 

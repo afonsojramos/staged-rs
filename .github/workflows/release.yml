@@ -37,19 +37,45 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      core_released: ${{ steps.release.outputs['crates/staged-core--release_created'] }}
-      cli_released: ${{ steps.release.outputs['crates/staged-cli--release_created'] }}
-      core_version: ${{ steps.release.outputs['crates/staged-core--version'] }}
-      cli_version: ${{ steps.release.outputs['crates/staged-cli--version'] }}
-      core_sha: ${{ steps.release.outputs['crates/staged-core--sha'] }}
-      cli_sha: ${{ steps.release.outputs['crates/staged-cli--sha'] }}
-      cli_tag: ${{ steps.release.outputs['crates/staged-cli--tag_name'] }}
+      core_released: ${{ steps.reconcile.outputs.core_released }}
+      cli_released: ${{ steps.reconcile.outputs.cli_released }}
+      core_version: ${{ steps.reconcile.outputs.core_version }}
+      cli_version: ${{ steps.reconcile.outputs.cli_version }}
+      core_sha: ${{ steps.reconcile.outputs.core_sha }}
+      cli_sha: ${{ steps.reconcile.outputs.cli_sha }}
+      cli_tag: ${{ steps.reconcile.outputs.cli_tag }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - name: Sanitize Release Please PR bodies
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node .github/scripts/release-please-guard.mjs sanitize
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+      - name: Reconcile linked workspace releases
+        id: reconcile
+        if: >-
+          steps.release.outputs['crates/staged-core--release_created'] == 'true' ||
+          steps.release.outputs['crates/staged-cli--release_created'] == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RP_CORE_RELEASED: ${{ steps.release.outputs['crates/staged-core--release_created'] }}
+          RP_CLI_RELEASED: ${{ steps.release.outputs['crates/staged-cli--release_created'] }}
+          RP_CORE_VERSION: ${{ steps.release.outputs['crates/staged-core--version'] }}
+          RP_CLI_VERSION: ${{ steps.release.outputs['crates/staged-cli--version'] }}
+          RP_CORE_SHA: ${{ steps.release.outputs['crates/staged-core--sha'] }}
+          RP_CLI_SHA: ${{ steps.release.outputs['crates/staged-cli--sha'] }}
+          RP_CLI_TAG: ${{ steps.release.outputs['crates/staged-cli--tag_name'] }}
+        run: node .github/scripts/release-please-guard.mjs reconcile
 
   prepare:
     name: Resolve release target
@@ -76,9 +102,8 @@ jobs:
       do_npm_publish: ${{ steps.resolve.outputs.do_npm_publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'workflow_dispatch'
         with:
-          ref: refs/tags/${{ inputs.cli_tag }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.cli_tag) || needs.release-please.outputs.cli_sha || needs.release-please.outputs.core_sha }}
           persist-credentials: false
       - name: Resolve and validate release target
         id: resolve
@@ -97,6 +122,8 @@ jobs:
           IN_NPM: ${{ inputs.publish_npm }}
         run: |
           set -euo pipefail
+          manifest_core_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-core/Cargo.toml | head -n 1)"
+          manifest_cli_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-cli/Cargo.toml | head -n 1)"
           if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
             do_core="${RP_CORE_RELEASED:-false}"
             do_cli="${RP_CLI_RELEASED:-false}"
@@ -122,11 +149,27 @@ jobs:
               echo "No released packages found in Release Please outputs" >&2
               exit 1
             fi
+            core_version="${RP_CORE_VERSION:-}"
+            cli_version="${RP_CLI_VERSION:-}"
+            if [ "$do_cli" = "true" ] && [ "$do_core" != "true" ]; then
+              # staged-cli depends on the workspace staged-core version; always check
+              # and publish staged-core first (publish skips versions already on crates.io).
+              do_core="true"
+              core_version="$manifest_core_version"
+            fi
+            if [ "$do_core" = "true" ] && [ "$core_version" != "$manifest_core_version" ]; then
+              echo "staged-core version mismatch at ${target_sha}: expected ${core_version}, found ${manifest_core_version}" >&2
+              exit 1
+            fi
+            if [ "$do_cli" = "true" ] && [ "$cli_version" != "$manifest_cli_version" ]; then
+              echo "staged-cli version mismatch at ${target_sha}: expected ${cli_version}, found ${manifest_cli_version}" >&2
+              exit 1
+            fi
             {
               echo "target_sha=$target_sha"
               echo "cli_tag=${RP_CLI_TAG:-}"
-              echo "core_version=${RP_CORE_VERSION:-}"
-              echo "cli_version=${RP_CLI_VERSION:-}"
+              echo "core_version=$core_version"
+              echo "cli_version=$cli_version"
               echo "do_crates=true"
               echo "do_core=$do_core"
               echo "do_cli=$do_cli"
@@ -138,8 +181,8 @@ jobs:
           fi
 
           target_sha="$(git rev-parse HEAD)"
-          core_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-core/Cargo.toml | head -n 1)"
-          cli_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-cli/Cargo.toml | head -n 1)"
+          core_version="$manifest_core_version"
+          cli_version="$manifest_cli_version"
           expected_tag="staged-cli-v${cli_version}"
           if [ "$IN_CLI_TAG" != "$expected_tag" ]; then
             echo "Tag ${IN_CLI_TAG} points to ${target_sha}, whose staged-cli version is ${cli_version} (expected ${expected_tag})" >&2

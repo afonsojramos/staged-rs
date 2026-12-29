@@ -3010,3 +3010,154 @@ fn format_github_emits_groups_and_annotations_for_failures_and_check_changes() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn staged_init_migrates_lint_staged_detects_tools_and_protects_existing_configs() {
+    // 1. Migrate `.lintstagedrc.mjs` (data-only, including `() => 'tsc --noEmit'`).
+    let repo = temp_repo("init-migrate");
+    fs::write(
+        repo.join(".lintstagedrc.mjs"),
+        r"export default {
+  '*.{ts,tsx}': ['oxlint --fix', 'oxfmt', () => 'tsc --noEmit'],
+  '*.md': 'prettier --write',
+};
+",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let generated = fs::read_to_string(repo.join("staged.json")).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&generated).unwrap();
+    assert!(
+        parsed["$schema"]
+            .as_str()
+            .unwrap()
+            .ends_with("/schema.json")
+    );
+    assert_eq!(parsed["ts-tsx"]["files"], "*.{ts,tsx}");
+    assert_eq!(
+        parsed["ts-tsx"]["fix"],
+        serde_json::json!(["oxlint --fix", "oxfmt"])
+    );
+    assert_eq!(
+        parsed["ts-tsx"]["check"],
+        serde_json::json!(["oxlint", "oxfmt --check"])
+    );
+    assert_eq!(parsed["types"]["files"], "*.{ts,tsx}");
+    assert_eq!(parsed["types"]["check"], "tsc --noEmit");
+    assert_eq!(parsed["types"]["passFiles"], false);
+    assert_eq!(parsed["format"]["files"], "*.md");
+    assert_eq!(parsed["format"]["fix"], "prettier --write");
+    assert_eq!(parsed["format"]["check"], "prettier --check");
+
+    // Generated `staged.json` must load cleanly in `staged --dry-run --format json`.
+    fs::write(repo.join("app.ts"), "export const x = 1;\n").unwrap();
+    run_git(&repo, &["add", "app.ts"]);
+    let dry = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--dry-run", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "generated staged.json failed dry-run: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["tasks"].as_array().unwrap().len(), 2);
+
+    // 2. Re-running `staged init` without `--force` refuses to overwrite existing `staged.json`.
+    let refuse = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(!refuse.status.success());
+    assert!(
+        String::from_utf8_lossy(&refuse.stderr).contains("already exists"),
+        "{}",
+        String::from_utf8_lossy(&refuse.stderr)
+    );
+
+    // 3. Tool detection (`--from-tools --dry-run`) on a repo with JS/TS + Rust tools.
+    fs::write(
+        repo.join("package.json"),
+        r#"{ "devDependencies": { "oxfmt": "^0.1.0", "oxlint": "^0.1.0", "typescript": "^5.0.0" } }"#,
+    )
+    .unwrap();
+    fs::write(repo.join("tsconfig.json"), "{}\n").unwrap();
+    fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let preview = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["init", "--from-tools", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    let preview_json: serde_json::Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_eq!(preview_json["format"]["fix"], "oxfmt");
+    assert_eq!(preview_json["format"]["check"], "oxfmt --check");
+    assert_eq!(preview_json["lint"]["fix"], "oxlint --fix");
+    assert_eq!(preview_json["lint"]["check"], "oxlint");
+    assert_eq!(preview_json["types"]["check"], "tsc --noEmit");
+    assert_eq!(preview_json["types"]["passFiles"], false);
+    assert_eq!(preview_json["rustfmt"]["check"], "rustfmt --check");
+    assert_eq!(preview_json["clippy"]["passFiles"], false);
+
+    // 4. `--force --from-tools` overwrites `staged.json` cleanly.
+    let overwrite = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["init", "--from-tools", "--force"])
+        .output()
+        .unwrap();
+    assert!(overwrite.status.success());
+    let overwritten: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(repo.join("staged.json")).unwrap()).unwrap();
+    assert_eq!(overwritten["rustfmt"]["fix"], "rustfmt");
+
+    // 5. Dynamic JS config prints a clear message instead of guessing.
+    let dyn_repo = temp_repo("init-dynamic");
+    fs::write(
+        dyn_repo.join("lint-staged.config.mjs"),
+        "export default { '*.ts': (files) => `oxlint ${files.join(' ')}` };\n",
+    )
+    .unwrap();
+    let dyn_out = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&dyn_repo)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(!dyn_out.status.success());
+    let dyn_err = String::from_utf8_lossy(&dyn_out.stderr);
+    assert!(dyn_err.contains("dynamic JS/TS config"), "{dyn_err}");
+    assert!(dyn_err.contains("--from-tools"), "{dyn_err}");
+
+    // 6. Empty repo with no configs or tools returns a helpful error.
+    let empty_repo = temp_repo("init-empty");
+    let empty_out = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&empty_repo)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(!empty_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty_out.stderr).contains("could not detect"),
+        "{}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&dyn_repo);
+    let _ = fs::remove_dir_all(&empty_repo);
+}

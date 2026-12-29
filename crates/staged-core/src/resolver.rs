@@ -178,6 +178,16 @@ impl FilePatterns {
             .any(|pattern| pattern.starts_with("../"))
     }
 
+    /// Inclusion globs in declaration order.
+    pub fn include(&self) -> &[String] {
+        &self.include
+    }
+
+    /// Exclusion globs (without their leading `!`) in declaration order.
+    pub fn exclude(&self) -> &[String] {
+        &self.exclude
+    }
+
     pub fn compile(&self) -> Result<CompiledPatterns, ResolveError> {
         let compile = |patterns: &[String]| {
             patterns

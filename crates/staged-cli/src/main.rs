@@ -19,6 +19,7 @@ mod braces;
 mod config;
 mod discovery;
 mod git;
+mod init;
 mod js_config;
 mod js_text;
 mod listing;
@@ -71,7 +72,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Args, Parser};
+use clap::{Args, Parser, Subcommand};
 use staged_core::{
     BackupMode, CacheMode, CancelToken, ChangePolicy, CommandResolver, FileSelection, HideMode,
     ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRules,
@@ -203,6 +204,12 @@ fn parse_concurrent(raw: &str) -> Result<ConcurrentArg, String> {
     }
 }
 
+#[derive(Debug, Subcommand)]
+enum SubCommand {
+    /// Generate a `staged.json` by migrating an existing `lint-staged` config or detecting tools.
+    Init(init::InitArgs),
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 #[command(
@@ -213,6 +220,8 @@ fn parse_concurrent(raw: &str) -> Result<ConcurrentArg, String> {
     args_override_self = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<SubCommand>,
     /// Path to a JSON, YAML, TOML, JS, or TS staged config file, or `-` to read JSON from stdin.
     #[arg(short = 'c', long = "config")]
     config: Option<PathBuf>,
@@ -439,6 +448,9 @@ struct Negated {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Some(SubCommand::Init(args)) = &cli.command {
+        return init::run(args, cli.cwd.as_deref(), cli.quiet);
+    }
     let mode = if cli.clear_cache {
         "clear-cache"
     } else if cli.dry_run {
@@ -839,6 +851,17 @@ mod tests {
         assert!(Cli::try_parse_from(["staged", "--diff-base", "--diff", "a..b"]).is_err());
         assert!(Cli::try_parse_from(["staged", "--only", ""]).is_err());
         assert!(Cli::try_parse_from(["staged", "--skip", "   "]).is_err());
+
+        // `init` subcommand parses cleanly alongside top-level flags.
+        let init_cli =
+            Cli::try_parse_from(["staged", "init", "--dry-run", "--from-tools"]).unwrap();
+        assert!(!init_cli.dry_run);
+        let Some(SubCommand::Init(init_args)) = init_cli.command else {
+            panic!("expected Init subcommand");
+        };
+        assert!(init_args.dry_run);
+        assert!(init_args.from_tools);
+        assert!(!init_args.force);
     }
 
     #[test]

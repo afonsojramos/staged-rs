@@ -56,22 +56,21 @@ fn resolve_diff_base_with_env(
         return Err("cannot resolve `--diff-base`: repository has no commits yet".to_owned());
     }
 
-    let (display_ref, verified_ref) = match explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
+    let (display_ref, verified_oid) = match explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let base = validate_base_ref(raw, "--diff-base")?;
-            if resolve_commit_ref(dir, base, &stop, cancel)?.is_none() {
+            let Some(oid) = resolve_commit_ref(dir, base, &stop, cancel)? else {
                 return Err(format!(
                     "diff base `{base}` does not resolve to a commit in this repository"
                 ));
-            }
-            (base.to_owned(), base.to_owned())
+            };
+            (base.to_owned(), oid)
         }
         None => detect_base_ref(dir, ci_env, &stop, cancel)?,
     };
 
-    let base_commit = format!("{verified_ref}^{{commit}}");
     let merge_base_output =
-        run_cancellable_output(dir, &["merge-base", &base_commit, "HEAD"], &stop, cancel)?;
+        run_cancellable_output(dir, &["merge-base", &verified_oid, "HEAD"], &stop, cancel)?;
     if !merge_base_output.status.success() {
         return Err(format!(
             "could not find a merge base between `{display_ref}` and `HEAD` (shallow clone or unrelated histories). Fetch more history (for example: `actions/checkout` with `fetch-depth: 0`) or pass `--diff` explicitly."
@@ -103,26 +102,25 @@ fn detect_base_ref(
             continue;
         };
         let base = validate_base_ref(raw, env_name)?;
-        let candidates: Vec<(String, String)> = if base.starts_with("refs/") {
-            vec![(base.to_owned(), base.to_owned())]
-        } else if base.starts_with("origin/") {
-            vec![
-                (base.to_owned(), format!("refs/remotes/{base}")),
-                (base.to_owned(), base.to_owned()),
-            ]
-        } else {
-            vec![
-                (
-                    format!("origin/{base}"),
-                    format!("refs/remotes/origin/{base}"),
-                ),
-                (base.to_owned(), format!("refs/heads/{base}")),
-                (base.to_owned(), base.to_owned()),
-            ]
-        };
+        // CI base variables always name a target branch; restrict lookups to branch namespaces so
+        // an unfetched branch never silently resolves to an unrelated tag.
+        let candidates: Vec<(String, String)> =
+            if base.starts_with("refs/heads/") || base.starts_with("refs/remotes/") {
+                vec![(base.to_owned(), base.to_owned())]
+            } else if base.starts_with("origin/") {
+                vec![(base.to_owned(), format!("refs/remotes/{base}"))]
+            } else {
+                vec![
+                    (
+                        format!("origin/{base}"),
+                        format!("refs/remotes/origin/{base}"),
+                    ),
+                    (base.to_owned(), format!("refs/heads/{base}")),
+                ]
+            };
         for (display, full_ref) in candidates {
-            if resolve_commit_ref(dir, &full_ref, stop, cancel)?.is_some() {
-                return Ok((display, full_ref));
+            if let Some(oid) = resolve_commit_ref(dir, &full_ref, stop, cancel)? {
+                return Ok((display, oid));
             }
         }
         return Err(format!(
@@ -146,11 +144,8 @@ fn detect_base_ref(
         let candidate = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
         if let Ok(valid) = validate_base_ref(&candidate, "refs/remotes/origin/HEAD") {
             let full = format!("refs/remotes/{valid}");
-            if resolve_commit_ref(dir, &full, stop, cancel)?.is_some() {
-                return Ok((valid.to_owned(), full));
-            }
-            if resolve_commit_ref(dir, valid, stop, cancel)?.is_some() {
-                return Ok((valid.to_owned(), valid.to_owned()));
+            if let Some(oid) = resolve_commit_ref(dir, &full, stop, cancel)? {
+                return Ok((valid.to_owned(), oid));
             }
         }
     }
@@ -161,8 +156,8 @@ fn detect_base_ref(
         ("main", "refs/heads/main"),
         ("master", "refs/heads/master"),
     ] {
-        if resolve_commit_ref(dir, full_ref, stop, cancel)?.is_some() {
-            return Ok((display.to_owned(), full_ref.to_owned()));
+        if let Some(oid) = resolve_commit_ref(dir, full_ref, stop, cancel)? {
+            return Ok((display.to_owned(), oid));
         }
     }
 
@@ -501,7 +496,25 @@ mod tests {
         assert!(missing.contains("GITHUB_BASE_REF"), "{missing}");
         assert!(missing.contains("fetch"), "{missing}");
 
-        // 4. Explicit ref works and rejects option-like or range values.
+        // 4. CI env var must NOT silently resolve an unrelated tag when no matching branch exists,
+        // while explicit `--diff-base <tag>` remains allowed.
+        run(&work, &["update-ref", "refs/tags/v0.4.0", &base_oid]).unwrap();
+        let tag_via_env = resolve_diff_base_with_env(
+            &work,
+            None,
+            None,
+            &[("GITHUB_BASE_REF", Some("v0.4.0".to_owned()))],
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(tag_via_env.contains("GITHUB_BASE_REF"), "{tag_via_env}");
+
+        let tag_explicit =
+            resolve_diff_base_with_env(&work, None, Some("v0.4.0"), &[], &cancel).unwrap();
+        assert_eq!(tag_explicit.base_ref, "v0.4.0");
+        assert_eq!(tag_explicit.range, format!("{base_oid}..HEAD"));
+
+        // 5. Explicit ref works and rejects option-like or range values.
         let explicit =
             resolve_diff_base_with_env(&work, None, Some("trunk"), &[], &cancel).unwrap();
         assert_eq!(explicit.base_ref, "trunk");

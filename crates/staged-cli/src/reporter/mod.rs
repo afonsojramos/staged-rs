@@ -25,11 +25,12 @@ pub enum OutputFormat {
     Github,
 }
 
-/// Format-aware sink for non-fatal CLI and config warnings.
+/// Format-aware sink for non-fatal CLI and config warnings, plus JS worker diagnostics.
 pub struct WarningSink {
     format: OutputFormat,
     quiet: bool,
     collected: Mutex<Vec<String>>,
+    progress: Mutex<Option<Arc<LiveProgress>>>,
 }
 
 impl Default for WarningSink {
@@ -44,6 +45,27 @@ impl WarningSink {
             format,
             quiet,
             collected: Mutex::new(Vec::new()),
+            progress: Mutex::new(None),
+        }
+    }
+
+    fn attach_progress(&self, progress: Option<Arc<LiveProgress>>) {
+        *self
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = progress;
+    }
+
+    fn with_cleared_progress(&self, f: impl FnOnce()) {
+        let progress = self
+            .progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(progress) = progress {
+            progress.with_cleared_line(f);
+        } else {
+            f();
         }
     }
 
@@ -51,7 +73,7 @@ impl WarningSink {
         match self.format {
             OutputFormat::Text => {
                 if !self.quiet {
-                    say!("{message}");
+                    self.with_cleared_progress(|| say!("{message}"));
                 }
             }
             OutputFormat::Github => {
@@ -65,6 +87,27 @@ impl WarningSink {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(message.to_string());
             }
+        }
+    }
+
+    /// Forward raw diagnostic bytes from the Node.js config worker safely for the active format.
+    pub fn emit_raw_node_stderr(&self, bytes: &[u8]) {
+        if bytes.is_empty() || self.quiet {
+            return;
+        }
+        match self.format {
+            OutputFormat::Text => {
+                self.with_cleared_progress(|| {
+                    let mut err = std::io::stderr().lock();
+                    let _ = err.write_all(bytes);
+                    let _ = err.flush();
+                });
+            }
+            OutputFormat::Github => {
+                let text = String::from_utf8_lossy(bytes);
+                github::emit_quoted_block(&text);
+            }
+            OutputFormat::Json => {}
         }
     }
 
@@ -145,7 +188,11 @@ pub enum Reporter {
 impl Reporter {
     pub fn new(options: ReporterOptions, warnings: Arc<WarningSink>) -> Self {
         match options.format {
-            OutputFormat::Text => Self::Text(TerminalReporter::new(options)),
+            OutputFormat::Text => {
+                let reporter = TerminalReporter::new(options);
+                warnings.attach_progress(reporter.progress.clone());
+                Self::Text(reporter)
+            }
             OutputFormat::Json => Self::Json(json::JsonReporter::new(warnings)),
             OutputFormat::Github => Self::Github(github::GithubReporter::new(options)),
         }
@@ -245,6 +292,12 @@ pub fn emit_error(format: OutputFormat, mode: &str, message: &str, warnings: &Wa
         OutputFormat::Text => say!("staged: {message}"),
         OutputFormat::Github => github::emit_error("staged", message),
         OutputFormat::Json => json::print_error(mode, message, &warnings.snapshot()),
+    }
+}
+
+pub fn emit_cancelled(format: OutputFormat, mode: &str, warnings: &WarningSink) {
+    if format == OutputFormat::Json {
+        json::print_cancelled(mode, &warnings.snapshot());
     }
 }
 
@@ -406,12 +459,13 @@ impl LiveProgress {
                 let elapsed = state
                     .started_at
                     .map_or(Duration::ZERO, |started| started.elapsed());
-                let line = format_spinner_line(
+                let line = format_spinner_line_with_width(
                     state.frame,
                     &state.active,
                     state.done,
                     elapsed,
                     self.color,
+                    terminal_width(),
                 );
                 {
                     let mut err = std::io::stderr().lock();
@@ -440,6 +494,7 @@ fn clear_stderr_line() {
     let _ = err.flush();
 }
 
+#[cfg(test)]
 fn format_spinner_line(
     frame: usize,
     active: &[(usize, String)],
@@ -447,45 +502,152 @@ fn format_spinner_line(
     elapsed: Duration,
     color: bool,
 ) -> String {
+    format_spinner_line_with_width(frame, active, done, elapsed, color, SPINNER_MAX_COLS)
+}
+
+fn format_spinner_line_with_width(
+    frame: usize,
+    active: &[(usize, String)],
+    done: usize,
+    elapsed: Duration,
+    color: bool,
+    max_cols: usize,
+) -> String {
     let glyph = SPINNER_FRAMES[frame % SPINNER_FRAMES.len()];
     let suffix = if done > 0 {
         format!(" ({done} done, {:.1}s)", elapsed.as_secs_f64())
     } else {
         format!(" ({:.1}s)", elapsed.as_secs_f64())
     };
-    let names = match active {
+    let clean_labels: Vec<String> = active
+        .iter()
+        .map(|(_, label)| sanitize_spinner_label(label))
+        .collect();
+    let names = match clean_labels.as_slice() {
         [] => "tasks".to_owned(),
-        [(_, a)] => a.clone(),
-        [(_, a), (_, b)] => format!("{a}, {b}"),
-        [(_, a), (_, b), rest @ ..] => format!("{a}, {b} +{} more", rest.len()),
+        [a] => a.clone(),
+        [a, b] => format!("{a}, {b}"),
+        [a, b, rest @ ..] => format!("{a}, {b} +{} more", rest.len()),
     };
     let prefix = "Running ";
-    // Reserve 2 columns for `<glyph> ` plus prefix and suffix so the rendered line never wraps on
-    // a standard 80-column terminal.
-    let reserved = 2 + prefix.chars().count() + suffix.chars().count();
-    let max_names = SPINNER_MAX_COLS.saturating_sub(reserved).max(8);
-    let clamped_names = clamp_chars(&names, max_names);
+    let prefix_width = display_width(prefix);
+    let suffix_width = display_width(&suffix);
+    let glyph_width = display_width(glyph) + 1;
+    let fixed_width = glyph_width + prefix_width + suffix_width;
+
+    // On very narrow terminals, clamp the whole plain status line so it never wraps.
+    if max_cols <= fixed_width + 2 {
+        return clamp_display_width(&format!("{glyph} {prefix}{names}{suffix}"), max_cols);
+    }
+
+    let max_names = max_cols - fixed_width;
+    let clamped_names = clamp_display_width(&names, max_names);
 
     let glyph = style(glyph, "36", color);
     let suffix = style(&suffix, "2", color);
     format!("{glyph} {prefix}{clamped_names}{suffix}")
 }
 
-fn clamp_chars(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars {
+fn sanitize_spinner_label(raw: &str) -> String {
+    let stripped = github::strip_ansi(raw);
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_space = false;
+    for ch in stripped.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "task".to_owned()
+    } else {
+        out
+    }
+}
+
+fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if ch.is_control()
+        || matches!(
+            cp,
+            0x0300..=0x036F | 0x200B..=0x200F | 0xFE00..=0xFE0F | 0xFEFF
+        )
+    {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars().map(char_display_width).sum()
+}
+
+fn clamp_display_width(text: &str, max_cols: usize) -> String {
+    if display_width(text) <= max_cols {
         return text.to_owned();
     }
-    let keep = max_chars.saturating_sub(1);
-    let mut out: String = text.chars().take(keep).collect();
+    if max_cols == 0 {
+        return String::new();
+    }
+    let target = max_cols.saturating_sub(1);
+    let mut width = 0usize;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let w = char_display_width(ch);
+        if width + w > target {
+            break;
+        }
+        out.push(ch);
+        width += w;
+    }
     out.push('…');
     out
+}
+
+fn terminal_width() -> usize {
+    #[cfg(unix)]
+    {
+        // SAFETY: `TIOCGWINSZ` writes a `libc::winsize` struct for `STDERR_FILENO`.
+        unsafe {
+            let mut ws: libc::winsize = std::mem::zeroed();
+            if libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &raw mut ws) == 0 && ws.ws_col > 1
+            {
+                return (ws.ws_col as usize).saturating_sub(1).min(SPINNER_MAX_COLS);
+            }
+        }
+    }
+    SPINNER_MAX_COLS
 }
 
 fn live_progress_enabled(
     options: ReporterOptions,
     stderr_is_tty: bool,
-    ci_env: Option<&str>,
+    ci_set: bool,
     term_env: Option<&str>,
 ) -> bool {
     if options.format != OutputFormat::Text
@@ -496,12 +658,8 @@ fn live_progress_enabled(
     {
         return false;
     }
-    let in_ci = ci_env.is_some_and(|v| {
-        let trimmed = v.trim();
-        !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
-    });
     let dumb_term = term_env.is_some_and(|t| t == "dumb");
-    !in_ci && !dumb_term
+    !ci_set && !dumb_term
 }
 
 pub struct TerminalReporter {
@@ -521,12 +679,12 @@ impl Drop for TerminalReporter {
 
 impl TerminalReporter {
     pub fn new(options: ReporterOptions) -> Self {
-        let ci_env = std::env::var("CI").ok();
+        let ci_set = std::env::var_os("CI").is_some();
         let term_env = std::env::var("TERM").ok();
         let progress = live_progress_enabled(
             options,
             std::io::stderr().is_terminal(),
-            ci_env.as_deref(),
+            ci_set,
             term_env.as_deref(),
         )
         .then(|| LiveProgress::new(options.color.enabled()));
@@ -1119,32 +1277,20 @@ mod tests {
         assert!(live_progress_enabled(
             base,
             true,
-            None,
+            false,
             Some("xterm-256color")
         ));
-        assert!(live_progress_enabled(base, true, Some(""), Some("xterm")));
-        assert!(live_progress_enabled(
-            base,
-            true,
-            Some("false"),
-            Some("xterm")
-        ));
-        assert!(!live_progress_enabled(base, false, None, Some("xterm")));
-        assert!(!live_progress_enabled(
-            base,
-            true,
-            Some("true"),
-            Some("xterm")
-        ));
-        assert!(!live_progress_enabled(base, true, Some("1"), Some("xterm")));
-        assert!(!live_progress_enabled(base, true, None, Some("dumb")));
+        // Any set `CI` env variable disables live progress.
+        assert!(!live_progress_enabled(base, true, true, Some("xterm")));
+        assert!(!live_progress_enabled(base, false, false, Some("xterm")));
+        assert!(!live_progress_enabled(base, true, false, Some("dumb")));
         assert!(!live_progress_enabled(
             ReporterOptions {
                 quiet: true,
                 ..base
             },
             true,
-            None,
+            false,
             None
         ));
         assert!(!live_progress_enabled(
@@ -1153,7 +1299,7 @@ mod tests {
                 ..base
             },
             true,
-            None,
+            false,
             None
         ));
         assert!(!live_progress_enabled(
@@ -1162,7 +1308,7 @@ mod tests {
                 ..base
             },
             true,
-            None,
+            false,
             None
         ));
         assert!(!live_progress_enabled(
@@ -1171,7 +1317,7 @@ mod tests {
                 ..base
             },
             true,
-            None,
+            false,
             None
         ));
         assert!(!live_progress_enabled(
@@ -1180,7 +1326,7 @@ mod tests {
                 ..base
             },
             true,
-            None,
+            false,
             None
         ));
     }
@@ -1219,7 +1365,46 @@ mod tests {
             Duration::from_secs(10),
             false,
         );
-        assert!(huge.chars().count() <= SPINNER_MAX_COLS, "{huge}");
+        assert!(display_width(&huge) <= SPINNER_MAX_COLS, "{huge}");
         assert!(huge.contains('…'), "{huge}");
+
+        // Wide CJK characters and multiline/ANSI labels must clamp by display columns and stay single-line.
+        let wide = format_spinner_line_with_width(
+            0,
+            &[(0, "字".repeat(45))],
+            0,
+            Duration::from_secs(2),
+            false,
+            78,
+        );
+        assert!(
+            display_width(&wide) <= 78,
+            "wide spinner line exceeded 78 columns ({}): {wide}",
+            display_width(&wide)
+        );
+        assert!(wide.contains('…'), "{wide}");
+
+        let multiline = format_spinner_line_with_width(
+            0,
+            &[(0, "\x1b[31mline1\nline2\r\tline3\x1b[0m".to_owned())],
+            0,
+            Duration::from_secs(1),
+            false,
+            40,
+        );
+        assert!(!multiline.contains('\n'), "{multiline}");
+        assert!(!multiline.contains('\r'), "{multiline}");
+        assert!(!multiline.contains('\x1b'), "{multiline}");
+        assert!(display_width(&multiline) <= 40, "{multiline}");
+
+        let narrow = format_spinner_line_with_width(
+            0,
+            &[(0, "lint".to_owned())],
+            0,
+            Duration::from_secs(1),
+            false,
+            16,
+        );
+        assert!(display_width(&narrow) <= 16, "{narrow}");
     }
 }

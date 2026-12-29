@@ -75,10 +75,10 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand};
 use staged_core::{
     BackupMode, CacheMode, CancelToken, ChangePolicy, CommandResolver, FileSelection, HideMode,
-    ResolveContext, ResolveError, ResolvedTask, RunOptions, RunStatus, StaticRules,
+    RunOptions, RunStatus, StaticRules,
 };
 
-use crate::config::{LoadOptions, load_explicit_config};
+use crate::config::{LoadOptions, RuleFilter, load_explicit_config};
 use crate::discovery::DiscoveredConfigResolver;
 use crate::js_config::ExplicitProgramResolver;
 use crate::reporter::{ColorMode, OutputFormat, Reporter, ReporterOptions, WarningSink};
@@ -104,84 +104,6 @@ impl CliResolver {
             Self::Program(program) => vec![program.config_path(repo_root)],
             Self::Discovered(discovered) => discovered.impure_config_paths(repo_root),
         }
-    }
-}
-
-/// Thin wrapper that applies `--only` and `--skip` rule filters uniformly across static,
-/// explicit JS/TS, and discovered monorepo resolvers in both `run` and `--dry-run`.
-struct FilteredResolver {
-    inner: CliResolver,
-    only: Vec<String>,
-    skip: Vec<String>,
-}
-
-impl FilteredResolver {
-    fn new(inner: CliResolver, only: Vec<String>, skip: Vec<String>) -> Self {
-        Self { inner, only, skip }
-    }
-
-    fn impure_config_paths(&self, repo_root: &Path) -> Vec<String> {
-        self.inner.impure_config_paths(repo_root)
-    }
-
-    fn keeps(&self, label: &str) -> bool {
-        let matches_any = |filters: &[String]| {
-            filters
-                .iter()
-                .any(|filter| label_matches_filter(label, filter))
-        };
-        if !self.only.is_empty() && !matches_any(&self.only) {
-            return false;
-        }
-        if !self.skip.is_empty() && matches_any(&self.skip) {
-            return false;
-        }
-        true
-    }
-}
-
-fn label_matches_filter(label: &str, filter: &str) -> bool {
-    if label == filter {
-        return true;
-    }
-    // Discovered monorepo configs prefix task labels with `<dir>: <rule>`.
-    label
-        .split_once(": ")
-        .is_some_and(|(_, rule_name)| rule_name == filter)
-}
-
-impl CommandResolver for FilteredResolver {
-    fn is_pure(&self) -> bool {
-        self.inner.as_resolver().is_pure()
-    }
-
-    fn is_pure_for(&self, ctx: &ResolveContext<'_>) -> bool {
-        self.inner.as_resolver().is_pure_for(ctx)
-    }
-
-    fn started(&self, repo_root: &Path, cancel: &CancelToken) {
-        self.inner.as_resolver().started(repo_root, cancel);
-    }
-
-    fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
-        let mut tasks = self.inner.as_resolver().resolve(ctx)?;
-        if !self.only.is_empty() || !self.skip.is_empty() {
-            tasks.retain(|task| self.keeps(&task.label));
-        }
-        Ok(tasks)
-    }
-
-    fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
-        self.inner.as_resolver().finished(succeeded)
-    }
-}
-
-fn parse_rule_filter(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        Err("rule filter name cannot be empty".to_owned())
-    } else {
-        Ok(trimmed.to_owned())
     }
 }
 
@@ -329,24 +251,14 @@ struct Cli {
     #[arg(long = "diff-filter")]
     diff_filter: Option<String>,
 
-    /// Run only rules matching these names or glob keys (repeatable or comma-separated).
-    #[arg(
-        long = "only",
-        value_name = "RULE",
-        value_delimiter = ',',
-        value_parser = parse_rule_filter,
-        action = clap::ArgAction::Append
-    )]
+    /// Run only rules matching these names or glob keys (repeatable or comma-separated outside
+    /// `{...}` / `(...)` / `[...]`).
+    #[arg(long = "only", value_name = "RULE", action = clap::ArgAction::Append)]
     only: Vec<String>,
 
-    /// Skip rules matching these names or glob keys (repeatable or comma-separated).
-    #[arg(
-        long = "skip",
-        value_name = "RULE",
-        value_delimiter = ',',
-        value_parser = parse_rule_filter,
-        action = clap::ArgAction::Append
-    )]
+    /// Skip rules matching these names or glob keys (repeatable or comma-separated outside
+    /// `{...}` / `(...)` / `[...]`).
+    #[arg(long = "skip", value_name = "RULE", action = clap::ArgAction::Append)]
     skip: Vec<String>,
 
     /// Fail with exit code 1 if any task changes a tracked file.
@@ -446,10 +358,142 @@ struct Negated {
     no_verbose: bool,
 }
 
+/// Inspect raw CLI arguments before clap exits on a parse error so `--format json` invocations
+/// still emit a structured JSON error report on stdout with empty stderr.
+fn raw_args_request_json() -> (bool, &'static str) {
+    let mut format_is_json = false;
+    let mut mode = "run";
+    let mut args = std::env::args_os().skip(1).peekable();
+    while let Some(arg) = args.next() {
+        let s = arg.to_string_lossy();
+        if s == "--" {
+            break;
+        }
+        if s == "init" {
+            mode = "init";
+        } else if s == "--clear-cache" && mode == "run" {
+            mode = "clear-cache";
+        } else if (s == "--dry-run" || s == "--explain") && mode == "run" {
+            mode = "dry-run";
+        } else if let Some(val) = s.strip_prefix("--format=") {
+            format_is_json = val.eq_ignore_ascii_case("json");
+        } else if s == "--format"
+            && let Some(next) = args.peek()
+        {
+            format_is_json = next.to_string_lossy().eq_ignore_ascii_case("json");
+        }
+    }
+    (format_is_json, mode)
+}
+
+/// Parent flags that apply only to task runs and must be rejected when invoking `staged init`.
+fn incompatible_init_flag(cli: &Cli) -> Option<&'static str> {
+    if cli.config.is_some() {
+        Some("--config")
+    } else if cli.repo_root.is_some() {
+        Some("--repo-root")
+    } else if cli.all || cli.negated.no_all {
+        Some("--all")
+    } else if cli.allow_empty || cli.negated.no_allow_empty {
+        Some("--allow-empty")
+    } else if cli.color {
+        Some("--color")
+    } else if cli.no_color {
+        Some("--no-color")
+    } else if cli.concurrent.is_some() {
+        Some("--concurrent")
+    } else if cli.no_concurrent {
+        Some("--no-concurrent")
+    } else if cli.check || cli.negated.no_check {
+        Some("--check")
+    } else if cli.cache {
+        Some("--cache")
+    } else if cli.no_cache {
+        Some("--no-cache")
+    } else if cli.clear_cache {
+        Some("--clear-cache")
+    } else if cli.continue_on_error || cli.negated.no_continue_on_error {
+        Some("--continue-on-error")
+    } else if cli.debug || cli.negated.no_debug {
+        Some("--debug")
+    } else if cli.diff.is_some() {
+        Some("--diff")
+    } else if cli.diff_base.is_some() {
+        Some("--diff-base")
+    } else if cli.diff_filter.is_some() {
+        Some("--diff-filter")
+    } else if !cli.only.is_empty() {
+        Some("--only")
+    } else if !cli.skip.is_empty() {
+        Some("--skip")
+    } else if cli.fail_on_changes || cli.negated.no_fail_on_changes {
+        Some("--fail-on-changes")
+    } else if cli.hide_partially_staged {
+        Some("--hide-partially-staged")
+    } else if cli.no_hide_partially_staged {
+        Some("--no-hide-partially-staged")
+    } else if cli.hide_unstaged || cli.negated.no_hide_unstaged {
+        Some("--hide-unstaged")
+    } else if cli.hide_all || cli.negated.no_hide_all {
+        Some("--hide-all")
+    } else if cli.stash {
+        Some("--stash")
+    } else if cli.no_stash {
+        Some("--no-stash")
+    } else if cli.relative || cli.negated.no_relative {
+        Some("--relative")
+    } else if cli.revert {
+        Some("--revert")
+    } else if cli.no_revert {
+        Some("--no-revert")
+    } else if cli.verbose || cli.negated.no_verbose {
+        Some("--verbose")
+    } else if cli.max_arg_length.is_some() {
+        Some("--max-arg-length")
+    } else {
+        None
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if !err.use_stderr() {
+                err.exit();
+            }
+            let (wants_json, raw_mode) = raw_args_request_json();
+            if wants_json {
+                reporter::emit_error(
+                    OutputFormat::Json,
+                    raw_mode,
+                    err.to_string().trim(),
+                    &WarningSink::default(),
+                );
+                return ExitCode::from(2);
+            }
+            err.exit();
+        }
+    };
+    let warnings = Arc::new(WarningSink::new(cli.format, cli.quiet));
     if let Some(SubCommand::Init(args)) = &cli.command {
-        return init::run(args, cli.cwd.as_deref(), cli.quiet);
+        if let Some(flag) = incompatible_init_flag(&cli) {
+            reporter::emit_error(
+                cli.format,
+                "init",
+                &format!("flag `{flag}` cannot be used with `staged init`"),
+                &warnings,
+            );
+            return ExitCode::from(2);
+        }
+        return init::run(
+            args,
+            cli.cwd.as_deref(),
+            cli.dry_run,
+            cli.quiet,
+            cli.format,
+            &warnings,
+        );
     }
     let mode = if cli.clear_cache {
         "clear-cache"
@@ -458,7 +502,22 @@ fn main() -> ExitCode {
     } else {
         "run"
     };
-    let warnings = Arc::new(WarningSink::new(cli.format, cli.quiet));
+
+    let only = match RuleFilter::parse_list(&cli.only) {
+        Ok(list) => list,
+        Err(err) => {
+            reporter::emit_error(cli.format, mode, &err, &warnings);
+            return ExitCode::from(2);
+        }
+    };
+    let skip = match RuleFilter::parse_list(&cli.skip) {
+        Ok(list) => list,
+        Err(err) => {
+            reporter::emit_error(cli.format, mode, &err, &warnings);
+            return ExitCode::from(2);
+        }
+    };
+    let filter = RuleFilter::new(only, skip);
 
     let explicit_cwd = cli.cwd.is_some();
     let cwd = match cli.cwd {
@@ -513,16 +572,27 @@ fn main() -> ExitCode {
         Some(path) => match load_explicit_config(path, &load) {
             Ok(config) => config,
             Err(err) => {
+                if cancel.is_cancelled() {
+                    reporter::emit_cancelled(cli.format, mode, &warnings);
+                    return ExitCode::from(130);
+                }
                 reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
                 return ExitCode::from(1);
             }
         },
         None => None,
     };
+    if cancel.is_cancelled() {
+        reporter::emit_cancelled(cli.format, mode, &warnings);
+        return ExitCode::from(130);
+    }
     // Any other config that the user names is a program.
     let program = cli.config.clone().filter(|_| explicit.is_none());
     let explicit_rules = explicit.map(|mut config| {
-        config.rules.rules.retain(|rule| !rule.steps.is_empty());
+        config
+            .rules
+            .rules
+            .retain(|rule| !rule.steps.is_empty() && filter.matches(None, &rule.label));
         for warning in &config.warnings {
             warnings.emit(warning);
         }
@@ -550,6 +620,7 @@ fn main() -> ExitCode {
                 Ok(resolved) => Some(resolved),
                 Err(err) => {
                     if cancel.is_cancelled() {
+                        reporter::emit_cancelled(cli.format, mode, &warnings);
                         return ExitCode::from(130);
                     }
                     reporter::emit_error(cli.format, mode, &err, &warnings);
@@ -725,19 +796,24 @@ fn main() -> ExitCode {
         Arc::clone(&warnings),
     );
 
-    let inner_resolver = if let Some(rules) = explicit_rules {
+    let resolver = if let Some(rules) = explicit_rules {
         CliResolver::Static(rules)
     } else if let Some(path) = program {
-        CliResolver::Program(ExplicitProgramResolver::new(path, options.relative, load))
+        CliResolver::Program(ExplicitProgramResolver::new(
+            path,
+            options.relative,
+            load,
+            filter,
+        ))
     } else {
         CliResolver::Discovered(DiscoveredConfigResolver::new(
             options.relative,
             load,
             options.cwd.clone(),
             explicit_cwd,
+            filter,
         ))
     };
-    let resolver = FilteredResolver::new(inner_resolver, cli.only, cli.skip);
     let selection_kind = match &options.selection {
         FileSelection::All => reporter::SelectionKind::All,
         FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
@@ -745,7 +821,7 @@ fn main() -> ExitCode {
     };
 
     if cli.dry_run {
-        return match staged_core::plan(&options, &resolver, &cancel) {
+        return match staged_core::plan(&options, resolver.as_resolver(), &cancel) {
             Ok(plan) => {
                 if plan.cancelled {
                     if cli.format == OutputFormat::Json {
@@ -773,7 +849,7 @@ fn main() -> ExitCode {
         };
     }
 
-    let result = staged_core::run(&options, &resolver, &reporter, &cancel);
+    let result = staged_core::run(&options, resolver.as_resolver(), &reporter, &cancel);
     reporter.flush();
     match result {
         Ok(outcome) => {
@@ -827,6 +903,8 @@ mod tests {
             "lint",
             "--only",
             "format, typecheck",
+            "--only",
+            "*.{rs,md}",
             "--skip",
             "typecheck",
             "--skip",
@@ -835,8 +913,14 @@ mod tests {
             "--check",
         ])
         .unwrap();
-        assert_eq!(cli.only, vec!["lint", "format", "typecheck"]);
-        assert_eq!(cli.skip, vec!["typecheck", "docs"]);
+        assert_eq!(
+            RuleFilter::parse_list(&cli.only).unwrap(),
+            vec!["lint", "format", "typecheck", "*.{rs,md}"]
+        );
+        assert_eq!(
+            RuleFilter::parse_list(&cli.skip).unwrap(),
+            vec!["typecheck", "docs"]
+        );
         assert_eq!(cli.diff_base.as_deref(), Some(""));
         assert!(cli.check);
 
@@ -849,8 +933,9 @@ mod tests {
         // Conflicts with `--all` and `--diff`, and rejects empty filter names.
         assert!(Cli::try_parse_from(["staged", "--diff-base", "--all"]).is_err());
         assert!(Cli::try_parse_from(["staged", "--diff-base", "--diff", "a..b"]).is_err());
-        assert!(Cli::try_parse_from(["staged", "--only", ""]).is_err());
-        assert!(Cli::try_parse_from(["staged", "--skip", "   "]).is_err());
+        assert!(RuleFilter::parse_list(&[String::new()]).is_err());
+        assert!(RuleFilter::parse_list(&["   ".to_owned()]).is_err());
+        assert!(RuleFilter::parse_list(&["lint,".to_owned()]).is_err());
 
         // `init` subcommand parses cleanly alongside top-level flags.
         let init_cli =
@@ -866,16 +951,15 @@ mod tests {
 
     #[test]
     fn label_filter_matches_exact_and_monorepo_rule_names() {
-        assert!(label_matches_filter("lint", "lint"));
-        assert!(label_matches_filter("packages/web: lint", "lint"));
-        assert!(label_matches_filter(
-            "packages/web: lint",
-            "packages/web: lint"
-        ));
-        assert!(!label_matches_filter("packages/web: lint", "format"));
-        assert!(!label_matches_filter(
-            "packages/api: lint",
-            "packages/web: lint"
-        ));
+        let bare = RuleFilter::new(vec!["lint".into()], Vec::new());
+        assert!(bare.matches(None, "lint"));
+        assert!(bare.matches(Some("packages/web"), "lint"));
+        // Literal root rule containing `": "` must NOT match bare `--only lint`.
+        assert!(!bare.matches(None, "other: lint"));
+
+        let qualified = RuleFilter::new(vec!["packages/web: lint".into()], Vec::new());
+        assert!(qualified.matches(Some("packages/web"), "lint"));
+        assert!(!qualified.matches(Some("packages/api"), "lint"));
+        assert!(!qualified.matches(None, "lint"));
     }
 }

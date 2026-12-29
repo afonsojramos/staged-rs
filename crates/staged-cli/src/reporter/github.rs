@@ -1,8 +1,37 @@
+use std::fmt::Write as _;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use staged_core::{Access, CacheStatus, Event, EventSink, ResolveError, RollbackReason, RunPlan};
 
 use super::{BufferedOutput, ReporterOptions, SelectionKind, shorten};
+
+static STOP_COMMAND_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Emit arbitrary raw text safely inside GitHub Actions `::stop-commands::<tok>` / `::<tok>::`
+/// so literal `::endgroup::`, `::error::`, or other workflow commands in child output cannot
+/// interfere with our groups or annotations.
+pub fn emit_quoted_block(text: &str) {
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return;
+    }
+    let token = unique_stop_token(trimmed);
+    say_out!("::stop-commands::{token}");
+    say_out!("{trimmed}");
+    say_out!("::{token}::");
+}
+
+fn unique_stop_token(body: &str) -> String {
+    let pid = std::process::id();
+    loop {
+        let seq = STOP_COMMAND_SEQ.fetch_add(1, Ordering::Relaxed);
+        let token = format!("staged-stop-{pid}-{seq}");
+        if !body.contains(&token) {
+            return token;
+        }
+    }
+}
 
 /// Reporter that emits GitHub Actions workflow commands (`::group::`, `::endgroup::`,
 /// `::error`, `::warning`) on stdout so failures render natively in PR Checks.
@@ -86,12 +115,17 @@ fn flush_github_buffered(buffered: &mut Vec<BufferedOutput>) {
             format!("✓ `{}` ({ms}ms)", entry.command)
         };
         say_out!("::group::{}", sanitize_single_line(&group_title));
+        let mut combined = String::new();
         if !entry.stdout.is_empty() {
-            say_out!("{}", String::from_utf8_lossy(&entry.stdout).trim_end());
+            combined.push_str(String::from_utf8_lossy(&entry.stdout).trim_end());
         }
         if !entry.stderr.is_empty() {
-            say_out!("{}", String::from_utf8_lossy(&entry.stderr).trim_end());
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(String::from_utf8_lossy(&entry.stderr).trim_end());
         }
+        emit_quoted_block(&combined);
         say_out!("::endgroup::");
 
         if failed {
@@ -169,7 +203,10 @@ impl EventSink for GithubReporter {
                 label, file_count, ..
             } => {
                 if show_info {
-                    say_out!("✓ {label} ({file_count} file(s), already passed)");
+                    say_out!(
+                        "✓ {} ({file_count} file(s), already passed)",
+                        sanitize_single_line(label)
+                    );
                 }
             }
             Event::CommandFinished {
@@ -208,6 +245,7 @@ impl EventSink for GithubReporter {
             } => {
                 if show_info {
                     let ms = duration.as_millis();
+                    let label = sanitize_single_line(label);
                     if success {
                         say_out!("✓ {label} ({ms}ms)");
                     } else {
@@ -305,6 +343,7 @@ pub fn print_plan(
         plan.staged_files.len(),
         plan.tasks.len()
     );
+    let mut body = String::new();
     for task in &plan.tasks {
         let access = match task.access {
             Access::Writes => "fix",
@@ -315,12 +354,15 @@ pub fn print_plan(
             CacheStatus::Hit => " [cached]".to_owned(),
             CacheStatus::Recheck => " [cached unless inputs change]".to_owned(),
             CacheStatus::PendingHide => " [cache checked after hiding]".to_owned(),
-            CacheStatus::Unusable(reason) => format!(" [not cached: {reason}]"),
+            CacheStatus::Unusable(reason) => {
+                format!(" [not cached: {}]", sanitize_single_line(reason))
+            }
             _ => String::new(),
         };
-        say_out!(
+        let _ = writeln!(
+            body,
             "  {} [{access}, {} file(s)]{badge}",
-            task.label,
+            sanitize_single_line(&task.label),
             task.files.len()
         );
         let files_display = if verbose {
@@ -328,18 +370,19 @@ pub fn print_plan(
         } else {
             shorten(&task.files)
         };
-        say_out!("    files: {files_display}");
+        let _ = writeln!(body, "    files: {}", sanitize_single_line(&files_display));
         for step in &task.commands {
             if step.len() == 1 {
-                say_out!("    $ {}", step[0]);
+                let _ = writeln!(body, "    $ {}", sanitize_single_line(&step[0]));
             } else {
-                say_out!("    parallel:");
+                body.push_str("    parallel:\n");
                 for cmd in step {
-                    say_out!("      $ {cmd}");
+                    let _ = writeln!(body, "      $ {}", sanitize_single_line(cmd));
                 }
             }
         }
     }
+    emit_quoted_block(&body);
     say_out!("::endgroup::");
 }
 
@@ -374,7 +417,11 @@ pub fn escape_property(s: &str) -> String {
 }
 
 fn sanitize_single_line(s: &str) -> String {
-    s.replace(['\r', '\n'], " ")
+    let stripped = strip_ansi(s);
+    stripped
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
@@ -387,7 +434,7 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 }
 
 /// Strip ANSI CSI escape sequences so command diagnostics remain clean in GitHub annotations.
-fn strip_ansi(input: &str) -> String {
+pub(super) fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {

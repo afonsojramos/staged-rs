@@ -11,11 +11,11 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor};
 use staged_core::{CommandSpec, FilePatterns, StaticRule, StaticRules};
 
 use super::{
-    ConfigError, GIT_ADD_WARNING, LoadOptions, RULE_WITHOUT_NAME, SCHEMA_KEY, StaticConfig,
-    fix_braces, is_manifest, read, select_named_rule,
+    ConfigError, GIT_ADD_WARNING, LoadOptions, MigrationRule, MigrationSource, RULE_WITHOUT_NAME,
+    SCHEMA_KEY, StaticConfig, fix_braces, is_manifest, read, select_named_rule,
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged, expecting = "expected a command, or a list of commands")]
 enum CommandList {
     Single(String),
@@ -24,7 +24,7 @@ enum CommandList {
 
 /// One entry of a command array. A nested array runs its commands in parallel, as in
 /// lint-staged 17: `["a", ["b", "c"], "d"]`.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(
     untagged,
     expecting = "expected a command, or a list of commands to run in parallel"
@@ -57,7 +57,7 @@ impl CommandList {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged, expecting = "expected a glob, or a list of globs")]
 enum OneOrMany {
     One(String),
@@ -74,6 +74,7 @@ impl OneOrMany {
 }
 
 /// A named rule that says what it does to its files.
+#[derive(Clone)]
 struct NamedRule {
     files: OneOrMany,
     /// May change the files.
@@ -161,6 +162,7 @@ impl NamedRule {
 }
 
 /// The value of one entry in a config.
+#[derive(Clone)]
 enum RuleBody {
     /// The key is a glob: `"*.ts": "eslint --fix"`.
     LintStaged(CommandList),
@@ -204,6 +206,7 @@ impl<'de> Deserialize<'de> for RuleBody {
 
 /// Custom ordered map wrapper so JSON/YAML/TOML rule declaration order is preserved without
 /// needing extra crate features (rules that write the same files run in that order).
+#[derive(Clone)]
 struct OrderedRules(Vec<(String, RuleBody)>);
 
 impl<'de> Deserialize<'de> for OrderedRules {
@@ -358,6 +361,12 @@ pub(super) fn parse_file(path: &Path, options: &LoadOptions) -> Result<StaticCon
             });
     }
 
+    let ordered = parse_ordered_file(path)?;
+
+    finalize_loaded_config(path, ordered, options)
+}
+
+fn parse_ordered_file(path: &Path) -> Result<OrderedRules, ConfigError> {
     let contents = read(path)?;
 
     let ext = path
@@ -386,9 +395,107 @@ pub(super) fn parse_file(path: &Path, options: &LoadOptions) -> Result<StaticCon
             }
         }
     };
-    let ordered: OrderedRules = parsed.map_err(|mistake| mistake.into_error(path))?;
+    parsed.map_err(|mistake| mistake.into_error(path))
+}
 
-    finalize_loaded_config(path, ordered, options)
+fn ordered_into_migration_rules(
+    path: &Path,
+    ordered: OrderedRules,
+    options: &LoadOptions,
+) -> Result<Vec<MigrationRule>, ConfigError> {
+    // Validate with the exact runtime loader before converting so every invalid config produces
+    // the same error.
+    let _ = finalize_loaded_config(path, ordered.clone(), options)?;
+    let mut warnings = Vec::new();
+    let mut rules = Vec::with_capacity(ordered.0.len());
+    for (key, body) in ordered.0 {
+        match body {
+            RuleBody::LintStaged(commands) => {
+                let glob = fix_braces(&key, &mut warnings);
+                rules.push(MigrationRule::LintStaged {
+                    glob,
+                    steps: commands.into_steps(),
+                });
+            }
+            RuleBody::Named(named) => {
+                let files = named
+                    .files
+                    .into_vec()
+                    .into_iter()
+                    .map(|p| fix_braces(&p, &mut warnings))
+                    .collect();
+                let inputs = named
+                    .inputs
+                    .map(OneOrMany::into_vec)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| fix_braces(&p, &mut warnings))
+                    .collect();
+                let fix = named
+                    .fix
+                    .map(CommandList::into_steps)
+                    .filter(|steps| !steps.is_empty());
+                let check = named
+                    .check
+                    .map(CommandList::into_steps)
+                    .filter(|steps| !steps.is_empty());
+                rules.push(MigrationRule::Named {
+                    name: key,
+                    files,
+                    fix,
+                    check,
+                    pass_files: named.pass_files,
+                    inputs,
+                });
+            }
+        }
+    }
+    Ok(rules)
+}
+
+pub(super) fn parse_file_for_migration(
+    path: &Path,
+    options: &LoadOptions,
+) -> Result<Vec<MigrationRule>, ConfigError> {
+    let ordered = parse_ordered_file(path)?;
+    ordered_into_migration_rules(path, ordered, options)
+}
+
+pub(super) fn parse_manifest_for_migration(
+    path: &Path,
+    options: &LoadOptions,
+) -> Result<MigrationSource, ConfigError> {
+    let contents = read(path)?;
+    if !contents.contains("staged") && !contents.contains('\\') {
+        return Ok(MigrationSource::Nothing);
+    }
+    let is_yaml = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+    let parsed = if is_yaml {
+        from_yaml(&contents)
+    } else {
+        from_json(&contents)
+    };
+    let manifest: PackageManifest = match parsed {
+        Ok(manifest) => manifest,
+        Err(mistake) if mistake.found == Found::Other => return Ok(MigrationSource::Nothing),
+        Err(mistake) => return Err(mistake.into_error(path)),
+    };
+
+    if manifest.staged.is_some() {
+        let lint_staged = match manifest.lint_staged {
+            Some(ordered) => Some(ordered_into_migration_rules(path, ordered, options)?),
+            None => None,
+        };
+        return Ok(MigrationSource::HasStagedKey { lint_staged });
+    }
+    if let Some(ordered) = manifest.lint_staged {
+        return Ok(MigrationSource::LintStaged(ordered_into_migration_rules(
+            path, ordered, options,
+        )?));
+    }
+    Ok(MigrationSource::Nothing)
 }
 
 /// What is wrong with the text of a config.

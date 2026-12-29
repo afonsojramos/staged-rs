@@ -213,6 +213,29 @@ pub fn print_clear_cache(cleared: bool) {
     emit_json(&payload);
 }
 
+pub fn print_cancelled(mode: &str, warnings: &[String]) {
+    let payload = JsonCancelledReport {
+        schema_version: SCHEMA_VERSION,
+        mode,
+        status: "cancelled",
+        warnings,
+    };
+    emit_json(&payload);
+}
+
+pub fn print_init(dry_run: bool, path: &str, source: &str, config: &serde_json::Value) {
+    let payload = JsonInitReport {
+        schema_version: SCHEMA_VERSION,
+        mode: "init",
+        status: "ok",
+        dry_run,
+        path,
+        source,
+        config,
+    };
+    emit_json(&payload);
+}
+
 fn emit_json<T: Serialize>(value: &T) {
     if let Ok(rendered) = serde_json::to_string_pretty(value) {
         say_out!("{rendered}");
@@ -381,4 +404,25 @@ struct JsonClearCacheReport {
     mode: &'static str,
     status: &'static str,
     cleared: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonCancelledReport<'a> {
+    schema_version: u32,
+    mode: &'a str,
+    status: &'static str,
+    warnings: &'a [String],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct JsonInitReport<'a> {
+    schema_version: u32,
+    mode: &'static str,
+    status: &'static str,
+    dry_run: bool,
+    path: &'a str,
+    source: &'a str,
+    config: &'a serde_json::Value,
 }

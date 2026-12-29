@@ -666,6 +666,7 @@ impl StaticRule {
 
 /// Built-in resolver for rules that need no host code.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct StaticRules {
     pub rules: Vec<StaticRule>,
 }

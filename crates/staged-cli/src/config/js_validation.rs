@@ -4,8 +4,8 @@ use serde::Deserialize;
 use staged_core::{Access, CommandSpec, FilePatterns, StaticRule, StaticRules};
 
 use super::{
-    ConfigError, GIT_ADD_WARNING, LoadOptions, RULE_WITHOUT_NAME, SCHEMA_KEY, StaticConfig,
-    fix_braces, select_named_rule,
+    ConfigError, GIT_ADD_WARNING, LoadOptions, MigrationRule, RULE_WITHOUT_NAME, SCHEMA_KEY,
+    StaticConfig, fix_braces, select_named_rule,
 };
 use crate::js_text;
 
@@ -513,4 +513,76 @@ pub(super) fn parse_javascript(
             warnings: validated.warnings,
         }
     }))
+}
+
+/// Extract rules verbatim from a data-only JS/TS config for `staged init` migration, preserving
+/// both `fix` and `check` sides of named rules and each constant function's `append_files` bit.
+pub(super) fn parse_javascript_for_migration(
+    path: &Path,
+    text: &str,
+    options: &LoadOptions,
+) -> Option<Result<Vec<MigrationRule>, ConfigError>> {
+    let data = js_text::data(text)
+        .filter(|data| js_text::node_accepts(path, data, &options.package_types))?;
+    let raw = js_data_to_raw(&data.entries);
+    if let Err(err) = validate_raw_js_config(path, raw.clone(), options) {
+        return Some(Err(err));
+    }
+    let to_specs = |value: RawCommandValue| -> Option<Vec<Vec<CommandSpec>>> {
+        let RawCommandValue::Commands { steps } = value else {
+            return None;
+        };
+        let converted: Vec<Vec<CommandSpec>> = steps
+            .into_iter()
+            .map(|step| {
+                step.into_iter()
+                    .filter_map(|cmd| {
+                        let mut spec = CommandSpec::parse_command_string(&cmd.text)?;
+                        spec.append_files = cmd.append_files;
+                        Some(spec)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|step| !step.is_empty())
+            .collect();
+        (!converted.is_empty()).then_some(converted)
+    };
+    let mut warnings = Vec::new();
+    let mut rules = Vec::with_capacity(raw.entries.len());
+    for entry in raw.entries {
+        match entry {
+            RawJsEntry::Ignored => {}
+            RawJsEntry::Named { key, .. } | RawJsEntry::Value { key, .. } if key == SCHEMA_KEY => {}
+            RawJsEntry::Named { key, rule } => {
+                let files = rule
+                    .files
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| fix_braces(&p, &mut warnings))
+                    .collect();
+                let inputs = rule
+                    .inputs
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| fix_braces(&p, &mut warnings))
+                    .collect();
+                rules.push(MigrationRule::Named {
+                    name: key,
+                    files,
+                    fix: to_specs(rule.fix),
+                    check: to_specs(rule.check),
+                    pass_files: rule.pass_files.unwrap_or(true),
+                    inputs,
+                });
+            }
+            RawJsEntry::Value { key, value } => {
+                let glob = fix_braces(&key, &mut warnings);
+                rules.push(MigrationRule::LintStaged {
+                    glob,
+                    steps: to_specs(value).unwrap_or_default(),
+                });
+            }
+        }
+    }
+    Some(Ok(rules))
 }

@@ -7,11 +7,11 @@ use std::sync::Arc;
 
 use clap::Args;
 use serde::Serialize;
-use staged_core::{CancelToken, CommandSpec, StaticRule};
+use staged_core::{CancelToken, CommandSpec};
 
-use crate::config::{ConfigFile, ConfigRules, Content, LoadOptions};
+use crate::config::{LoadOptions, MigrationRule, MigrationSource, load_for_migration};
 use crate::js_text::PackageTypeCache;
-use crate::reporter::WarningSink;
+use crate::reporter::{self, OutputFormat, WarningSink};
 
 pub const SCHEMA_URL: &str =
     "https://raw.githubusercontent.com/afonsojramos/staged-rs/main/schema.json";
@@ -39,6 +39,8 @@ const STAGED_CONFIG_FILES: &[&str] = &[
     "staged.config.cjs",
     "staged.config.cts",
 ];
+
+const MANIFEST_FILES: &[&str] = &["package.json", "package.yaml", "package.yml"];
 
 const LINT_STAGED_CONFIG_FILES: &[&str] = &[
     ".lintstagedrc",
@@ -69,7 +71,7 @@ pub struct InitArgs {
     pub dir: Option<PathBuf>,
 
     /// Print the generated `staged.json` to stdout without writing a file.
-    #[arg(long = "dry-run")]
+    #[arg(long = "dry-run", alias = "explain")]
     pub dry_run: bool,
 
     /// Overwrite an existing `staged.json` or proceed when another `staged` config exists.
@@ -97,6 +99,8 @@ pub struct GeneratedRule {
     pub check: Option<CommandValue>,
     #[serde(skip_serializing_if = "is_true")]
     pub pass_files: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<FilesValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -107,13 +111,11 @@ pub enum FilesValue {
 }
 
 impl FilesValue {
-    fn from_patterns(patterns: &staged_core::FilePatterns) -> Self {
-        let mut all: Vec<String> = patterns.include().to_vec();
-        all.extend(patterns.exclude().iter().map(|p| format!("!{p}")));
-        if all.len() == 1 {
-            Self::Single(all.remove(0))
-        } else {
-            Self::Multiple(all)
+    fn from_vec(mut items: Vec<String>) -> Option<Self> {
+        match items.len() {
+            0 => None,
+            1 => Some(Self::Single(items.remove(0))),
+            _ => Some(Self::Multiple(items)),
         }
     }
 }
@@ -158,76 +160,148 @@ impl CommandValue {
             .collect();
         Some(Self::Steps(converted))
     }
+
+    fn from_specs(steps: &[Vec<CommandSpec>]) -> Option<Self> {
+        let strings: Vec<Vec<String>> = steps
+            .iter()
+            .map(|step| step.iter().map(|c| c.title.trim().to_owned()).collect())
+            .collect();
+        Self::from_steps(strings)
+    }
 }
 
-pub fn run(args: &InitArgs, fallback_cwd: Option<&Path>, quiet: bool) -> ExitCode {
+fn emit_init_error(format: OutputFormat, message: &str, warnings: &WarningSink) {
+    match format {
+        OutputFormat::Text => say!("staged init: {message}"),
+        OutputFormat::Github => reporter::github::emit_error("staged init", message),
+        OutputFormat::Json => reporter::json::print_error("init", message, &warnings.snapshot()),
+    }
+}
+
+pub fn run(
+    args: &InitArgs,
+    fallback_cwd: Option<&Path>,
+    parent_dry_run: bool,
+    quiet: bool,
+    format: OutputFormat,
+    warnings: &WarningSink,
+) -> ExitCode {
+    let dry_run = args.dry_run || parent_dry_run;
     let dir = match args.dir.as_deref().or(fallback_cwd) {
         Some(path) => path.to_path_buf(),
         None => match std::env::current_dir() {
             Ok(dir) => dir,
             Err(err) => {
-                say!("staged init: failed to determine current directory: {err}");
+                emit_init_error(
+                    format,
+                    &format!("failed to determine current directory: {err}"),
+                    warnings,
+                );
                 return ExitCode::from(1);
             }
         },
     };
     if !dir.is_dir() {
-        say!("staged init: `{}` is not a directory", dir.display());
+        emit_init_error(
+            format,
+            &format!("`{}` is not a directory", dir.display()),
+            warnings,
+        );
         return ExitCode::from(1);
     }
 
-    if !args.force
-        && !args.dry_run
-        && let Some(existing) = find_existing_staged_config(&dir)
-    {
-        say!(
-            "staged init: `{existing}` already exists (pass `--force` to overwrite or `--dry-run` to preview)."
-        );
-        return ExitCode::from(1);
+    if !args.force && !dry_run {
+        match find_existing_staged_config(&dir) {
+            Ok(Some(existing)) => {
+                emit_init_error(
+                    format,
+                    &format!(
+                        "`{existing}` already exists (pass `--force` to overwrite or `--dry-run` to preview)."
+                    ),
+                    warnings,
+                );
+                return ExitCode::from(1);
+            }
+            Err(err) if !args.from_tools => {
+                emit_init_error(format, &err, warnings);
+                return ExitCode::from(1);
+            }
+            Ok(None) | Err(_) => {}
+        }
     }
 
     let plan = match generate_plan(&dir, args.from_tools) {
         Ok(plan) => plan,
         Err(err) => {
-            say!("staged init: {err}");
+            emit_init_error(format, &err, warnings);
             return ExitCode::from(1);
         }
     };
     let rendered = render_staged_json(&plan);
-
-    if args.dry_run {
-        say_out!("{rendered}");
-        if !quiet {
-            let names: Vec<&str> = plan.rules.iter().map(|(name, _)| name.as_str()).collect();
-            say!(
-                "staged init: preview ({}, {} rule(s): {})",
-                plan.source,
-                plan.rules.len(),
-                names.join(", ")
-            );
-        }
-        return ExitCode::SUCCESS;
-    }
-
     let dest = dir.join("staged.json");
-    if let Err(err) = fs::write(&dest, format!("{rendered}\n")) {
-        say!("staged init: failed to write `{}`: {err}", dest.display());
+
+    if !dry_run && let Err(err) = fs::write(&dest, format!("{rendered}\n")) {
+        emit_init_error(
+            format,
+            &format!("failed to write `{}`: {err}", dest.display()),
+            warnings,
+        );
         return ExitCode::from(1);
     }
 
-    if !quiet {
-        let names: Vec<&str> = plan.rules.iter().map(|(name, _)| name.as_str()).collect();
-        say!(
-            "staged init: wrote {} ({}, {} rule(s): {})",
-            dest.display(),
-            plan.source,
-            plan.rules.len(),
-            names.join(", ")
-        );
-        say!("Next steps:");
-        say!("  staged --dry-run            # preview matched rules");
-        say!("  staged                      # run on staged files");
-        say!("  staged --check --diff-base  # verify PR changes in CI");
+    match format {
+        OutputFormat::Json => {
+            let parsed: serde_json::Value =
+                serde_json::from_str(&rendered).expect("rendered staged.json is valid JSON");
+            reporter::json::print_init(dry_run, &dest.display().to_string(), &plan.source, &parsed);
+        }
+        OutputFormat::Github => {
+            let names: Vec<&str> = plan.rules.iter().map(|(name, _)| name.as_str()).collect();
+            if dry_run {
+                say_out!(
+                    "::group::staged init: preview ({}, {} rule(s): {})",
+                    plan.source,
+                    plan.rules.len(),
+                    names.join(", ")
+                );
+                reporter::github::emit_quoted_block(&rendered);
+                say_out!("::endgroup::");
+            } else if !quiet {
+                say_out!(
+                    "staged init: wrote {} ({}, {} rule(s): {})",
+                    dest.display(),
+                    plan.source,
+                    plan.rules.len(),
+                    names.join(", ")
+                );
+            }
+        }
+        OutputFormat::Text => {
+            let names: Vec<&str> = plan.rules.iter().map(|(name, _)| name.as_str()).collect();
+            if dry_run {
+                say_out!("{rendered}");
+                if !quiet {
+                    say!(
+                        "staged init: preview ({}, {} rule(s): {})",
+                        plan.source,
+                        plan.rules.len(),
+                        names.join(", ")
+                    );
+                }
+            } else if !quiet {
+                say!(
+                    "staged init: wrote {} ({}, {} rule(s): {})",
+                    dest.display(),
+                    plan.source,
+                    plan.rules.len(),
+                    names.join(", ")
+                );
+                say!("Next steps:");
+                say!("  staged --dry-run            # preview matched rules");
+                say!("  staged                      # run on staged files");
+                say!("  staged --check --diff-base  # verify PR changes in CI");
+            }
+        }
     }
     ExitCode::SUCCESS
 }
@@ -239,66 +313,82 @@ pub fn generate_plan(dir: &Path, from_tools: bool) -> Result<InitPlan, String> {
     detect_tools(dir)
 }
 
-fn find_existing_staged_config(dir: &Path) -> Option<String> {
-    for name in STAGED_CONFIG_FILES {
-        if dir.join(name).is_file() {
-            return Some((*name).to_owned());
-        }
-    }
-    let pkg_path = dir.join("package.json");
-    if let Ok(text) = fs::read_to_string(&pkg_path)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
-        && val.get("staged").is_some()
-    {
-        return Some("package.json (\"staged\" key)".to_owned());
-    }
-    None
-}
-
-fn try_migrate_lint_staged(dir: &Path) -> Result<Option<InitPlan>, String> {
-    let options = LoadOptions {
+fn migration_load_options() -> LoadOptions {
+    LoadOptions {
         cancel: CancelToken::new(),
         quiet: true,
         check: false,
         package_types: PackageTypeCache::default(),
         warnings: Arc::new(WarningSink::default()),
-    };
+    }
+}
+
+fn find_existing_staged_config(dir: &Path) -> Result<Option<String>, String> {
+    for name in STAGED_CONFIG_FILES {
+        if dir.join(name).is_file() {
+            return Ok(Some((*name).to_owned()));
+        }
+    }
+    let options = migration_load_options();
+    for name in MANIFEST_FILES {
+        let path = dir.join(name);
+        if !path.is_file() {
+            continue;
+        }
+        match load_for_migration(&path, &options) {
+            Ok(MigrationSource::HasStagedKey { .. }) => {
+                return Ok(Some(format!("{name} (`staged` key)")));
+            }
+            Ok(
+                MigrationSource::LintStaged(_)
+                | MigrationSource::Nothing
+                | MigrationSource::DynamicProgram,
+            ) => {}
+            Err(err) if err.is_unreadable() => {}
+            Err(err) => {
+                return Err(format!(
+                    "could not inspect `{name}`: {err}. Fix it first or pass `--from-tools`."
+                ));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn try_migrate_lint_staged(dir: &Path) -> Result<Option<InitPlan>, String> {
+    let options = migration_load_options();
 
     for name in LINT_STAGED_CONFIG_FILES {
         let path = dir.join(name);
         if !path.is_file() {
             continue;
         }
-        let config = ConfigFile::read(path.clone(), &options);
-        if !config.is_lint_staged {
-            continue;
-        }
-        match config.content {
-            Content::Nothing => {}
-            Content::Program { .. } => {
-                return Err(format!(
-                    "found dynamic JS/TS config `{name}`. `staged` runs it directly with no migration needed, or pass `--from-tools` to generate a fresh `staged.json` from installed tools."
-                ));
-            }
-            Content::Broken(err) => {
-                return Err(format!(
-                    "could not migrate `{name}`: {err}. Fix it first or pass `--from-tools`."
-                ));
-            }
-            Content::Rules(loaded) => {
-                let ConfigRules::Static(static_rules) = &loaded.rules else {
-                    return Err(format!(
-                        "found dynamic JS/TS config `{name}`. `staged` runs it directly with no migration needed, or pass `--from-tools`."
-                    ));
-                };
-                let rules = convert_static_rules(&static_rules.rules);
-                if rules.is_empty() {
+        match load_for_migration(&path, &options) {
+            Ok(MigrationSource::Nothing | MigrationSource::HasStagedKey { lint_staged: None }) => {}
+            Ok(
+                MigrationSource::HasStagedKey {
+                    lint_staged: Some(rules),
+                }
+                | MigrationSource::LintStaged(rules),
+            ) => {
+                let converted = convert_migration_rules(name, &rules)?;
+                if converted.is_empty() {
                     return Err(format!("config `{name}` has no runnable commands"));
                 }
                 return Ok(Some(InitPlan {
                     source: format!("migrated from {name}"),
-                    rules,
+                    rules: converted,
                 }));
+            }
+            Ok(MigrationSource::DynamicProgram) => {
+                return Err(format!(
+                    "found dynamic JS/TS config `{name}`. `staged` runs it directly with no migration needed, or pass `--from-tools` to generate a fresh `staged.json` from installed tools."
+                ));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "could not migrate `{name}`: {err}. Fix it first or pass `--from-tools`."
+                ));
             }
         }
     }
@@ -312,223 +402,441 @@ enum CommandPair {
     FixOnly(String),
 }
 
-fn convert_static_rules(static_rules: &[StaticRule]) -> Vec<(String, GeneratedRule)> {
+fn convert_migration_rules(
+    source_name: &str,
+    migration_rules: &[MigrationRule],
+) -> Result<Vec<(String, GeneratedRule)>, String> {
     let mut out = Vec::new();
     let mut used_names = HashSet::new();
     used_names.insert("$schema".to_owned());
 
-    for rule in static_rules {
-        // Split consecutive steps if `append_files` changes (for example `["oxlint --fix", () => "tsc --noEmit"]`),
-        // because `passFiles` applies per named rule.
-        let mut groups: Vec<(bool, Vec<Vec<&CommandSpec>>)> = Vec::new();
-        for step in &rule.steps {
-            if step.is_empty() {
-                continue;
-            }
-            let all_append = step.iter().all(|c| c.append_files);
-            let all_no_append = step.iter().all(|c| !c.append_files);
-            if all_append || all_no_append {
-                let pass_files = all_append;
-                if let Some((last_pass, last_steps)) = groups.last_mut()
-                    && *last_pass == pass_files
-                {
-                    last_steps.push(step.iter().collect());
-                } else {
-                    groups.push((pass_files, vec![step.iter().collect()]));
-                }
-            } else {
-                // Rare mixed parallel step: split into individual commands preserving `append_files`.
-                for cmd in step {
-                    groups.push((cmd.append_files, vec![vec![cmd]]));
-                }
-            }
-        }
-
-        for (pass_files, group_steps) in groups {
-            let paired_steps: Vec<Vec<CommandPair>> = group_steps
-                .iter()
-                .map(|step| step.iter().map(|cmd| infer_command_pair(cmd)).collect())
-                .collect();
-
-            let all_check_only = paired_steps
-                .iter()
-                .flatten()
-                .all(|pair| matches!(pair, CommandPair::CheckOnly(_)));
-            let any_fix_only = paired_steps
-                .iter()
-                .flatten()
-                .any(|pair| matches!(pair, CommandPair::FixOnly(_)));
-
-            let (fix, check) = if all_check_only {
-                let check_steps = paired_steps
-                    .into_iter()
-                    .map(|step| {
-                        step.into_iter()
-                            .map(|p| match p {
-                                CommandPair::CheckOnly(c) => c,
-                                _ => unreachable!(),
-                            })
-                            .collect()
-                    })
-                    .collect();
-                (None, CommandValue::from_steps(check_steps))
-            } else if any_fix_only {
-                let fix_steps = paired_steps
-                    .into_iter()
-                    .map(|step| {
-                        step.into_iter()
-                            .map(|p| match p {
-                                CommandPair::FixAndCheck { fix, .. }
-                                | CommandPair::CheckOnly(fix)
-                                | CommandPair::FixOnly(fix) => fix,
-                            })
-                            .collect()
-                    })
-                    .collect();
-                (CommandValue::from_steps(fix_steps), None)
-            } else {
-                let mut fix_steps = Vec::with_capacity(paired_steps.len());
-                let mut check_steps = Vec::with_capacity(paired_steps.len());
-                for step in paired_steps {
-                    let mut fs = Vec::with_capacity(step.len());
-                    let mut cs = Vec::with_capacity(step.len());
-                    for pair in step {
-                        match pair {
-                            CommandPair::FixAndCheck { fix, check } => {
-                                fs.push(fix);
-                                cs.push(check);
-                            }
-                            CommandPair::CheckOnly(cmd) => {
-                                fs.push(cmd.clone());
-                                cs.push(cmd);
-                            }
-                            CommandPair::FixOnly(_) => unreachable!(),
-                        }
-                    }
-                    fix_steps.push(fs);
-                    check_steps.push(cs);
-                }
-                (
-                    CommandValue::from_steps(fix_steps),
-                    CommandValue::from_steps(check_steps),
-                )
-            };
-
-            let base_name = derive_rule_name(&rule.label, &group_steps);
-            let name = unique_name(&base_name, &mut used_names);
-            out.push((
-                name,
-                GeneratedRule {
-                    files: FilesValue::from_patterns(&rule.files),
-                    fix,
-                    check,
-                    pass_files,
-                },
-            ));
+    // Reserve all existing named-rule keys first so synthesized glob-rule names never collide.
+    for rule in migration_rules {
+        if let MigrationRule::Named { name, .. } = rule {
+            used_names.insert(name.clone());
         }
     }
 
-    out
+    for rule in migration_rules {
+        match rule {
+            MigrationRule::Named {
+                name,
+                files,
+                fix,
+                check,
+                pass_files,
+                inputs,
+            } => {
+                let Some(files_val) = FilesValue::from_vec(files.clone()) else {
+                    continue;
+                };
+                out.push((
+                    name.clone(),
+                    GeneratedRule {
+                        files: files_val,
+                        fix: fix.as_deref().and_then(CommandValue::from_specs),
+                        check: check.as_deref().and_then(CommandValue::from_specs),
+                        pass_files: *pass_files,
+                        inputs: FilesValue::from_vec(inputs.clone()),
+                    },
+                ));
+            }
+            MigrationRule::LintStaged { glob, steps } => {
+                let non_empty: Vec<&[CommandSpec]> = steps
+                    .iter()
+                    .filter(|step| !step.is_empty())
+                    .map(Vec::as_slice)
+                    .collect();
+                if non_empty.is_empty() {
+                    continue;
+                }
+                let all_append = non_empty
+                    .iter()
+                    .flat_map(|s| s.iter())
+                    .all(|c| c.append_files);
+                let all_no_append = non_empty
+                    .iter()
+                    .flat_map(|s| s.iter())
+                    .all(|c| !c.append_files);
+                if !all_append && !all_no_append {
+                    return Err(format!(
+                        "rule `{glob}` in `{source_name}` mixes file-appending commands with zero-arg function commands in one sequence, which cannot preserve step order in `staged.json`. Keep `{source_name}` as-is (`staged` runs it directly), split it manually, or pass `--from-tools`."
+                    ));
+                }
+                let pass_files = all_append;
+                let paired_steps: Vec<Vec<CommandPair>> = non_empty
+                    .iter()
+                    .map(|step| step.iter().map(infer_command_pair).collect())
+                    .collect();
+
+                let all_check_only = paired_steps
+                    .iter()
+                    .flatten()
+                    .all(|pair| matches!(pair, CommandPair::CheckOnly(_)));
+                let any_fix_only = paired_steps
+                    .iter()
+                    .flatten()
+                    .any(|pair| matches!(pair, CommandPair::FixOnly(_)));
+
+                let (fix, check) = if all_check_only {
+                    let check_steps = paired_steps
+                        .into_iter()
+                        .map(|step| {
+                            step.into_iter()
+                                .map(|p| match p {
+                                    CommandPair::CheckOnly(c) => c,
+                                    _ => unreachable!(),
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    (None, CommandValue::from_steps(check_steps))
+                } else if any_fix_only {
+                    let fix_steps = paired_steps
+                        .into_iter()
+                        .map(|step| {
+                            step.into_iter()
+                                .map(|p| match p {
+                                    CommandPair::FixAndCheck { fix, .. }
+                                    | CommandPair::CheckOnly(fix)
+                                    | CommandPair::FixOnly(fix) => fix,
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    (CommandValue::from_steps(fix_steps), None)
+                } else {
+                    let mut fix_steps = Vec::with_capacity(paired_steps.len());
+                    let mut check_steps = Vec::with_capacity(paired_steps.len());
+                    for step in paired_steps {
+                        let mut fs = Vec::with_capacity(step.len());
+                        let mut cs = Vec::with_capacity(step.len());
+                        for pair in step {
+                            match pair {
+                                CommandPair::FixAndCheck { fix, check } => {
+                                    fs.push(fix);
+                                    cs.push(check);
+                                }
+                                CommandPair::CheckOnly(cmd) => {
+                                    fs.push(cmd.clone());
+                                    cs.push(cmd);
+                                }
+                                CommandPair::FixOnly(_) => unreachable!(),
+                            }
+                        }
+                        fix_steps.push(fs);
+                        check_steps.push(cs);
+                    }
+                    (
+                        CommandValue::from_steps(fix_steps),
+                        CommandValue::from_steps(check_steps),
+                    )
+                };
+
+                let base_name = derive_rule_name(glob, &non_empty);
+                let name = unique_name(&base_name, &mut used_names);
+                out.push((
+                    name,
+                    GeneratedRule {
+                        files: FilesValue::Single(glob.clone()),
+                        fix,
+                        check,
+                        pass_files,
+                        inputs: None,
+                    },
+                ));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn split_options_and_rest(args: &[String]) -> (&[String], &[String]) {
+    if let Some(pos) = args.iter().position(|a| a == "--") {
+        (&args[..pos], &args[pos..])
+    } else {
+        (args, &[])
+    }
+}
+
+/// Format parsed `(program, args)` back into a command string that round-trips cleanly through
+/// `CommandSpec::parse_command_string`. Returns `None` if any token cannot be safely quoted.
+fn format_argv_roundtrip(program: &str, args: &[String]) -> Option<String> {
+    let mut tokens = Vec::with_capacity(args.len() + 1);
+    tokens.push(quote_token(program)?);
+    for arg in args {
+        tokens.push(quote_token(arg)?);
+    }
+    let rendered = tokens.join(" ");
+    let reparsed = CommandSpec::parse_command_string(&rendered)?;
+    if reparsed.program == program && reparsed.args == args {
+        Some(rendered)
+    } else {
+        None
+    }
+}
+
+fn quote_token(token: &str) -> Option<String> {
+    let needs_quotes = token.is_empty()
+        || token
+            .chars()
+            .any(|c| c.is_whitespace() || c == '\'' || c == '"' || c == '\u{feff}');
+    if !needs_quotes {
+        return Some(token.to_owned());
+    }
+    if !token.contains('\'') {
+        return Some(format!("'{token}'"));
+    }
+    if !token.contains('"') {
+        return Some(format!("\"{token}\""));
+    }
+    None
+}
+
+fn build_check_with_inserted_flag(cmd: &CommandSpec, flag: &str) -> Option<String> {
+    let (opts, rest) = split_options_and_rest(&cmd.args);
+    let mut new_args = Vec::with_capacity(cmd.args.len() + 1);
+    new_args.extend_from_slice(opts);
+    new_args.push(flag.to_owned());
+    new_args.extend_from_slice(rest);
+    format_argv_roundtrip(&cmd.program, &new_args)
+}
+
+fn build_check_without_flags(cmd: &CommandSpec, removable: &[&str]) -> Option<String> {
+    let (opts, rest) = split_options_and_rest(&cmd.args);
+    let mut new_args = Vec::with_capacity(cmd.args.len());
+    for arg in opts {
+        if !removable.contains(&arg.as_str()) {
+            new_args.push(arg.clone());
+        }
+    }
+    new_args.extend_from_slice(rest);
+    format_argv_roundtrip(&cmd.program, &new_args)
+}
+
+fn build_check_replacing_flags(
+    cmd: &CommandSpec,
+    targets: &[&str],
+    replacement: Option<&str>,
+) -> Option<String> {
+    let (opts, rest) = split_options_and_rest(&cmd.args);
+    let mut new_args = Vec::with_capacity(cmd.args.len());
+    let mut replaced = false;
+    for arg in opts {
+        if targets.contains(&arg.as_str()) {
+            if !replaced && let Some(rep) = replacement {
+                new_args.push(rep.to_owned());
+                replaced = true;
+            }
+        } else {
+            new_args.push(arg.clone());
+        }
+    }
+    new_args.extend_from_slice(rest);
+    format_argv_roundtrip(&cmd.program, &new_args)
 }
 
 fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
     let title = cmd.title.trim().to_owned();
     let bin = program_basename(&cmd.program);
-    let args = &cmd.args;
+    let (opts, rest) = split_options_and_rest(&cmd.args);
 
     match bin.as_str() {
-        "oxfmt" | "rustfmt" => {
-            if args
+        "oxfmt" => {
+            if opts
                 .iter()
                 .any(|a| a == "--check" || a == "--list-different")
             {
                 CommandPair::CheckOnly(title)
+            } else if opts
+                .iter()
+                .any(|a| a.starts_with("--check=") || a.starts_with("--write"))
+            {
+                CommandPair::FixOnly(title)
+            } else if let Some(check) = build_check_with_inserted_flag(cmd, "--check") {
+                CommandPair::FixAndCheck { fix: title, check }
             } else {
-                CommandPair::FixAndCheck {
-                    check: format!("{title} --check"),
-                    fix: title,
-                }
+                CommandPair::FixOnly(title)
+            }
+        }
+        "rustfmt" => {
+            if opts
+                .iter()
+                .any(|a| a == "--emit" || a.starts_with("--emit="))
+            {
+                CommandPair::FixOnly(title)
+            } else if opts.iter().any(|a| a == "--check") {
+                CommandPair::CheckOnly(title)
+            } else if let Some(check) = build_check_with_inserted_flag(cmd, "--check") {
+                CommandPair::FixAndCheck { fix: title, check }
+            } else {
+                CommandPair::FixOnly(title)
             }
         }
         "prettier" => {
-            if args.iter().any(|a| a == "--write" || a == "-w") {
-                let check = replace_flag_token(&title, &["--write", "-w"], Some("--check"));
-                CommandPair::FixAndCheck { fix: title, check }
-            } else if args
+            let write_flags = ["--write", "-w", "--write=true"];
+            let has_unknown_write = opts
                 .iter()
-                .any(|a| a == "--check" || a == "-c" || a == "--list-different" || a == "-l")
-            {
+                .any(|a| a.starts_with("--write=") && !write_flags.contains(&a.as_str()));
+            if has_unknown_write {
+                return CommandPair::FixOnly(title);
+            }
+            let has_write = opts.iter().any(|a| write_flags.contains(&a.as_str()));
+            let has_check = opts
+                .iter()
+                .any(|a| a == "--check" || a == "-c" || a == "--list-different" || a == "-l");
+            if has_write {
+                let rep = (!has_check).then_some("--check");
+                if let Some(check) = build_check_replacing_flags(cmd, &write_flags, rep) {
+                    CommandPair::FixAndCheck { fix: title, check }
+                } else {
+                    CommandPair::FixOnly(title)
+                }
+            } else if has_check {
                 CommandPair::CheckOnly(title)
             } else {
                 CommandPair::FixOnly(title)
             }
         }
         "biome" => {
-            let sub = args.first().map(String::as_str);
-            let is_check_sub = matches!(sub, Some("check" | "format" | "lint"));
-            if is_check_sub {
-                if args
-                    .iter()
-                    .any(|a| a == "--write" || a == "--apply" || a == "--apply-unsafe")
-                {
-                    let check = replace_flag_token(
-                        &title,
-                        &["--write", "--apply", "--apply-unsafe", "--unsafe"],
-                        None,
-                    );
+            let sub = opts.first().map(String::as_str);
+            if !matches!(sub, Some("check" | "format" | "lint")) {
+                return CommandPair::FixOnly(title);
+            }
+            let sub_opts = &opts[1..];
+            let write_flags = [
+                "--write",
+                "--write=true",
+                "--fix",
+                "--fix=true",
+                "--apply",
+                "--apply-unsafe",
+                "--unsafe",
+                "--unsafe=true",
+            ];
+            let has_unknown_mutator = sub_opts.iter().any(|a| {
+                (a.starts_with("--write")
+                    || a.starts_with("--fix")
+                    || a.starts_with("--apply")
+                    || a.starts_with("--unsafe"))
+                    && !write_flags.contains(&a.as_str())
+            });
+            if has_unknown_mutator {
+                return CommandPair::FixOnly(title);
+            }
+            if sub_opts.iter().any(|a| write_flags.contains(&a.as_str())) {
+                if let Some(check) = build_check_without_flags(cmd, &write_flags) {
                     CommandPair::FixAndCheck { fix: title, check }
                 } else {
-                    CommandPair::CheckOnly(title)
+                    CommandPair::FixOnly(title)
                 }
             } else {
-                CommandPair::FixOnly(title)
+                CommandPair::CheckOnly(title)
             }
         }
         "oxlint" | "eslint" | "stylelint" => {
             let fix_flags = [
                 "--fix",
+                "--fix=true",
                 "--fix-suggestions",
                 "--fix-dangerously",
                 "--fix-dry-run",
             ];
-            if args.iter().any(|a| fix_flags.contains(&a.as_str())) {
-                let check = replace_flag_token(&title, &fix_flags, None);
-                CommandPair::FixAndCheck { fix: title, check }
+            let has_unknown_fix = opts
+                .iter()
+                .any(|a| a.starts_with("--fix") && !fix_flags.contains(&a.as_str()));
+            if has_unknown_fix {
+                return CommandPair::FixOnly(title);
+            }
+            if opts.iter().any(|a| fix_flags.contains(&a.as_str())) {
+                if let Some(check) = build_check_without_flags(cmd, &fix_flags) {
+                    CommandPair::FixAndCheck { fix: title, check }
+                } else {
+                    CommandPair::FixOnly(title)
+                }
             } else {
                 CommandPair::CheckOnly(title)
             }
         }
-        "ruff" => match args.first().map(String::as_str) {
+        "ruff" => match opts.first().map(String::as_str) {
             Some("format") => {
-                if args.iter().any(|a| a == "--check" || a == "--diff") {
+                let sub_opts = &opts[1..];
+                if sub_opts.iter().any(|a| a == "--check" || a == "--diff") {
                     CommandPair::CheckOnly(title)
+                } else if let Some(check) = build_check_with_inserted_flag(cmd, "--check") {
+                    CommandPair::FixAndCheck { fix: title, check }
                 } else {
-                    CommandPair::FixAndCheck {
-                        check: format!("{title} --check"),
-                        fix: title,
-                    }
+                    CommandPair::FixOnly(title)
                 }
             }
             Some("check") => {
-                if args.iter().any(|a| a == "--fix" || a == "--unsafe-fixes") {
-                    let check = replace_flag_token(&title, &["--fix", "--unsafe-fixes"], None);
-                    CommandPair::FixAndCheck { fix: title, check }
+                let sub_opts = &opts[1..];
+                let fix_flags = [
+                    "--fix",
+                    "--fix=true",
+                    "--unsafe-fixes",
+                    "--unsafe-fixes=true",
+                ];
+                let has_unknown_fix = sub_opts.iter().any(|a| {
+                    (a.starts_with("--fix") || a.starts_with("--unsafe-fixes"))
+                        && !fix_flags.contains(&a.as_str())
+                });
+                if has_unknown_fix {
+                    return CommandPair::FixOnly(title);
+                }
+                if sub_opts.iter().any(|a| fix_flags.contains(&a.as_str())) {
+                    if let Some(check) = build_check_without_flags(cmd, &fix_flags) {
+                        CommandPair::FixAndCheck { fix: title, check }
+                    } else {
+                        CommandPair::FixOnly(title)
+                    }
                 } else {
                     CommandPair::CheckOnly(title)
                 }
             }
             _ => CommandPair::FixOnly(title),
         },
-        "tsc" | "vitest" | "jest" | "pytest" => CommandPair::CheckOnly(title),
-        "cargo" => match args.first().map(String::as_str) {
-            Some("clippy" | "check" | "test") => CommandPair::CheckOnly(title),
+        "tsc" => {
+            if opts.iter().any(|a| a == "--noEmit") {
+                CommandPair::CheckOnly(title)
+            } else {
+                CommandPair::FixOnly(title)
+            }
+        }
+        "vitest" | "jest" | "pytest" => {
+            if opts
+                .iter()
+                .any(|a| a == "-u" || a == "--updateSnapshot" || a == "--update")
+            {
+                CommandPair::FixOnly(title)
+            } else {
+                CommandPair::CheckOnly(title)
+            }
+        }
+        "cargo" => match opts.first().map(String::as_str) {
+            Some("clippy" | "check" | "test") => {
+                if opts.iter().any(|a| a.starts_with("--fix")) {
+                    CommandPair::FixOnly(title)
+                } else {
+                    CommandPair::CheckOnly(title)
+                }
+            }
             Some("fmt") => {
-                if args.iter().any(|a| a == "--check") {
+                let has_check =
+                    opts.iter().any(|a| a == "--check") || rest.iter().any(|a| a == "--check");
+                if has_check {
                     CommandPair::CheckOnly(title)
                 } else {
-                    CommandPair::FixAndCheck {
-                        check: format!("{title} -- --check"),
-                        fix: title,
+                    let mut new_args = cmd.args.clone();
+                    if rest.is_empty() {
+                        new_args.push("--".to_owned());
+                    }
+                    new_args.push("--check".to_owned());
+                    if let Some(check) = format_argv_roundtrip(&cmd.program, &new_args) {
+                        CommandPair::FixAndCheck { fix: title, check }
+                    } else {
+                        CommandPair::FixOnly(title)
                     }
                 }
             }
@@ -536,22 +844,6 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
         },
         _ => CommandPair::FixOnly(title),
     }
-}
-
-fn replace_flag_token(command: &str, targets: &[&str], replacement: Option<&str>) -> String {
-    let mut parts = Vec::new();
-    let mut replaced = false;
-    for token in command.split_whitespace() {
-        if targets.contains(&token) {
-            if !replaced && let Some(rep) = replacement {
-                parts.push(rep);
-                replaced = true;
-            }
-        } else {
-            parts.push(token);
-        }
-    }
-    parts.join(" ")
 }
 
 fn program_basename(program: &str) -> String {
@@ -568,8 +860,8 @@ fn program_basename(program: &str) -> String {
     lower
 }
 
-fn derive_rule_name(glob: &str, steps: &[Vec<&CommandSpec>]) -> String {
-    let flat: Vec<&CommandSpec> = steps.iter().flatten().copied().collect();
+fn derive_rule_name(glob: &str, steps: &[&[CommandSpec]]) -> String {
+    let flat: Vec<&CommandSpec> = steps.iter().flat_map(|s| s.iter()).collect();
     if let [only] = flat.as_slice() {
         let bin = program_basename(&only.program);
         let mapped = match bin.as_str() {
@@ -642,6 +934,14 @@ fn unique_name(base: &str, used: &mut HashSet<String>) -> String {
     }
 }
 
+fn cargo_is_workspace(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) else {
+        return false;
+    };
+    text.parse::<toml::Table>()
+        .is_ok_and(|table| table.contains_key("workspace"))
+}
+
 fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
     let pkg_deps = read_package_json_deps(dir);
     let has_tool = |pkg: &str, bin: &str| -> bool {
@@ -677,6 +977,7 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
                 fix: Some(CommandValue::Single("biome check --write".to_owned())),
                 check: Some(CommandValue::Single("biome check".to_owned())),
                 pass_files: true,
+                inputs: None,
             },
         ));
     }
@@ -692,6 +993,7 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
                 fix: Some(CommandValue::Single("oxfmt".to_owned())),
                 check: Some(CommandValue::Single("oxfmt --check".to_owned())),
                 pass_files: true,
+                inputs: None,
             },
         ));
     } else if has_prettier && !has_biome {
@@ -705,6 +1007,7 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
                 fix: Some(CommandValue::Single("prettier --write".to_owned())),
                 check: Some(CommandValue::Single("prettier --check".to_owned())),
                 pass_files: true,
+                inputs: None,
             },
         ));
     }
@@ -718,6 +1021,7 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
                 fix: Some(CommandValue::Single("oxlint --fix".to_owned())),
                 check: Some(CommandValue::Single("oxlint".to_owned())),
                 pass_files: true,
+                inputs: None,
             },
         ));
     }
@@ -736,6 +1040,7 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
                 fix: Some(CommandValue::Single("eslint --fix".to_owned())),
                 check: Some(CommandValue::Single("eslint".to_owned())),
                 pass_files: true,
+                inputs: None,
             },
         ));
     }
@@ -749,19 +1054,35 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
                 fix: None,
                 check: Some(CommandValue::Single("tsc --noEmit".to_owned())),
                 pass_files: false,
+                inputs: None,
             },
         ));
     }
 
     if has_cargo {
         detected.push("cargo");
+        let is_workspace = cargo_is_workspace(dir);
+        let (fmt_fix, fmt_check, clippy_check) = if is_workspace {
+            (
+                "cargo fmt --all",
+                "cargo fmt --all -- --check",
+                "cargo clippy --workspace --all-targets -- -D warnings",
+            )
+        } else {
+            (
+                "cargo fmt",
+                "cargo fmt -- --check",
+                "cargo clippy --all-targets -- -D warnings",
+            )
+        };
         rules.push((
             unique_name("rustfmt", &mut used),
             GeneratedRule {
                 files: FilesValue::Single("*.rs".to_owned()),
-                fix: Some(CommandValue::Single("rustfmt".to_owned())),
-                check: Some(CommandValue::Single("rustfmt --check".to_owned())),
-                pass_files: true,
+                fix: Some(CommandValue::Single(fmt_fix.to_owned())),
+                check: Some(CommandValue::Single(fmt_check.to_owned())),
+                pass_files: false,
+                inputs: None,
             },
         ));
         rules.push((
@@ -769,10 +1090,9 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
             GeneratedRule {
                 files: FilesValue::Single("*.rs".to_owned()),
                 fix: None,
-                check: Some(CommandValue::Single(
-                    "cargo clippy --all-targets -- -D warnings".to_owned(),
-                )),
+                check: Some(CommandValue::Single(clippy_check.to_owned())),
                 pass_files: false,
+                inputs: None,
             },
         ));
     }
@@ -826,7 +1146,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn infer_command_pair_recognizes_common_formatters_and_linters() {
+    fn infer_command_pair_recognizes_common_formatters_and_preserves_quotes() {
         let check =
             |raw: &str| infer_command_pair(&CommandSpec::parse_command_string(raw).unwrap());
 
@@ -838,9 +1158,9 @@ mod tests {
             }
         );
         assert_eq!(
-            check("prettier --write"),
+            check("prettier '--write'"),
             CommandPair::FixAndCheck {
-                fix: "prettier --write".into(),
+                fix: "prettier '--write'".into(),
                 check: "prettier --check".into()
             }
         );
@@ -852,22 +1172,48 @@ mod tests {
             }
         );
         assert_eq!(
-            check("oxlint --fix"),
+            check("biome check --fix"),
             CommandPair::FixAndCheck {
-                fix: "oxlint --fix".into(),
-                check: "oxlint".into()
+                fix: "biome check --fix".into(),
+                check: "biome check".into()
             }
         );
         assert_eq!(
-            check("eslint --fix --max-warnings=0"),
+            check(r#"eslint "--fix" --config "a  b""#),
             CommandPair::FixAndCheck {
-                fix: "eslint --fix --max-warnings=0".into(),
-                check: "eslint --max-warnings=0".into()
+                fix: r#"eslint "--fix" --config "a  b""#.into(),
+                check: "eslint --config 'a  b'".into()
             }
+        );
+        assert_eq!(
+            check("eslint --fix=true"),
+            CommandPair::FixAndCheck {
+                fix: "eslint --fix=true".into(),
+                check: "eslint".into()
+            }
+        );
+        // Uncertain `--fix-type` / `--fix=false` must stay conservative FixOnly, never CheckOnly.
+        assert_eq!(
+            check("eslint --fix-type problem"),
+            CommandPair::FixOnly("eslint --fix-type problem".into())
+        );
+        assert_eq!(
+            check("eslint --fix=false"),
+            CommandPair::FixOnly("eslint --fix=false".into())
+        );
+        // End-of-options `--` protects positional arguments from flag rewriting.
+        assert_eq!(
+            check("eslint -- --fix"),
+            CommandPair::CheckOnly("eslint -- --fix".into())
         );
         assert_eq!(
             check("tsc --noEmit"),
             CommandPair::CheckOnly("tsc --noEmit".into())
+        );
+        assert_eq!(check("tsc"), CommandPair::FixOnly("tsc".into()));
+        assert_eq!(
+            check("cargo clippy --fix --allow-dirty"),
+            CommandPair::FixOnly("cargo clippy --fix --allow-dirty".into())
         );
         assert_eq!(
             check("custom-tool --magic"),

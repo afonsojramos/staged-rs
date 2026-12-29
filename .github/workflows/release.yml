@@ -75,8 +75,20 @@ jobs:
           RP_CLI_SHA: ${{ steps.release.outputs['crates/staged-cli--sha'] }}
           RP_CLI_TAG: ${{ steps.release.outputs['crates/staged-cli--tag_name'] }}
         run: node .github/scripts/release-please-guard.mjs reconcile
-      - name: Create or update release PR
-        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+
+  release-pr:
+    name: Release Please PR
+    needs: release-please
+    if: >-
+      !cancelled() &&
+      github.event_name != 'workflow_dispatch' &&
+      needs.release-please.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json

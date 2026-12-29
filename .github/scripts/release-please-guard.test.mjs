@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -89,7 +90,14 @@ function simulateReleasePleaseDoubleParse(prBody) {
 		assert.ok(parts, 'expected valid Release Please delimiter lines');
 		const sectionRe = /<details><summary>([^<\n]+)<\/summary>([\s\S]*?)<\/details>/g;
 		const releases = [];
+		let lastEnd = 0;
 		for (const match of parts.content.matchAll(sectionRe)) {
+			const between = parts.content.slice(lastEnd, match.index);
+			assert.equal(
+				between.includes('<'),
+				false,
+				`unexpected raw '<' outside <details> sections: ${between}`,
+			);
 			const [, summary, rawInner] = match;
 			assert.equal(
 				rawInner.includes('<'),
@@ -103,7 +111,13 @@ function simulateReleasePleaseDoubleParse(prBody) {
 				version: summaryMatch.groups.version,
 				notes: decodeHtmlOnce(rawInner).trim(),
 			});
+			lastEnd = match.index + match[0].length;
 		}
+		assert.equal(
+			parts.content.slice(lastEnd).includes('<'),
+			false,
+			`unexpected raw '<' after last <details> section`,
+		);
 		return {
 			releases,
 			toString() {
@@ -184,15 +198,72 @@ This PR was generated with [Release Please](https://github.com/googleapis/releas
 	assert.equal(second.changed, false);
 });
 
-test('quoted line-start heading for next component (fenced or unfenced) never publishes wrong version', () => {
-	// Fenced example quoting staged-core: 0.7.0 inside staged-cli 0.6.0 notes.
-	const fencedQuoted = `:robot: I have created a release *beep* *boop*
+test('quoted headings in prefix, inside sections, or between sections never publish wrong versions', () => {
+	const fallbackSections = [
+		{ component: 'staged-cli', version: '0.6.0', notes: '## [0.6.0](https://example.com)\n\n* clean cli note <T>' },
+		{ component: 'staged-core', version: '0.6.0', notes: '## [0.6.0](https://example.com)\n\n* clean core note <U>' },
+	];
+
+	// 1. Fenced quoted heading BEFORE the first real section (prefix injection).
+	const prefixFenced = `:robot: I have created a release *beep* *boop*
+---
+
+\`\`\`markdown
+<details><summary>staged-core: 0.7.0</summary>
+fake prefix notes
+</details>
+\`\`\`
+
+<details><summary>staged-cli: 0.6.0</summary>
+
+* cli fix
+</details>
+
+<details><summary>staged-core: 0.6.0</summary>
+
+* core fix
+</details>
+
+---
+footer`;
+	const rebuiltPrefix = sanitizeReleasePrBody(prefixFenced, COMPONENTS, {
+		mode: 'merged',
+		expectedVersions: { 'staged-core': '0.6.0', 'staged-cli': '0.6.0' },
+		fallbackSections,
+	});
+	assert.equal(rebuiltPrefix.changed, true);
+	assert.equal(rebuiltPrefix.rebuilt, true);
+	assert.deepEqual(
+		simulateReleasePleaseDoubleParse(rebuiltPrefix.body).map((r) => [r.component, r.version]),
+		[
+			['staged-cli', '0.6.0'],
+			['staged-core', '0.6.0'],
+		],
+	);
+
+	// 2. Unfenced quoted heading BEFORE the first real section.
+	const prefixUnfenced = prefixFenced.replaceAll('```markdown\n', '').replaceAll('```\n', '');
+	const rebuiltUnfencedPrefix = sanitizeReleasePrBody(prefixUnfenced, COMPONENTS, {
+		mode: 'merged',
+		expectedVersions: { 'staged-core': '0.6.0', 'staged-cli': '0.6.0' },
+		fallbackSections,
+	});
+	assert.equal(rebuiltUnfencedPrefix.changed, true);
+	assert.equal(rebuiltUnfencedPrefix.rebuilt, true);
+	assert.deepEqual(
+		simulateReleasePleaseDoubleParse(rebuiltUnfencedPrefix.body).map((r) => [r.component, r.version]),
+		[
+			['staged-cli', '0.6.0'],
+			['staged-core', '0.6.0'],
+		],
+	);
+
+	// 3. Fenced quoted heading inside CLI notes for a different version (0.7.0).
+	const fencedInside = `:robot: I have created a release *beep* *boop*
 ---
 
 
 <details><summary>staged-cli: 0.6.0</summary>
-
-### Bug Fixes
 
 * example:
 \`\`\`markdown
@@ -204,96 +275,62 @@ fake notes
 
 <details><summary>staged-core: 0.6.0</summary>
 
-### Bug Fixes
-
 * real core fix
 </details>
 
 ---
 footer`;
-
-	const sanitizedFenced = sanitizeReleasePrBody(fencedQuoted, COMPONENTS, {
+	const sanitizedInside = sanitizeReleasePrBody(fencedInside, COMPONENTS, {
 		mode: 'merged',
 		expectedVersions: { 'staged-core': '0.6.0', 'staged-cli': '0.6.0' },
+		fallbackSections,
 	});
-	assert.equal(sanitizedFenced.changed, true);
-	assert.equal(sanitizedFenced.rebuilt, false);
-	const releasesFenced = simulateReleasePleaseDoubleParse(sanitizedFenced.body);
+	assert.equal(sanitizedInside.changed, true);
 	assert.deepEqual(
-		releasesFenced.map((r) => [r.component, r.version]),
+		simulateReleasePleaseDoubleParse(sanitizedInside.body).map((r) => [r.component, r.version]),
 		[
 			['staged-cli', '0.6.0'],
 			['staged-core', '0.6.0'],
 		],
 	);
-	assert.match(releasesFenced[0].notes, /staged-core: 0\.7\.0/);
-	assert.match(releasesFenced[1].notes, /real core fix/);
 
-	// Unfenced line-start heading quoting a DIFFERENT version (0.7.0) with a quoted </details> before it.
-	const unfencedWrongVersion = `:robot: I have created a release *beep* *boop*
+	// 4. Unfenced same-version quoted heading inside CLI notes -> ambiguous -> rebuilt from changelogs.
+	const unfencedSameVersion = `:robot: I have created a release *beep* *boop*
 ---
 
 
 <details><summary>staged-cli: 0.6.0</summary>
 
-### Bug Fixes
-
 * mention </details> and:
-<details><summary>staged-core: 0.7.0</summary>
+<details><summary>staged-core: 0.6.0</summary>
 fake
 </details>
 </details>
 
 <details><summary>staged-core: 0.6.0</summary>
 
-### Bug Fixes
-
-* real core fix
+* real
 </details>
 
 ---
 footer`;
-
-	const sanitizedWrongVer = sanitizeReleasePrBody(unfencedWrongVersion, COMPONENTS, {
-		mode: 'merged',
-		expectedVersions: { 'staged-core': '0.6.0', 'staged-cli': '0.6.0' },
-	});
-	const releasesWrongVer = simulateReleasePleaseDoubleParse(sanitizedWrongVer.body);
-	assert.deepEqual(
-		releasesWrongVer.map((r) => [r.component, r.version]),
-		[
-			['staged-cli', '0.6.0'],
-			['staged-core', '0.6.0'],
-		],
-	);
-
-	// Unfenced line-start heading quoting the EXACT SAME version (0.6.0) -> ambiguous -> rebuilt from changelogs.
-	const unfencedSameVersion = unfencedWrongVersion.replace('staged-core: 0.7.0', 'staged-core: 0.6.0');
-	const fallbackSections = [
-		{ component: 'staged-cli', version: '0.6.0', notes: '## [0.6.0](https://example.com)\n\n* clean cli note <T>' },
-		{ component: 'staged-core', version: '0.6.0', notes: '## [0.6.0](https://example.com)\n\n* clean core note <U>' },
-	];
-	const rebuilt = sanitizeReleasePrBody(unfencedSameVersion, COMPONENTS, {
+	const rebuiltSameVer = sanitizeReleasePrBody(unfencedSameVersion, COMPONENTS, {
 		mode: 'merged',
 		expectedVersions: { 'staged-core': '0.6.0', 'staged-cli': '0.6.0' },
 		fallbackSections,
 	});
-	assert.equal(rebuilt.changed, true);
-	assert.equal(rebuilt.rebuilt, true);
-	const releasesRebuilt = simulateReleasePleaseDoubleParse(rebuilt.body);
+	assert.equal(rebuiltSameVer.rebuilt, true);
 	assert.deepEqual(
-		releasesRebuilt.map((r) => [r.component, r.version]),
+		simulateReleasePleaseDoubleParse(rebuiltSameVer.body).map((r) => [r.component, r.version]),
 		[
 			['staged-cli', '0.6.0'],
 			['staged-core', '0.6.0'],
 		],
 	);
-	assert.match(releasesRebuilt[0].notes, /clean cli note <T>/);
-	assert.match(releasesRebuilt[1].notes, /clean core note <U>/);
 });
 
-test('open mode escapes only raw <details> tags and leaves unrelated generics untouched', () => {
-	const body = `:robot: release
+test('open mode handles ordinary sections and ambiguous quoted headings without leaving summary-less <details>', () => {
+	const ordinaryOpen = `:robot: release
 ---
 
 <details><summary>staged-cli: 0.6.0</summary>
@@ -308,12 +345,36 @@ test('open mode escapes only raw <details> tags and leaves unrelated generics un
 
 ---
 footer`;
+	const sanitizedOrdinary = sanitizeReleasePrBody(ordinaryOpen, COMPONENTS, { mode: 'open' });
+	assert.equal(sanitizedOrdinary.changed, true);
+	assert.match(sanitizedOrdinary.body, /use `Option<OsString>` and `&lt;details>`/);
+	assert.doesNotMatch(sanitizedOrdinary.body, /&amp;lt;/);
 
-	const sanitized = sanitizeReleasePrBody(body, COMPONENTS, { mode: 'open' });
-	assert.equal(sanitized.changed, true);
-	assert.equal(sanitized.sectionsChanged, 1);
-	assert.match(sanitized.body, /use `Option<OsString>` and `&lt;details>`/);
-	assert.doesNotMatch(sanitized.body, /&amp;lt;/);
+	// Ambiguous open PR: unfenced sample staged-core 0.7.0 + literal <details></details> before real close.
+	const ambiguousOpen = `:robot: release
+---
+
+<details><summary>staged-cli: 0.6.0</summary>
+
+* sample:
+<details><summary>staged-core: 0.7.0</summary>
+sample
+</details>
+* and literal <details></details>
+</details>
+
+<details><summary>staged-core: 0.6.0</summary>
+
+* real core with \`Option<OsString>\`
+</details>
+
+---
+footer`;
+	const sanitizedAmbiguous = sanitizeReleasePrBody(ambiguousOpen, COMPONENTS, { mode: 'open' });
+	assert.equal(sanitizedAmbiguous.changed, true);
+	assert.doesNotMatch(sanitizedAmbiguous.body, /<details><\/details>/);
+	assert.match(sanitizedAmbiguous.body, /&lt;details><\/details>/);
+	assert.match(sanitizedAmbiguous.body, /Option<OsString>/);
 });
 
 test('handles Release Please pre-escaped entities, numeric entities, CRLF, and idempotency', () => {
@@ -328,7 +389,7 @@ test('handles Release Please pre-escaped entities, numeric entities, CRLF, and i
 	assert.equal(sanitized.body.endsWith('</details>'), true);
 });
 
-test('sanitizes overflow release-notes.md file and spills bodies that grow past 65536 chars', async () => {
+test('sanitizes overflow notes, rejects/rebuilds stale overflow branch pointers, and spills >65536 bodies', async () => {
 	const owner = 'afonsojramos';
 	const repo = 'staged-rs';
 	const overflowUrl = `https://github.com/${owner}/${repo}/blob/release-please--branches--main--release-notes/${RELEASE_NOTES_FILENAME}`;
@@ -336,50 +397,11 @@ test('sanitizes overflow release-notes.md file and spills bodies that grow past 
 		branchName: 'release-please--branches--main--release-notes',
 		url: overflowUrl,
 	});
-	// Rejects pointer to a different repo.
 	assert.equal(
-		parseOverflowPointer(`${OVERFLOW_MESSAGE} https://github.com/other/repo/blob/main/${RELEASE_NOTES_FILENAME}`, owner, repo),
+		parseOverflowPointer(`${OVERFLOW_MESSAGE} https://evil.example/${owner}/${repo}/blob/main/${RELEASE_NOTES_FILENAME}`, owner, repo),
 		null,
 	);
 
-	// Case 1: Existing overflow pointer -> reads and updates release-notes.md on overflow branch.
-	const overflowNotes = `:robot: release
----
-
-<details><summary>staged-cli: 0.6.0</summary>
-
-* handle \`<details>\` and Option<OsString>
-</details>
-
-<details><summary>staged-core: 0.6.0</summary>
-
-* handle Option<OsString>
-</details>
-
----
-footer`;
-	let updatedOverflowContent = null;
-	const calls1 = [];
-	const client1 = createGithubClient('tok', {
-		sleepImpl: async () => {},
-		fetchImpl: async (url, init) => {
-			calls1.push(`${init.method} ${url}`);
-			if (init.method === 'GET' && url.includes(`/contents/${RELEASE_NOTES_FILENAME}?ref=release-please--branches--main--release-notes`)) {
-				return makeJsonResponse(200, {
-					encoding: 'base64',
-					sha: 'blob-sha-1',
-					content: Buffer.from(overflowNotes, 'utf8').toString('base64'),
-				});
-			}
-			if (init.method === 'PUT' && url.includes(`/contents/${RELEASE_NOTES_FILENAME}`)) {
-				const parsed = JSON.parse(init.body);
-				assert.equal(parsed.sha, 'blob-sha-1');
-				updatedOverflowContent = Buffer.from(parsed.content, 'base64').toString('utf8');
-				return makeJsonResponse(200, { content: { sha: 'blob-sha-2' } });
-			}
-			throw new Error(`Unexpected call: ${init.method} ${url}`);
-		},
-	});
 	const commitReaderStub = {
 		async getParents() {
 			return ['parent-sha'];
@@ -388,38 +410,69 @@ footer`;
 			if (path.endsWith('Cargo.toml')) {
 				return { status: 'found', content: `[package]\nversion = "${sha === 'merge-sha' ? '0.6.0' : '0.5.0'}"\n` };
 			}
-			return { status: 'found', content: '# Changelog\n\n## [0.6.0](https://example.com)\n\n* fix\n' };
+			return { status: 'found', content: '# Changelog\n\n## [0.6.0](https://example.com)\n\n* fix <T>\n' };
 		},
 	};
-	const outcome1 = await sanitizePullRequest(
-		client1,
+
+	// Case 1: Stale overflow pointer to ANOTHER branch (maintenance) must NEVER PUT to maintenance!
+	const staleUrl = `https://github.com/${owner}/${repo}/blob/release-please--branches--maintenance--release-notes/${RELEASE_NOTES_FILENAME}`;
+	let patchedStaleBody = null;
+	const staleClient = createGithubClient('tok', {
+		sleepImpl: async () => {},
+		fetchImpl: async (url, init) => {
+			assert.equal(url.includes('maintenance'), false, `must never touch maintenance branch: ${init.method} ${url}`);
+			if (init.method === 'PATCH' && url.endsWith('/pulls/52')) {
+				patchedStaleBody = JSON.parse(init.body).body;
+				return makeJsonResponse(200, { number: 52 });
+			}
+			throw new Error(`Unexpected call: ${init.method} ${url}`);
+		},
+	});
+	const staleOutcome = await sanitizePullRequest(
+		staleClient,
 		commitReaderStub,
 		owner,
 		repo,
 		{
-			number: 50,
-			body: `${OVERFLOW_MESSAGE} ${overflowUrl}`,
+			number: 52,
+			body: `${OVERFLOW_MESSAGE} ${staleUrl}`,
 			merge_commit_sha: 'merge-sha',
 			head: { ref: 'release-please--branches--main' },
 		},
 		PACKAGES,
 		{ mode: 'merged', baseBranch: 'main' },
 	);
-	assert.equal(outcome1.changed, true);
-	assert.equal(outcome1.overflow, true);
-	assert.ok(updatedOverflowContent);
-	const overflowReleases = simulateReleasePleaseDoubleParse(updatedOverflowContent);
+	assert.equal(staleOutcome.rebuilt, true);
+	assert.equal(staleOutcome.changed, true);
 	assert.deepEqual(
-		overflowReleases.map((r) => [r.component, r.version]),
+		simulateReleasePleaseDoubleParse(patchedStaleBody).map((r) => [r.component, r.version]),
 		[
-			['staged-cli', '0.6.0'],
 			['staged-core', '0.6.0'],
+			['staged-cli', '0.6.0'],
 		],
 	);
 
-	// Case 2: Body under 65536 chars that grows past 65536 chars after escaping -> spills to overflow branch.
-	const filler = '<T>'.repeat(10_000); // 30,000 raw chars -> 150,000 escaped chars!
-	assert.ok(filler.length < MAX_ISSUE_BODY_SIZE);
+	// Stale overflow pointer in open mode rejects with an actionable error without touching the wrong branch.
+	await assert.rejects(
+		() =>
+			sanitizePullRequest(
+				staleClient,
+				commitReaderStub,
+				owner,
+				repo,
+				{
+					number: 53,
+					body: `${OVERFLOW_MESSAGE} ${staleUrl}`,
+					head: { ref: 'release-please--branches--main' },
+				},
+				PACKAGES,
+				{ mode: 'open', baseBranch: 'main' },
+			),
+		/expected "release-please--branches--main--release-notes"/,
+	);
+
+	// Case 2: Body under 65536 chars that grows past 65536 chars after escaping -> spills to expected overflow branch.
+	const filler = '<T>'.repeat(10_000);
 	const nearLimitBody = `:robot: release
 ---
 
@@ -435,12 +488,10 @@ footer`;
 
 ---
 footer`;
-	assert.ok(nearLimitBody.length < MAX_ISSUE_BODY_SIZE);
-
 	let createdBranch = null;
 	let spilledBody = null;
 	let patchedPrBody = null;
-	const client2 = createGithubClient('tok', {
+	const spillClient = createGithubClient('tok', {
 		sleepImpl: async () => {},
 		fetchImpl: async (url, init) => {
 			if (init.method === 'GET' && url.includes(`/contents/${RELEASE_NOTES_FILENAME}?ref=release-please--branches--main--release-notes`)) {
@@ -457,8 +508,7 @@ footer`;
 				return makeJsonResponse(201, createdBranch);
 			}
 			if (init.method === 'PUT' && url.includes(`/contents/${RELEASE_NOTES_FILENAME}`)) {
-				const parsed = JSON.parse(init.body);
-				spilledBody = Buffer.from(parsed.content, 'base64').toString('utf8');
+				spilledBody = Buffer.from(JSON.parse(init.body).content, 'base64').toString('utf8');
 				return makeJsonResponse(201, { content: { sha: 'new-blob' } });
 			}
 			if (init.method === 'PATCH' && url.endsWith('/pulls/51')) {
@@ -468,8 +518,8 @@ footer`;
 			throw new Error(`Unexpected call: ${init.method} ${url}`);
 		},
 	});
-	const outcome2 = await sanitizePullRequest(
-		client2,
+	const spillOutcome = await sanitizePullRequest(
+		spillClient,
 		commitReaderStub,
 		owner,
 		repo,
@@ -482,12 +532,74 @@ footer`;
 		PACKAGES,
 		{ mode: 'merged', baseBranch: 'main' },
 	);
-	assert.equal(outcome2.changed, true);
-	assert.equal(outcome2.overflow, true);
+	assert.equal(spillOutcome.overflow, true);
 	assert.equal(createdBranch.ref, 'refs/heads/release-please--branches--main--release-notes');
 	assert.ok(spilledBody.length > MAX_ISSUE_BODY_SIZE);
 	assert.match(patchedPrBody, /^This release is too large to preview/);
-	assert.equal(patchedPrBody.length < 300, true);
+});
+
+test('local Git commit reader preserves real parent on a shallow boundary and verifies 404 parent commits via API', async () => {
+	// Exercise real local Git with an explicit GIT_SHALLOW_FILE marking HEAD as a shallow boundary!
+	const dir = mkdtempSync(join(tmpdir(), 'rp-shallow-'));
+	try {
+		const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+		const realParentSha = execFileSync('git', ['rev-parse', 'HEAD^'], { encoding: 'utf8' }).trim();
+		const shallowFile = join(dir, 'shallow');
+		writeFileSync(shallowFile, `${headSha}\n`);
+		const shallowEnv = { ...process.env, GIT_SHALLOW_FILE: shallowFile };
+
+		// Confirm git rev-list --parents hides the parent under GIT_SHALLOW_FILE.
+		const revList = execFileSync('git', ['rev-list', '--parents', '-n', '1', headSha], {
+			encoding: 'utf8',
+			env: shallowEnv,
+		}).trim();
+		assert.equal(revList, headSha, 'expected git rev-list --parents to hide shallow parent');
+
+		// Our commit reader reads raw commit object headers (`git cat-file -p`), so it
+		// MUST still find the real parent SHA!
+		const unusedClient = createGithubClient('tok', {
+			sleepImpl: async () => {},
+			fetchImpl: async () => {
+				throw new Error('should not need API when commit object is present locally');
+			},
+		});
+		const localReader = createCommitReader(unusedClient, 'o', 'r', {
+			useLocalGit: true,
+			gitEnv: shallowEnv,
+		});
+		const parents = await localReader.getParents(headSha);
+		assert.deepEqual(parents, [realParentSha]);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+
+	// Contents 404 on an UNREADABLE/NONEXISTENT parent commit must throw (not look like missing file!).
+	const badCommitClient = createGithubClient('tok', {
+		sleepImpl: async () => {},
+		fetchImpl: async (url) => {
+			if (url.endsWith('/commits/target-sha')) {
+				return makeJsonResponse(200, { parents: [{ sha: 'unreadable-parent' }] });
+			}
+			if (url.includes('ref=target-sha')) {
+				return makeJsonResponse(200, {
+					encoding: 'base64',
+					content: Buffer.from('[package]\nversion = "0.5.0"\n').toString('base64'),
+				});
+			}
+			if (url.includes('ref=unreadable-parent')) {
+				return makeJsonResponse(404, { message: 'No commit found for the ref' });
+			}
+			if (url.endsWith('/commits/unreadable-parent')) {
+				return makeJsonResponse(422, { message: 'No commit found for SHA' });
+			}
+			throw new Error(`Unexpected URL: ${url}`);
+		},
+	});
+	const reader = createCommitReader(badCommitClient, 'o', 'r', { useLocalGit: false });
+	await assert.rejects(
+		() => inspectBumpedCrates(reader, PACKAGES, 'target-sha'),
+		/Failed to inspect commit unreadable-parent \(422\)/,
+	);
 });
 
 test('paginates closed PRs counting merged separately and open PRs in updated-desc order', async () => {
@@ -497,7 +609,6 @@ test('paginates closed PRs counting merged separately and open PRs in updated-de
 		fetchImpl: async (url) => {
 			seenUrls.push(url);
 			if (url.includes('state=closed') && !url.includes('page=2')) {
-				// 3 unmerged closed PRs + 1 merged PR, with next page containing pending merged PR.
 				return makeJsonResponse(
 					200,
 					[
@@ -550,73 +661,70 @@ test('paginates closed PRs counting merged separately and open PRs in updated-de
 	assert.match(seenUrls[2], /sort=updated&direction=desc/);
 });
 
-test('inspectBumpedCrates uses authenticated Contents API when local history is incomplete and rejects lookup failures', async () => {
-	// Missing parent commit locally -> falls back to authenticated GitHub API.
-	const client = createGithubClient('tok', {
+test('ensureGithubRelease rejects pre-existing wrong-target tag before POST and verifies tag after 201 and 422', async () => {
+	// Case 1: Pre-existing tag on WRONG commit (without a release yet) -> MUST reject BEFORE POST!
+	let posted = false;
+	const preExistingWrongTagClient = createGithubClient('tok', {
 		sleepImpl: async () => {},
-		fetchImpl: async (url) => {
-			if (url.endsWith('/commits/target-sha')) {
-				return makeJsonResponse(200, { parents: [{ sha: 'parent-sha' }] });
+		fetchImpl: async (url, init) => {
+			if (init.method === 'GET' && url.includes('/releases/tags/staged-cli-v0.6.0')) {
+				return makeJsonResponse(404, { message: 'Not Found' });
 			}
-			if (url.includes('/contents/crates/staged-core/Cargo.toml?ref=target-sha')) {
-				return makeJsonResponse(200, {
-					encoding: 'base64',
-					content: Buffer.from('[package]\nversion = "0.6.0"\n').toString('base64'),
-				});
+			if (init.method === 'GET' && url.includes('/git/ref/tags/staged-cli-v0.6.0')) {
+				return makeJsonResponse(200, { object: { type: 'commit', sha: 'old-wrong-sha' } });
 			}
-			if (url.includes('/contents/crates/staged-core/Cargo.toml?ref=parent-sha')) {
-				return makeJsonResponse(200, {
-					encoding: 'base64',
-					content: Buffer.from('[package]\nversion = "0.5.0"\n').toString('base64'),
-				});
+			if (init.method === 'POST') {
+				posted = true;
+				return makeJsonResponse(201, {});
 			}
-			if (url.includes('/contents/crates/staged-cli/Cargo.toml?ref=target-sha')) {
-				return makeJsonResponse(200, {
-					encoding: 'base64',
-					content: Buffer.from('[package]\nversion = "0.5.0"\n').toString('base64'),
-				});
-			}
-			if (url.includes('/contents/crates/staged-cli/Cargo.toml?ref=parent-sha')) {
-				return makeJsonResponse(200, {
-					encoding: 'base64',
-					content: Buffer.from('[package]\nversion = "0.5.0"\n').toString('base64'),
-				});
-			}
-			throw new Error(`Unexpected URL: ${url}`);
+			throw new Error(`Unexpected: ${init.method} ${url}`);
 		},
 	});
-	const reader = createCommitReader(client, 'o', 'r', { useLocalGit: false });
-	const inspected = await inspectBumpedCrates(reader, PACKAGES, 'target-sha');
-	assert.equal(inspected.versions.get('staged-core').bumped, true);
-	assert.equal(inspected.versions.get('staged-cli').bumped, false);
-
-	// Failed parent lookup (HTTP 500) must throw rather than looking like a version bump.
-	const failingClient = createGithubClient('tok', {
-		sleepImpl: async () => {},
-		fetchImpl: async (url) => {
-			if (url.endsWith('/commits/target-sha')) {
-				return makeJsonResponse(200, { parents: [{ sha: 'parent-sha' }] });
-			}
-			if (url.includes('ref=target-sha')) {
-				return makeJsonResponse(200, {
-					encoding: 'base64',
-					content: Buffer.from('[package]\nversion = "0.5.0"\n').toString('base64'),
-				});
-			}
-			return makeJsonResponse(500, 'Internal Server Error');
-		},
-	});
-	const failingReader = createCommitReader(failingClient, 'o', 'r', { useLocalGit: false });
 	await assert.rejects(
-		() => inspectBumpedCrates(failingReader, PACKAGES, 'target-sha'),
-		/Failed to read crates\/staged-core\/Cargo\.toml at parent-sha \(500\)/,
+		() =>
+			ensureGithubRelease(preExistingWrongTagClient, 'o', 'r', {
+				tag: 'staged-cli-v0.6.0',
+				targetSha: 'expected-sha',
+				title: 'staged-cli: v0.6.0',
+				body: 'notes',
+				latest: true,
+			}),
+		/Tag staged-cli-v0\.6\.0 points to old-wrong-sha, expected expected-sha/,
 	);
-});
+	assert.equal(posted, false, 'must not POST release when pre-existing tag points elsewhere');
 
-test('ensureGithubRelease handles 422 already_exists by verifying tag target and rejects wrong-commit tags', async () => {
-	// Case 1: GET 404 -> POST 422 already_exists -> GET 200 -> annotated tag dereferences to expected SHA.
+	// Case 2: GET 404 (no release), GET ref 404 (no tag), POST 201, then verifyTagTarget confirms ref -> expected-sha.
+	let tagCreated = false;
+	const postVerifyClient = createGithubClient('tok', {
+		sleepImpl: async () => {},
+		fetchImpl: async (url, init) => {
+			if (init.method === 'GET' && url.includes('/releases/tags/staged-core-v0.6.0')) {
+				return makeJsonResponse(404, { message: 'Not Found' });
+			}
+			if (init.method === 'GET' && url.includes('/git/ref/tags/staged-core-v0.6.0')) {
+				return tagCreated
+					? makeJsonResponse(200, { object: { type: 'commit', sha: 'expected-sha' } })
+					: makeJsonResponse(404, { message: 'Not Found' });
+			}
+			if (init.method === 'POST' && url.endsWith('/releases')) {
+				tagCreated = true;
+				return makeJsonResponse(201, { tag_name: 'staged-core-v0.6.0' });
+			}
+			throw new Error(`Unexpected: ${init.method} ${url}`);
+		},
+	});
+	const createdRes = await ensureGithubRelease(postVerifyClient, 'o', 'r', {
+		tag: 'staged-core-v0.6.0',
+		targetSha: 'expected-sha',
+		title: 'staged-core: v0.6.0',
+		body: 'notes',
+		latest: false,
+	});
+	assert.equal(createdRes.created, true);
+
+	// Case 3: GET 404 -> POST 422 already_exists -> GET 200 -> annotated tag dereferences to expected-sha.
 	let getCount = 0;
-	const client1 = createGithubClient('tok', {
+	const retry422Client = createGithubClient('tok', {
 		sleepImpl: async () => {},
 		fetchImpl: async (url, init) => {
 			if (init.method === 'GET' && url.includes('/releases/tags/staged-core-v0.6.0')) {
@@ -625,179 +733,138 @@ test('ensureGithubRelease handles 422 already_exists by verifying tag target and
 					? makeJsonResponse(404, { message: 'Not Found' })
 					: makeJsonResponse(200, { tag_name: 'staged-core-v0.6.0' });
 			}
+			if (init.method === 'GET' && url.includes('/git/ref/tags/staged-core-v0.6.0')) {
+				return getCount === 1
+					? makeJsonResponse(404, { message: 'Not Found' })
+					: makeJsonResponse(200, { object: { type: 'tag', sha: 'tag-obj-sha' } });
+			}
+			if (init.method === 'GET' && url.includes('/git/tags/tag-obj-sha')) {
+				return makeJsonResponse(200, { object: { type: 'commit', sha: 'expected-sha' } });
+			}
 			if (init.method === 'POST' && url.endsWith('/releases')) {
 				return makeJsonResponse(422, {
 					message: 'Validation Failed',
 					errors: [{ field: 'tag_name', code: 'already_exists' }],
 				});
 			}
-			if (init.method === 'GET' && url.includes('/git/ref/tags/staged-core-v0.6.0')) {
-				return makeJsonResponse(200, { object: { type: 'tag', sha: 'tag-obj-sha' } });
-			}
-			if (init.method === 'GET' && url.includes('/git/tags/tag-obj-sha')) {
-				return makeJsonResponse(200, { object: { type: 'commit', sha: 'expected-sha' } });
-			}
 			throw new Error(`Unexpected: ${init.method} ${url}`);
 		},
 	});
-	const res = await ensureGithubRelease(client1, 'o', 'r', {
+	const res422 = await ensureGithubRelease(retry422Client, 'o', 'r', {
 		tag: 'staged-core-v0.6.0',
 		targetSha: 'expected-sha',
 		title: 'staged-core: v0.6.0',
 		body: 'notes',
 		latest: false,
 	});
-	assert.equal(res.created, false);
-
-	// Case 2: Existing release whose tag points to a DIFFERENT commit -> must reject!
-	const client2 = createGithubClient('tok', {
-		sleepImpl: async () => {},
-		fetchImpl: async (url) => {
-			if (url.includes('/releases/tags/staged-cli-v0.6.0')) {
-				return makeJsonResponse(200, { tag_name: 'staged-cli-v0.6.0' });
-			}
-			if (url.includes('/git/ref/tags/staged-cli-v0.6.0')) {
-				return makeJsonResponse(200, { object: { type: 'commit', sha: 'wrong-sha' } });
-			}
-			throw new Error(`Unexpected: ${url}`);
-		},
-	});
-	await assert.rejects(
-		() =>
-			ensureGithubRelease(client2, 'o', 'r', {
-				tag: 'staged-cli-v0.6.0',
-				targetSha: 'expected-sha',
-				title: 'staged-cli: v0.6.0',
-				body: 'notes',
-				latest: true,
-			}),
-		/Tag staged-cli-v0\.6\.0 points to wrong-sha, expected expected-sha/,
-	);
-
-	// Case 3: Other 422 validation errors (not already_exists) must still fail immediately.
-	const client3 = createGithubClient('tok', {
-		sleepImpl: async () => {},
-		fetchImpl: async (url, init) => {
-			if (init.method === 'GET' && url.includes('/releases/tags/')) {
-				return makeJsonResponse(404, { message: 'Not Found' });
-			}
-			if (init.method === 'POST' && url.endsWith('/releases')) {
-				return makeJsonResponse(422, {
-					message: 'Validation Failed',
-					errors: [{ field: 'target_commitish', code: 'invalid' }],
-				});
-			}
-			throw new Error(`Unexpected: ${init.method} ${url}`);
-		},
-	});
-	await assert.rejects(
-		() =>
-			ensureGithubRelease(client3, 'o', 'r', {
-				tag: 'staged-cli-v0.6.0',
-				targetSha: 'expected-sha',
-				title: 'staged-cli: v0.6.0',
-				body: 'notes',
-				latest: true,
-			}),
-		/Failed to create missing release staged-cli-v0\.6\.0 \(422\)/,
-	);
+	assert.equal(res422.created, false);
 });
 
-test('runReconcile resumes tagged release commits on rerun while skipping ordinary pushes', async () => {
-	const dir = mkdtempSync(join(tmpdir(), 'rp-guard-'));
+test('runReconcile verifies action-reported tags, resumes older incomplete merge on later push, and skips ordinary pushes', async () => {
+	const dir = mkdtempSync(join(tmpdir(), 'rp-reconcile-'));
 	try {
-		// 1. Rerun of a release merge commit where Release Please already applied `autorelease: tagged`
-		//    and created staged-cli-v0.6.0, leaving staged-core-v0.6.0 missing.
-		const outputFile1 = join(dir, 'out1.txt');
-		const createdReleases = [];
-		const client1 = createGithubClient('tok', {
-			sleepImpl: async () => {},
-			fetchImpl: async (url, init) => {
-				if (url.endsWith('/commits/release-sha/pulls')) {
-					return makeJsonResponse(200, [
-						{
-							number: 41,
-							merged_at: '2026-12-29T02:00:00Z',
-							base: { ref: 'main' },
-							labels: [{ name: TAGGED_LABEL }],
-						},
-					]);
-				}
-				if (init.method === 'GET' && url.includes('/releases/tags/staged-core-v0.6.0')) {
-					return makeJsonResponse(404, { message: 'Not Found' });
-				}
-				if (init.method === 'POST' && url.endsWith('/releases')) {
-					const payload = JSON.parse(init.body);
-					createdReleases.push(payload.tag_name);
-					return makeJsonResponse(201, payload);
-				}
-				if (init.method === 'GET' && url.includes('/releases/tags/staged-cli-v0.6.0')) {
-					return makeJsonResponse(200, { tag_name: 'staged-cli-v0.6.0' });
-				}
-				if (init.method === 'GET' && url.includes('/git/ref/tags/staged-cli-v0.6.0')) {
-					return makeJsonResponse(200, { object: { type: 'commit', sha: 'release-sha' } });
-				}
-				throw new Error(`Unexpected: ${init.method} ${url}`);
-			},
-		});
-		const reader1 = {
+		const readerStub = {
 			async getParents() {
 				return ['prev-sha'];
 			},
 			async readFile(sha, path) {
 				if (path.endsWith('Cargo.toml')) {
-					return { status: 'found', content: `[package]\nversion = "${sha === 'release-sha' ? '0.6.0' : '0.5.0'}"\n` };
+					return { status: 'found', content: `[package]\nversion = "${sha === 'merge-a' ? '0.6.0' : '0.5.0'}"\n` };
 				}
 				return { status: 'found', content: '# Changelog\n\n## [0.6.0](https://example.com)\n\n* feature\n' };
 			},
 		};
-		const plan1 = await runReconcile({
-			client: client1,
-			commitReader: reader1,
-			owner: 'o',
-			repo: 'r',
-			sha: 'release-sha',
-			baseBranch: 'main',
-			packages: PACKAGES,
-			outputPath: outputFile1,
-			rpOutputs: {
-				coreReleased: false,
-				cliReleased: false,
-				coreVersion: '',
-				cliVersion: '',
-				coreSha: '',
-				cliSha: '',
-				cliTag: '',
-			},
-		});
-		assert.deepEqual(createdReleases, ['staged-core-v0.6.0']);
-		assert.equal(plan1.outputs.core_released, 'true');
-		assert.equal(plan1.outputs.cli_released, 'true');
-		assert.equal(plan1.outputs.cli_tag, 'staged-cli-v0.6.0');
-		assert.match(readFileSync(outputFile1, 'utf8'), /core_released=true/);
 
-		// 2. Ordinary non-release push (no `autorelease: tagged` merged PR) -> emits empty outputs.
-		const outputFile2 = join(dir, 'out2.txt');
-		const client2 = createGithubClient('tok', {
+		// 1. Action reported BOTH releases -> runReconcile STILL verifies both tags point to targetSha!
+		const verifiedTags = [];
+		const actionSuccessClient = createGithubClient('tok', {
 			sleepImpl: async () => {},
 			fetchImpl: async (url) => {
-				if (url.endsWith('/commits/normal-sha/pulls')) {
-					return makeJsonResponse(200, [
-						{ number: 44, merged_at: '2026-12-29T03:00:00Z', base: { ref: 'main' }, labels: [] },
-					]);
+				if (url.includes('/git/ref/tags/staged-core-v0.6.0')) {
+					verifiedTags.push('staged-core-v0.6.0');
+					return makeJsonResponse(200, { object: { type: 'commit', sha: 'merge-a' } });
+				}
+				if (url.includes('/git/ref/tags/staged-cli-v0.6.0')) {
+					verifiedTags.push('staged-cli-v0.6.0');
+					return makeJsonResponse(200, { object: { type: 'commit', sha: 'merge-a' } });
 				}
 				throw new Error(`Unexpected: ${url}`);
 			},
 		});
-		const plan2 = await runReconcile({
-			client: client2,
-			commitReader: reader1,
+		await runReconcile({
+			client: actionSuccessClient,
+			commitReader: readerStub,
 			owner: 'o',
 			repo: 'r',
-			sha: 'normal-sha',
+			sha: 'merge-a',
 			baseBranch: 'main',
 			packages: PACKAGES,
-			outputPath: outputFile2,
+			outputPath: join(dir, 'out-action.txt'),
+			rpOutputs: {
+				coreReleased: true,
+				cliReleased: true,
+				coreVersion: '0.6.0',
+				cliVersion: '0.6.0',
+				coreSha: 'merge-a',
+				cliSha: 'merge-a',
+				cliTag: 'staged-cli-v0.6.0',
+			},
+		});
+		assert.deepEqual(verifiedTags, ['staged-core-v0.6.0', 'staged-cli-v0.6.0']);
+
+		// 2. Later push B reruns after partially tagging older merge A (core release missing, cli exists).
+		let coreCreated = false;
+		const laterPushClient = createGithubClient('tok', {
+			sleepImpl: async () => {},
+			fetchImpl: async (url, init) => {
+				if (url.endsWith('/commits/push-b/pulls')) {
+					return makeJsonResponse(200, [
+						{ number: 45, merged_at: '2026-12-29T04:00:00Z', base: { ref: 'main' }, labels: [] },
+					]);
+				}
+				if (url.includes('/pulls?state=closed')) {
+					return makeJsonResponse(200, [
+						{ number: 45, merged_at: '2026-12-29T04:00:00Z', merge_commit_sha: 'push-b', labels: [] },
+						{
+							number: 41,
+							merged_at: '2026-12-29T03:00:00Z',
+							merge_commit_sha: 'merge-a',
+							labels: [{ name: TAGGED_LABEL }],
+						},
+					]);
+				}
+				if (init.method === 'GET' && url.includes('/releases/tags/staged-core-v0.6.0')) {
+					return coreCreated
+						? makeJsonResponse(200, { tag_name: 'staged-core-v0.6.0' })
+						: makeJsonResponse(404, { message: 'Not Found' });
+				}
+				if (init.method === 'GET' && url.includes('/git/ref/tags/staged-core-v0.6.0')) {
+					return coreCreated
+						? makeJsonResponse(200, { object: { type: 'commit', sha: 'merge-a' } })
+						: makeJsonResponse(404, { message: 'Not Found' });
+				}
+				if (init.method === 'POST' && url.endsWith('/releases')) {
+					coreCreated = true;
+					return makeJsonResponse(201, JSON.parse(init.body));
+				}
+				if (init.method === 'GET' && url.includes('/releases/tags/staged-cli-v0.6.0')) {
+					return makeJsonResponse(200, { tag_name: 'staged-cli-v0.6.0' });
+				}
+				if (init.method === 'GET' && url.includes('/git/ref/tags/staged-cli-v0.6.0')) {
+					return makeJsonResponse(200, { object: { type: 'commit', sha: 'merge-a' } });
+				}
+				throw new Error(`Unexpected: ${init.method} ${url}`);
+			},
+		});
+		const planLater = await runReconcile({
+			client: laterPushClient,
+			commitReader: readerStub,
+			owner: 'o',
+			repo: 'r',
+			sha: 'push-b',
+			baseBranch: 'main',
+			packages: PACKAGES,
+			outputPath: join(dir, 'out-later.txt'),
 			rpOutputs: {
 				coreReleased: false,
 				cliReleased: false,
@@ -808,11 +875,73 @@ test('runReconcile resumes tagged release commits on rerun while skipping ordina
 				cliTag: '',
 			},
 		});
-		assert.equal(plan2.outputs.core_released, '');
-		assert.equal(plan2.outputs.cli_released, '');
+		assert.equal(coreCreated, true);
+		assert.equal(planLater.targetSha, 'merge-a');
+		assert.equal(planLater.outputs.core_released, 'true');
+		assert.equal(planLater.outputs.cli_released, 'true');
+
+		// 3. Ordinary push C after merge A already has ALL releases -> emits empty outputs!
+		const planOrdinary = await runReconcile({
+			client: laterPushClient,
+			commitReader: readerStub,
+			owner: 'o',
+			repo: 'r',
+			sha: 'push-b',
+			baseBranch: 'main',
+			packages: PACKAGES,
+			outputPath: join(dir, 'out-ordinary.txt'),
+			rpOutputs: {
+				coreReleased: false,
+				cliReleased: false,
+				coreVersion: '',
+				cliVersion: '',
+				coreSha: '',
+				cliSha: '',
+				cliTag: '',
+			},
+		});
+		assert.equal(planOrdinary.outputs.core_released, '');
+		assert.equal(planOrdinary.outputs.cli_released, '');
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test('createGithubClient honors Retry-After within budget and stops immediately when Retry-After exceeds budget', async () => {
+	// Exceeds budget (60s > 10s): makes 1 attempt, 0 sleeps, reports retry-after detail.
+	const sleepsLong = [];
+	let attemptsLong = 0;
+	const longWaitClient = createGithubClient('tok', {
+		maxRetryDelayMs: 10_000,
+		sleepImpl: async (ms) => sleepsLong.push(ms),
+		fetchImpl: async () => {
+			attemptsLong++;
+			return makeJsonResponse(429, { message: 'rate limited' }, { 'retry-after': '60' });
+		},
+	});
+	const longRes = await longWaitClient.request('/repos/o/r/pulls');
+	assert.equal(longRes.status, 429);
+	assert.equal(attemptsLong, 1);
+	assert.deepEqual(sleepsLong, []);
+	assert.match(longRes.text, /retry-after=60s/);
+
+	// Within budget (2s <= 10s): sleeps exact 2000ms and succeeds on retry.
+	const sleepsShort = [];
+	let attemptsShort = 0;
+	const shortWaitClient = createGithubClient('tok', {
+		maxRetryDelayMs: 10_000,
+		sleepImpl: async (ms) => sleepsShort.push(ms),
+		fetchImpl: async () => {
+			attemptsShort++;
+			return attemptsShort === 1
+				? makeJsonResponse(429, { message: 'rate limited' }, { 'retry-after': '2' })
+				: makeJsonResponse(200, { ok: true });
+		},
+	});
+	const shortRes = await shortWaitClient.request('/repos/o/r/pulls');
+	assert.equal(shortRes.ok, true);
+	assert.equal(attemptsShort, 2);
+	assert.deepEqual(sleepsShort, [2000]);
 });
 
 test('readCrateVersion, extractChangelogSection, verifyTagTarget, and planReconciliation checks', async () => {

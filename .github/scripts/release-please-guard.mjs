@@ -1,5 +1,6 @@
 // Guards Release Please against upstream multi-package PR-body parsing bugs
-// (googleapis/release-please#2801 and #2884) and reconciles linked crate releases.
+// (googleapis/release-please#2801 and #2884), handles overflow files, and
+// reconciles or resumes linked workspace releases.
 //
 // Usage:
 //   node .github/scripts/release-please-guard.mjs sanitize
@@ -10,8 +11,20 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-const PENDING_LABEL = 'autorelease: pending';
+export const PENDING_LABEL = 'autorelease: pending';
+export const TAGGED_LABEL = 'autorelease: tagged';
+export const MAX_ISSUE_BODY_SIZE = 65536;
+export const OVERFLOW_MESSAGE =
+	'This release is too large to preview in the pull request body. View the full release notes here:';
+export const RELEASE_NOTES_FILENAME = 'release-notes.md';
+
 const NOTES_DELIMITER = '---';
+const DEFAULT_HEADER = ':robot: I have created a release *beep* *boop*';
+const DEFAULT_FOOTER =
+	'This PR was generated with [Release Please](https://github.com/googleapis/release-please). See [documentation](https://github.com/googleapis/release-please#release-please).';
+const MAX_MERGED_PRS_TO_SCAN = 200;
+const MAX_ERROR_BODY_CHARS = 500;
+const MAX_RETRY_DELAY_MS = 10_000;
 
 // Entities that node-html-parser's `decodeHTML` turns into `<` or `>` on the
 // first parse (in `parseOverflow`), which would otherwise reopen raw HTML tags
@@ -20,9 +33,25 @@ const HTML_ANGLE_ENTITY_RE =
 	/&(?=(?:#0*(?:60|62)(?![0-9])|#[xX]0*3[cCeE](?![0-9A-Fa-f])|(?:lt|gt)(?:;|(?![A-Za-z0-9]))|(?:nvlt|nvgt);))/gi;
 
 const RAW_DETAILS_TAG_RE = /<\/?details\b/i;
+const OVERFLOW_MESSAGE_RE = new RegExp(`${escapeRegExp(OVERFLOW_MESSAGE)}\\s+(?<url>\\S+)`);
+
+function encodeGitRefPath(refPath) {
+	return refPath
+		.split('/')
+		.map((segment) => encodeURIComponent(segment))
+		.join('/');
+}
 
 function escapeRegExp(value) {
 	return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function truncateError(text) {
+	const clean = String(text ?? '').trim();
+	if (clean.length <= MAX_ERROR_BODY_CHARS) {
+		return clean;
+	}
+	return `${clean.slice(0, MAX_ERROR_BODY_CHARS)}... [truncated]`;
 }
 
 /**
@@ -71,83 +100,252 @@ function joinReleaseBody(parts, content) {
 	return `${parts.header}\n${NOTES_DELIMITER}\n${content}\n${NOTES_DELIMITER}\n${parts.footer}`;
 }
 
-export function readConfiguredComponents(configText) {
+export function readConfiguredPackages(configText) {
 	const config = JSON.parse(configText);
 	const packages = config?.packages ?? {};
-	const components = [];
-	for (const pkg of Object.values(packages)) {
+	const result = [];
+	for (const [pkgPath, pkg] of Object.entries(packages)) {
 		if (pkg && typeof pkg.component === 'string' && pkg.component.length > 0) {
-			components.push(pkg.component);
+			result.push({ path: pkgPath, component: pkg.component });
 		}
 	}
-	return components;
+	return result;
+}
+
+export function readConfiguredComponents(configText) {
+	return readConfiguredPackages(configText).map((entry) => entry.component);
 }
 
 /**
- * Sanitizes a Release Please pull request body in place before Release Please parses it.
- *
- * - `mode: 'merged'` escapes every angle bracket and angle-decoding entity inside each
- *   component `<details>` section so Release Please never drops a linked package on merge.
- * - `mode: 'open'` only escapes sections that contain a raw `<details>` or `</details>`
- *   tag, preventing the summary-less `<details>` crash in `findOpenReleasePullRequests`
- *   while keeping open PR previews clean Markdown.
+ * Parses a Release Please overflow body pointer and confirms it references
+ * `release-notes.md` in the expected `owner/repo`.
  */
-export function sanitizeReleasePrBody(body, components, { mode = 'merged' } = {}) {
-	if (!body || components.length === 0) {
-		return { body, changed: false, sectionsChanged: 0 };
+export function parseOverflowPointer(body, owner, repo) {
+	if (!body) {
+		return null;
 	}
-
-	const parts = splitReleaseBody(body);
-	if (!parts) {
-		return { body, changed: false, sectionsChanged: 0 };
+	const match = OVERFLOW_MESSAGE_RE.exec(body);
+	if (!match?.groups?.url) {
+		return null;
 	}
+	let parsed;
+	try {
+		parsed = new URL(match.groups.url);
+	} catch {
+		return null;
+	}
+	const prefix = `/${owner}/${repo}/blob/`;
+	const suffix = `/${RELEASE_NOTES_FILENAME}`;
+	if (!parsed.pathname.startsWith(prefix) || !parsed.pathname.endsWith(suffix)) {
+		return null;
+	}
+	const encodedBranch = parsed.pathname.slice(prefix.length, -suffix.length);
+	if (!encodedBranch) {
+		return null;
+	}
+	return {
+		branchName: decodeURIComponent(encodedBranch),
+		url: match.groups.url,
+	};
+}
 
+export function buildReleasePrBodyFromSections(sections, { header = DEFAULT_HEADER, footer = DEFAULT_FOOTER } = {}) {
+	if (sections.length === 1 && !sections[0].component) {
+		const content = sections[0].notes.replace(/<(?=\/?details\b)/gi, '&lt;');
+		return `${header}\n${NOTES_DELIMITER}\n\n${content}\n\n${NOTES_DELIMITER}\n${footer}`;
+	}
+	const blocks = sections.map(({ component, version, notes }) => {
+		const safeNotes = escapeForDoubleParse(notes.trim());
+		return `<details><summary>${component}: ${version}</summary>\n\n${safeNotes}\n</details>`;
+	});
+	return `${header}\n${NOTES_DELIMITER}\n\n\n${blocks.join('\n\n')}\n\n${NOTES_DELIMITER}\n${footer}`;
+}
+
+/**
+ * Scans `content` line by line outside Markdown code fences to locate top-level
+ * Release Please `<details><summary>component: version</summary>` headers.
+ */
+function findComponentHeaders(content, components) {
 	const componentPattern = components.map(escapeRegExp).join('|');
-	const headerRe = new RegExp(
-		`^<details><summary>(${componentPattern}):?\\s+\\d+\\.\\d+\\.\\d+[^\\n<]*</summary>\\n`,
-		'gm',
+	const headerLineRe = new RegExp(
+		`^<details><summary>(${componentPattern}):?\\s+(\\d+\\.\\d+\\.\\d+[^\\n<]*)</summary>$`,
 	);
+	const fenceRe = /^ {0,3}(`{3,}|~{3,})/;
 
-	// Match each configured component at most once so a commit quoting an earlier
-	// `<details><summary>...</summary>` line cannot split a real section.
 	const matches = [];
-	const seen = new Set();
-	for (const match of parts.content.matchAll(headerRe)) {
-		const component = match[1];
-		if (!seen.has(component)) {
-			seen.add(component);
-			matches.push(match);
+	const lines = content.split('\n');
+	let offset = 0;
+	let openFenceChar = null;
+	let openFenceLen = 0;
+
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i];
+		const lineLengthWithNewline = i + 1 < lines.length ? line.length + 1 : line.length;
+		const fenceMatch = fenceRe.exec(line);
+		if (fenceMatch) {
+			const marker = fenceMatch[1];
+			if (!openFenceChar) {
+				openFenceChar = marker[0];
+				openFenceLen = marker.length;
+			} else if (marker[0] === openFenceChar && marker.length >= openFenceLen && line.trim() === marker) {
+				openFenceChar = null;
+				openFenceLen = 0;
+			}
+			offset += lineLengthWithNewline;
+			continue;
 		}
+		if (!openFenceChar) {
+			const match = headerLineRe.exec(line);
+			if (match) {
+				matches.push({
+					index: offset,
+					length: lineLengthWithNewline,
+					headerTag: content.slice(offset, offset + lineLengthWithNewline),
+					component: match[1],
+					version: match[2],
+				});
+			}
+		}
+		offset += lineLengthWithNewline;
+	}
+	return matches;
+}
+
+/**
+ * Sanitizes a Release Please pull request body before Release Please parses it.
+ *
+ * - `mode: 'merged'` escapes angle brackets and angle-decoding HTML entities inside each
+ *   component `<details>` section so Release Please never drops a linked package across
+ *   its two `PullRequestBody.parse()` passes. When `expectedVersions` is supplied, only
+ *   exact `(component, version)` headers are accepted; ambiguous, missing, or malformed
+ *   bodies are rebuilt deterministically from `fallbackSections` when provided.
+ * - `mode: 'open'` only escapes raw `<details>`/`</details>` tags to prevent the
+ *   summary-less `<details>` crash in `findOpenReleasePullRequests` while leaving
+ *   unrelated Markdown angle brackets intact.
+ */
+export function sanitizeReleasePrBody(
+	body,
+	components,
+	{ mode = 'merged', expectedVersions = null, fallbackSections = null } = {},
+) {
+	const normalizedBody = (body ?? '').replace(/\r\n/g, '\n');
+	const expectedEntries = expectedVersions ? Object.entries(expectedVersions) : [];
+
+	const rebuildFallback = (parts) => {
+		if (!fallbackSections || fallbackSections.length === 0) {
+			return null;
+		}
+		const rebuilt = buildReleasePrBodyFromSections(fallbackSections, {
+			header: parts?.header || DEFAULT_HEADER,
+			footer: parts?.footer || DEFAULT_FOOTER,
+		});
+		return {
+			body: rebuilt,
+			changed: rebuilt !== normalizedBody,
+			sectionsChanged: fallbackSections.length,
+			rebuilt: true,
+		};
+	};
+
+	if (components.length === 0) {
+		return { body: body ?? '', changed: false, sectionsChanged: 0, rebuilt: false };
 	}
 
-	if (matches.length === 0) {
+	const parts = splitReleaseBody(normalizedBody);
+	if (!parts) {
+		if (mode === 'merged') {
+			const fallback = rebuildFallback(null);
+			if (fallback) {
+				return fallback;
+			}
+		}
+		return { body: body ?? '', changed: false, sectionsChanged: 0, rebuilt: false };
+	}
+
+	const allHeaders = findComponentHeaders(parts.content, components);
+	let headers = allHeaders;
+
+	if (mode === 'merged' && expectedEntries.length > 0) {
+		headers = allHeaders.filter((h) => expectedVersions[h.component] === h.version);
+		const counts = new Map();
+		for (const h of headers) {
+			counts.set(h.component, (counts.get(h.component) ?? 0) + 1);
+		}
+		const expectedCountOk =
+			headers.length === expectedEntries.length &&
+			expectedEntries.every(([comp]) => counts.get(comp) === 1);
+		if (!expectedCountOk) {
+			const fallback = rebuildFallback(parts);
+			if (fallback) {
+				return fallback;
+			}
+			// If no changelog fallback was provided and expected versions did not match
+			// unambiguously, refuse to guess a wrong version.
+			return { body: body ?? '', changed: false, sectionsChanged: 0, rebuilt: false };
+		}
+	} else {
+		// Without expectedVersions, detect duplicate component headers as ambiguous.
+		const seen = new Set();
+		const deduped = [];
+		let duplicate = false;
+		for (const h of allHeaders) {
+			if (seen.has(h.component)) {
+				duplicate = true;
+				break;
+			}
+			seen.add(h.component);
+			deduped.push(h);
+		}
+		if (duplicate && mode === 'merged') {
+			const fallback = rebuildFallback(parts);
+			if (fallback) {
+				return fallback;
+			}
+			return { body: body ?? '', changed: false, sectionsChanged: 0, rebuilt: false };
+		}
+		headers = deduped;
+	}
+
+	if (headers.length === 0) {
+		if (mode === 'merged' && expectedEntries.length > 0) {
+			const fallback = rebuildFallback(parts);
+			if (fallback) {
+				return fallback;
+			}
+		}
 		// Single-release PR format (`extractSingleRelease` does not decode HTML entities).
 		// Only neutralize raw `<details>`/`</details>` tags so `extractMultipleReleases`
 		// does not misidentify them and crash.
 		if (!RAW_DETAILS_TAG_RE.test(parts.content)) {
-			return { body, changed: false, sectionsChanged: 0 };
+			return { body: body ?? '', changed: false, sectionsChanged: 0, rebuilt: false };
 		}
 		const sanitizedContent = parts.content.replace(/<(?=\/?details\b)/gi, '&lt;');
 		const sanitizedBody = joinReleaseBody(parts, sanitizedContent);
 		return {
 			body: sanitizedBody,
-			changed: sanitizedBody !== body,
-			sectionsChanged: sanitizedBody !== body ? 1 : 0,
+			changed: sanitizedBody !== normalizedBody,
+			sectionsChanged: sanitizedBody !== normalizedBody ? 1 : 0,
+			rebuilt: false,
 		};
 	}
 
-	let rebuilt = parts.content.slice(0, matches[0].index);
+	let rebuilt = parts.content.slice(0, headers[0].index);
 	let sectionsChanged = 0;
 
-	for (let i = 0; i < matches.length; i++) {
-		const match = matches[i];
-		const headerTag = match[0];
-		const notesStart = match.index + headerTag.length;
-		const chunkEnd = i + 1 < matches.length ? matches[i + 1].index : parts.content.length;
+	for (let i = 0; i < headers.length; i++) {
+		const header = headers[i];
+		const notesStart = header.index + header.length;
+		const chunkEnd = i + 1 < headers.length ? headers[i + 1].index : parts.content.length;
 		const chunk = parts.content.slice(notesStart, chunkEnd);
 		const closeIndex = chunk.lastIndexOf('</details>');
 		if (closeIndex === -1) {
-			return { body, changed: false, sectionsChanged: 0 };
+			if (mode === 'merged') {
+				const fallback = rebuildFallback(parts);
+				if (fallback) {
+					return fallback;
+				}
+			}
+			return { body: body ?? '', changed: false, sectionsChanged: 0, rebuilt: false };
 		}
 
 		const notes = chunk.slice(0, closeIndex);
@@ -157,24 +355,28 @@ export function sanitizeReleasePrBody(body, components, { mode = 'merged' } = {}
 		if (mode === 'merged') {
 			nextNotes = escapeForDoubleParse(notes);
 		} else if (RAW_DETAILS_TAG_RE.test(notes)) {
-			nextNotes = escapeForDoubleParse(notes);
+			// In open mode, only neutralize raw `<details>`/`</details>` tags so
+			// `findOpenReleasePullRequests` does not crash while leaving unrelated
+			// Markdown angle brackets readable.
+			nextNotes = notes.replace(/<(?=\/?details\b)/gi, '&lt;');
 		}
 
 		if (nextNotes !== notes) {
 			sectionsChanged++;
 		}
-		rebuilt += `${headerTag}${nextNotes}${suffix}`;
+		rebuilt += `${header.headerTag}${nextNotes}${suffix}`;
 	}
 
 	if (sectionsChanged === 0) {
-		return { body, changed: false, sectionsChanged: 0 };
+		return { body: body ?? '', changed: false, sectionsChanged: 0, rebuilt: false };
 	}
 
 	const sanitizedBody = joinReleaseBody(parts, rebuilt);
 	return {
 		body: sanitizedBody,
-		changed: sanitizedBody !== body,
+		changed: sanitizedBody !== normalizedBody,
 		sectionsChanged,
+		rebuilt: false,
 	};
 }
 
@@ -223,211 +425,688 @@ function splitRepo(repository) {
 	return { owner, repo };
 }
 
-async function githubRequest(token, path, { method = 'GET', body } = {}) {
-	const response = await fetch(`https://api.github.com${path}`, {
-		method,
-		headers: {
-			Accept: 'application/vnd.github+json',
-			Authorization: `Bearer ${token}`,
-			'X-GitHub-Api-Version': '2022-11-28',
-			...(body ? { 'Content-Type': 'application/json' } : {}),
-		},
-		body: body ? JSON.stringify(body) : undefined,
-	});
-	const text = await response.text();
-	let json = null;
-	if (text) {
-		try {
-			json = JSON.parse(text);
-		} catch {
-			json = null;
+function parseNextLink(linkHeader) {
+	if (!linkHeader) {
+		return null;
+	}
+	for (const part of linkHeader.split(',')) {
+		const match = /<([^>]+)>;\s*rel="next"/.exec(part.trim());
+		if (match) {
+			return match[1];
 		}
 	}
-	return { status: response.status, ok: response.ok, json, text };
+	return null;
 }
 
-async function waitForGraphqlPrBody(token, owner, repo, number, expectedBody) {
-	const normalizedExpected = expectedBody.replace(/\r\n/g, '\n');
-	const query = `
-		query($owner: String!, $repo: String!, $number: Int!) {
-			repository(owner: $owner, name: $repo) {
-				pullRequest(number: $number) {
-					body
-				}
+function computeRetryDelayMs(headers, attempt) {
+	const retryAfter = headers?.get?.('retry-after');
+	if (retryAfter) {
+		const seconds = Number.parseInt(retryAfter, 10);
+		if (Number.isFinite(seconds) && seconds >= 0) {
+			return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
+		}
+	}
+	const remaining = headers?.get?.('x-ratelimit-remaining');
+	const reset = headers?.get?.('x-ratelimit-reset');
+	if (remaining === '0' && reset) {
+		const resetSeconds = Number.parseInt(reset, 10);
+		if (Number.isFinite(resetSeconds)) {
+			const deltaMs = resetSeconds * 1000 - Date.now();
+			if (deltaMs > 0) {
+				return Math.min(deltaMs, MAX_RETRY_DELAY_MS);
 			}
 		}
-	`;
-	for (let attempt = 1; attempt <= 4; attempt++) {
-		const res = await githubRequest(token, '/graphql', {
-			method: 'POST',
-			body: { query, variables: { owner, repo, number } },
-		});
-		const observed = res.json?.data?.repository?.pullRequest?.body;
-		if (res.ok && typeof observed === 'string' && observed.replace(/\r\n/g, '\n') === normalizedExpected) {
-			return;
-		}
-		if (attempt < 4) {
-			await sleep(1000);
-		}
 	}
-	console.warn(
-		`::warning::GraphQL read-back for PR #${number} did not match immediately after REST PATCH; continuing.`,
-	);
+	return Math.min(1000 * attempt, MAX_RETRY_DELAY_MS);
 }
 
-function hasPendingLabel(pr) {
-	return Array.isArray(pr?.labels) && pr.labels.some((label) => label?.name === PENDING_LABEL);
-}
-
-async function runSanitize() {
-	const token = process.env.GH_TOKEN;
-	const { owner, repo } = splitRepo(process.env.GITHUB_REPOSITORY);
-	const sha = process.env.GITHUB_SHA ?? '';
-	const baseBranch = process.env.GITHUB_REF_NAME || 'main';
+export function createGithubClient(token, { fetchImpl = fetch, sleepImpl = sleep } = {}) {
 	if (!token) {
 		throw new Error('GH_TOKEN is required');
 	}
+	return {
+		async request(pathOrUrl, { method = 'GET', body, retryOnFailure = method === 'GET' } = {}) {
+			const url = pathOrUrl.startsWith('https://') ? pathOrUrl : `https://api.github.com${pathOrUrl}`;
+			const maxAttempts = retryOnFailure ? 3 : 1;
+			let lastError = null;
 
-	const components = readConfiguredComponents(readFileSync('release-please-config.json', 'utf8'));
-	if (components.length === 0) {
+			for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+				try {
+					const response = await fetchImpl(url, {
+						method,
+						headers: {
+							Accept: 'application/vnd.github+json',
+							Authorization: `Bearer ${token}`,
+							'X-GitHub-Api-Version': '2022-11-28',
+							...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+						},
+						body: body !== undefined ? JSON.stringify(body) : undefined,
+					});
+					const text = await response.text();
+					let json = null;
+					if (text) {
+						try {
+							json = JSON.parse(text);
+						} catch {
+							json = null;
+						}
+					}
+					const retryableStatus =
+						response.status === 429 ||
+						(response.status === 403 && response.headers?.get?.('x-ratelimit-remaining') === '0') ||
+						response.status >= 500;
+					if (retryableStatus && attempt < maxAttempts) {
+						await sleepImpl(computeRetryDelayMs(response.headers, attempt));
+						continue;
+					}
+					return {
+						status: response.status,
+						ok: response.ok,
+						json,
+						text: truncateError(text),
+						headers: response.headers,
+					};
+				} catch (error) {
+					lastError = error;
+					if (attempt < maxAttempts) {
+						await sleepImpl(Math.min(1000 * attempt, MAX_RETRY_DELAY_MS));
+						continue;
+					}
+					throw error;
+				}
+			}
+			throw lastError ?? new Error(`Request failed: ${method} ${url}`);
+		},
+	};
+}
+
+export function hasLabel(pr, labelName) {
+	return Array.isArray(pr?.labels) && pr.labels.some((label) => label?.name === labelName);
+}
+
+/**
+ * Paginates GitHub pull requests in descending update order to match Release Please's
+ * `pullRequestIterator`. When `state === 'closed'`, counts merged PRs separately from
+ * unmerged closed PRs up to `maxMerged`.
+ */
+export async function listPullRequestsPaginated(
+	client,
+	owner,
+	repo,
+	{ state, baseBranch, maxMerged = MAX_MERGED_PRS_TO_SCAN } = {},
+) {
+	const results = [];
+	const seen = new Set();
+	let mergedCount = 0;
+	let nextUrl = `/repos/${owner}/${repo}/pulls?state=${encodeURIComponent(state)}&base=${encodeURIComponent(baseBranch)}&sort=updated&direction=desc&per_page=100`;
+
+	while (nextUrl) {
+		const res = await client.request(nextUrl);
+		if (!res.ok) {
+			throw new Error(`Failed to list ${state} PRs (${res.status}): ${res.text}`);
+		}
+		const page = Array.isArray(res.json) ? res.json : [];
+		for (const pr of page) {
+			if (seen.has(pr.number)) {
+				continue;
+			}
+			seen.add(pr.number);
+			if (state === 'closed') {
+				if (!pr.merged_at) {
+					continue;
+				}
+				results.push(pr);
+				mergedCount++;
+				if (mergedCount >= maxMerged) {
+					return results;
+				}
+			} else {
+				results.push(pr);
+			}
+		}
+		if (page.length === 0) {
+			break;
+		}
+		nextUrl = parseNextLink(res.headers?.get?.('link'));
+	}
+
+	return results;
+}
+
+function localCommitExists(sha) {
+	try {
+		execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], { stdio: 'ignore' });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function localReadCommitParents(sha) {
+	const output = execFileSync('git', ['rev-list', '--parents', '-n', '1', sha], {
+		encoding: 'utf8',
+		stdio: ['ignore', 'pipe', 'pipe'],
+	}).trim();
+	const parts = output.split(/\s+/);
+	return parts.slice(1);
+}
+
+function localReadFileAtCommit(sha, filePath) {
+	try {
+		execFileSync('git', ['cat-file', '-e', `${sha}:${filePath}`], { stdio: 'ignore' });
+	} catch {
+		return { status: 'missing' };
+	}
+	const content = execFileSync('git', ['show', `${sha}:${filePath}`], {
+		encoding: 'utf8',
+		stdio: ['ignore', 'pipe', 'pipe'],
+	});
+	return { status: 'found', content };
+}
+
+/**
+ * Reads commit parent SHAs and files at a specific commit, using local Git only
+ * when the exact commit object is present and falling back to the authenticated
+ * GitHub Contents API otherwise. Distinguishes missing files from failed lookups.
+ */
+export function createCommitReader(client, owner, repo, { useLocalGit = true } = {}) {
+	const parentsCache = new Map();
+
+	async function getParents(sha) {
+		if (parentsCache.has(sha)) {
+			return parentsCache.get(sha);
+		}
+		if (useLocalGit && localCommitExists(sha)) {
+			const parents = localReadCommitParents(sha);
+			parentsCache.set(sha, parents);
+			return parents;
+		}
+		const res = await client.request(`/repos/${owner}/${repo}/commits/${encodeURIComponent(sha)}`);
+		if (!res.ok) {
+			throw new Error(`Failed to inspect commit ${sha} (${res.status}): ${res.text}`);
+		}
+		const parents = Array.isArray(res.json?.parents) ? res.json.parents.map((p) => p.sha) : [];
+		parentsCache.set(sha, parents);
+		return parents;
+	}
+
+	async function readFile(sha, filePath) {
+		if (useLocalGit && localCommitExists(sha)) {
+			return localReadFileAtCommit(sha, filePath);
+		}
+		const encodedPath = filePath
+			.split('/')
+			.map((segment) => encodeURIComponent(segment))
+			.join('/');
+		const res = await client.request(
+			`/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(sha)}`,
+		);
+		if (res.status === 404) {
+			return { status: 'missing' };
+		}
+		if (!res.ok) {
+			throw new Error(`Failed to read ${filePath} at ${sha} (${res.status}): ${res.text}`);
+		}
+		if (res.json?.encoding !== 'base64' || typeof res.json?.content !== 'string') {
+			throw new Error(`Unexpected Contents API payload for ${filePath} at ${sha}`);
+		}
+		return {
+			status: 'found',
+			content: Buffer.from(res.json.content, 'base64').toString('utf8'),
+		};
+	}
+
+	return { getParents, readFile };
+}
+
+/**
+ * Determines which configured workspace crates bumped their Cargo.toml version
+ * in `commitSha` compared to its first parent, using verified commit history.
+ */
+export async function inspectBumpedCrates(commitReader, packages, commitSha) {
+	const parents = await commitReader.getParents(commitSha);
+	const parentSha = parents.length > 0 ? parents[0] : null;
+	const versions = new Map();
+
+	for (const pkg of packages) {
+		const cargoPath = `${pkg.path}/Cargo.toml`;
+		const currentFile = await commitReader.readFile(commitSha, cargoPath);
+		if (currentFile.status !== 'found') {
+			throw new Error(`Missing ${cargoPath} at commit ${commitSha}`);
+		}
+		const currentVersion = readCrateVersion(currentFile.content);
+		if (!currentVersion) {
+			throw new Error(`Could not parse [package].version from ${cargoPath} at ${commitSha}`);
+		}
+
+		let prevVersion = null;
+		let bumped = false;
+		if (!parentSha) {
+			bumped = true;
+		} else {
+			const prevFile = await commitReader.readFile(parentSha, cargoPath);
+			if (prevFile.status === 'missing') {
+				bumped = true;
+			} else {
+				prevVersion = readCrateVersion(prevFile.content);
+				if (!prevVersion) {
+					throw new Error(`Could not parse [package].version from ${cargoPath} at ${parentSha}`);
+				}
+				bumped = currentVersion !== prevVersion;
+			}
+		}
+
+		versions.set(pkg.component, {
+			path: pkg.path,
+			component: pkg.component,
+			version: currentVersion,
+			prevVersion,
+			bumped,
+		});
+	}
+
+	return { commitSha, parentSha, versions };
+}
+
+async function buildFallbackSectionsFromCommit(commitReader, bumpedList, commitSha) {
+	const sections = [];
+	for (const item of bumpedList) {
+		const changelogPath = `${item.path}/CHANGELOG.md`;
+		const file = await commitReader.readFile(commitSha, changelogPath);
+		const notes =
+			(file.status === 'found' && extractChangelogSection(file.content, item.version)) ||
+			`## ${item.version}\n\nRelease \`${item.component}\` v${item.version}.`;
+		sections.push({
+			component: item.component,
+			version: item.version,
+			notes,
+		});
+	}
+	return sections;
+}
+
+async function writeOverflowReleaseNotes(client, owner, repo, { branchName, baseBranch, content }) {
+	const existing = await client.request(
+		`/repos/${owner}/${repo}/contents/${RELEASE_NOTES_FILENAME}?ref=${encodeURIComponent(branchName)}`,
+	);
+	let existingSha = null;
+	if (existing.ok) {
+		existingSha = existing.json?.sha ?? null;
+	} else if (existing.status === 404) {
+		// Ensure the overflow branch exists (based on baseBranch HEAD if not yet created).
+		const branchRef = await client.request(
+			`/repos/${owner}/${repo}/git/ref/heads/${encodeGitRefPath(branchName)}`,
+		);
+		if (branchRef.status === 404) {
+			const baseRef = await client.request(
+				`/repos/${owner}/${repo}/git/ref/heads/${encodeGitRefPath(baseBranch)}`,
+			);
+			if (!baseRef.ok || !baseRef.json?.object?.sha) {
+				throw new Error(`Failed to resolve base branch ${baseBranch} (${baseRef.status}): ${baseRef.text}`);
+			}
+			const createdRef = await client.request(`/repos/${owner}/${repo}/git/refs`, {
+				method: 'POST',
+				body: {
+					ref: `refs/heads/${branchName}`,
+					sha: baseRef.json.object.sha,
+				},
+			});
+			if (!createdRef.ok && createdRef.status !== 422) {
+				throw new Error(
+					`Failed to create overflow branch ${branchName} (${createdRef.status}): ${createdRef.text}`,
+				);
+			}
+		} else if (!branchRef.ok) {
+			throw new Error(
+				`Failed to inspect overflow branch ${branchName} (${branchRef.status}): ${branchRef.text}`,
+			);
+		}
+	} else {
+		throw new Error(
+			`Failed to inspect ${RELEASE_NOTES_FILENAME} on ${branchName} (${existing.status}): ${existing.text}`,
+		);
+	}
+
+	const put = await client.request(`/repos/${owner}/${repo}/contents/${RELEASE_NOTES_FILENAME}`, {
+		method: 'PUT',
+		body: {
+			message: 'chore(release): sanitize release notes for Release Please',
+			content: Buffer.from(content, 'utf8').toString('base64'),
+			branch: branchName,
+			...(existingSha ? { sha: existingSha } : {}),
+		},
+	});
+	if (!put.ok) {
+		throw new Error(
+			`Failed to write ${RELEASE_NOTES_FILENAME} on ${branchName} (${put.status}): ${put.text}`,
+		);
+	}
+	return `https://github.com/${owner}/${repo}/blob/${encodeGitRefPath(branchName)}/${RELEASE_NOTES_FILENAME}`;
+}
+
+export async function sanitizePullRequest(
+	client,
+	commitReader,
+	owner,
+	repo,
+	pr,
+	packages,
+	{ mode, baseBranch },
+) {
+	const components = packages.map((pkg) => pkg.component);
+	let fullPr = pr;
+	if (typeof fullPr.body !== 'string' || fullPr.body.trim().length === 0) {
+		const detail = await client.request(`/repos/${owner}/${repo}/pulls/${pr.number}`);
+		if (!detail.ok) {
+			throw new Error(`Failed to fetch PR #${pr.number} details (${detail.status}): ${detail.text}`);
+		}
+		fullPr = detail.json;
+	}
+
+	let expectedVersions = null;
+	let fallbackSections = null;
+	if (mode === 'merged' && fullPr.merge_commit_sha) {
+		const inspected = await inspectBumpedCrates(commitReader, packages, fullPr.merge_commit_sha);
+		const bumped = [...inspected.versions.values()].filter((v) => v.bumped);
+		if (bumped.length > 0) {
+			expectedVersions = Object.fromEntries(bumped.map((v) => [v.component, v.version]));
+			fallbackSections = await buildFallbackSectionsFromCommit(
+				commitReader,
+				bumped,
+				fullPr.merge_commit_sha,
+			);
+		}
+	}
+
+	const overflow = parseOverflowPointer(fullPr.body ?? '', owner, repo);
+	if (overflow) {
+		const fileRes = await client.request(
+			`/repos/${owner}/${repo}/contents/${RELEASE_NOTES_FILENAME}?ref=${encodeURIComponent(overflow.branchName)}`,
+		);
+		if (!fileRes.ok || fileRes.json?.encoding !== 'base64') {
+			throw new Error(
+				`Failed to read overflow ${RELEASE_NOTES_FILENAME} on ${overflow.branchName} (${fileRes.status}): ${fileRes.text}`,
+			);
+		}
+		const rawNotes = Buffer.from(fileRes.json.content, 'base64').toString('utf8');
+		const result = sanitizeReleasePrBody(rawNotes, components, {
+			mode,
+			expectedVersions,
+			fallbackSections,
+		});
+		if (!result.changed) {
+			return { changed: false, overflow: true, rebuilt: false, sectionsChanged: 0 };
+		}
+		const put = await client.request(`/repos/${owner}/${repo}/contents/${RELEASE_NOTES_FILENAME}`, {
+			method: 'PUT',
+			body: {
+				message: 'chore(release): sanitize overflow release notes for Release Please',
+				content: Buffer.from(result.body, 'utf8').toString('base64'),
+				sha: fileRes.json.sha,
+				branch: overflow.branchName,
+			},
+		});
+		if (!put.ok) {
+			throw new Error(
+				`Failed to update overflow ${RELEASE_NOTES_FILENAME} on ${overflow.branchName} (${put.status}): ${put.text}`,
+			);
+		}
+		return {
+			changed: true,
+			overflow: true,
+			rebuilt: result.rebuilt,
+			sectionsChanged: result.sectionsChanged,
+		};
+	}
+
+	const result = sanitizeReleasePrBody(fullPr.body ?? '', components, {
+		mode,
+		expectedVersions,
+		fallbackSections,
+	});
+	if (!result.changed) {
+		return { changed: false, overflow: false, rebuilt: false, sectionsChanged: 0 };
+	}
+
+	let bodyToPatch = result.body;
+	let spilledToOverflow = false;
+	if (bodyToPatch.length > MAX_ISSUE_BODY_SIZE) {
+		const headRef = fullPr.head?.ref || `release-please--branches--${baseBranch}`;
+		const overflowBranch = `${headRef}--release-notes`;
+		const overflowUrl = await writeOverflowReleaseNotes(client, owner, repo, {
+			branchName: overflowBranch,
+			baseBranch,
+			content: bodyToPatch,
+		});
+		bodyToPatch = `${OVERFLOW_MESSAGE} ${overflowUrl}`;
+		spilledToOverflow = true;
+	}
+
+	const patch = await client.request(`/repos/${owner}/${repo}/pulls/${fullPr.number}`, {
+		method: 'PATCH',
+		body: { body: bodyToPatch },
+	});
+	if (!patch.ok) {
+		throw new Error(`Failed to sanitize PR #${fullPr.number} (${patch.status}): ${patch.text}`);
+	}
+
+	return {
+		changed: true,
+		overflow: spilledToOverflow,
+		rebuilt: result.rebuilt,
+		sectionsChanged: result.sectionsChanged,
+	};
+}
+
+export async function runSanitize({
+	client,
+	commitReader,
+	owner,
+	repo,
+	sha,
+	baseBranch,
+	packages,
+} = {}) {
+	const resolved = client
+		? { client, commitReader, owner, repo, sha, baseBranch, packages }
+		: (() => {
+				const repoParts = splitRepo(process.env.GITHUB_REPOSITORY);
+				const ghClient = createGithubClient(process.env.GH_TOKEN);
+				const pkgs = readConfiguredPackages(readFileSync('release-please-config.json', 'utf8'));
+				return {
+					client: ghClient,
+					commitReader: createCommitReader(ghClient, repoParts.owner, repoParts.repo),
+					owner: repoParts.owner,
+					repo: repoParts.repo,
+					sha: process.env.GITHUB_SHA ?? '',
+					baseBranch: process.env.GITHUB_REF_NAME || 'main',
+					packages: pkgs,
+				};
+			})();
+
+	if (resolved.packages.length === 0) {
 		console.log('No configured Release Please components found; skipping sanitization.');
 		return;
 	}
 
 	const mergedCandidates = new Map();
-	if (sha) {
-		const commitPrs = await githubRequest(token, `/repos/${owner}/${repo}/commits/${sha}/pulls`);
+	if (resolved.sha) {
+		const commitPrs = await resolved.client.request(
+			`/repos/${resolved.owner}/${resolved.repo}/commits/${encodeURIComponent(resolved.sha)}/pulls`,
+		);
 		if (!commitPrs.ok) {
-			throw new Error(`Failed to list PRs for commit ${sha} (${commitPrs.status}): ${commitPrs.text}`);
+			throw new Error(
+				`Failed to list PRs for commit ${resolved.sha} (${commitPrs.status}): ${commitPrs.text}`,
+			);
 		}
 		for (const pr of commitPrs.json ?? []) {
-			if (pr.merged_at && pr.base?.ref === baseBranch && hasPendingLabel(pr)) {
+			if (pr.merged_at && pr.base?.ref === resolved.baseBranch && hasLabel(pr, PENDING_LABEL)) {
 				mergedCandidates.set(pr.number, pr);
 			}
 		}
 	}
 
-	const closedPrs = await githubRequest(
-		token,
-		`/repos/${owner}/${repo}/pulls?state=closed&base=${encodeURIComponent(baseBranch)}&sort=updated&direction=desc&per_page=30`,
-	);
-	if (!closedPrs.ok) {
-		throw new Error(`Failed to list closed PRs (${closedPrs.status}): ${closedPrs.text}`);
-	}
-	for (const pr of closedPrs.json ?? []) {
-		if (pr.merged_at && hasPendingLabel(pr)) {
+	const mergedPrs = await listPullRequestsPaginated(resolved.client, resolved.owner, resolved.repo, {
+		state: 'closed',
+		baseBranch: resolved.baseBranch,
+		maxMerged: MAX_MERGED_PRS_TO_SCAN,
+	});
+	for (const pr of mergedPrs) {
+		if (hasLabel(pr, PENDING_LABEL)) {
 			mergedCandidates.set(pr.number, pr);
 		}
 	}
 
-	const openPrs = await githubRequest(
-		token,
-		`/repos/${owner}/${repo}/pulls?state=open&base=${encodeURIComponent(baseBranch)}&per_page=30`,
-	);
-	if (!openPrs.ok) {
-		throw new Error(`Failed to list open PRs (${openPrs.status}): ${openPrs.text}`);
-	}
+	const openPrs = await listPullRequestsPaginated(resolved.client, resolved.owner, resolved.repo, {
+		state: 'open',
+		baseBranch: resolved.baseBranch,
+	});
 
 	for (const pr of mergedCandidates.values()) {
-		const result = sanitizeReleasePrBody(pr.body ?? '', components, { mode: 'merged' });
-		if (!result.changed) {
+		const outcome = await sanitizePullRequest(
+			resolved.client,
+			resolved.commitReader,
+			resolved.owner,
+			resolved.repo,
+			pr,
+			resolved.packages,
+			{ mode: 'merged', baseBranch: resolved.baseBranch },
+		);
+		if (!outcome.changed) {
 			console.log(`Merged pending release PR #${pr.number} is already safe for Release Please.`);
+		} else {
+			console.log(
+				`Sanitized merged pending release PR #${pr.number} (${outcome.sectionsChanged} section(s), overflow=${outcome.overflow}, rebuilt=${outcome.rebuilt}).`,
+			);
+		}
+	}
+
+	for (const pr of openPrs) {
+		if (!hasLabel(pr, PENDING_LABEL)) {
 			continue;
 		}
-		const patch = await githubRequest(token, `/repos/${owner}/${repo}/pulls/${pr.number}`, {
-			method: 'PATCH',
-			body: { body: result.body },
-		});
-		if (!patch.ok) {
-			throw new Error(`Failed to sanitize merged PR #${pr.number} (${patch.status}): ${patch.text}`);
-		}
-		await waitForGraphqlPrBody(token, owner, repo, pr.number, result.body);
-		console.log(
-			`Sanitized merged pending release PR #${pr.number} (${result.sectionsChanged} section(s)).`,
+		const outcome = await sanitizePullRequest(
+			resolved.client,
+			resolved.commitReader,
+			resolved.owner,
+			resolved.repo,
+			pr,
+			resolved.packages,
+			{ mode: 'open', baseBranch: resolved.baseBranch },
 		);
+		if (outcome.changed) {
+			console.log(
+				`Sanitized open pending release PR #${pr.number} (${outcome.sectionsChanged} section(s) with raw <details>, overflow=${outcome.overflow}).`,
+			);
+		}
 	}
+}
 
-	for (const pr of openPrs.json ?? []) {
-		if (!hasPendingLabel(pr)) {
-			continue;
-		}
-		const result = sanitizeReleasePrBody(pr.body ?? '', components, { mode: 'open' });
-		if (!result.changed) {
-			continue;
-		}
-		const patch = await githubRequest(token, `/repos/${owner}/${repo}/pulls/${pr.number}`, {
-			method: 'PATCH',
-			body: { body: result.body },
-		});
-		if (!patch.ok) {
-			throw new Error(`Failed to sanitize open PR #${pr.number} (${patch.status}): ${patch.text}`);
-		}
-		await waitForGraphqlPrBody(token, owner, repo, pr.number, result.body);
-		console.log(
-			`Sanitized open pending release PR #${pr.number} (${result.sectionsChanged} section(s) with raw <details>).`,
+/**
+ * Resolves a Git tag ref on GitHub (dereferencing annotated tags) and verifies
+ * that it points to `expectedSha`.
+ */
+export async function verifyTagTarget(client, owner, repo, tag, expectedSha) {
+	const refRes = await client.request(
+		`/repos/${owner}/${repo}/git/ref/tags/${encodeGitRefPath(tag)}`,
+	);
+	if (!refRes.ok) {
+		throw new Error(`Failed to resolve tag ${tag} (${refRes.status}): ${refRes.text}`);
+	}
+	let obj = refRes.json?.object;
+	for (let hop = 0; hop < 4 && obj?.type === 'tag'; hop++) {
+		const tagObj = await client.request(
+			`/repos/${owner}/${repo}/git/tags/${encodeURIComponent(obj.sha)}`,
 		);
-	}
-}
-
-function gitShowOptional(spec) {
-	try {
-		return execFileSync('git', ['show', spec], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-	} catch {
-		return null;
-	}
-}
-
-function ensureCommitAndParent(sha) {
-	try {
-		execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], { stdio: 'ignore' });
-		execFileSync('git', ['cat-file', '-e', `${sha}^^{commit}`], { stdio: 'ignore' });
-	} catch {
-		try {
-			execFileSync('git', ['fetch', '--no-tags', '--depth=2', 'origin', sha], { stdio: 'inherit' });
-		} catch {
-			// Shallow or root commits may not have a parent; callers handle null parent files.
+		if (!tagObj.ok) {
+			throw new Error(`Failed to dereference annotated tag ${tag} (${tagObj.status}): ${tagObj.text}`);
 		}
+		obj = tagObj.json?.object;
 	}
+	if (obj?.type !== 'commit' || !obj?.sha) {
+		throw new Error(`Tag ${tag} did not resolve to a commit object`);
+	}
+	if (obj.sha !== expectedSha) {
+		throw new Error(`Tag ${tag} points to ${obj.sha}, expected ${expectedSha}`);
+	}
+	return obj.sha;
 }
 
-async function ensureGithubRelease(token, owner, repo, { tag, targetSha, title, body, latest }) {
-	const existing = await githubRequest(
-		token,
+function isTagAlreadyExistsError(res) {
+	if (res.status !== 422) {
+		return false;
+	}
+	const errors = Array.isArray(res.json?.errors) ? res.json.errors : [];
+	return errors.some((e) => e?.field === 'tag_name' && e?.code === 'already_exists');
+}
+
+export async function ensureGithubRelease(
+	client,
+	owner,
+	repo,
+	{ tag, targetSha, title, body, latest },
+) {
+	const existing = await client.request(
 		`/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(tag)}`,
 	);
 	if (existing.ok) {
-		console.log(`GitHub release ${tag} already exists.`);
-		return;
+		await verifyTagTarget(client, owner, repo, tag, targetSha);
+		console.log(`Verified existing GitHub release ${tag} at ${targetSha}.`);
+		return { created: false };
 	}
 	if (existing.status !== 404) {
 		throw new Error(`Failed to inspect release ${tag} (${existing.status}): ${existing.text}`);
 	}
-	const created = await githubRequest(token, `/repos/${owner}/${repo}/releases`, {
-		method: 'POST',
-		body: {
-			tag_name: tag,
-			target_commitish: targetSha,
-			name: title,
-			body,
-			draft: false,
-			prerelease: false,
-			make_latest: latest ? 'true' : 'false',
-		},
-	});
-	if (!created.ok) {
-		throw new Error(`Failed to create missing release ${tag} (${created.status}): ${created.text}`);
-	}
-	console.log(`Created reconciled GitHub release ${tag} at ${targetSha}.`);
-}
 
-function writeOutputs(outputPath, values) {
-	const lines = Object.entries(values).map(([key, value]) => `${key}=${value ?? ''}\n`);
-	appendFileSync(outputPath, lines.join(''));
+	let postRes = null;
+	let postError = null;
+	try {
+		postRes = await client.request(`/repos/${owner}/${repo}/releases`, {
+			method: 'POST',
+			retryOnFailure: false,
+			body: {
+				tag_name: tag,
+				target_commitish: targetSha,
+				name: title,
+				body,
+				draft: false,
+				prerelease: false,
+				make_latest: latest ? 'true' : 'false',
+			},
+		});
+	} catch (error) {
+		postError = error;
+	}
+
+	if (postRes?.ok) {
+		console.log(`Created reconciled GitHub release ${tag} at ${targetSha}.`);
+		return { created: true };
+	}
+
+	// On duplicate tag_name (422 already_exists) or an ambiguous 5xx/network failure
+	// where the server may have created the release before dropping the response,
+	// re-read the release and verify the tag resolves to targetSha.
+	const shouldRecheck = postError !== null || isTagAlreadyExistsError(postRes) || postRes.status >= 500;
+	if (shouldRecheck) {
+		const recheck = await client.request(
+			`/repos/${owner}/${repo}/releases/tags/${encodeURIComponent(tag)}`,
+		);
+		if (recheck.ok) {
+			await verifyTagTarget(client, owner, repo, tag, targetSha);
+			console.log(`Confirmed GitHub release ${tag} at ${targetSha} after retry.`);
+			return { created: false };
+		}
+	}
+
+	if (postError) {
+		throw postError;
+	}
+	throw new Error(`Failed to create missing release ${tag} (${postRes.status}): ${postRes.text}`);
 }
 
 /**
- * Computes which linked crate releases (if any) were missed by Release Please
- * even though the release commit bumped their Cargo.toml version.
+ * Computes which linked crate releases must be verified or created and the final
+ * `release-please` job outputs. Requires verified version-bump evidence.
  */
 export function planReconciliation({
 	coreReleased,
@@ -437,15 +1116,13 @@ export function planReconciliation({
 	coreSha,
 	cliSha,
 	cliTag,
-	manifestCoreVersion,
-	prevCoreVersion,
-	manifestCliVersion,
-	prevCliVersion,
+	resumedReleaseSha = '',
+	bumpedCrates = null,
 }) {
-	if (!coreReleased && !cliReleased) {
+	if (!coreReleased && !cliReleased && !resumedReleaseSha) {
 		return {
 			targetSha: '',
-			missing: [],
+			ensureReleases: [],
 			outputs: {
 				core_released: '',
 				cli_released: '',
@@ -464,12 +1141,12 @@ export function planReconciliation({
 		);
 	}
 
-	const targetSha = coreSha || cliSha;
+	const targetSha = coreSha || cliSha || resumedReleaseSha;
 	if (!targetSha) {
 		throw new Error('Missing release commit SHA from Release Please outputs');
 	}
 
-	const missing = [];
+	const ensureReleases = [];
 	let nextCoreReleased = coreReleased;
 	let nextCliReleased = cliReleased;
 	let nextCoreVersion = coreVersion;
@@ -478,39 +1155,42 @@ export function planReconciliation({
 	let nextCliSha = cliSha;
 	let nextCliTag = cliTag;
 
-	if (cliReleased && !coreReleased && manifestCoreVersion && manifestCoreVersion !== prevCoreVersion) {
-		missing.push({
+	const coreInfo = bumpedCrates?.get('staged-core');
+	const cliInfo = bumpedCrates?.get('staged-cli');
+
+	if (!coreReleased && coreInfo?.bumped) {
+		ensureReleases.push({
 			crate: 'staged-core',
-			tag: `staged-core-v${manifestCoreVersion}`,
-			title: `staged-core: v${manifestCoreVersion}`,
-			version: manifestCoreVersion,
-			changelogPath: 'crates/staged-core/CHANGELOG.md',
+			tag: `staged-core-v${coreInfo.version}`,
+			title: `staged-core: v${coreInfo.version}`,
+			version: coreInfo.version,
+			changelogPath: `${coreInfo.path}/CHANGELOG.md`,
 			latest: false,
 		});
 		nextCoreReleased = true;
-		nextCoreVersion = manifestCoreVersion;
+		nextCoreVersion = coreInfo.version;
 		nextCoreSha = targetSha;
 	}
 
-	if (coreReleased && !cliReleased && manifestCliVersion && manifestCliVersion !== prevCliVersion) {
-		const tag = `staged-cli-v${manifestCliVersion}`;
-		missing.push({
+	if (!cliReleased && cliInfo?.bumped) {
+		const tag = `staged-cli-v${cliInfo.version}`;
+		ensureReleases.push({
 			crate: 'staged-cli',
 			tag,
-			title: `staged-cli: v${manifestCliVersion}`,
-			version: manifestCliVersion,
-			changelogPath: 'crates/staged-cli/CHANGELOG.md',
+			title: `staged-cli: v${cliInfo.version}`,
+			version: cliInfo.version,
+			changelogPath: `${cliInfo.path}/CHANGELOG.md`,
 			latest: true,
 		});
 		nextCliReleased = true;
-		nextCliVersion = manifestCliVersion;
+		nextCliVersion = cliInfo.version;
 		nextCliSha = targetSha;
 		nextCliTag = tag;
 	}
 
 	return {
 		targetSha,
-		missing,
+		ensureReleases,
 		outputs: {
 			core_released: nextCoreReleased ? 'true' : '',
 			cli_released: nextCliReleased ? 'true' : '',
@@ -523,43 +1203,95 @@ export function planReconciliation({
 	};
 }
 
-async function runReconcile() {
-	const token = process.env.GH_TOKEN;
-	const { owner, repo } = splitRepo(process.env.GITHUB_REPOSITORY);
-	const outputPath = process.env.GITHUB_OUTPUT;
-	if (!token) {
-		throw new Error('GH_TOKEN is required');
-	}
-	if (!outputPath) {
-		throw new Error('GITHUB_OUTPUT is required');
-	}
+function writeOutputs(outputPath, values) {
+	const lines = Object.entries(values).map(([key, value]) => `${key}=${value ?? ''}\n`);
+	appendFileSync(outputPath, lines.join(''));
+}
 
-	const coreReleased = process.env.RP_CORE_RELEASED === 'true';
-	const cliReleased = process.env.RP_CLI_RELEASED === 'true';
-	const coreVersion = process.env.RP_CORE_VERSION ?? '';
-	const cliVersion = process.env.RP_CLI_VERSION ?? '';
-	const coreSha = process.env.RP_CORE_SHA ?? '';
-	const cliSha = process.env.RP_CLI_SHA ?? '';
-	const cliTag = process.env.RP_CLI_TAG ?? '';
+export async function runReconcile({
+	client,
+	commitReader,
+	owner,
+	repo,
+	sha,
+	baseBranch,
+	packages,
+	outputPath,
+	rpOutputs,
+} = {}) {
+	const resolved = client
+		? { client, commitReader, owner, repo, sha, baseBranch, packages, outputPath, rpOutputs }
+		: (() => {
+				const repoParts = splitRepo(process.env.GITHUB_REPOSITORY);
+				const ghClient = createGithubClient(process.env.GH_TOKEN);
+				const pkgs = readConfiguredPackages(readFileSync('release-please-config.json', 'utf8'));
+				if (!process.env.GITHUB_OUTPUT) {
+					throw new Error('GITHUB_OUTPUT is required');
+				}
+				return {
+					client: ghClient,
+					commitReader: createCommitReader(ghClient, repoParts.owner, repoParts.repo),
+					owner: repoParts.owner,
+					repo: repoParts.repo,
+					sha: process.env.GITHUB_SHA ?? '',
+					baseBranch: process.env.GITHUB_REF_NAME || 'main',
+					packages: pkgs,
+					outputPath: process.env.GITHUB_OUTPUT,
+					rpOutputs: {
+						coreReleased: process.env.RP_CORE_RELEASED === 'true',
+						cliReleased: process.env.RP_CLI_RELEASED === 'true',
+						coreVersion: process.env.RP_CORE_VERSION ?? '',
+						cliVersion: process.env.RP_CLI_VERSION ?? '',
+						coreSha: process.env.RP_CORE_SHA ?? '',
+						cliSha: process.env.RP_CLI_SHA ?? '',
+						cliTag: process.env.RP_CLI_TAG ?? '',
+					},
+				};
+			})();
 
-	let manifestCoreVersion = null;
-	let prevCoreVersion = null;
-	let manifestCliVersion = null;
-	let prevCliVersion = null;
+	const { coreReleased, cliReleased, coreVersion, cliVersion, coreSha, cliSha, cliTag } =
+		resolved.rpOutputs;
 
-	if (coreReleased !== cliReleased) {
+	let resumedReleaseSha = '';
+	let bumpedCrates = null;
+
+	if (!coreReleased && !cliReleased) {
+		// Recovery path for reruns after Release Please already stripped
+		// `autorelease: pending` (and added `autorelease: tagged`) on a prior attempt.
+		// Ordinary non-release pushes have no `autorelease: tagged` merged PR at GITHUB_SHA.
+		if (resolved.sha) {
+			const commitPrs = await resolved.client.request(
+				`/repos/${resolved.owner}/${resolved.repo}/commits/${encodeURIComponent(resolved.sha)}/pulls`,
+			);
+			if (!commitPrs.ok) {
+				throw new Error(
+					`Failed to inspect PRs for commit ${resolved.sha} (${commitPrs.status}): ${commitPrs.text}`,
+				);
+			}
+			const taggedReleasePr = (commitPrs.json ?? []).find(
+				(pr) => pr.merged_at && pr.base?.ref === resolved.baseBranch && hasLabel(pr, TAGGED_LABEL),
+			);
+			if (taggedReleasePr) {
+				const inspected = await inspectBumpedCrates(
+					resolved.commitReader,
+					resolved.packages,
+					resolved.sha,
+				);
+				const anyBumped = [...inspected.versions.values()].some((v) => v.bumped);
+				if (anyBumped) {
+					resumedReleaseSha = resolved.sha;
+					bumpedCrates = inspected.versions;
+					console.log(
+						`Resuming release reconciliation for tagged release PR #${taggedReleasePr.number} at ${resolved.sha}.`,
+					);
+				}
+			}
+		}
+	} else if (coreReleased !== cliReleased) {
 		const targetSha = coreSha || cliSha;
 		if (targetSha) {
-			ensureCommitAndParent(targetSha);
-			const coreToml = gitShowOptional(`${targetSha}:crates/staged-core/Cargo.toml`);
-			const prevCoreToml = gitShowOptional(`${targetSha}^:crates/staged-core/Cargo.toml`);
-			const cliToml = gitShowOptional(`${targetSha}:crates/staged-cli/Cargo.toml`);
-			const prevCliToml = gitShowOptional(`${targetSha}^:crates/staged-cli/Cargo.toml`);
-
-			manifestCoreVersion = coreToml ? readCrateVersion(coreToml) : null;
-			prevCoreVersion = prevCoreToml ? readCrateVersion(prevCoreToml) : null;
-			manifestCliVersion = cliToml ? readCrateVersion(cliToml) : null;
-			prevCliVersion = prevCliToml ? readCrateVersion(prevCliToml) : null;
+			const inspected = await inspectBumpedCrates(resolved.commitReader, resolved.packages, targetSha);
+			bumpedCrates = inspected.versions;
 		}
 	}
 
@@ -571,21 +1303,22 @@ async function runReconcile() {
 		coreSha,
 		cliSha,
 		cliTag,
-		manifestCoreVersion,
-		prevCoreVersion,
-		manifestCliVersion,
-		prevCliVersion,
+		resumedReleaseSha,
+		bumpedCrates,
 	});
 
-	for (const item of plan.missing) {
-		console.warn(
-			`::warning::Release Please skipped ${item.tag} at ${plan.targetSha}; reconciling release from ${item.changelogPath}.`,
-		);
-		const changelog = gitShowOptional(`${plan.targetSha}:${item.changelogPath}`) ?? '';
+	for (const item of plan.ensureReleases) {
+		if (!resumedReleaseSha) {
+			console.warn(
+				`::warning::Release Please skipped ${item.tag} at ${plan.targetSha}; reconciling release from ${item.changelogPath}.`,
+			);
+		}
+		const changelogFile = await resolved.commitReader.readFile(plan.targetSha, item.changelogPath);
 		const notes =
-			extractChangelogSection(changelog, item.version) ??
+			(changelogFile.status === 'found' &&
+				extractChangelogSection(changelogFile.content, item.version)) ||
 			`## ${item.version}\n\nReconciled release for \`${item.crate}\` v${item.version}.`;
-		await ensureGithubRelease(token, owner, repo, {
+		await ensureGithubRelease(resolved.client, resolved.owner, resolved.repo, {
 			tag: item.tag,
 			targetSha: plan.targetSha,
 			title: item.title,
@@ -594,7 +1327,8 @@ async function runReconcile() {
 		});
 	}
 
-	writeOutputs(outputPath, plan.outputs);
+	writeOutputs(resolved.outputPath, plan.outputs);
+	return plan;
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

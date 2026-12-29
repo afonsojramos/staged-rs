@@ -56,16 +56,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node .github/scripts/release-please-guard.mjs sanitize
-      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+      - name: Create GitHub releases
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-pull-request: true
       - name: Reconcile linked workspace releases
         id: reconcile
-        if: >-
-          steps.release.outputs['crates/staged-core--release_created'] == 'true' ||
-          steps.release.outputs['crates/staged-cli--release_created'] == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           RP_CORE_RELEASED: ${{ steps.release.outputs['crates/staged-core--release_created'] }}
@@ -76,6 +75,12 @@ jobs:
           RP_CLI_SHA: ${{ steps.release.outputs['crates/staged-cli--sha'] }}
           RP_CLI_TAG: ${{ steps.release.outputs['crates/staged-cli--tag_name'] }}
         run: node .github/scripts/release-please-guard.mjs reconcile
+      - name: Create or update release PR
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+          skip-github-release: true
 
   prepare:
     name: Resolve release target

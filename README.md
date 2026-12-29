@@ -368,22 +368,23 @@ There are three differences:
 
 ## Running in CI
 
-Local Git hooks do not run on commits created with `--no-verify`, edits made in the GitHub web editor, automated dependency pull requests, or checkouts without hooks installed. You can enforce the `check` commands from the same `staged.json` or `staged.toml` config in pull request CI:
+Local Git hooks do not run on commits created with `--no-verify`, edits made in the GitHub web editor, automated dependency pull requests, or checkouts without hooks installed. You can enforce the `check` commands from the same `staged.json` or `staged.toml` config in pull request CI, after installing `staged` and your project tools:
 
 ```yaml
 - uses: actions/checkout@v4
   with:
-    # Full history is required so Git can compute the merge base for --diff-base.
+    # Git needs the base branch ref and enough history to find the merge base.
+    # A full clone is the simplest way to guarantee both.
     fetch-depth: 0
 - run: staged --check --diff-base --format github # with npm: npx staged-rs --check --diff-base --format github
 ```
 
-`--diff-base` resolves the merge base against `GITHUB_BASE_REF`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, or `origin/HEAD`, then checks only files changed on the branch. `--check` runs each rule's `check` command instead of `fix` and fails if a task modifies tracked files. `--format github` groups task logs and prints GitHub Actions annotations on failure.
+`--diff-base` resolves the merge base against `GITHUB_BASE_REF`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, `origin/HEAD`, or a common `main` or `master` ref, then checks only files changed on the branch. `--check` prefers each rule's `check` command and fails if a task modifies tracked files. Because `--diff-base` disables backup and rollback by default, define a `check` command on every rule that runs in CI so a fix-only rule does not leave edits behind for later steps. `--format github` groups task logs and prints GitHub Actions annotations on failure.
 
 ### When it helps
 
 - **One config for hooks and CI.** File globs, exclusions, and commands live in `staged.json` instead of a second copy in workflow YAML.
-- **Large or older repositories.** If checking the whole repository fails on existing lint debt or takes minutes, `--diff-base` checks only files changed in the pull request. You avoid writing shell pipelines around `git diff` and `xargs`, which break on spaces, deleted files, `ARG_MAX` limits, and nested configs.
+- **Large or older repositories.** If checking the whole repository fails on existing lint debt or takes minutes, `--diff-base` checks only files changed in the pull request. You avoid maintaining custom `git diff` and `xargs` scripts for spaces, deleted files, argument-length chunking, and nested configs.
 - **Repositories with several languages or packages.** A pull request that edits only `docs/` runs only rules matching `docs/`. A pull request that touches several packages runs each package's closest config in parallel without manual path filters.
 
 ### When to run tools directly instead

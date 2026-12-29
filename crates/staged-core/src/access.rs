@@ -11,6 +11,7 @@ use crate::resolver::{CommandSpec, TaskAction};
 
 /// What a task does to the files it matches, which decides what it waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Access {
     /// A lint-staged rule that does not look like a fixer. It waits for nothing, and nothing
     /// waits for it.

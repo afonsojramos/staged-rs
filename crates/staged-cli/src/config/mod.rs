@@ -10,13 +10,219 @@ use std::sync::Arc;
 use staged_core::{Access, CancelToken, StaticRules};
 
 use crate::js_config::{LoadedJsConfig, is_js_config_path};
+use crate::reporter::WarningSink;
 use crate::{braces, js_text};
 
-use self::js_validation::parse_javascript;
 pub(crate) use self::js_validation::{
     RawJsConfig, ValidatedJsAction, ValidatedJsRule, validate_raw_js_config,
 };
-use self::static_formats::{LINT_STAGED_KEY, parse_file, parse_package_manifest, parse_stdin};
+use self::js_validation::{parse_javascript, parse_javascript_for_migration};
+use self::static_formats::{
+    LINT_STAGED_KEY, manifest_has_staged_key, parse_file, parse_file_for_migration,
+    parse_manifest_for_migration, parse_package_manifest, parse_stdin,
+};
+
+/// Rule filter parsed from `--only` and `--skip`, supporting brace-aware comma lists and
+/// scope-qualified selectors (`<dir>: <rule>`).
+#[derive(Debug, Clone, Default)]
+pub struct RuleFilter {
+    only: Vec<String>,
+    skip: Vec<String>,
+}
+
+impl RuleFilter {
+    pub fn new(only: Vec<String>, skip: Vec<String>) -> Self {
+        Self { only, skip }
+    }
+
+    /// Parse repeatable CLI filter arguments into rule selectors, splitting on commas only
+    /// outside `{...}`, `(...)`, and `[...]` so glob keys such as `*.{rs,md}` stay intact.
+    pub fn parse_list(raw_values: &[String]) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for raw in raw_values {
+            for part in split_filter_commas(raw) {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    return Err("rule filter name cannot be empty".to_owned());
+                }
+                out.push(trimmed.to_owned());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether a rule `rule_name` belonging to optional repo-relative `scope_dir` (e.g.
+    /// `Some("packages/web")` or `None` for the root/explicit config) should run.
+    pub fn matches(&self, scope_dir: Option<&str>, rule_name: &str) -> bool {
+        if !self.only.is_empty()
+            && !self
+                .only
+                .iter()
+                .any(|selector| selector_matches(scope_dir, rule_name, selector))
+        {
+            return false;
+        }
+        if !self.skip.is_empty()
+            && self
+                .skip
+                .iter()
+                .any(|selector| selector_matches(scope_dir, rule_name, selector))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn selector_matches(scope_dir: Option<&str>, rule_name: &str, selector: &str) -> bool {
+    if rule_name == selector {
+        return true;
+    }
+    scope_dir.is_some_and(|dir| {
+        selector
+            .strip_prefix(dir)
+            .and_then(|rest| rest.strip_prefix(": "))
+            .is_some_and(|name| name == rule_name)
+    })
+}
+
+fn split_filter_commas(raw: &str) -> Vec<&str> {
+    let bytes: Vec<(usize, char)> = raw.char_indices().collect();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket = false;
+    let mut bracket_first = false;
+    let mut escaped = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let (byte_idx, ch) = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if bracket {
+            if let Some(next_i) = skip_posix_bracket_atom(&bytes, i) {
+                bracket_first = false;
+                i = next_i;
+                continue;
+            }
+            if ch == ']' && !bracket_first {
+                bracket = false;
+            } else {
+                bracket_first = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '[' => {
+                bracket = true;
+                bracket_first = true;
+                if i + 1 < bytes.len() && (bytes[i + 1].1 == '!' || bytes[i + 1].1 == '^') {
+                    i += 1;
+                }
+            }
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ',' if brace_depth == 0 && paren_depth == 0 => {
+                parts.push(&raw[start..byte_idx]);
+                start = byte_idx + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&raw[start..]);
+    parts
+}
+
+/// Skip POSIX bracket atoms (`[:alpha:]`, `[=a=]`, `[.ch.]`) inside `[...]` so their inner `]`
+/// does not prematurely end bracket mode.
+fn skip_posix_bracket_atom(bytes: &[(usize, char)], i: usize) -> Option<usize> {
+    if i + 4 >= bytes.len() || bytes[i].1 != '[' {
+        return None;
+    }
+    let delim = bytes[i + 1].1;
+    if !matches!(delim, ':' | '=' | '.') {
+        return None;
+    }
+    let rel_end = bytes[i + 2..]
+        .windows(2)
+        .position(|w| w[0].1 == delim && w[1].1 == ']')?;
+    if rel_end == 0 {
+        return None;
+    }
+    Some(i + 2 + rel_end + 2)
+}
+
+/// A rule extracted verbatim for `staged init` migration before `--check` selection discards the
+/// sibling command.
+#[derive(Debug, Clone)]
+pub enum MigrationRule {
+    LintStaged {
+        glob: String,
+        steps: Vec<Vec<staged_core::CommandSpec>>,
+    },
+    Named {
+        name: String,
+        files: Vec<String>,
+        fix: Option<Vec<Vec<staged_core::CommandSpec>>>,
+        check: Option<Vec<Vec<staged_core::CommandSpec>>>,
+        pass_files: bool,
+        inputs: Vec<String>,
+    },
+}
+
+/// Outcome of inspecting a candidate config file for `staged init`.
+pub enum MigrationSource {
+    /// Manifest contains a `staged` key (and optional `lint-staged` migration result).
+    HasStagedKey {
+        lint_staged: Option<Result<Vec<MigrationRule>, ConfigError>>,
+    },
+    /// Static `lint-staged` config or `package.*` `lint-staged` key ready to migrate.
+    LintStaged(Vec<MigrationRule>),
+    /// Dynamic JS/TS config containing code/functions that cannot be migrated statically.
+    DynamicProgram,
+    /// Manifest without `staged` or `lint-staged` rules.
+    Nothing,
+}
+
+/// Whether `path` (`package.json`, `package.yaml`, or `package.yml`) declares a `staged` key,
+/// checked independently of whether any sibling `lint-staged` key is valid.
+pub fn has_staged_key_in_manifest(path: &Path) -> bool {
+    manifest_has_staged_key(path)
+}
+
+/// Inspect `path` for `staged init` using the same parsers and validation rules as runtime
+/// discovery, preserving both `fix` and `check` sides of any named rules.
+pub fn load_for_migration(
+    path: &Path,
+    options: &LoadOptions,
+) -> Result<MigrationSource, ConfigError> {
+    if is_js_config_path(path) {
+        let text = read(path)?;
+        return match parse_javascript_for_migration(path, &text, options) {
+            Some(Ok(rules)) => Ok(MigrationSource::LintStaged(rules)),
+            Some(Err(err)) => Err(err),
+            None => Ok(MigrationSource::DynamicProgram),
+        };
+    }
+    if path.file_name().is_some_and(is_manifest) {
+        return parse_manifest_for_migration(path, options);
+    }
+    parse_file_for_migration(path, options).map(MigrationSource::LintStaged)
+}
 
 #[derive(Debug, Clone)]
 pub enum ConfigError {
@@ -185,6 +391,8 @@ pub struct LoadOptions {
     pub check: bool,
     /// Per-run cache of ancestor `package.json` module types.
     pub package_types: js_text::PackageTypeCache,
+    /// Format-aware sink for config/loader warnings.
+    pub warnings: Arc<WarningSink>,
 }
 
 /// Names the JSON schema for editors.
@@ -387,6 +595,7 @@ mod tests {
             quiet: true,
             check,
             package_types: js_text::PackageTypeCache::default(),
+            warnings: Arc::new(WarningSink::default()),
         }
     }
 

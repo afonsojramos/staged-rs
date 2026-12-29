@@ -177,10 +177,7 @@ impl TaskCallback for ReplaceTextCallback {
             let text = String::from_utf8(bytes).expect("utf8");
             fs::write(f, text.replace(self.from, self.to)).expect("write file");
         }
-        CallbackResult {
-            success: true,
-            output: String::new(),
-        }
+        CallbackResult::ok("")
     }
 }
 
@@ -207,20 +204,15 @@ impl CommandResolver for CallbackResolver {
 
 /// A rule that says that it writes.
 fn writer(pattern: &str, script: &str) -> StaticRule {
-    StaticRule {
-        access: Some(Access::Writes),
-        ..StaticRule::new(pattern, vec![sh_cmd(script)])
-    }
+    StaticRule::new(pattern, vec![sh_cmd(script)]).with_access(Access::Writes)
 }
 
 fn sh_cmd(script: &str) -> CommandSpec {
-    CommandSpec {
-        program: "sh".to_owned(),
-        args: vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
-        append_files: true,
-        cwd: None,
-        title: script.to_owned(),
-    }
+    CommandSpec::new(
+        "sh",
+        vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()],
+    )
+    .with_title(script)
 }
 
 fn make_numbered_lines(count: usize) -> String {
@@ -1513,10 +1505,7 @@ fn hide_all_hides_and_restores_untracked_files_and_handles_collisions() {
                 }
                 fs::write(&self.untracked_abs, "task-generated\n").unwrap();
             }
-            CallbackResult {
-                success: !self.fail,
-                output: String::new(),
-            }
+            CallbackResult::new(!self.fail, "")
         }
     }
 
@@ -1617,10 +1606,7 @@ fn hide_all_preserves_raw_crlf_permissions_and_symlinks_under_filters_and_config
     struct NoopOrFail(bool);
     impl TaskCallback for NoopOrFail {
         fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
-            CallbackResult {
-                success: !self.0,
-                output: String::new(),
-            }
+            CallbackResult::new(!self.0, "")
         }
     }
 
@@ -1699,10 +1685,7 @@ fn hide_refuses_tracked_deletion_obstructed_by_directory_with_ignored_files() {
     struct NoopCb;
     impl TaskCallback for NoopCb {
         fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
 
@@ -1865,10 +1848,7 @@ fn hide_all_detects_post_index_change_hook_collision_without_losing_original() {
                 fs::write(f, text.replace("staged", "FORMATTED")).unwrap();
             }
             fs::write(&self.marker, "ready\n").unwrap();
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
 
@@ -1951,10 +1931,7 @@ fn conflict_patch_ignores_textconv_and_applies_cleanly_including_binary() {
         fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             fs::write(self.repo_root.join("draft.txt"), "task-text\n").unwrap();
             fs::write(self.repo_root.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
 
@@ -2010,10 +1987,7 @@ fn repeated_no_stash_collisions_preserve_each_unique_recovery_patch() {
     impl TaskCallback for WriteDraftCb {
         fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
             fs::write(&self.path, self.content).unwrap();
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
 
@@ -2145,10 +2119,7 @@ fn no_revert_detects_obstructing_parent_file_symlink_and_inaccessible_dir() {
                         .unwrap();
                 }
             }
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
 
@@ -2250,10 +2221,7 @@ fn unix_batched_partial_merge_handles_overlong_prefixed_paths() {
                 let text = fs::read_to_string(f).unwrap();
                 fs::write(f, text.replace("STAGED", "FORMATTED")).unwrap();
             }
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
 

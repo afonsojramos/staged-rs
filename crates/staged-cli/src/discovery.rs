@@ -30,10 +30,11 @@ use staged_core::{
 
 use crate::config::{
     CANDIDATE_FILES, ConfigError, ConfigFile, ConfigRules, Content, LoadOptions, LoadedConfig,
+    RuleFilter,
 };
 use crate::js_config::{Programs, canonicalize_clean, js_path};
 use crate::listing::Listing;
-use crate::reporter;
+use crate::reporter::WarningSink;
 
 /// Resolver for discovered configs.
 pub struct DiscoveredConfigResolver {
@@ -41,6 +42,7 @@ pub struct DiscoveredConfigResolver {
     load: LoadOptions,
     cwd: PathBuf,
     explicit_cwd: bool,
+    filter: RuleFilter,
     listing: Listing,
     programs: Programs,
     /// What can be known without running code of the user, before unstaged changes are hidden.
@@ -71,6 +73,9 @@ struct Scope {
     config: Arc<LoadedConfig>,
     /// Where the commands run, and what globs and `inputs` are relative to.
     dir: PathBuf,
+    /// Repo-relative config directory (`None` at repo root), kept intact for `--only`/`--skip`
+    /// even when only one scope has staged files and display `label` is cleared.
+    rel_dir: Option<String>,
     /// Shown before the names of the rules when there are several configs.
     label: String,
     files: Vec<ScopedFile>,
@@ -100,13 +105,20 @@ fn repo_paths(files: &[&ScopedFile]) -> Vec<String> {
 
 impl DiscoveredConfigResolver {
     /// `explicit_cwd` says that the user passed `--cwd`. All commands then run there.
-    pub fn new(relative: bool, load: LoadOptions, cwd: PathBuf, explicit_cwd: bool) -> Self {
+    pub fn new(
+        relative: bool,
+        load: LoadOptions,
+        cwd: PathBuf,
+        explicit_cwd: bool,
+        filter: RuleFilter,
+    ) -> Self {
         Self {
             relative,
             programs: Programs::new(load.clone()),
             load,
             cwd,
             explicit_cwd,
+            filter,
             listing: Listing::default(),
             plan: OnceLock::new(),
             scopes: OnceLock::new(),
@@ -202,7 +214,7 @@ impl DiscoveredConfigResolver {
                 return Err(unreadable.swap_remove(0));
             }
             for error in &unreadable {
-                warn_about_broken(self.load.quiet, error);
+                warn_about_broken(&self.load.warnings, error);
             }
             // The ones that can be the first one that works, up to the last that matters.
             let certain = usable.iter().position(|config| config.rules().is_some());
@@ -290,7 +302,7 @@ impl DiscoveredConfigResolver {
             if !found.own.is_empty() && !usable.iter().any(works) {
                 return Err(error);
             }
-            warn_about_broken(self.load.quiet, &error);
+            warn_about_broken(&self.load.warnings, &error);
         }
 
         let is_open = match &usable[..] {
@@ -347,13 +359,18 @@ impl DiscoveredConfigResolver {
             if files.is_empty() {
                 continue;
             }
-            let label = match relative_slash_path(found.config.dir(), &places.root).as_str() {
-                "." => String::new(),
-                directory => format!("{directory}: "),
+            let rel_dir = match relative_slash_path(found.config.dir(), &places.root).as_str() {
+                "." => None,
+                directory => Some(directory.to_owned()),
+            };
+            let label = match &rel_dir {
+                None => String::new(),
+                Some(directory) => format!("{directory}: "),
             };
             scopes.push(Scope {
                 config,
                 dir,
+                rel_dir,
                 label,
                 files,
             });
@@ -388,11 +405,10 @@ impl DiscoveredConfigResolver {
     }
 }
 
-fn warn_about_broken(quiet: bool, error: &ConfigError) {
-    reporter::warn(
-        quiet,
-        format_args!("⚠ Ignoring a config that does not work: {error}"),
-    );
+fn warn_about_broken(warnings: &WarningSink, error: &ConfigError) {
+    warnings.emit(format_args!(
+        "⚠ Ignoring a config that does not work: {error}"
+    ));
 }
 
 /// The directories of a run.
@@ -454,7 +470,7 @@ impl CommandResolver for DiscoveredConfigResolver {
         let mut tasks = Vec::new();
         for scope in self.scopes(ctx).map_err(ResolveError::Custom)? {
             for warning in &scope.config.warnings {
-                reporter::warn(self.load.quiet, warning);
+                self.load.warnings.emit(warning);
             }
             let mut push = |mut task: ResolvedTask| {
                 task.label.insert_str(0, &scope.label);
@@ -463,6 +479,9 @@ impl CommandResolver for DiscoveredConfigResolver {
             match &scope.config.rules {
                 ConfigRules::Static(static_rules) => {
                     for rule in &static_rules.rules {
+                        if !self.filter.matches(scope.rel_dir.as_deref(), &rule.label) {
+                            continue;
+                        }
                         let matched = scope.matching(&rule.files)?;
                         if matched.is_empty() || rule.steps.is_empty() {
                             continue;
@@ -479,6 +498,9 @@ impl CommandResolver for DiscoveredConfigResolver {
                 }
                 ConfigRules::Js(js) => {
                     for (index, rule) in js.rules.iter().enumerate() {
+                        if !self.filter.matches(scope.rel_dir.as_deref(), &rule.label) {
+                            continue;
+                        }
                         let matched = scope.matching(&rule.patterns())?;
                         if matched.is_empty() {
                             continue;
@@ -637,13 +659,10 @@ impl<'a> Finder<'a> {
             return Some(dir.to_path_buf());
         }
         if !is_trusted(&file, root) {
-            reporter::warn(
-                self.options.quiet,
-                format_args!(
-                    "⚠ Ignoring {}, because it belongs to another user.",
-                    file.display()
-                ),
-            );
+            self.options.warnings.emit(format_args!(
+                "⚠ Ignoring {}, because it belongs to another user.",
+                file.display()
+            ));
         }
         None
     }

@@ -41,7 +41,9 @@ cargo install --path crates/staged-cli
 - **Static formats (read without Node.js)**: `.stagedrc.{json,toml,yaml,yml}`, `staged.{json,toml,yaml,yml}`, `.stagedrc`, `.lintstagedrc.{json,yaml,yml}`, `.lintstagedrc`, `package.json`, `package.yaml`, `package.yml`.
 - **Dynamic formats (read with Node.js only when the config has code, such as an import or a function that uses the names of the files)**: `.stagedrc.{mjs,mts,js,ts,cjs,cts}`, `staged.config.*`, `.lintstagedrc.{mjs,mts,js,ts,cjs,cts}`, `lint-staged.config.*`.
 
-Pass `-c, --config <PATH>` to load one explicit config file instead of auto-discovering.
+Pass `-c, --config <PATH>` to load one explicit config file instead of auto-discovering, or run `staged init` to migrate an existing static `lint-staged` config or generate `staged.json` from detected tools.
+
+For PR CI runs, combine `--check --diff-base` with `--format github` or `--format json`, and filter rules with `--only` or `--skip`.
 
 ### Example configs
 

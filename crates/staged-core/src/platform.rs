@@ -251,6 +251,8 @@ pub(crate) mod windows {
             len: u32,
         ) -> i32;
         fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+        fn GetModuleHandleW(module_name: *const u16) -> isize;
+        fn GetProcAddress(module: isize, proc_name: *const u8) -> *const core::ffi::c_void;
         fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
         fn Thread32First(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
         fn Thread32Next(snapshot: isize, entry: *mut ThreadEntry32) -> i32;
@@ -370,7 +372,66 @@ pub(crate) mod windows {
         }
     }
 
+    type NtResumeProcessFn = unsafe extern "system" fn(isize) -> i32;
+
+    fn nt_resume_process() -> Option<NtResumeProcessFn> {
+        use std::sync::OnceLock;
+        static FN: OnceLock<Option<NtResumeProcessFn>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            const NTDLL_W: [u16; 10] = [
+                b'n' as u16,
+                b't' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                b'.' as u16,
+                b'd' as u16,
+                b'l' as u16,
+                b'l' as u16,
+                0,
+            ];
+            // SAFETY: `ntdll.dll` stays loaded for the lifetime of every Windows user-mode
+            // process, and `NtResumeProcess` has the `extern "system" fn(HANDLE) -> NTSTATUS`
+            // signature. If absent, callers fall back to `CreateToolhelp32Snapshot`.
+            unsafe {
+                let module = GetModuleHandleW(NTDLL_W.as_ptr());
+                if module == 0 {
+                    return None;
+                }
+                let addr = GetProcAddress(module, b"NtResumeProcess\0".as_ptr());
+                if addr.is_null() {
+                    return None;
+                }
+                Some(std::mem::transmute::<
+                    *const core::ffi::c_void,
+                    NtResumeProcessFn,
+                >(addr))
+            }
+        })
+    }
+
     pub(crate) fn resume_process(child: &mut Child) -> io::Result<()> {
+        resume_process_with(child, nt_resume_process())
+    }
+
+    pub(super) fn resume_process_with(
+        child: &mut Child,
+        nt_resume: Option<NtResumeProcessFn>,
+    ) -> io::Result<()> {
+        // Fast O(1) resume via `NtResumeProcess` instead of snapshotting every thread on the
+        // system with `CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)` on every child spawn.
+        if let Some(nt_resume) = nt_resume {
+            // SAFETY: `child.as_raw_handle()` is an owned process handle created by
+            // `CreateProcessW` with `PROCESS_ALL_ACCESS` (including `PROCESS_SUSPEND_RESUME`).
+            let status = unsafe { nt_resume(child.as_raw_handle() as isize) };
+            if status >= 0 {
+                return Ok(());
+            }
+        }
+        resume_process_toolhelp(child)
+    }
+
+    fn resume_process_toolhelp(child: &mut Child) -> io::Result<()> {
         const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
         const THREAD_SUSPEND_RESUME: u32 = 0x0002;
         const INVALID_HANDLE_VALUE: isize = -1;
@@ -458,5 +519,60 @@ pub(crate) fn terminate_process_tree(child: &mut Child) {
     #[cfg(not(unix))]
     {
         let _ = child.kill();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_resume_tests {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::windows;
+
+    unsafe extern "system" fn failing_nt_resume(_handle: isize) -> i32 {
+        // STATUS_ACCESS_DENIED (0xC0000022 as signed i32)
+        -1_073_741_790
+    }
+
+    fn spawn_suspended_cmd() -> std::process::Child {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        windows::configure_process_group(&mut cmd, false);
+        cmd.spawn().expect("spawn suspended cmd")
+    }
+
+    fn wait_with_timeout(child: &mut std::process::Child, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                assert!(status.success(), "child failed: {status}");
+                return;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("child remained suspended beyond {timeout:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn resume_process_falls_back_to_toolhelp_when_symbol_absent_or_negative_status() {
+        // 1. Missing symbol path (`None`) falls back to `CreateToolhelp32Snapshot`.
+        let mut child_none = spawn_suspended_cmd();
+        let _job_none = windows::attach_job(&child_none).expect("attach job");
+        windows::resume_process_with(&mut child_none, None).expect("toolhelp fallback on None");
+        wait_with_timeout(&mut child_none, Duration::from_secs(10));
+
+        // 2. Negative NTSTATUS path falls back to `CreateToolhelp32Snapshot`.
+        let mut child_err = spawn_suspended_cmd();
+        let _job_err = windows::attach_job(&child_err).expect("attach job");
+        windows::resume_process_with(&mut child_err, Some(failing_nt_resume))
+            .expect("toolhelp fallback on negative NTSTATUS");
+        wait_with_timeout(&mut child_err, Duration::from_secs(10));
     }
 }

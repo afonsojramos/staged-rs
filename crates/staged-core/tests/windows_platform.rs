@@ -329,10 +329,7 @@ fn windows_batched_partial_merge_handles_short_and_overlong_prefixed_paths() {
                 let text = fs::read_to_string(f).expect("read file");
                 fs::write(f, text.replace("STAGED", "FORMATTED")).expect("write file");
             }
-            CallbackResult {
-                success: true,
-                output: String::new(),
-            }
+            CallbackResult::ok("")
         }
     }
     struct DeepResolver;
@@ -459,4 +456,32 @@ fn windows_batched_partial_merge_handles_short_and_overlong_prefixed_paths() {
             "FORMATTED\nline2\nline3\nline4\nUNSTAGED\n"
         );
     }
+}
+
+#[test]
+fn windows_process_tree_resumes_repeated_spawns_cleanly() {
+    use std::time::Duration;
+
+    use staged_core::{ProcessOutput, ProcessTree};
+
+    let started = Instant::now();
+    for iter in 0..20 {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "exit", "0"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let tree = ProcessTree::spawn(&mut cmd).expect("spawn cmd inside Job Object");
+        match tree
+            .collect_output(None, None, |elapsed| elapsed > Duration::from_secs(10))
+            .expect("collect output")
+        {
+            ProcessOutput::Exited(output) => assert!(output.status.success(), "{output:?}"),
+            other => panic!("iteration {iter} timed out or failed to resume: {other:?}"),
+        }
+    }
+    eprintln!(
+        "windows ProcessTree spawn+attach+resume x20 elapsed: {:?}",
+        started.elapsed()
+    );
 }

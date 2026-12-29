@@ -82,7 +82,13 @@ The release binary (`target/release/staged`) is ~3.5 MB on Linux x86_64.
 
 ### Add a config and run
 
-Create `staged.json` (with editor validation via [`schema.json`](schema.json)):
+Generate `staged.json` from an existing `lint-staged` config or detected project tools (`oxfmt`, `oxlint`, `biome`, `prettier`, `eslint`, `typescript`, `cargo`):
+
+```sh
+staged init
+```
+
+Or create `staged.json` directly (with editor validation via [`schema.json`](schema.json)):
 
 ```json
 {
@@ -108,10 +114,10 @@ To run before every commit, invoke `staged` from your `pre-commit` hook:
 staged # with npm: node_modules/.bin/staged
 ```
 
-To run the `check` side of the same rules in CI:
+To run the `check` side of the same rules on pull requests in CI (auto-detecting `GITHUB_BASE_REF`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, or `origin/HEAD` and emitting GitHub Actions check annotations):
 
 ```sh
-staged --check --diff "origin/main...HEAD"
+staged --check --diff-base --format github
 ```
 
 ## Benchmarks
@@ -360,12 +366,20 @@ There are three differences:
 
 ## CLI reference
 
+### Subcommands
+
+| Command | Description |
+| --- | --- |
+| `staged init` | Generate `staged.json` by migrating an existing static `lint-staged` config (inferring `fix`/`check` pairs) or detecting installed tools (`--dry-run`, `--force`, `--from-tools`, `--dir <PATH>`). |
+
+### Flags
+
 | Flag | Description |
 | --- | --- |
 | `-c, --config <PATH>` | Load an explicit JSON, YAML, TOML, JS, or TS config file. `-` reads a JSON object from stdin, up to the end of its last line. |
 | `--cwd <DIR>` | Only check files in `<DIR>`, run all commands there, and make globs relative to it. |
 | `--repo-root <DIR>` | Override Git repository root detection. |
-| `-a, --all` | Run tasks on all Git-tracked files instead of only staged files (conflicts with `--diff`). Implies `--no-stash` and `--allow-empty`. See [the differences to `lint-staged`](#lint-staged-configs) for files with unstaged changes. |
+| `-a, --all` | Run tasks on all Git-tracked files instead of only staged files (conflicts with `--diff` and `--diff-base`). Implies `--no-stash` and `--allow-empty`. See [the differences to `lint-staged`](#lint-staged-configs) for files with unstaged changes. |
 | `--allow-empty` | Allow tasks to revert all staged changes without failing. |
 | `--color` / `--no-color` | Force or disable ANSI colors in reporter and child task output. |
 | `-p, --concurrent <N\|BOOL>` | Concurrency limit (positive integer, `true`, or `false` for serial). Alias: `--concurrency`. |
@@ -377,7 +391,11 @@ There are three differences:
 | `--continue-on-error` | Run all tasks to completion before rolling back on failure. |
 | `-d, --debug` | Print per-phase and per-command timing trace. |
 | `--diff <RANGE>` | Run on files from `git diff <RANGE>` (for example `origin/main...HEAD`). Implies `--no-stash`. See [the differences to `lint-staged`](#lint-staged-configs) for files with unstaged changes. |
-| `--diff-filter <FILTER>` | Override `git diff --diff-filter=ACMR` in staged or `--diff` mode. With `D`, tasks also get the names of deleted files. |
+| `--diff-base [REF]` | Diff against a merge base (`<merge-base>..HEAD`) for CI/PR checks. Auto-detects `GITHUB_BASE_REF`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, `origin/HEAD`, or common default branches when `<REF>` is omitted. Implies `--no-stash`. |
+| `--diff-filter <FILTER>` | Override `git diff --diff-filter=ACMR` in staged, `--diff`, or `--diff-base` mode. With `D`, tasks also get the names of deleted files. |
+| `--only <RULE>` | Run only rules matching `<RULE>` (exact label or monorepo rule name; repeatable or comma-separated). |
+| `--skip <RULE>` | Skip rules matching `<RULE>` (exact label or monorepo rule name; repeatable or comma-separated). |
+| `--format <FORMAT>` | Output format: `text` (default, stderr with live TTY progress), `json` (single structured JSON report on stdout), or `github` (GitHub Actions `::group::` logs and `::error`/`::warning` annotations on stdout). |
 | `--fail-on-changes` | Exit with code `1` if tasks modify tracked files. As in `lint-staged`, a change that a task stages itself does not count. |
 | `--hide-partially-staged` / `--no-hide-partially-staged` | Hide unstaged hunks of partially staged files before running tasks (default: enabled). |
 | `--hide-unstaged` | Hide all unstaged tracked changes before running tasks. |

@@ -112,6 +112,13 @@ impl<'a> ResolveContext<'a> {
         }
     }
 
+    /// Set a custom command-line argument budget for testing or host interpolation.
+    #[must_use]
+    pub fn with_max_arg_length(mut self, max_arg_length: usize) -> Self {
+        self.max_arg_length = max_arg_length;
+        self
+    }
+
     /// Staged files that `patterns` match, relative to `cwd`.
     pub fn matching_files(
         &self,
@@ -171,6 +178,16 @@ impl FilePatterns {
             .any(|pattern| pattern.starts_with("../"))
     }
 
+    /// Inclusion globs in declaration order.
+    pub fn include(&self) -> &[String] {
+        &self.include
+    }
+
+    /// Exclusion globs (without their leading `!`) in declaration order.
+    pub fn exclude(&self) -> &[String] {
+        &self.exclude
+    }
+
     pub fn compile(&self) -> Result<CompiledPatterns, ResolveError> {
         let compile = |patterns: &[String]| {
             patterns
@@ -215,6 +232,7 @@ impl CompiledPatterns {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CommandSpec {
     /// Executable program name or path.
     pub program: String,
@@ -246,6 +264,27 @@ impl CommandSpec {
         }
     }
 
+    /// Control whether matched file paths are appended to this command.
+    #[must_use]
+    pub fn with_append_files(mut self, append_files: bool) -> Self {
+        self.append_files = append_files;
+        self
+    }
+
+    /// Run this command in `cwd` instead of `RunOptions::cwd`.
+    #[must_use]
+    pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    /// Override the display title reported in lifecycle events.
+    #[must_use]
+    pub fn with_title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
     /// Parse a command string (such as `"vp check --fix"` or `"eslint --max-warnings=0"`) into a
     /// `CommandSpec` matching `lint-staged` 17's word splitting: JavaScript whitespace separates
     /// tokens, matching `'` or `"` quotes group characters (including whitespace) and are stripped,
@@ -268,10 +307,28 @@ impl CommandSpec {
 
 /// Outcome of a [`TaskCallback`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CallbackResult {
     pub success: bool,
     /// Output to report for the step, like a command's captured output.
     pub output: String,
+}
+
+impl CallbackResult {
+    pub fn new(success: bool, output: impl Into<String>) -> Self {
+        Self {
+            success,
+            output: output.into(),
+        }
+    }
+
+    pub fn ok(output: impl Into<String>) -> Self {
+        Self::new(true, output)
+    }
+
+    pub fn failed(output: impl Into<String>) -> Self {
+        Self::new(false, output)
+    }
 }
 
 /// A task step that the host runs itself instead of spawning a process, such as a JavaScript
@@ -284,8 +341,18 @@ pub trait TaskCallback: Send + Sync {
     fn run(&self, files: &[String], cancel: &CancelToken) -> CallbackResult;
 }
 
+impl<F> TaskCallback for F
+where
+    F: Fn(&[String], &CancelToken) -> CallbackResult + Send + Sync,
+{
+    fn run(&self, files: &[String], cancel: &CancelToken) -> CallbackResult {
+        self(files, cancel)
+    }
+}
+
 /// One action in a task step.
 #[derive(Clone)]
+#[non_exhaustive]
 pub enum TaskAction {
     Command(CommandSpec),
     Callback {
@@ -298,6 +365,30 @@ pub enum TaskAction {
 }
 
 impl TaskAction {
+    pub fn command(spec: CommandSpec) -> Self {
+        Self::Command(spec)
+    }
+
+    pub fn callback(title: impl Into<String>, callback: Arc<dyn TaskCallback>) -> Self {
+        Self::Callback {
+            title: title.into(),
+            callback,
+            cwd: None,
+        }
+    }
+
+    pub fn callback_in(
+        title: impl Into<String>,
+        cwd: impl Into<PathBuf>,
+        callback: Arc<dyn TaskCallback>,
+    ) -> Self {
+        Self::Callback {
+            title: title.into(),
+            callback,
+            cwd: Some(cwd.into()),
+        }
+    }
+
     pub fn title(&self) -> &str {
         match self {
             Self::Command(spec) => &spec.title,
@@ -327,6 +418,7 @@ impl From<CommandSpec> for TaskAction {
 
 /// One task, in declaration order.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ResolvedTask {
     pub label: String,
     /// Steps run in order. The actions inside one step run in parallel, like a nested array in a
@@ -361,6 +453,13 @@ impl ResolvedTask {
             files,
             inputs: None,
         }
+    }
+
+    /// Attach declared [`Inputs`] for cache-key hashing on read-only tasks.
+    #[must_use]
+    pub fn with_inputs(mut self, inputs: Inputs) -> Self {
+        self.inputs = Some(inputs);
+        self
     }
 
     /// The inputs of a task that can be skipped because of them. A task that writes can change
@@ -429,8 +528,49 @@ pub trait CommandResolver: Send + Sync {
     }
 }
 
+/// Adapter turning a closure into a [`CommandResolver`]. Pure by default; call
+/// [`Self::impure`] if the closure executes user code that may inspect or mutate the worktree.
+pub struct FnResolver<F> {
+    resolve: F,
+    pure: bool,
+}
+
+impl<F> FnResolver<F> {
+    /// Mark this resolver as impure so unstaged changes are backed up and hidden before it runs.
+    #[must_use]
+    pub fn impure(mut self) -> Self {
+        self.pure = false;
+        self
+    }
+}
+
+impl<F> CommandResolver for FnResolver<F>
+where
+    F: Fn(&ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> + Send + Sync,
+{
+    fn is_pure(&self) -> bool {
+        self.pure
+    }
+
+    fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+        (self.resolve)(ctx)
+    }
+}
+
+/// Create a [`CommandResolver`] from a closure.
+pub fn resolver_fn<F>(resolve: F) -> FnResolver<F>
+where
+    F: Fn(&ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> + Send + Sync,
+{
+    FnResolver {
+        resolve,
+        pure: true,
+    }
+}
+
 /// A rule whose commands are known up front.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct StaticRule {
     pub label: String,
     pub files: FilePatterns,
@@ -460,6 +600,47 @@ impl StaticRule {
         }
     }
 
+    /// Construct a named rule with explicit file patterns, steps, access mode, and inputs.
+    pub fn named(
+        label: impl Into<String>,
+        files: FilePatterns,
+        steps: Vec<Vec<CommandSpec>>,
+        access: Access,
+        inputs: Vec<String>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            files,
+            steps,
+            access: Some(access),
+            inputs,
+        }
+    }
+
+    #[must_use]
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    #[must_use]
+    pub fn with_files(mut self, files: FilePatterns) -> Self {
+        self.files = files;
+        self
+    }
+
+    #[must_use]
+    pub fn with_access(mut self, access: Access) -> Self {
+        self.access = Some(access);
+        self
+    }
+
+    #[must_use]
+    pub fn with_inputs(mut self, inputs: Vec<String>) -> Self {
+        self.inputs = inputs;
+        self
+    }
+
     /// The task of this rule for `files`. Its inputs are relative to `dir`.
     pub fn task(
         &self,
@@ -485,6 +666,7 @@ impl StaticRule {
 
 /// Built-in resolver for rules that need no host code.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct StaticRules {
     pub rules: Vec<StaticRule>,
 }

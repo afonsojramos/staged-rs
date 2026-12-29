@@ -377,6 +377,7 @@ mod tests {
                 quiet: true,
                 check: false,
                 package_types: crate::js_text::PackageTypeCache::default(),
+                warnings: Arc::new(crate::reporter::WarningSink::default()),
             };
             let ours = list(&self.0, &dir, &options, &AtomicBool::new(false))
                 .unwrap()

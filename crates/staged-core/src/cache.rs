@@ -123,6 +123,7 @@ impl RepoListing {
 
 /// Which tasks a run may skip because they already passed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CacheMode {
     /// None. A failure forgets every earlier pass.
     Off,

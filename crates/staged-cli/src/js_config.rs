@@ -16,10 +16,10 @@ use staged_core::{
 };
 
 use crate::config::{
-    ConfigError, ConfigRules, GIT_ADD_WARNING, LoadOptions, LoadedConfig, RawJsConfig,
+    ConfigError, ConfigRules, GIT_ADD_WARNING, LoadOptions, LoadedConfig, RawJsConfig, RuleFilter,
     ValidatedJsAction, ValidatedJsRule, validate_raw_js_config,
 };
-use crate::reporter;
+use crate::reporter::WarningSink;
 
 /// File extensions evaluated via the on-demand Node.js bridge.
 pub fn is_js_config_path(path: &Path) -> bool {
@@ -488,6 +488,7 @@ struct Node {
     stderr: Mutex<Option<JoinHandle<()>>>,
     cancel: CancelToken,
     quiet: bool,
+    warnings: Arc<WarningSink>,
 }
 
 /// TypeScript stripping support recorded when starting the shared Node.js process.
@@ -595,6 +596,7 @@ impl Node {
             is_kept: true,
         }));
         let printed_by_node = Arc::clone(&printed);
+        let warnings_for_stderr = Arc::clone(&options.warnings);
         let stderr = thread::spawn(move || {
             const KEPT: usize = 64 * 1024;
             let mut buffer = [0u8; 4096];
@@ -604,7 +606,8 @@ impl Node {
                     let rest = KEPT.saturating_sub(printed.text.len()).min(read);
                     printed.text.extend_from_slice(&buffer[..rest]);
                 } else {
-                    let _ = std::io::stderr().lock().write_all(&buffer[..read]);
+                    drop(printed);
+                    warnings_for_stderr.emit_raw_node_stderr(&buffer[..read]);
                 }
             }
         });
@@ -643,6 +646,7 @@ impl Node {
                 stderr: Mutex::new(Some(stderr)),
                 cancel: options.cancel.clone(),
                 quiet: options.quiet,
+                warnings: Arc::clone(&options.warnings),
             }),
             ts_support,
         ))
@@ -681,10 +685,12 @@ impl Node {
             })
             .collect();
         if !self.quiet {
-            let mut printed = lock(&self.printed);
-            printed.is_kept = false;
-            let text = std::mem::take(&mut printed.text);
-            let _ = std::io::stderr().lock().write_all(&text);
+            let text = {
+                let mut printed = lock(&self.printed);
+                printed.is_kept = false;
+                std::mem::take(&mut printed.text)
+            };
+            self.warnings.emit_raw_node_stderr(&text);
         }
         responses
             .into_iter()
@@ -740,10 +746,8 @@ impl Node {
                 return Err("cancelled".to_owned());
             }
             if !has_told && started.elapsed() > Duration::from_secs(2) {
-                reporter::warn(
-                    self.quiet,
-                    "Waiting for code of a JavaScript config that still runs...",
-                );
+                self.warnings
+                    .emit("Waiting for code of a JavaScript config that still runs...");
                 has_told = true;
             }
             thread::sleep(
@@ -1039,7 +1043,7 @@ impl LoadedJsConfig {
                 .flatten()
                 .any(|action| action.command.contains("git add"));
             if has_git_add && !self.warned_git_add.swap(true, Ordering::AcqRel) {
-                reporter::warn(self.node.quiet, GIT_ADD_WARNING);
+                self.node.warnings.emit(GIT_ADD_WARNING);
             }
             resp.steps
                 .into_iter()
@@ -1098,10 +1102,7 @@ struct JsTaskCallback {
 impl TaskCallback for JsTaskCallback {
     fn run(&self, files: &[String], cancel: &CancelToken) -> CallbackResult {
         if cancel.is_cancelled() {
-            return CallbackResult {
-                success: false,
-                output: "cancelled".to_owned(),
-            };
+            return CallbackResult::failed("cancelled");
         }
         let normalized: Vec<String> = files
             .iter()
@@ -1123,18 +1124,11 @@ impl TaskCallback for JsTaskCallback {
                     files: &normalized,
                 });
         match res {
-            Ok(resp) if resp.ok => CallbackResult {
-                success: resp.success,
-                output: resp.output,
-            },
-            Ok(resp) => CallbackResult {
-                success: false,
-                output: resp.error.unwrap_or_else(|| "JS task failed".to_owned()),
-            },
-            Err(err) => CallbackResult {
-                success: false,
-                output: err,
-            },
+            Ok(resp) if resp.ok => CallbackResult::new(resp.success, resp.output),
+            Ok(resp) => {
+                CallbackResult::failed(resp.error.unwrap_or_else(|| "JS task failed".to_owned()))
+            }
+            Err(err) => CallbackResult::failed(err),
         }
     }
 }
@@ -1143,15 +1137,17 @@ impl TaskCallback for JsTaskCallback {
 pub struct ExplicitProgramResolver {
     path: PathBuf,
     relative: bool,
+    filter: RuleFilter,
     programs: Programs,
     config: OnceLock<LoadedConfig>,
 }
 
 impl ExplicitProgramResolver {
-    pub fn new(path: PathBuf, relative: bool, options: LoadOptions) -> Self {
+    pub fn new(path: PathBuf, relative: bool, options: LoadOptions, filter: RuleFilter) -> Self {
         Self {
             path,
             relative,
+            filter,
             programs: Programs::new(options),
             config: OnceLock::new(),
         }
@@ -1163,7 +1159,7 @@ impl ExplicitProgramResolver {
             self.programs.end();
         }
         for warning in &config.warnings {
-            reporter::warn(self.programs.options.quiet, warning);
+            self.programs.options.warnings.emit(warning);
         }
         Ok(config)
     }
@@ -1194,6 +1190,9 @@ impl CommandResolver for ExplicitProgramResolver {
         };
         let mut tasks = Vec::new();
         for (index, rule) in js.rules.iter().enumerate() {
+            if !self.filter.matches(None, &rule.label) {
+                continue;
+            }
             let matched = ctx.matching_files(&rule.patterns())?;
             if matched.is_empty() {
                 continue;
@@ -1348,6 +1347,7 @@ export default {
             quiet: true,
             check: false,
             package_types: crate::js_text::PackageTypeCache::default(),
+            warnings: Arc::new(WarningSink::default()),
         };
         let (node, _) = Node::start(&cfg, false, false, &options).expect("start node");
         let loaded = node

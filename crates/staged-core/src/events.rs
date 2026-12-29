@@ -168,6 +168,15 @@ pub trait EventSink: Send + Sync {
     fn on_event(&self, event: Event<'_>);
 }
 
+impl<F> EventSink for F
+where
+    F: Fn(Event<'_>) + Send + Sync,
+{
+    fn on_event(&self, event: Event<'_>) {
+        self(event);
+    }
+}
+
 /// Event sink that ignores all events.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopEventSink;

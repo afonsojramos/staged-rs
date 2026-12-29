@@ -7,10 +7,19 @@ macro_rules! say {
     }};
 }
 
+/// Like `println!`, but ignores write errors (for example `EPIPE` when piped to `head`).
+macro_rules! say_out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
 mod braces;
 mod config;
 mod discovery;
 mod git;
+mod init;
 mod js_config;
 mod js_text;
 mod listing;
@@ -61,17 +70,18 @@ mod signals {
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
-use clap::{Args, Parser};
+use clap::{Args, Parser, Subcommand};
 use staged_core::{
     BackupMode, CacheMode, CancelToken, ChangePolicy, CommandResolver, FileSelection, HideMode,
     RunOptions, RunStatus, StaticRules,
 };
 
-use crate::config::{LoadOptions, load_explicit_config};
+use crate::config::{LoadOptions, RuleFilter, load_explicit_config};
 use crate::discovery::DiscoveredConfigResolver;
 use crate::js_config::ExplicitProgramResolver;
-use crate::reporter::{ColorMode, ReporterOptions, TerminalReporter};
+use crate::reporter::{ColorMode, OutputFormat, Reporter, ReporterOptions, WarningSink};
 
 enum CliResolver {
     Static(StaticRules),
@@ -116,6 +126,12 @@ fn parse_concurrent(raw: &str) -> Result<ConcurrentArg, String> {
     }
 }
 
+#[derive(Debug, Subcommand)]
+enum SubCommand {
+    /// Generate a `staged.json` by migrating an existing `lint-staged` config or detecting tools.
+    Init(init::InitArgs),
+}
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 #[command(
@@ -126,6 +142,8 @@ fn parse_concurrent(raw: &str) -> Result<ConcurrentArg, String> {
     args_override_self = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<SubCommand>,
     /// Path to a JSON, YAML, TOML, JS, or TS staged config file, or `-` to read JSON from stdin.
     #[arg(short = 'c', long = "config")]
     config: Option<PathBuf>,
@@ -214,12 +232,34 @@ struct Cli {
 
     /// Override the default staged file lookup with a `git diff` range (e.g. `origin/main...HEAD`).
     /// Implies `--no-stash`.
-    #[arg(long = "diff")]
+    #[arg(long = "diff", conflicts_with = "diff_base")]
     diff: Option<String>,
+
+    /// Diff against a merge base (`<base>...HEAD`) for CI/PR checks. Auto-detects the base ref
+    /// from `GITHUB_BASE_REF`, `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, `origin/HEAD`, or common
+    /// default branches when no ref is given. Implies `--no-stash`.
+    #[arg(
+        long = "diff-base",
+        value_name = "REF",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["all", "diff"]
+    )]
+    diff_base: Option<String>,
 
     /// Override the default `--diff-filter=ACMR` for `git diff` (staged or `--diff` mode).
     #[arg(long = "diff-filter")]
     diff_filter: Option<String>,
+
+    /// Run only rules matching these names or glob keys (repeatable or comma-separated outside
+    /// `{...}` / `(...)` / `[...]`).
+    #[arg(long = "only", value_name = "RULE", action = clap::ArgAction::Append)]
+    only: Vec<String>,
+
+    /// Skip rules matching these names or glob keys (repeatable or comma-separated outside
+    /// `{...}` / `(...)` / `[...]`).
+    #[arg(long = "skip", value_name = "RULE", action = clap::ArgAction::Append)]
+    skip: Vec<String>,
 
     /// Fail with exit code 1 if any task changes a tracked file.
     #[arg(long = "fail-on-changes", overrides_with = "no_fail_on_changes")]
@@ -275,6 +315,10 @@ struct Cli {
     #[arg(short = 'v', long = "verbose", overrides_with = "no_verbose")]
     verbose: bool,
 
+    /// Output format (`text`, `json`, or `github`).
+    #[arg(long = "format", value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
     /// Maximum command-line length (bytes) before chunking file arguments.
     #[arg(long = "max-arg-length")]
     max_arg_length: Option<usize>,
@@ -314,8 +358,166 @@ struct Negated {
     no_verbose: bool,
 }
 
+/// Inspect raw CLI arguments before clap exits on a parse error so `--format json` invocations
+/// still emit a structured JSON error report on stdout with empty stderr.
+fn raw_args_request_json() -> (bool, &'static str) {
+    let mut format_is_json = false;
+    let mut mode = "run";
+    let mut args = std::env::args_os().skip(1).peekable();
+    while let Some(arg) = args.next() {
+        let s = arg.to_string_lossy();
+        if s == "--" {
+            break;
+        }
+        if s == "init" {
+            mode = "init";
+        } else if s == "--clear-cache" && mode == "run" {
+            mode = "clear-cache";
+        } else if (s == "--dry-run" || s == "--explain") && mode == "run" {
+            mode = "dry-run";
+        } else if let Some(val) = s.strip_prefix("--format=") {
+            format_is_json = val.eq_ignore_ascii_case("json");
+        } else if s == "--format"
+            && let Some(next) = args.peek()
+        {
+            format_is_json = next.to_string_lossy().eq_ignore_ascii_case("json");
+        }
+    }
+    (format_is_json, mode)
+}
+
+/// Parent flags that apply only to task runs and must be rejected when invoking `staged init`.
+fn incompatible_init_flag(cli: &Cli) -> Option<&'static str> {
+    if cli.config.is_some() {
+        Some("--config")
+    } else if cli.repo_root.is_some() {
+        Some("--repo-root")
+    } else if cli.all || cli.negated.no_all {
+        Some("--all")
+    } else if cli.allow_empty || cli.negated.no_allow_empty {
+        Some("--allow-empty")
+    } else if cli.color {
+        Some("--color")
+    } else if cli.no_color {
+        Some("--no-color")
+    } else if cli.concurrent.is_some() {
+        Some("--concurrent")
+    } else if cli.no_concurrent {
+        Some("--no-concurrent")
+    } else if cli.check || cli.negated.no_check {
+        Some("--check")
+    } else if cli.cache {
+        Some("--cache")
+    } else if cli.no_cache {
+        Some("--no-cache")
+    } else if cli.clear_cache {
+        Some("--clear-cache")
+    } else if cli.continue_on_error || cli.negated.no_continue_on_error {
+        Some("--continue-on-error")
+    } else if cli.debug || cli.negated.no_debug {
+        Some("--debug")
+    } else if cli.diff.is_some() {
+        Some("--diff")
+    } else if cli.diff_base.is_some() {
+        Some("--diff-base")
+    } else if cli.diff_filter.is_some() {
+        Some("--diff-filter")
+    } else if !cli.only.is_empty() {
+        Some("--only")
+    } else if !cli.skip.is_empty() {
+        Some("--skip")
+    } else if cli.fail_on_changes || cli.negated.no_fail_on_changes {
+        Some("--fail-on-changes")
+    } else if cli.hide_partially_staged {
+        Some("--hide-partially-staged")
+    } else if cli.no_hide_partially_staged {
+        Some("--no-hide-partially-staged")
+    } else if cli.hide_unstaged || cli.negated.no_hide_unstaged {
+        Some("--hide-unstaged")
+    } else if cli.hide_all || cli.negated.no_hide_all {
+        Some("--hide-all")
+    } else if cli.stash {
+        Some("--stash")
+    } else if cli.no_stash {
+        Some("--no-stash")
+    } else if cli.relative || cli.negated.no_relative {
+        Some("--relative")
+    } else if cli.revert {
+        Some("--revert")
+    } else if cli.no_revert {
+        Some("--no-revert")
+    } else if cli.verbose || cli.negated.no_verbose {
+        Some("--verbose")
+    } else if cli.max_arg_length.is_some() {
+        Some("--max-arg-length")
+    } else {
+        None
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => {
+            if !err.use_stderr() {
+                err.exit();
+            }
+            let (wants_json, raw_mode) = raw_args_request_json();
+            if wants_json {
+                reporter::emit_error(
+                    OutputFormat::Json,
+                    raw_mode,
+                    err.to_string().trim(),
+                    &WarningSink::default(),
+                );
+                return ExitCode::from(2);
+            }
+            err.exit();
+        }
+    };
+    let warnings = Arc::new(WarningSink::new(cli.format, cli.quiet));
+    if let Some(SubCommand::Init(args)) = &cli.command {
+        if let Some(flag) = incompatible_init_flag(&cli) {
+            reporter::emit_error(
+                cli.format,
+                "init",
+                &format!("flag `{flag}` cannot be used with `staged init`"),
+                &warnings,
+            );
+            return ExitCode::from(2);
+        }
+        return init::run(
+            args,
+            cli.cwd.as_deref(),
+            cli.dry_run,
+            cli.quiet,
+            cli.format,
+            &warnings,
+        );
+    }
+    let mode = if cli.clear_cache {
+        "clear-cache"
+    } else if cli.dry_run {
+        "dry-run"
+    } else {
+        "run"
+    };
+
+    let only = match RuleFilter::parse_list(&cli.only) {
+        Ok(list) => list,
+        Err(err) => {
+            reporter::emit_error(cli.format, mode, &err, &warnings);
+            return ExitCode::from(2);
+        }
+    };
+    let skip = match RuleFilter::parse_list(&cli.skip) {
+        Ok(list) => list,
+        Err(err) => {
+            reporter::emit_error(cli.format, mode, &err, &warnings);
+            return ExitCode::from(2);
+        }
+    };
+    let filter = RuleFilter::new(only, skip);
 
     let explicit_cwd = cli.cwd.is_some();
     let cwd = match cli.cwd {
@@ -323,7 +525,12 @@ fn main() -> ExitCode {
         None => match std::env::current_dir() {
             Ok(dir) => dir,
             Err(err) => {
-                say!("staged: failed to determine current directory: {err}");
+                reporter::emit_error(
+                    cli.format,
+                    mode,
+                    &format!("failed to determine current directory: {err}"),
+                    &warnings,
+                );
                 return ExitCode::from(1);
             }
         },
@@ -344,17 +551,11 @@ fn main() -> ExitCode {
     if cli.clear_cache {
         return match staged_core::clear_cache(&effective_cwd, cli.repo_root.as_deref()) {
             Ok(cleared) => {
-                if !cli.quiet {
-                    if cleared {
-                        say!("staged: cleared worktree cache.");
-                    } else {
-                        say!("staged: no cache file to clear.");
-                    }
-                }
+                reporter::emit_clear_cache(cli.format, cleared, cli.quiet);
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                say!("staged: {err}");
+                reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
                 ExitCode::from(1)
             }
         };
@@ -362,33 +563,73 @@ fn main() -> ExitCode {
 
     let load = LoadOptions {
         cancel: cancel.clone(),
-        quiet: cli.quiet,
+        quiet: cli.quiet || cli.format == OutputFormat::Json,
         check: cli.check,
         package_types: js_text::PackageTypeCache::default(),
+        warnings: Arc::clone(&warnings),
     };
     let explicit = match cli.config.as_deref() {
         Some(path) => match load_explicit_config(path, &load) {
             Ok(config) => config,
             Err(err) => {
-                say!("staged: {err}");
+                if cancel.is_cancelled() {
+                    reporter::emit_cancelled(cli.format, mode, &warnings);
+                    return ExitCode::from(130);
+                }
+                reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
                 return ExitCode::from(1);
             }
         },
         None => None,
     };
+    if cancel.is_cancelled() {
+        reporter::emit_cancelled(cli.format, mode, &warnings);
+        return ExitCode::from(130);
+    }
     // Any other config that the user names is a program.
     let program = cli.config.clone().filter(|_| explicit.is_none());
     let explicit_rules = explicit.map(|mut config| {
-        config.rules.rules.retain(|rule| !rule.steps.is_empty());
+        config
+            .rules
+            .rules
+            .retain(|rule| !rule.steps.is_empty() && filter.matches(None, &rule.label));
         for warning in &config.warnings {
-            reporter::warn(cli.quiet, warning);
+            warnings.emit(warning);
         }
         config.rules
     });
     if let Some(path) = program.as_deref().filter(|path| !path.is_file()) {
-        say!("staged: there is no config `{}`", path.display());
+        reporter::emit_error(
+            cli.format,
+            mode,
+            &format!("there is no config `{}`", path.display()),
+            &warnings,
+        );
         return ExitCode::from(1);
     }
+
+    let resolved_diff_base = match cli.diff_base.as_deref() {
+        Some(raw) => {
+            let explicit = (!raw.trim().is_empty()).then_some(raw);
+            match git::resolve_diff_base(
+                &effective_cwd,
+                cli.repo_root.as_deref(),
+                explicit,
+                &cancel,
+            ) {
+                Ok(resolved) => Some(resolved),
+                Err(err) => {
+                    if cancel.is_cancelled() {
+                        reporter::emit_cancelled(cli.format, mode, &warnings);
+                        return ExitCode::from(130);
+                    }
+                    reporter::emit_error(cli.format, mode, &err, &warnings);
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        None => None,
+    };
 
     let hide_partially_staged = if cli.no_hide_partially_staged || cli.hide_unstaged || cli.hide_all
     {
@@ -399,7 +640,7 @@ fn main() -> ExitCode {
         let _ = cli.hide_partially_staged;
         true
     };
-    let has_diff = cli.diff.is_some();
+    let has_diff = cli.diff.is_some() || resolved_diff_base.is_some();
     let stash = cli.stash || !(cli.no_stash || cli.all || has_diff);
     // lint-staged keeps a `--fail-on-changes` run's fixes in the working tree for review unless
     // `--revert` is passed, and disables revert whenever backup stash is disabled. `--check` never
@@ -414,43 +655,57 @@ fn main() -> ExitCode {
         false
     } else if cli.color {
         true
+    } else if cli.format != OutputFormat::Text {
+        false
     } else {
         colors_enabled()
     };
 
     if !cli.dry_run && !stash {
-        let reason = if has_diff {
+        let reason = if cli.diff.is_some() {
             "--diff"
+        } else if resolved_diff_base.is_some() {
+            "--diff-base"
         } else if cli.all {
             "--all"
         } else {
             "--no-stash"
         };
-        reporter::warn(
-            cli.quiet,
-            format_args!(
-                "⚠ Skipping backup because `{reason}` was used. This might result in data loss."
-            ),
-        );
+        warnings.emit(format_args!(
+            "⚠ Skipping backup because `{reason}` was used. This might result in data loss."
+        ));
     }
     if cli.cache && (cli.all || has_diff) {
-        reporter::warn(
-            cli.quiet,
+        warnings.emit(
             "⚠ With `--all` or `--diff`, only rules with `inputs` are skipped, also with `--cache`.",
         );
     }
     if !cli.dry_run && cli.no_hide_partially_staged && !cli.hide_unstaged && !cli.hide_all {
-        reporter::warn(
-            cli.quiet,
+        warnings.emit(
             "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used.",
         );
     }
 
+    let diff_base_ref = resolved_diff_base
+        .as_ref()
+        .map(|resolved| resolved.base_ref.clone());
     let selection = if cli.all {
         FileSelection::All
     } else if let Some(range) = cli.diff {
         FileSelection::Diff {
             range,
+            diff_filter: cli.diff_filter,
+        }
+    } else if let Some(resolved) = resolved_diff_base {
+        if cli.debug && !cli.quiet && cli.format == OutputFormat::Text {
+            say!(
+                "staged: resolved --diff-base `{}` to `{}`",
+                resolved.base_ref,
+                resolved.range
+            );
+        }
+        FileSelection::Diff {
+            range: resolved.range,
             diff_filter: cli.diff_filter,
         }
     } else {
@@ -526,53 +781,69 @@ fn main() -> ExitCode {
         }
     }
 
-    let reporter = TerminalReporter::new(ReporterOptions {
-        verbose: cli.verbose,
-        quiet: cli.quiet,
-        debug: cli.debug,
-        color: if colors {
-            ColorMode::Ansi
-        } else {
-            ColorMode::Plain
+    let reporter = Reporter::new(
+        ReporterOptions {
+            format: cli.format,
+            verbose: cli.verbose,
+            quiet: cli.quiet,
+            debug: cli.debug,
+            color: if colors {
+                ColorMode::Ansi
+            } else {
+                ColorMode::Plain
+            },
         },
-    });
+        Arc::clone(&warnings),
+    );
 
     let resolver = if let Some(rules) = explicit_rules {
         CliResolver::Static(rules)
     } else if let Some(path) = program {
-        CliResolver::Program(ExplicitProgramResolver::new(path, options.relative, load))
+        CliResolver::Program(ExplicitProgramResolver::new(
+            path,
+            options.relative,
+            load,
+            filter,
+        ))
     } else {
         CliResolver::Discovered(DiscoveredConfigResolver::new(
             options.relative,
             load,
             options.cwd.clone(),
             explicit_cwd,
+            filter,
         ))
+    };
+    let selection_kind = match &options.selection {
+        FileSelection::All => reporter::SelectionKind::All,
+        FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
+        _ => reporter::SelectionKind::Staged,
     };
 
     if cli.dry_run {
-        let selection = match &options.selection {
-            FileSelection::All => reporter::SelectionKind::All,
-            FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
-            _ => reporter::SelectionKind::Staged,
-        };
         return match staged_core::plan(&options, resolver.as_resolver(), &cancel) {
             Ok(plan) => {
                 if plan.cancelled {
+                    if cli.format == OutputFormat::Json {
+                        reporter.emit_plan(&plan, selection_kind, diff_base_ref.as_deref(), &[]);
+                    }
                     return ExitCode::from(130);
                 }
-                if !cli.quiet {
-                    let impure_configs = if plan.impure_config {
-                        resolver.impure_config_paths(&plan.repo_root)
-                    } else {
-                        Vec::new()
-                    };
-                    reporter::print_plan(&plan, selection, &impure_configs, cli.verbose, colors);
-                }
+                let impure_configs = if plan.impure_config {
+                    resolver.impure_config_paths(&plan.repo_root)
+                } else {
+                    Vec::new()
+                };
+                reporter.emit_plan(
+                    &plan,
+                    selection_kind,
+                    diff_base_ref.as_deref(),
+                    &impure_configs,
+                );
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                say!("staged: {err}");
+                reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
                 ExitCode::from(1)
             }
         };
@@ -581,29 +852,24 @@ fn main() -> ExitCode {
     let result = staged_core::run(&options, resolver.as_resolver(), &reporter, &cancel);
     reporter.flush();
     match result {
-        Ok(outcome) => match outcome.status {
-            RunStatus::Success | RunStatus::NoStagedFiles | RunStatus::NoMatchingTasks => {
-                ExitCode::SUCCESS
+        Ok(outcome) => {
+            reporter.finish_run(
+                &outcome,
+                selection_kind,
+                diff_base_ref.as_deref(),
+                cli.check,
+            );
+            match outcome.status {
+                RunStatus::Success | RunStatus::NoStagedFiles | RunStatus::NoMatchingTasks => {
+                    ExitCode::SUCCESS
+                }
+                RunStatus::Cancelled => ExitCode::from(130),
+                // FailedOnChanges, EmptyCommit, TaskFailed, MergeConflict, and any future status.
+                _ => ExitCode::from(1),
             }
-            RunStatus::FailedOnChanges => {
-                let reason = if cli.check {
-                    "these files need fixing"
-                } else {
-                    "tasks modified files with --fail-on-changes enabled"
-                };
-                say!("staged: {reason}: {}", outcome.modified_files.join(", "));
-                ExitCode::from(1)
-            }
-            RunStatus::EmptyCommit => {
-                say!("staged: prevented an empty git commit (pass --allow-empty to permit).");
-                ExitCode::from(1)
-            }
-            RunStatus::Cancelled => ExitCode::from(130),
-            // TaskFailed, MergeConflict, and any future non-success status.
-            _ => ExitCode::from(1),
-        },
+        }
         Err(err) => {
-            say!("staged: {err}");
+            reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
             ExitCode::from(1)
         }
     }
@@ -623,4 +889,77 @@ fn colors_enabled() -> bool {
         || std::env::var_os("NODE_DISABLE_COLORS").is_some()
         || std::env::var_os("TERM").is_some_and(|term| term == "dumb");
     !disabled && std::io::stdout().is_terminal()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_repeatable_only_skip_and_optional_diff_base() {
+        let cli = Cli::try_parse_from([
+            "staged",
+            "--only",
+            "lint",
+            "--only",
+            "format, typecheck",
+            "--only",
+            "*.{rs,md}",
+            "--skip",
+            "typecheck",
+            "--skip",
+            "docs",
+            "--diff-base",
+            "--check",
+        ])
+        .unwrap();
+        assert_eq!(
+            RuleFilter::parse_list(&cli.only).unwrap(),
+            vec!["lint", "format", "typecheck", "*.{rs,md}"]
+        );
+        assert_eq!(
+            RuleFilter::parse_list(&cli.skip).unwrap(),
+            vec!["typecheck", "docs"]
+        );
+        assert_eq!(cli.diff_base.as_deref(), Some(""));
+        assert!(cli.check);
+
+        let explicit = Cli::try_parse_from(["staged", "--diff-base", "origin/main"]).unwrap();
+        assert_eq!(explicit.diff_base.as_deref(), Some("origin/main"));
+
+        let eq_form = Cli::try_parse_from(["staged", "--diff-base=main"]).unwrap();
+        assert_eq!(eq_form.diff_base.as_deref(), Some("main"));
+
+        // Conflicts with `--all` and `--diff`, and rejects empty filter names.
+        assert!(Cli::try_parse_from(["staged", "--diff-base", "--all"]).is_err());
+        assert!(Cli::try_parse_from(["staged", "--diff-base", "--diff", "a..b"]).is_err());
+        assert!(RuleFilter::parse_list(&[String::new()]).is_err());
+        assert!(RuleFilter::parse_list(&["   ".to_owned()]).is_err());
+        assert!(RuleFilter::parse_list(&["lint,".to_owned()]).is_err());
+
+        // `init` subcommand parses cleanly alongside top-level flags.
+        let init_cli =
+            Cli::try_parse_from(["staged", "init", "--dry-run", "--from-tools"]).unwrap();
+        assert!(!init_cli.dry_run);
+        let Some(SubCommand::Init(init_args)) = init_cli.command else {
+            panic!("expected Init subcommand");
+        };
+        assert!(init_args.dry_run);
+        assert!(init_args.from_tools);
+        assert!(!init_args.force);
+    }
+
+    #[test]
+    fn label_filter_matches_exact_and_monorepo_rule_names() {
+        let bare = RuleFilter::new(vec!["lint".into()], Vec::new());
+        assert!(bare.matches(None, "lint"));
+        assert!(bare.matches(Some("packages/web"), "lint"));
+        // Literal root rule containing `": "` must NOT match bare `--only lint`.
+        assert!(!bare.matches(None, "other: lint"));
+
+        let qualified = RuleFilter::new(vec!["packages/web: lint".into()], Vec::new());
+        assert!(qualified.matches(Some("packages/web"), "lint"));
+        assert!(!qualified.matches(Some("packages/api"), "lint"));
+        assert!(!qualified.matches(None, "lint"));
+    }
 }

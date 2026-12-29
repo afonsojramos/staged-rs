@@ -19,7 +19,7 @@ use crate::config::{
     ConfigError, ConfigRules, GIT_ADD_WARNING, LoadOptions, LoadedConfig, RawJsConfig,
     ValidatedJsAction, ValidatedJsRule, validate_raw_js_config,
 };
-use crate::reporter;
+use crate::reporter::WarningSink;
 
 /// File extensions evaluated via the on-demand Node.js bridge.
 pub fn is_js_config_path(path: &Path) -> bool {
@@ -488,6 +488,7 @@ struct Node {
     stderr: Mutex<Option<JoinHandle<()>>>,
     cancel: CancelToken,
     quiet: bool,
+    warnings: Arc<WarningSink>,
 }
 
 /// TypeScript stripping support recorded when starting the shared Node.js process.
@@ -643,6 +644,7 @@ impl Node {
                 stderr: Mutex::new(Some(stderr)),
                 cancel: options.cancel.clone(),
                 quiet: options.quiet,
+                warnings: Arc::clone(&options.warnings),
             }),
             ts_support,
         ))
@@ -740,10 +742,8 @@ impl Node {
                 return Err("cancelled".to_owned());
             }
             if !has_told && started.elapsed() > Duration::from_secs(2) {
-                reporter::warn(
-                    self.quiet,
-                    "Waiting for code of a JavaScript config that still runs...",
-                );
+                self.warnings
+                    .emit("Waiting for code of a JavaScript config that still runs...");
                 has_told = true;
             }
             thread::sleep(
@@ -1039,7 +1039,7 @@ impl LoadedJsConfig {
                 .flatten()
                 .any(|action| action.command.contains("git add"));
             if has_git_add && !self.warned_git_add.swap(true, Ordering::AcqRel) {
-                reporter::warn(self.node.quiet, GIT_ADD_WARNING);
+                self.node.warnings.emit(GIT_ADD_WARNING);
             }
             resp.steps
                 .into_iter()
@@ -1153,7 +1153,7 @@ impl ExplicitProgramResolver {
             self.programs.end();
         }
         for warning in &config.warnings {
-            reporter::warn(self.programs.options.quiet, warning);
+            self.programs.options.warnings.emit(warning);
         }
         Ok(config)
     }
@@ -1338,6 +1338,7 @@ export default {
             quiet: true,
             check: false,
             package_types: crate::js_text::PackageTypeCache::default(),
+            warnings: Arc::new(WarningSink::default()),
         };
         let (node, _) = Node::start(&cfg, false, false, &options).expect("start node");
         let loaded = node

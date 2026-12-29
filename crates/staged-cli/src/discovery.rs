@@ -33,7 +33,7 @@ use crate::config::{
 };
 use crate::js_config::{Programs, canonicalize_clean, js_path};
 use crate::listing::Listing;
-use crate::reporter;
+use crate::reporter::WarningSink;
 
 /// Resolver for discovered configs.
 pub struct DiscoveredConfigResolver {
@@ -202,7 +202,7 @@ impl DiscoveredConfigResolver {
                 return Err(unreadable.swap_remove(0));
             }
             for error in &unreadable {
-                warn_about_broken(self.load.quiet, error);
+                warn_about_broken(&self.load.warnings, error);
             }
             // The ones that can be the first one that works, up to the last that matters.
             let certain = usable.iter().position(|config| config.rules().is_some());
@@ -290,7 +290,7 @@ impl DiscoveredConfigResolver {
             if !found.own.is_empty() && !usable.iter().any(works) {
                 return Err(error);
             }
-            warn_about_broken(self.load.quiet, &error);
+            warn_about_broken(&self.load.warnings, &error);
         }
 
         let is_open = match &usable[..] {
@@ -388,11 +388,10 @@ impl DiscoveredConfigResolver {
     }
 }
 
-fn warn_about_broken(quiet: bool, error: &ConfigError) {
-    reporter::warn(
-        quiet,
-        format_args!("⚠ Ignoring a config that does not work: {error}"),
-    );
+fn warn_about_broken(warnings: &WarningSink, error: &ConfigError) {
+    warnings.emit(format_args!(
+        "⚠ Ignoring a config that does not work: {error}"
+    ));
 }
 
 /// The directories of a run.
@@ -454,7 +453,7 @@ impl CommandResolver for DiscoveredConfigResolver {
         let mut tasks = Vec::new();
         for scope in self.scopes(ctx).map_err(ResolveError::Custom)? {
             for warning in &scope.config.warnings {
-                reporter::warn(self.load.quiet, warning);
+                self.load.warnings.emit(warning);
             }
             let mut push = |mut task: ResolvedTask| {
                 task.label.insert_str(0, &scope.label);
@@ -637,13 +636,10 @@ impl<'a> Finder<'a> {
             return Some(dir.to_path_buf());
         }
         if !is_trusted(&file, root) {
-            reporter::warn(
-                self.options.quiet,
-                format_args!(
-                    "⚠ Ignoring {}, because it belongs to another user.",
-                    file.display()
-                ),
-            );
+            self.options.warnings.emit(format_args!(
+                "⚠ Ignoring {}, because it belongs to another user.",
+                file.display()
+            ));
         }
         None
     }

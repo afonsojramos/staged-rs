@@ -2826,3 +2826,187 @@ fn diff_base_auto_detects_ci_branch_and_runs_check_on_changed_files_only() {
 
     let _ = fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn format_json_emits_valid_json_on_stdout_for_run_dry_run_failures_clear_cache_and_errors() {
+    let repo = temp_repo("format-json");
+    fs::write(
+        repo.join("staged.json"),
+        r#"{
+  "lint": { "files": "*.txt", "check": "sh -c 'echo lint-ok'" },
+  "broken": { "files": "*.bad", "check": "sh -c 'echo broken-err >&2; exit 2'" }
+}"#,
+    )
+    .unwrap();
+    fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    run_git(&repo, &["add", "staged.json", "a.txt"]);
+
+    // 1. `--dry-run --format json`
+    let dry = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--dry-run", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    assert!(
+        dry.stderr.is_empty(),
+        "json dry-run must not write to stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["schemaVersion"], 1);
+    assert_eq!(dry_json["mode"], "dry-run");
+    assert_eq!(dry_json["status"], "ok");
+    assert_eq!(dry_json["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(dry_json["tasks"][0]["label"], "lint");
+    assert_eq!(dry_json["tasks"][0]["access"], "check");
+
+    // 2. Successful `run --format json`
+    let ok = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--format", "json", "--no-stash"])
+        .output()
+        .unwrap();
+    assert!(ok.status.success());
+    assert!(
+        ok.stderr.is_empty(),
+        "json run must route warnings into JSON, not stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(ok_json["mode"], "run");
+    assert_eq!(ok_json["status"], "success");
+    assert_eq!(ok_json["tasks"][0]["label"], "lint");
+    assert_eq!(ok_json["tasks"][0]["success"], true);
+    assert!(
+        ok_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("--no-stash")),
+        "expected --no-stash warning in JSON warnings: {ok_json}"
+    );
+
+    // 3. Failing task with `--format json`
+    fs::write(repo.join("fail.bad"), "x\n").unwrap();
+    run_git(&repo, &["add", "fail.bad"]);
+    let fail = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--format", "json", "--only", "broken"])
+        .output()
+        .unwrap();
+    assert!(!fail.status.success());
+    assert_eq!(String::from_utf8_lossy(&fail.stderr), "");
+    let fail_json: serde_json::Value = serde_json::from_slice(&fail.stdout).unwrap();
+    assert_eq!(fail_json["status"], "task_failed");
+    assert_eq!(fail_json["tasks"][0]["success"], false);
+    assert_eq!(fail_json["tasks"][0]["commands"][0]["exitCode"], 2);
+    assert!(
+        fail_json["tasks"][0]["commands"][0]["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("broken-err")
+    );
+
+    // 4. Early error (missing config) with `--format json`
+    let err = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--format", "json", "--config", "does-not-exist.json"])
+        .output()
+        .unwrap();
+    assert!(!err.status.success());
+    assert_eq!(String::from_utf8_lossy(&err.stderr), "");
+    let err_json: serde_json::Value = serde_json::from_slice(&err.stdout).unwrap();
+    assert_eq!(err_json["status"], "error");
+    assert!(
+        err_json["error"]
+            .as_str()
+            .unwrap()
+            .contains("does-not-exist")
+    );
+
+    // 5. `--clear-cache --format json`
+    let cleared = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--clear-cache", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(cleared.status.success());
+    assert_eq!(String::from_utf8_lossy(&cleared.stderr), "");
+    let cleared_json: serde_json::Value = serde_json::from_slice(&cleared.stdout).unwrap();
+    assert_eq!(cleared_json["mode"], "clear-cache");
+    assert_eq!(cleared_json["status"], "ok");
+
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn format_github_emits_groups_and_annotations_for_failures_and_check_changes() {
+    let repo = temp_repo("format-github");
+    fs::write(
+        repo.join("staged.json"),
+        r#"{
+  "lint": { "files": "*.bad", "check": "sh -c 'printf \"\\033[31mbad syntax\\033[0m\\n\" >&2; exit 1'" },
+  "fmt": { "files": "*.txt", "fix": "sh -c 'for f in \"$@\"; do echo fixed > \"$f\"; done' sh" }
+}"#,
+    )
+    .unwrap();
+    fs::write(repo.join("a.txt"), "raw\n").unwrap();
+    fs::write(repo.join("x.bad"), "raw\n").unwrap();
+    run_git(&repo, &["add", "staged.json", "a.txt", "x.bad"]);
+
+    // 1. Failing check emits `::group::` / `::endgroup::` and ANSI-stripped `::error`.
+    let fail = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--format", "github", "--only", "lint"])
+        .output()
+        .unwrap();
+    assert!(!fail.status.success());
+    let stdout = String::from_utf8_lossy(&fail.stdout);
+    assert!(stdout.contains("::group::"), "{stdout}");
+    assert!(stdout.contains("::endgroup::"), "{stdout}");
+    assert!(stdout.contains("::error title=staged%3A "), "{stdout}");
+    assert!(stdout.contains("::bad syntax"), "{stdout}");
+    assert!(
+        !stdout
+            .lines()
+            .find(|l| l.starts_with("::error "))
+            .unwrap()
+            .contains("\x1b["),
+        "error annotation should strip ANSI escapes: {stdout}"
+    );
+
+    // 2. `--check --format github` on a fixer that edits a file emits per-file `::error file=...`.
+    let check = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--check", "--format", "github", "--only", "fmt"])
+        .output()
+        .unwrap();
+    assert!(!check.status.success());
+    let check_out = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        check_out.contains("::warning title=staged::"),
+        "expected --check fallback warning annotation: {check_out}"
+    );
+    assert!(
+        check_out.contains("::error file=a.txt,title=staged (--check)::File needs fixing: a.txt"),
+        "expected per-file error annotation: {check_out}"
+    );
+
+    // 3. `--dry-run --format github` wraps plan in `::group::` / `::endgroup::`.
+    let dry = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&repo)
+        .args(["--dry-run", "--format", "github"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("::group::staged: dry run"), "{dry_out}");
+    assert!(dry_out.contains("::endgroup::"), "{dry_out}");
+
+    let _ = fs::remove_dir_all(&repo);
+}

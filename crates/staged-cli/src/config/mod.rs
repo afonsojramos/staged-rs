@@ -10,6 +10,7 @@ use std::sync::Arc;
 use staged_core::{Access, CancelToken, StaticRules};
 
 use crate::js_config::{LoadedJsConfig, is_js_config_path};
+use crate::reporter::WarningSink;
 use crate::{braces, js_text};
 
 use self::js_validation::parse_javascript;
@@ -185,6 +186,8 @@ pub struct LoadOptions {
     pub check: bool,
     /// Per-run cache of ancestor `package.json` module types.
     pub package_types: js_text::PackageTypeCache,
+    /// Format-aware sink for config/loader warnings.
+    pub warnings: Arc<WarningSink>,
 }
 
 /// Names the JSON schema for editors.
@@ -387,6 +390,7 @@ mod tests {
             quiet: true,
             check,
             package_types: js_text::PackageTypeCache::default(),
+            warnings: Arc::new(WarningSink::default()),
         }
     }
 

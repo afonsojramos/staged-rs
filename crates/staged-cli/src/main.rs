@@ -7,6 +7,14 @@ macro_rules! say {
     }};
 }
 
+/// Like `println!`, but ignores write errors (for example `EPIPE` when piped to `head`).
+macro_rules! say_out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout().lock(), $($arg)*);
+    }};
+}
+
 mod braces;
 mod config;
 mod discovery;
@@ -61,6 +69,7 @@ mod signals {
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Args, Parser};
 use staged_core::{
@@ -71,7 +80,7 @@ use staged_core::{
 use crate::config::{LoadOptions, load_explicit_config};
 use crate::discovery::DiscoveredConfigResolver;
 use crate::js_config::ExplicitProgramResolver;
-use crate::reporter::{ColorMode, ReporterOptions, TerminalReporter};
+use crate::reporter::{ColorMode, OutputFormat, Reporter, ReporterOptions, WarningSink};
 
 enum CliResolver {
     Static(StaticRules),
@@ -385,6 +394,10 @@ struct Cli {
     #[arg(short = 'v', long = "verbose", overrides_with = "no_verbose")]
     verbose: bool,
 
+    /// Output format (`text`, `json`, or `github`).
+    #[arg(long = "format", value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+
     /// Maximum command-line length (bytes) before chunking file arguments.
     #[arg(long = "max-arg-length")]
     max_arg_length: Option<usize>,
@@ -426,6 +439,14 @@ struct Negated {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let mode = if cli.clear_cache {
+        "clear-cache"
+    } else if cli.dry_run {
+        "dry-run"
+    } else {
+        "run"
+    };
+    let warnings = Arc::new(WarningSink::new(cli.format, cli.quiet));
 
     let explicit_cwd = cli.cwd.is_some();
     let cwd = match cli.cwd {
@@ -433,7 +454,12 @@ fn main() -> ExitCode {
         None => match std::env::current_dir() {
             Ok(dir) => dir,
             Err(err) => {
-                say!("staged: failed to determine current directory: {err}");
+                reporter::emit_error(
+                    cli.format,
+                    mode,
+                    &format!("failed to determine current directory: {err}"),
+                    &warnings,
+                );
                 return ExitCode::from(1);
             }
         },
@@ -454,17 +480,11 @@ fn main() -> ExitCode {
     if cli.clear_cache {
         return match staged_core::clear_cache(&effective_cwd, cli.repo_root.as_deref()) {
             Ok(cleared) => {
-                if !cli.quiet {
-                    if cleared {
-                        say!("staged: cleared worktree cache.");
-                    } else {
-                        say!("staged: no cache file to clear.");
-                    }
-                }
+                reporter::emit_clear_cache(cli.format, cleared, cli.quiet);
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                say!("staged: {err}");
+                reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
                 ExitCode::from(1)
             }
         };
@@ -472,15 +492,16 @@ fn main() -> ExitCode {
 
     let load = LoadOptions {
         cancel: cancel.clone(),
-        quiet: cli.quiet,
+        quiet: cli.quiet || cli.format == OutputFormat::Json,
         check: cli.check,
         package_types: js_text::PackageTypeCache::default(),
+        warnings: Arc::clone(&warnings),
     };
     let explicit = match cli.config.as_deref() {
         Some(path) => match load_explicit_config(path, &load) {
             Ok(config) => config,
             Err(err) => {
-                say!("staged: {err}");
+                reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
                 return ExitCode::from(1);
             }
         },
@@ -491,12 +512,17 @@ fn main() -> ExitCode {
     let explicit_rules = explicit.map(|mut config| {
         config.rules.rules.retain(|rule| !rule.steps.is_empty());
         for warning in &config.warnings {
-            reporter::warn(cli.quiet, warning);
+            warnings.emit(warning);
         }
         config.rules
     });
     if let Some(path) = program.as_deref().filter(|path| !path.is_file()) {
-        say!("staged: there is no config `{}`", path.display());
+        reporter::emit_error(
+            cli.format,
+            mode,
+            &format!("there is no config `{}`", path.display()),
+            &warnings,
+        );
         return ExitCode::from(1);
     }
 
@@ -514,7 +540,7 @@ fn main() -> ExitCode {
                     if cancel.is_cancelled() {
                         return ExitCode::from(130);
                     }
-                    say!("staged: {err}");
+                    reporter::emit_error(cli.format, mode, &err, &warnings);
                     return ExitCode::from(1);
                 }
             }
@@ -546,6 +572,8 @@ fn main() -> ExitCode {
         false
     } else if cli.color {
         true
+    } else if cli.format != OutputFormat::Text {
+        false
     } else {
         colors_enabled()
     };
@@ -560,26 +588,24 @@ fn main() -> ExitCode {
         } else {
             "--no-stash"
         };
-        reporter::warn(
-            cli.quiet,
-            format_args!(
-                "⚠ Skipping backup because `{reason}` was used. This might result in data loss."
-            ),
-        );
+        warnings.emit(format_args!(
+            "⚠ Skipping backup because `{reason}` was used. This might result in data loss."
+        ));
     }
     if cli.cache && (cli.all || has_diff) {
-        reporter::warn(
-            cli.quiet,
+        warnings.emit(
             "⚠ With `--all` or `--diff`, only rules with `inputs` are skipped, also with `--cache`.",
         );
     }
     if !cli.dry_run && cli.no_hide_partially_staged && !cli.hide_unstaged && !cli.hide_all {
-        reporter::warn(
-            cli.quiet,
+        warnings.emit(
             "⚠ Skipping hiding unstaged changes from partially staged files because `--no-hide-partially-staged` was used.",
         );
     }
 
+    let diff_base_ref = resolved_diff_base
+        .as_ref()
+        .map(|resolved| resolved.base_ref.clone());
     let selection = if cli.all {
         FileSelection::All
     } else if let Some(range) = cli.diff {
@@ -588,7 +614,7 @@ fn main() -> ExitCode {
             diff_filter: cli.diff_filter,
         }
     } else if let Some(resolved) = resolved_diff_base {
-        if cli.debug && !cli.quiet {
+        if cli.debug && !cli.quiet && cli.format == OutputFormat::Text {
             say!(
                 "staged: resolved --diff-base `{}` to `{}`",
                 resolved.base_ref,
@@ -672,16 +698,20 @@ fn main() -> ExitCode {
         }
     }
 
-    let reporter = TerminalReporter::new(ReporterOptions {
-        verbose: cli.verbose,
-        quiet: cli.quiet,
-        debug: cli.debug,
-        color: if colors {
-            ColorMode::Ansi
-        } else {
-            ColorMode::Plain
+    let reporter = Reporter::new(
+        ReporterOptions {
+            format: cli.format,
+            verbose: cli.verbose,
+            quiet: cli.quiet,
+            debug: cli.debug,
+            color: if colors {
+                ColorMode::Ansi
+            } else {
+                ColorMode::Plain
+            },
         },
-    });
+        Arc::clone(&warnings),
+    );
 
     let inner_resolver = if let Some(rules) = explicit_rules {
         CliResolver::Static(rules)
@@ -696,30 +726,36 @@ fn main() -> ExitCode {
         ))
     };
     let resolver = FilteredResolver::new(inner_resolver, cli.only, cli.skip);
+    let selection_kind = match &options.selection {
+        FileSelection::All => reporter::SelectionKind::All,
+        FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
+        _ => reporter::SelectionKind::Staged,
+    };
 
     if cli.dry_run {
-        let selection = match &options.selection {
-            FileSelection::All => reporter::SelectionKind::All,
-            FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
-            _ => reporter::SelectionKind::Staged,
-        };
         return match staged_core::plan(&options, &resolver, &cancel) {
             Ok(plan) => {
                 if plan.cancelled {
+                    if cli.format == OutputFormat::Json {
+                        reporter.emit_plan(&plan, selection_kind, diff_base_ref.as_deref(), &[]);
+                    }
                     return ExitCode::from(130);
                 }
-                if !cli.quiet {
-                    let impure_configs = if plan.impure_config {
-                        resolver.impure_config_paths(&plan.repo_root)
-                    } else {
-                        Vec::new()
-                    };
-                    reporter::print_plan(&plan, selection, &impure_configs, cli.verbose, colors);
-                }
+                let impure_configs = if plan.impure_config {
+                    resolver.impure_config_paths(&plan.repo_root)
+                } else {
+                    Vec::new()
+                };
+                reporter.emit_plan(
+                    &plan,
+                    selection_kind,
+                    diff_base_ref.as_deref(),
+                    &impure_configs,
+                );
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                say!("staged: {err}");
+                reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
                 ExitCode::from(1)
             }
         };
@@ -728,29 +764,24 @@ fn main() -> ExitCode {
     let result = staged_core::run(&options, &resolver, &reporter, &cancel);
     reporter.flush();
     match result {
-        Ok(outcome) => match outcome.status {
-            RunStatus::Success | RunStatus::NoStagedFiles | RunStatus::NoMatchingTasks => {
-                ExitCode::SUCCESS
+        Ok(outcome) => {
+            reporter.finish_run(
+                &outcome,
+                selection_kind,
+                diff_base_ref.as_deref(),
+                cli.check,
+            );
+            match outcome.status {
+                RunStatus::Success | RunStatus::NoStagedFiles | RunStatus::NoMatchingTasks => {
+                    ExitCode::SUCCESS
+                }
+                RunStatus::Cancelled => ExitCode::from(130),
+                // FailedOnChanges, EmptyCommit, TaskFailed, MergeConflict, and any future status.
+                _ => ExitCode::from(1),
             }
-            RunStatus::FailedOnChanges => {
-                let reason = if cli.check {
-                    "these files need fixing"
-                } else {
-                    "tasks modified files with --fail-on-changes enabled"
-                };
-                say!("staged: {reason}: {}", outcome.modified_files.join(", "));
-                ExitCode::from(1)
-            }
-            RunStatus::EmptyCommit => {
-                say!("staged: prevented an empty git commit (pass --allow-empty to permit).");
-                ExitCode::from(1)
-            }
-            RunStatus::Cancelled => ExitCode::from(130),
-            // TaskFailed, MergeConflict, and any future non-success status.
-            _ => ExitCode::from(1),
-        },
+        }
         Err(err) => {
-            say!("staged: {err}");
+            reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
             ExitCode::from(1)
         }
     }

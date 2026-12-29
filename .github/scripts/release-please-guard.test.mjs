@@ -539,14 +539,47 @@ footer`;
 });
 
 test('local Git commit reader preserves real parent on a shallow boundary and verifies 404 parent commits via API', async () => {
-	// Exercise real local Git with an explicit GIT_SHALLOW_FILE marking HEAD as a shallow boundary!
+	// Exercise real local Git in a self-contained 2-commit temp repo (works even in
+	// shallow fetch-depth=1 CI checkouts) with GIT_SHALLOW_FILE marking HEAD as shallow.
 	const dir = mkdtempSync(join(tmpdir(), 'rp-shallow-'));
 	try {
-		const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-		const realParentSha = execFileSync('git', ['rev-parse', 'HEAD^'], { encoding: 'utf8' }).trim();
+		const repoDir = join(dir, 'repo');
+		const baseGitEnv = {
+			...process.env,
+			GIT_CONFIG_NOSYSTEM: '1',
+			GIT_CONFIG_GLOBAL: '/dev/null',
+			GIT_AUTHOR_NAME: 'Test',
+			GIT_AUTHOR_EMAIL: 'test@example.com',
+			GIT_COMMITTER_NAME: 'Test',
+			GIT_COMMITTER_EMAIL: 'test@example.com',
+		};
+		execFileSync('git', ['init', '-q', repoDir], { env: baseGitEnv });
+		writeFileSync(join(repoDir, 'a.txt'), 'v1\n');
+		execFileSync('git', ['-C', repoDir, 'add', 'a.txt'], { env: baseGitEnv });
+		execFileSync('git', ['-C', repoDir, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'first'], {
+			env: baseGitEnv,
+		});
+		const realParentSha = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], {
+			encoding: 'utf8',
+			env: baseGitEnv,
+		}).trim();
+		writeFileSync(join(repoDir, 'a.txt'), 'v2\n');
+		execFileSync('git', ['-C', repoDir, 'add', 'a.txt'], { env: baseGitEnv });
+		execFileSync('git', ['-C', repoDir, '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'second'], {
+			env: baseGitEnv,
+		});
+		const headSha = execFileSync('git', ['-C', repoDir, 'rev-parse', 'HEAD'], {
+			encoding: 'utf8',
+			env: baseGitEnv,
+		}).trim();
+
 		const shallowFile = join(dir, 'shallow');
 		writeFileSync(shallowFile, `${headSha}\n`);
-		const shallowEnv = { ...process.env, GIT_SHALLOW_FILE: shallowFile };
+		const shallowEnv = {
+			...baseGitEnv,
+			GIT_DIR: join(repoDir, '.git'),
+			GIT_SHALLOW_FILE: shallowFile,
+		};
 
 		// Confirm git rev-list --parents hides the parent under GIT_SHALLOW_FILE.
 		const revList = execFileSync('git', ['rev-list', '--parents', '-n', '1', headSha], {

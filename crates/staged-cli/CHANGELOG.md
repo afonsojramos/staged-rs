@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.5.0](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.4.0...staged-cli-v0.5.0) (2026-12-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* add init, --diff-base, output formats, rule filters, Windows NtResumeProcess, and pre-1.0 core API ([#42](https://github.com/afonsojramos/staged-rs/issues/42))
+* **core:** RunOptions::task_env now stores Option<OsString> values, CommandResolver::started accepts &CancelToken, and RunStatus and RollbackReason are #[non_exhaustive].
+
+### Features
+
+* add init, --diff-base, output formats, rule filters, Windows NtResumeProcess, and pre-1.0 core API ([#42](https://github.com/afonsojramos/staged-rs/issues/42)) ([b995327](https://github.com/afonsojramos/staged-rs/commit/b995327b7e951099a3cce3a76fe1154fd99271e8))
+
+
+### Code Refactoring
+
+* **core:** harden caching, rollback, PATH resolution, and public API ([#40](https://github.com/afonsojramos/staged-rs/issues/40)) ([0ba868e](https://github.com/afonsojramos/staged-rs/commit/0ba868e6b7679576bb1fbb74d72d6daf6ee40f84))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.4.0 to 0.5.0
+
 ## [0.4.0](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.3.2...staged-cli-v0.4.0) (2026-12-28)
 
 

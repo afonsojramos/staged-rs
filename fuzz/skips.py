@@ -677,6 +677,29 @@ class Repo:
         check_failed = any(
             "spec.json` failed (exit code 1" in line for line in control_output.splitlines()
         )
+        # Without a backup/rollback (`--all`, `--diff`, `--no-stash`, or `--no-revert`) and
+        # without `--continue-on-error` or serial execution, a sibling failure can cancel a
+        # parallel `format` writer mid-flight, so how far `format` wrote into working-tree `*.ts`
+        # files before termination is timing-dependent. Only mask `*.ts` working-tree diffs when
+        # `format` actually started and did not finish cleanly in both runs; keep checking the Git
+        # index and every non-`.ts` file strictly.
+        no_revert = any(flag in args for flag in ("--all", "--diff", "--no-stash", "--no-revert"))
+        format_started = self.rule_logged(output, "▶", "format") or self.rule_logged(
+            control_output, "▶", "format"
+        )
+        format_passed_both = self.rule_logged(output, "✓", "format") and self.rule_logged(
+            control_output, "✓", "format"
+        )
+        format_interrupted = (
+            code != 0
+            and no_revert
+            and "--check" not in args
+            and "--concurrent=false" not in args
+            and "--continue-on-error" not in args
+            and "format" in self.rules
+            and format_started
+            and not format_passed_both
+        )
         problem = None
         if skipped and check_failed and code == 0:
             problem = "the skipped check fails"
@@ -688,6 +711,9 @@ class Repo:
             return None
         elif code != control:
             problem = f"exit {code} instead of {control}"
+        elif format_interrupted:
+            if self.non_format_state(self.dir) != self.non_format_state(self.copy):
+                problem = "the files differ"
         elif self.state(self.dir) != self.state(self.copy):
             problem = "the files differ"
         if problem is None:
@@ -718,14 +744,91 @@ class Repo:
         self.log.append("repair")
 
     @staticmethod
+    def rule_logged(output, mark, rule):
+        prefix = f"{mark} "
+        for line in output.splitlines():
+            if line.startswith(prefix):
+                label = line[len(prefix) :].split(" (", 1)[0].split(": ")[-1]
+                if label == rule:
+                    return True
+        return False
+
+    @staticmethod
     def state(directory):
         return [
             subprocess.run(["git", *args], cwd=directory, capture_output=True, text=True).stdout
             for args in (["status", "--porcelain=v1", "-z", "-uall"], ["diff"])
         ]
 
+    @staticmethod
+    def mask_format_status(status_raw):
+        """Normalize porcelain-v1 `-z` status so only unstaged content edits (`M`) on tracked
+        `*.ts` files are ignored. Staged statuses, deletions, untracked files, and all non-`.ts`
+        entries remain exact."""
+        parts = status_raw.split("\0")
+        masked = []
+        i = 0
+        while i < len(parts):
+            entry = parts[i]
+            if not entry:
+                i += 1
+                continue
+            xy, path = entry[:2], entry[3:]
+            has_orig = xy[0] in ("R", "C") or xy[1] in ("R", "C")
+            if path.endswith(".ts") and xy == " M":
+                # Clean vs unstaged-modified tracked `.ts` file: omit so both compare equal.
+                i += 2 if has_orig else 1
+                continue
+            if path.endswith(".ts") and xy != "??" and xy[0] != " " and xy[1] in (" ", "M"):
+                entry = f"{xy[0]}* {path}"
+            masked.append(entry)
+            if has_orig:
+                i += 1
+                if i < len(parts):
+                    masked.append(parts[i])
+            i += 1
+        return "\0".join(masked)
+
+    @staticmethod
+    def non_format_state(directory):
+        """Compare everything `format` cannot touch: index diff, non-`.ts` diffs, and status
+        with only tracked `*.ts` working-tree content edits masked."""
+        status_raw = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "-uall"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+        ).stdout
+        index_diff = subprocess.run(
+            ["git", "diff", "--cached"], cwd=directory, capture_output=True, text=True
+        ).stdout
+        wt_diff = subprocess.run(
+            ["git", "diff", "--", ".", ":(exclude)*.ts"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+        ).stdout
+        return [Repo.mask_format_status(status_raw), index_diff, wt_diff]
+
+
+def verify_mask_format_status():
+    """Deterministic self-check for `Repo.mask_format_status`."""
+    mask = Repo.mask_format_status
+    # Clean vs unstaged-modified tracked `.ts` file must compare equal.
+    assert mask("") == mask(" M app.ts\0")
+    assert mask(" M other.json\0") == mask(" M app.ts\0 M other.json\0")
+    # Staged `.ts` file with vs without unstaged edit must compare equal while preserving staged col.
+    assert mask("M  app.ts\0") == mask("MM app.ts\0")
+    assert mask("M  app.ts\0") != mask("A  app.ts\0")
+    # Untracked `.ts`, deleted `.ts`, and non-`.ts` changes remain distinct.
+    assert mask("") != mask("?? app.ts\0")
+    assert mask("") != mask(" D app.ts\0")
+    assert mask("") != mask(" M other.json\0")
+    assert mask("R  new.ts\0old.ts\0") == mask("RM new.ts\0old.ts\0")
+
 
 def main():
+    verify_mask_format_status()
     options = arguments(__doc__, count=200)
     totals, lock = Counter(), threading.Lock()
 

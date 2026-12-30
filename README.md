@@ -84,7 +84,7 @@ The release binary (`target/release/staged`) is ~3.5 MB on Linux x86_64.
 
 ### Add a config and run
 
-Generate `staged.json` from an existing `lint-staged` config or detected project tools (`oxfmt`, `oxlint`, `biome`, `prettier`, `eslint`, `typescript`, `cargo`):
+Generate `staged.json` from an existing `lint-staged` config or detected project tools (`oxfmt`, `oxlint`, `biome`, `prettier`, `eslint`, `typescript`, `cargo`, `ruff`, `go`, `golangci-lint`, `taplo`, `dprint`):
 
 ```sh
 staged init

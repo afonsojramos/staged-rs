@@ -838,6 +838,135 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
                 CommandPair::CheckOnly(title)
             }
         }
+        "shfmt" => {
+            let write_flags = ["-w", "--write"];
+            let has_unknown_write = opts.iter().any(|a| {
+                a.starts_with("--write=")
+                    || (a.starts_with('-')
+                        && !a.starts_with("--")
+                        && a.len() > 2
+                        && a.contains('w'))
+            });
+            if has_unknown_write {
+                return CommandPair::FixOnly(title);
+            }
+            let has_write = opts.iter().any(|a| write_flags.contains(&a.as_str()));
+            let has_diff = opts.iter().any(|a| a == "-d" || a == "--diff");
+            if has_write {
+                let rep = (!has_diff).then_some("-d");
+                if let Some(check) = build_check_replacing_flags(cmd, &write_flags, rep) {
+                    CommandPair::FixAndCheck { fix: title, check }
+                } else {
+                    CommandPair::FixOnly(title)
+                }
+            } else if has_diff {
+                CommandPair::CheckOnly(title)
+            } else {
+                CommandPair::FixOnly(title)
+            }
+        }
+        "taplo" => match opts.first().map(String::as_str) {
+            Some("fmt" | "format") => {
+                let sub_opts = &opts[1..];
+                if sub_opts.iter().any(|a| a == "--check") {
+                    CommandPair::CheckOnly(title)
+                } else if sub_opts.iter().any(|a| a == "--diff") {
+                    // `taplo fmt --diff` prints a diff without guaranteeing a non-zero exit code.
+                    CommandPair::FixOnly(title)
+                } else if let Some(check) = build_check_with_inserted_flag(cmd, "--check") {
+                    CommandPair::FixAndCheck { fix: title, check }
+                } else {
+                    CommandPair::FixOnly(title)
+                }
+            }
+            Some("check" | "lint") => CommandPair::CheckOnly(title),
+            _ => CommandPair::FixOnly(title),
+        },
+        "dprint" => match opts.first().map(String::as_str) {
+            Some("fmt") => {
+                let sub_opts = &opts[1..];
+                if sub_opts
+                    .iter()
+                    .any(|a| a == "--diff" || a == "--stdin" || a.starts_with("--stdin="))
+                {
+                    // `dprint fmt --diff` exits 0 even on unformatted files; `--stdin` is fmt-only.
+                    CommandPair::FixOnly(title)
+                } else {
+                    let mut new_args = cmd.args.clone();
+                    "check".clone_into(&mut new_args[0]);
+                    if let Some(check) = format_argv_roundtrip(&cmd.program, &new_args) {
+                        CommandPair::FixAndCheck { fix: title, check }
+                    } else {
+                        CommandPair::FixOnly(title)
+                    }
+                }
+            }
+            Some("check") => CommandPair::CheckOnly(title),
+            _ => CommandPair::FixOnly(title),
+        },
+        "black" => {
+            if opts.iter().any(|a| a == "--check") {
+                CommandPair::CheckOnly(title)
+            } else if opts.iter().any(|a| a == "--diff") {
+                // `black --diff` without `--check` exits 0 even when formatting differs.
+                CommandPair::FixOnly(title)
+            } else if let Some(check) = build_check_with_inserted_flag(cmd, "--check") {
+                CommandPair::FixAndCheck { fix: title, check }
+            } else {
+                CommandPair::FixOnly(title)
+            }
+        }
+        "isort" => {
+            if opts
+                .iter()
+                .any(|a| a == "--check" || a == "--check-only" || a == "-c")
+            {
+                CommandPair::CheckOnly(title)
+            } else if opts.iter().any(|a| a == "--diff") {
+                // `isort --diff` without `--check-only` exits 0 even when imports are unsorted.
+                CommandPair::FixOnly(title)
+            } else if let Some(check) = build_check_with_inserted_flag(cmd, "--check-only") {
+                CommandPair::FixAndCheck { fix: title, check }
+            } else {
+                CommandPair::FixOnly(title)
+            }
+        }
+        "golangci-lint" => match opts.first().map(String::as_str) {
+            Some("run") => {
+                let sub_opts = &opts[1..];
+                if sub_opts
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case("--fix=false"))
+                {
+                    return CommandPair::CheckOnly(title);
+                }
+                let fix_flags = ["--fix", "--fix=true"];
+                let has_unknown_fix = sub_opts
+                    .iter()
+                    .any(|a| a.starts_with("--fix") && !fix_flags.contains(&a.as_str()));
+                if has_unknown_fix {
+                    return CommandPair::FixOnly(title);
+                }
+                if sub_opts.iter().any(|a| fix_flags.contains(&a.as_str())) {
+                    // Replace `--fix` with explicit `--fix=false` so `.golangci.yml` with
+                    // `issues.fix: true` cannot still mutate files during `--check`.
+                    if let Some(check) =
+                        build_check_replacing_flags(cmd, &fix_flags, Some("--fix=false"))
+                    {
+                        CommandPair::FixAndCheck { fix: title, check }
+                    } else {
+                        CommandPair::FixOnly(title)
+                    }
+                } else {
+                    CommandPair::FixOnly(title)
+                }
+            }
+            _ => CommandPair::FixOnly(title),
+        },
+        "go" => match opts.first().map(String::as_str) {
+            Some("vet" | "test") => CommandPair::CheckOnly(title),
+            _ => CommandPair::FixOnly(title),
+        },
         "cargo" => match opts.first().map(String::as_str) {
             Some("clippy" | "check" | "test") => {
                 if opts.iter().any(|a| a.starts_with("--fix")) {
@@ -889,14 +1018,27 @@ fn derive_rule_name(glob: &str, steps: &[&[CommandSpec]]) -> String {
     if let [only] = flat.as_slice() {
         let bin = program_basename(&only.program);
         let mapped = match bin.as_str() {
-            "oxfmt" | "prettier" | "rustfmt" | "gofmt" | "black" => "format",
-            "oxlint" | "eslint" | "stylelint" => "lint",
+            "oxfmt" | "prettier" | "rustfmt" | "gofmt" | "black" | "isort" | "shfmt" | "dprint" => {
+                "format"
+            }
+            "oxlint" | "eslint" | "stylelint" | "golangci-lint" => "lint",
             "biome" => "biome",
             "tsc" => "types",
             "ruff" => match only.args.first().map(String::as_str) {
                 Some("format") => "format",
                 Some("check") => "lint",
                 _ => "ruff",
+            },
+            "taplo" => match only.args.first().map(String::as_str) {
+                Some("fmt" | "format") => "format",
+                Some("check" | "lint") => "lint",
+                _ => "taplo",
+            },
+            "go" => match only.args.first().map(String::as_str) {
+                Some("vet") => "vet",
+                Some("test") => "test",
+                Some("fmt") => "format",
+                _ => "go",
             },
             "cargo" => match only.args.first().map(String::as_str) {
                 Some("clippy") => "clippy",
@@ -966,6 +1108,22 @@ fn cargo_is_workspace(dir: &Path) -> bool {
         .is_ok_and(|table| table.contains_key("workspace"))
 }
 
+fn pyproject_has_ruff(dir: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("pyproject.toml")) else {
+        return false;
+    };
+    text.parse::<toml::Table>().is_ok_and(|table| {
+        table
+            .get("tool")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|tool| tool.contains_key("ruff"))
+    })
+}
+
+fn has_any_file(dir: &Path, names: &[&str]) -> bool {
+    names.iter().any(|name| dir.join(name).is_file())
+}
+
 fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
     let pkg_deps = read_package_json_deps(dir);
     let has_tool = |pkg: &str, bin: &str| -> bool {
@@ -984,6 +1142,28 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
     let has_eslint = has_tool("eslint", "eslint");
     let has_ts = has_tool("typescript", "tsc") && dir.join("tsconfig.json").is_file();
     let has_cargo = dir.join("Cargo.toml").is_file();
+    let has_ruff = has_any_file(dir, &["ruff.toml", ".ruff.toml"]) || pyproject_has_ruff(dir);
+    let has_go = dir.join("go.mod").is_file();
+    let has_golangci_lint = has_go
+        && has_any_file(
+            dir,
+            &[
+                ".golangci.yml",
+                ".golangci.yaml",
+                ".golangci.toml",
+                ".golangci.json",
+            ],
+        );
+    let has_taplo = has_any_file(dir, &["taplo.toml", ".taplo.toml"]);
+    let has_dprint = has_any_file(
+        dir,
+        &[
+            "dprint.json",
+            "dprint.jsonc",
+            ".dprint.json",
+            ".dprint.jsonc",
+        ],
+    );
 
     let mut rules: Vec<(String, GeneratedRule)> = Vec::new();
     let mut used = HashSet::new();
@@ -1122,9 +1302,93 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
         ));
     }
 
+    if has_ruff {
+        detected.push("ruff");
+        rules.push((
+            unique_name("ruff-format", &mut used),
+            GeneratedRule {
+                files: FilesValue::Single("*.{py,pyi}".to_owned()),
+                fix: Some(CommandValue::Single("ruff format".to_owned())),
+                check: Some(CommandValue::Single("ruff format --check".to_owned())),
+                pass_files: true,
+                inputs: None,
+            },
+        ));
+        rules.push((
+            unique_name("ruff", &mut used),
+            GeneratedRule {
+                files: FilesValue::Single("*.{py,pyi}".to_owned()),
+                fix: Some(CommandValue::Single("ruff check --fix".to_owned())),
+                check: Some(CommandValue::Single("ruff check --no-fix".to_owned())),
+                pass_files: true,
+                inputs: None,
+            },
+        ));
+    }
+
+    if has_go {
+        detected.push("go");
+        rules.push((
+            unique_name("go-vet", &mut used),
+            GeneratedRule {
+                files: FilesValue::Single("*.go".to_owned()),
+                fix: None,
+                check: Some(CommandValue::Single("go vet ./...".to_owned())),
+                pass_files: false,
+                inputs: None,
+            },
+        ));
+    }
+
+    if has_golangci_lint {
+        detected.push("golangci-lint");
+        rules.push((
+            unique_name("golangci-lint", &mut used),
+            GeneratedRule {
+                files: FilesValue::Single("*.go".to_owned()),
+                fix: None,
+                check: Some(CommandValue::Single(
+                    "golangci-lint run --fix=false".to_owned(),
+                )),
+                pass_files: false,
+                inputs: None,
+            },
+        ));
+    }
+
+    if has_taplo {
+        detected.push("taplo");
+        rules.push((
+            unique_name("taplo", &mut used),
+            GeneratedRule {
+                files: FilesValue::Single("*.toml".to_owned()),
+                fix: Some(CommandValue::Single("taplo fmt".to_owned())),
+                check: Some(CommandValue::Single("taplo fmt --check".to_owned())),
+                pass_files: true,
+                inputs: None,
+            },
+        ));
+    }
+
+    if has_dprint {
+        detected.push("dprint");
+        // Check-only without file args: dprint errors on files outside its configured plugins,
+        // and unscoped `dprint fmt` would rewrite unrelated unstaged files.
+        rules.push((
+            unique_name("dprint", &mut used),
+            GeneratedRule {
+                files: FilesValue::Single("*".to_owned()),
+                fix: None,
+                check: Some(CommandValue::Single("dprint check".to_owned())),
+                pass_files: false,
+                inputs: None,
+            },
+        ));
+    }
+
     if rules.is_empty() {
         return Err(format!(
-            "could not detect a lint-staged config or supported tools (oxfmt, oxlint, biome, prettier, eslint, typescript, Cargo.toml) in `{}`. Create `staged.json` manually.",
+            "could not detect a lint-staged config or supported tools (oxfmt, oxlint, biome, prettier, eslint, typescript, Cargo.toml, ruff, go.mod, golangci-lint, taplo, dprint) in `{}`. Create `staged.json` manually.",
             dir.display()
         ));
     }
@@ -1325,6 +1589,99 @@ mod tests {
             check("cargo clippy --fix --allow-dirty"),
             CommandPair::FixOnly("cargo clippy --fix --allow-dirty".into())
         );
+        assert_eq!(
+            check("shfmt -i 2 -w"),
+            CommandPair::FixAndCheck {
+                fix: "shfmt -i 2 -w".into(),
+                check: "shfmt -i 2 -d".into()
+            }
+        );
+        assert_eq!(check("shfmt -d"), CommandPair::CheckOnly("shfmt -d".into()));
+        assert_eq!(check("shfmt -sw"), CommandPair::FixOnly("shfmt -sw".into()));
+        assert_eq!(
+            check("taplo fmt"),
+            CommandPair::FixAndCheck {
+                fix: "taplo fmt".into(),
+                check: "taplo fmt --check".into()
+            }
+        );
+        assert_eq!(
+            check("taplo fmt --check"),
+            CommandPair::CheckOnly("taplo fmt --check".into())
+        );
+        assert_eq!(
+            check("dprint fmt --config dprint.json"),
+            CommandPair::FixAndCheck {
+                fix: "dprint fmt --config dprint.json".into(),
+                check: "dprint check --config dprint.json".into()
+            }
+        );
+        assert_eq!(
+            check("dprint check"),
+            CommandPair::CheckOnly("dprint check".into())
+        );
+        assert_eq!(
+            check("dprint fmt --diff"),
+            CommandPair::FixOnly("dprint fmt --diff".into())
+        );
+        assert_eq!(
+            check("dprint fmt --stdin a.ts"),
+            CommandPair::FixOnly("dprint fmt --stdin a.ts".into())
+        );
+        assert_eq!(
+            check("black --line-length 100"),
+            CommandPair::FixAndCheck {
+                fix: "black --line-length 100".into(),
+                check: "black --line-length 100 --check".into()
+            }
+        );
+        assert_eq!(
+            check("black --diff"),
+            CommandPair::FixOnly("black --diff".into())
+        );
+        assert_eq!(
+            check("black --check --diff"),
+            CommandPair::CheckOnly("black --check --diff".into())
+        );
+        assert_eq!(
+            check("isort --profile black"),
+            CommandPair::FixAndCheck {
+                fix: "isort --profile black".into(),
+                check: "isort --profile black --check-only".into()
+            }
+        );
+        assert_eq!(
+            check("isort --diff"),
+            CommandPair::FixOnly("isort --diff".into())
+        );
+        assert_eq!(
+            check("isort --check-only --diff"),
+            CommandPair::CheckOnly("isort --check-only --diff".into())
+        );
+        assert_eq!(
+            check("taplo fmt --diff"),
+            CommandPair::FixOnly("taplo fmt --diff".into())
+        );
+        assert_eq!(
+            check("golangci-lint run --fix"),
+            CommandPair::FixAndCheck {
+                fix: "golangci-lint run --fix".into(),
+                check: "golangci-lint run --fix=false".into()
+            }
+        );
+        assert_eq!(
+            check("golangci-lint run"),
+            CommandPair::FixOnly("golangci-lint run".into())
+        );
+        assert_eq!(
+            check("golangci-lint run --fix=false"),
+            CommandPair::CheckOnly("golangci-lint run --fix=false".into())
+        );
+        assert_eq!(
+            check("go vet ./..."),
+            CommandPair::CheckOnly("go vet ./...".into())
+        );
+        assert_eq!(check("gofmt -w"), CommandPair::FixOnly("gofmt -w".into()));
         assert_eq!(
             check("custom-tool --magic"),
             CommandPair::FixOnly("custom-tool --magic".into())

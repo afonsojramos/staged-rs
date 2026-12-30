@@ -3835,3 +3835,103 @@ fn review_r2_regressions_posix_bracket_rust_drafts_js_named_manifest_guard_order
     let _ = fs::remove_dir_all(&broken_first_repo);
     let _ = fs::remove_dir_all(&order_repo);
 }
+
+#[test]
+fn init_detects_polyglot_tools_and_migrates_polyglot_lint_staged_commands() {
+    let poly_repo = temp_repo("init-polyglot-detect");
+    fs::write(
+        poly_repo.join("pyproject.toml"),
+        "[project]\nname = \"demo\"\n[tool.ruff]\nline-length = 100\n",
+    )
+    .unwrap();
+    fs::write(poly_repo.join("go.mod"), "module example.com/demo\n").unwrap();
+    fs::write(poly_repo.join(".golangci.yml"), "version: \"2\"\n").unwrap();
+    fs::write(poly_repo.join("taplo.toml"), "[formatting]\n").unwrap();
+    fs::write(poly_repo.join("dprint.json"), "{}\n").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&poly_repo)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let generated: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(poly_repo.join("staged.json")).unwrap()).unwrap();
+    assert_eq!(generated["ruff-format"]["files"], "*.{py,pyi}");
+    assert_eq!(generated["ruff-format"]["fix"], "ruff format");
+    assert_eq!(generated["ruff-format"]["check"], "ruff format --check");
+    assert_eq!(generated["ruff"]["fix"], "ruff check --fix");
+    assert_eq!(generated["ruff"]["check"], "ruff check --no-fix");
+    assert_eq!(generated["go-vet"]["check"], "go vet ./...");
+    assert_eq!(generated["go-vet"]["passFiles"], false);
+    assert!(generated["go-vet"].get("fix").is_none());
+    assert_eq!(
+        generated["golangci-lint"]["check"],
+        "golangci-lint run --fix=false"
+    );
+    assert_eq!(generated["golangci-lint"]["passFiles"], false);
+    assert_eq!(generated["taplo"]["files"], "*.toml");
+    assert_eq!(generated["taplo"]["fix"], "taplo fmt");
+    assert_eq!(generated["taplo"]["check"], "taplo fmt --check");
+    assert_eq!(generated["dprint"]["files"], "*");
+    assert_eq!(generated["dprint"]["check"], "dprint check");
+    assert_eq!(generated["dprint"]["passFiles"], false);
+
+    // Generated config must be accepted by `staged --dry-run`.
+    fs::write(poly_repo.join("app.py"), "x = 1\n").unwrap();
+    run_git(&poly_repo, &["add", "app.py"]);
+    let dry = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&poly_repo)
+        .args(["--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+
+    // Migration of polyglot .lintstagedrc.json commands.
+    let mig_repo = temp_repo("init-polyglot-migrate");
+    fs::write(
+        mig_repo.join(".lintstagedrc.json"),
+        r#"{
+  "*.sh": "shfmt -i 2 -w",
+  "*.toml": "taplo fmt",
+  "*.py": ["isort --profile black", "black"]
+}"#,
+    )
+    .unwrap();
+    let mig = Command::new(env!("CARGO_BIN_EXE_staged"))
+        .current_dir(&mig_repo)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(
+        mig.status.success(),
+        "{}",
+        String::from_utf8_lossy(&mig.stderr)
+    );
+    let migrated: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(mig_repo.join("staged.json")).unwrap()).unwrap();
+    assert_eq!(migrated["format"]["fix"], "shfmt -i 2 -w");
+    assert_eq!(migrated["format"]["check"], "shfmt -i 2 -d");
+    assert_eq!(migrated["format-2"]["fix"], "taplo fmt");
+    assert_eq!(migrated["format-2"]["check"], "taplo fmt --check");
+    assert_eq!(
+        migrated["py"]["fix"],
+        serde_json::json!(["isort --profile black", "black"])
+    );
+    assert_eq!(
+        migrated["py"]["check"],
+        serde_json::json!(["isort --profile black --check-only", "black --check"])
+    );
+
+    let _ = fs::remove_dir_all(&poly_repo);
+    let _ = fs::remove_dir_all(&mig_repo);
+}

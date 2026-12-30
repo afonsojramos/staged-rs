@@ -45,6 +45,8 @@ To run the `check` side of the same rules on pull requests in CI (with `fetch-de
 npx staged-rs --check --diff-base --format github
 ```
 
+Rules that define only a `fix` command still run it with a warning under `--check`. See [Running in CI](https://github.com/afonsojramos/staged-rs#running-in-ci) for details.
+
 With Yarn Plug'n'Play, write `yarn staged` instead.
 
 Do not write `npx staged`. Without an installed `staged-rs`, that downloads a different package.

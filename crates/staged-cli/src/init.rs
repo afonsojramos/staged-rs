@@ -782,43 +782,7 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
                     CommandPair::FixOnly(title)
                 }
             }
-            Some("check") => {
-                let sub_opts = &opts[1..];
-                if sub_opts
-                    .iter()
-                    .any(|a| a == "--no-fix" || a.eq_ignore_ascii_case("--fix=false"))
-                {
-                    return CommandPair::CheckOnly(title);
-                }
-                let fix_flags = [
-                    "--fix",
-                    "--fix=true",
-                    "--unsafe-fixes",
-                    "--unsafe-fixes=true",
-                ];
-                let has_unknown_fix = sub_opts.iter().any(|a| {
-                    (a.starts_with("--fix") || a.starts_with("--unsafe-fixes"))
-                        && !fix_flags.contains(&a.as_str())
-                });
-                if has_unknown_fix {
-                    return CommandPair::FixOnly(title);
-                }
-                if sub_opts.iter().any(|a| fix_flags.contains(&a.as_str())) {
-                    // Replace `--fix` with explicit `--no-fix` so project configs with
-                    // `fix = true` cannot still mutate files during `--check`.
-                    if let Some(check) =
-                        build_check_replacing_flags(cmd, &fix_flags, Some("--no-fix"))
-                    {
-                        CommandPair::FixAndCheck { fix: title, check }
-                    } else {
-                        CommandPair::FixOnly(title)
-                    }
-                } else {
-                    // Bare `ruff check` can still apply fixes when `ruff.toml`/`pyproject.toml`
-                    // sets `fix = true`; do not label it read-only without `--no-fix`.
-                    CommandPair::FixOnly(title)
-                }
-            }
+            Some("check") => infer_ruff_check(cmd, &opts[1..], title),
             _ => CommandPair::FixOnly(title),
         },
         "tsc" => {
@@ -838,37 +802,13 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
                 CommandPair::CheckOnly(title)
             }
         }
-        "shfmt" => {
-            let write_flags = ["-w", "--write"];
-            let has_unknown_write = opts.iter().any(|a| {
-                a.starts_with("--write=")
-                    || (a.starts_with('-')
-                        && !a.starts_with("--")
-                        && a.len() > 2
-                        && a.contains('w'))
-            });
-            if has_unknown_write {
-                return CommandPair::FixOnly(title);
-            }
-            let has_write = opts.iter().any(|a| write_flags.contains(&a.as_str()));
-            let has_diff = opts.iter().any(|a| a == "-d" || a == "--diff");
-            if has_write {
-                let rep = (!has_diff).then_some("-d");
-                if let Some(check) = build_check_replacing_flags(cmd, &write_flags, rep) {
-                    CommandPair::FixAndCheck { fix: title, check }
-                } else {
-                    CommandPair::FixOnly(title)
-                }
-            } else if has_diff {
-                CommandPair::CheckOnly(title)
-            } else {
-                CommandPair::FixOnly(title)
-            }
-        }
+        "shfmt" => infer_shfmt(cmd, opts, title),
         "taplo" => match opts.first().map(String::as_str) {
             Some("fmt" | "format") => {
                 let sub_opts = &opts[1..];
-                if sub_opts.iter().any(|a| a == "--check") {
+                if sub_opts.iter().any(|a| a.starts_with("--check=")) {
+                    CommandPair::FixOnly(title)
+                } else if sub_opts.iter().any(|a| a == "--check") {
                     CommandPair::CheckOnly(title)
                 } else if sub_opts.iter().any(|a| a == "--diff") {
                     // `taplo fmt --diff` prints a diff without guaranteeing a non-zero exit code.
@@ -885,11 +825,24 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
         "dprint" => match opts.first().map(String::as_str) {
             Some("fmt") => {
                 let sub_opts = &opts[1..];
-                if sub_opts
-                    .iter()
-                    .any(|a| a == "--diff" || a == "--stdin" || a.starts_with("--stdin="))
-                {
-                    // `dprint fmt --diff` exits 0 even on unformatted files; `--stdin` is fmt-only.
+                let has_fmt_only = sub_opts.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "--diff"
+                            | "--stdin"
+                            | "--skip-stable-format"
+                            | "--fail-on-change"
+                            | "--lines"
+                            | "--help"
+                            | "-h"
+                            | "--version"
+                            | "-V"
+                    ) || a.starts_with("--stdin=")
+                        || a.starts_with("--lines=")
+                });
+                if has_fmt_only {
+                    // `dprint fmt --diff` exits 0 on unformatted files; the other flags are
+                    // rejected by `dprint check` or return without checking.
                     CommandPair::FixOnly(title)
                 } else {
                     let mut new_args = cmd.args.clone();
@@ -905,7 +858,12 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
             _ => CommandPair::FixOnly(title),
         },
         "black" => {
-            if opts.iter().any(|a| a == "--check") {
+            if opts
+                .iter()
+                .any(|a| matches!(a.as_str(), "--version" | "-h" | "--help"))
+            {
+                CommandPair::FixOnly(title)
+            } else if opts.iter().any(|a| a == "--check") {
                 CommandPair::CheckOnly(title)
             } else if opts.iter().any(|a| a == "--diff") {
                 // `black --diff` without `--check` exits 0 even when formatting differs.
@@ -917,7 +875,14 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
             }
         }
         "isort" => {
-            if opts
+            if opts.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--show-files" | "--show-config" | "--version" | "-V" | "-h" | "--help"
+                )
+            }) {
+                CommandPair::FixOnly(title)
+            } else if opts
                 .iter()
                 .any(|a| a == "--check" || a == "--check-only" || a == "-c")
             {
@@ -932,39 +897,12 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
             }
         }
         "golangci-lint" => match opts.first().map(String::as_str) {
-            Some("run") => {
-                let sub_opts = &opts[1..];
-                if sub_opts
-                    .iter()
-                    .any(|a| a.eq_ignore_ascii_case("--fix=false"))
-                {
-                    return CommandPair::CheckOnly(title);
-                }
-                let fix_flags = ["--fix", "--fix=true"];
-                let has_unknown_fix = sub_opts
-                    .iter()
-                    .any(|a| a.starts_with("--fix") && !fix_flags.contains(&a.as_str()));
-                if has_unknown_fix {
-                    return CommandPair::FixOnly(title);
-                }
-                if sub_opts.iter().any(|a| fix_flags.contains(&a.as_str())) {
-                    // Replace `--fix` with explicit `--fix=false` so `.golangci.yml` with
-                    // `issues.fix: true` cannot still mutate files during `--check`.
-                    if let Some(check) =
-                        build_check_replacing_flags(cmd, &fix_flags, Some("--fix=false"))
-                    {
-                        CommandPair::FixAndCheck { fix: title, check }
-                    } else {
-                        CommandPair::FixOnly(title)
-                    }
-                } else {
-                    CommandPair::FixOnly(title)
-                }
-            }
+            Some("run") => infer_golangci_lint_run(cmd, &opts[1..], title),
             _ => CommandPair::FixOnly(title),
         },
         "go" => match opts.first().map(String::as_str) {
-            Some("vet" | "test") => CommandPair::CheckOnly(title),
+            Some("vet") => infer_go_vet(cmd, &opts[1..], title),
+            Some("test") => infer_go_test(&opts[1..], title),
             _ => CommandPair::FixOnly(title),
         },
         "cargo" => match opts.first().map(String::as_str) {
@@ -1304,22 +1242,26 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
 
     if has_ruff {
         detected.push("ruff");
+        // Emit lint fixes before formatting so removing imports or rewriting statements does not
+        // leave unformatted blank lines that fail `ruff format --check`.
+        rules.push((
+            unique_name("ruff", &mut used),
+            GeneratedRule {
+                files: FilesValue::Single("*.{py,pyi}".to_owned()),
+                fix: Some(CommandValue::Single("ruff check --fix".to_owned())),
+                check: Some(CommandValue::Single(
+                    "ruff check --no-fix --no-fix-only".to_owned(),
+                )),
+                pass_files: true,
+                inputs: None,
+            },
+        ));
         rules.push((
             unique_name("ruff-format", &mut used),
             GeneratedRule {
                 files: FilesValue::Single("*.{py,pyi}".to_owned()),
                 fix: Some(CommandValue::Single("ruff format".to_owned())),
                 check: Some(CommandValue::Single("ruff format --check".to_owned())),
-                pass_files: true,
-                inputs: None,
-            },
-        ));
-        rules.push((
-            unique_name("ruff", &mut used),
-            GeneratedRule {
-                files: FilesValue::Single("*.{py,pyi}".to_owned()),
-                fix: Some(CommandValue::Single("ruff check --fix".to_owned())),
-                check: Some(CommandValue::Single("ruff check --no-fix".to_owned())),
                 pass_files: true,
                 inputs: None,
             },
@@ -1348,7 +1290,7 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
                 files: FilesValue::Single("*.go".to_owned()),
                 fix: None,
                 check: Some(CommandValue::Single(
-                    "golangci-lint run --fix=false".to_owned(),
+                    "golangci-lint run --fix=false --issues-exit-code=1".to_owned(),
                 )),
                 pass_files: false,
                 inputs: None,
@@ -1358,13 +1300,16 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
 
     if has_taplo {
         detected.push("taplo");
+        // Check-only without file args: `taplo fmt` interprets file arguments as globs (so a
+        // staged path containing `[` or `*` can match unrelated unstaged files), and unscoped
+        // `taplo fmt` would rewrite unrelated unstaged TOML files.
         rules.push((
             unique_name("taplo", &mut used),
             GeneratedRule {
                 files: FilesValue::Single("*.toml".to_owned()),
-                fix: Some(CommandValue::Single("taplo fmt".to_owned())),
+                fix: None,
                 check: Some(CommandValue::Single("taplo fmt --check".to_owned())),
-                pass_files: true,
+                pass_files: false,
                 inputs: None,
             },
         ));
@@ -1488,6 +1433,460 @@ fn tsc_has_effective_no_emit(opts: &[String]) -> bool {
     no_emit
 }
 
+fn parse_go_bool_value(val: &str) -> Option<bool> {
+    match val {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+        _ => None,
+    }
+}
+
+enum GoBoolFlag {
+    NotMatched,
+    Valid(bool),
+    Invalid,
+}
+
+/// Match a Go `flag` boolean option (accepting single or double dash and optional `=value`).
+fn parse_go_bool_flag(arg: &str, short: Option<&str>, long: &str) -> GoBoolFlag {
+    let Some(stripped) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+        return GoBoolFlag::NotMatched;
+    };
+    let (name, val) = match stripped.split_once('=') {
+        Some((name, val)) => (name, Some(val)),
+        None => (stripped, None),
+    };
+    if name != long && short != Some(name) {
+        return GoBoolFlag::NotMatched;
+    }
+    match val {
+        None => GoBoolFlag::Valid(true),
+        Some(v) => parse_go_bool_value(v).map_or(GoBoolFlag::Invalid, GoBoolFlag::Valid),
+    }
+}
+
+/// `ruff check` can mutate files when `fix = true` or `fix-only = true` is set in `ruff.toml` or
+/// `pyproject.toml`. A read-only check must disable both `--fix` and `--fix-only`.
+fn infer_ruff_check(cmd: &CommandSpec, sub_opts: &[String], title: String) -> CommandPair {
+    let mut effective_fix: Option<bool> = None;
+    let mut effective_fix_only: Option<bool> = None;
+    let mut effective_unsafe = false;
+    let mut strip_indices = HashSet::new();
+    let mut first_fix_pos: Option<usize> = None;
+
+    for (idx, arg) in sub_opts.iter().enumerate() {
+        let lower = arg.to_ascii_lowercase();
+        let recognized = match lower.as_str() {
+            "--fix" | "--fix=true" => {
+                effective_fix = Some(true);
+                true
+            }
+            "--no-fix" | "--fix=false" => {
+                effective_fix = Some(false);
+                true
+            }
+            "--fix-only" | "--fix-only=true" => {
+                effective_fix_only = Some(true);
+                true
+            }
+            "--no-fix-only" | "--fix-only=false" => {
+                effective_fix_only = Some(false);
+                true
+            }
+            "--unsafe-fixes" | "--unsafe-fixes=true" => {
+                effective_unsafe = true;
+                true
+            }
+            "--no-unsafe-fixes" | "--unsafe-fixes=false" => {
+                effective_unsafe = false;
+                true
+            }
+            _ => {
+                if lower.starts_with("--fix")
+                    || lower.starts_with("--no-fix")
+                    || lower.starts_with("--unsafe-fixes")
+                    || lower.starts_with("--no-unsafe-fixes")
+                {
+                    return CommandPair::FixOnly(title);
+                }
+                false
+            }
+        };
+        if recognized {
+            strip_indices.insert(idx);
+            if first_fix_pos.is_none() {
+                first_fix_pos = Some(idx);
+            }
+        }
+    }
+
+    if effective_fix == Some(false) && effective_fix_only == Some(false) && !effective_unsafe {
+        return CommandPair::CheckOnly(title);
+    }
+    if effective_fix == Some(true) || effective_fix_only == Some(true) || effective_unsafe {
+        let (opts, rest) = split_options_and_rest(&cmd.args);
+        let mut new_args = Vec::with_capacity(cmd.args.len() + 2);
+        new_args.push(opts[0].clone());
+        let mut inserted = false;
+        for (idx, arg) in opts[1..].iter().enumerate() {
+            if strip_indices.contains(&idx) {
+                if !inserted && first_fix_pos == Some(idx) {
+                    new_args.push("--no-fix".to_owned());
+                    new_args.push("--no-fix-only".to_owned());
+                    inserted = true;
+                }
+            } else {
+                new_args.push(arg.clone());
+            }
+        }
+        if !inserted {
+            new_args.push("--no-fix".to_owned());
+            new_args.push("--no-fix-only".to_owned());
+        }
+        new_args.extend_from_slice(rest);
+        if let Some(check) = format_argv_roundtrip(&cmd.program, &new_args) {
+            return CommandPair::FixAndCheck { fix: title, check };
+        }
+    }
+    CommandPair::FixOnly(title)
+}
+
+/// `shfmt` uses Go's `flag` package: single or double dashes work for `-w`/`--write` and
+/// `-d`/`--diff`, explicit `=false` overrides earlier flags, and `-w` writes even when `-d` is
+/// also set.
+fn infer_shfmt(cmd: &CommandSpec, opts: &[String], title: String) -> CommandPair {
+    let mut effective_write = false;
+    let mut effective_diff = false;
+    let mut strip_indices = HashSet::new();
+    let mut first_write_pos: Option<usize> = None;
+
+    let mut i = 0usize;
+    while i < opts.len() {
+        let arg = opts[i].as_str();
+        // Skip option values for shfmt flags that take a separate argument.
+        if matches!(
+            arg,
+            "-i" | "--i"
+                | "-indent"
+                | "--indent"
+                | "-ln"
+                | "--ln"
+                | "-language-dialect"
+                | "--language-dialect"
+                | "-filename"
+                | "--filename"
+        ) {
+            i += 2;
+            continue;
+        }
+        match parse_go_bool_flag(arg, Some("w"), "write") {
+            GoBoolFlag::Valid(val) => {
+                effective_write = val;
+                strip_indices.insert(i);
+                if val && first_write_pos.is_none() {
+                    first_write_pos = Some(i);
+                }
+                i += 1;
+                continue;
+            }
+            GoBoolFlag::Invalid => return CommandPair::FixOnly(title),
+            GoBoolFlag::NotMatched => {}
+        }
+        match parse_go_bool_flag(arg, Some("d"), "diff") {
+            GoBoolFlag::Valid(val) => {
+                effective_diff = val;
+                strip_indices.insert(i);
+                i += 1;
+                continue;
+            }
+            GoBoolFlag::Invalid => return CommandPair::FixOnly(title),
+            GoBoolFlag::NotMatched => {}
+        }
+        // Reject unknown bundled short flags containing `w` or `d` (for example `-sw`).
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 2
+            && !matches!(
+                arg.split_once('=').map_or(arg, |(name, _)| name),
+                "-find"
+                    | "-indent"
+                    | "-language-dialect"
+                    | "-filename"
+                    | "-bn"
+                    | "-ci"
+                    | "-sr"
+                    | "-kp"
+                    | "-fn"
+                    | "-ln"
+                    | "-mn"
+                    | "-tojson"
+                    | "-apply-ignore"
+            )
+            && (arg.contains('w') || arg.contains('d'))
+        {
+            return CommandPair::FixOnly(title);
+        }
+        i += 1;
+    }
+
+    if effective_write {
+        let (all_opts, rest) = split_options_and_rest(&cmd.args);
+        let mut new_args = Vec::with_capacity(cmd.args.len() + 1);
+        let mut inserted = false;
+        for (idx, arg) in all_opts.iter().enumerate() {
+            if strip_indices.contains(&idx) {
+                if !inserted && first_write_pos == Some(idx) {
+                    new_args.push("-d".to_owned());
+                    inserted = true;
+                }
+            } else {
+                new_args.push(arg.clone());
+            }
+        }
+        if !inserted {
+            new_args.push("-d".to_owned());
+        }
+        new_args.extend_from_slice(rest);
+        if let Some(check) = format_argv_roundtrip(&cmd.program, &new_args) {
+            return CommandPair::FixAndCheck { fix: title, check };
+        }
+        return CommandPair::FixOnly(title);
+    }
+
+    if effective_diff {
+        CommandPair::CheckOnly(title)
+    } else {
+        CommandPair::FixOnly(title)
+    }
+}
+
+/// `golangci-lint run` binds `--fix` and `--issues-exit-code` through pflag (later occurrences
+/// override earlier ones) and can also inherit `issues.fix: true` or `run.issues-exit-code: 0`
+/// from `.golangci.yml`.
+fn infer_golangci_lint_run(cmd: &CommandSpec, sub_opts: &[String], title: String) -> CommandPair {
+    let mut effective_fix: Option<bool> = None;
+    let mut issues_exit_code: Option<i32> = None;
+    let mut fix_indices = HashSet::new();
+    let mut exit_code_indices = HashSet::new();
+    let mut first_fix_pos: Option<usize> = None;
+
+    let mut i = 0usize;
+    while i < sub_opts.len() {
+        let arg = sub_opts[i].as_str();
+        if let Some(rest) = arg.strip_prefix("--fix") {
+            let val = match rest {
+                "" => Some(true),
+                s if s.starts_with('=') => parse_go_bool_value(&s[1..]),
+                _ => return CommandPair::FixOnly(title),
+            };
+            let Some(val) = val else {
+                return CommandPair::FixOnly(title);
+            };
+            effective_fix = Some(val);
+            fix_indices.insert(i);
+            if first_fix_pos.is_none() {
+                first_fix_pos = Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "--issues-exit-code" {
+            let Some(next) = sub_opts.get(i + 1) else {
+                return CommandPair::FixOnly(title);
+            };
+            let Ok(code) = next.parse::<i32>() else {
+                return CommandPair::FixOnly(title);
+            };
+            issues_exit_code = Some(code);
+            exit_code_indices.insert(i);
+            exit_code_indices.insert(i + 1);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--issues-exit-code=") {
+            let Ok(code) = val.parse::<i32>() else {
+                return CommandPair::FixOnly(title);
+            };
+            issues_exit_code = Some(code);
+            exit_code_indices.insert(i);
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--issues-exit-code") {
+            return CommandPair::FixOnly(title);
+        }
+        i += 1;
+    }
+
+    let build_normalized_check =
+        |strip_exit_code: bool, append_exit_code: bool| -> Option<String> {
+            let (opts, rest) = split_options_and_rest(&cmd.args);
+            let mut new_args = Vec::with_capacity(cmd.args.len() + 2);
+            new_args.push(opts[0].clone());
+            let mut inserted_fix = false;
+            for (idx, arg) in opts[1..].iter().enumerate() {
+                if fix_indices.contains(&idx) {
+                    if !inserted_fix && first_fix_pos == Some(idx) {
+                        new_args.push("--fix=false".to_owned());
+                        inserted_fix = true;
+                    }
+                } else if !(strip_exit_code && exit_code_indices.contains(&idx)) {
+                    new_args.push(arg.clone());
+                }
+            }
+            if !inserted_fix {
+                new_args.push("--fix=false".to_owned());
+            }
+            if append_exit_code {
+                new_args.push("--issues-exit-code=1".to_owned());
+            }
+            new_args.extend_from_slice(rest);
+            format_argv_roundtrip(&cmd.program, &new_args)
+        };
+
+    match effective_fix {
+        Some(true) => {
+            let keep_explicit_nonzero = issues_exit_code.is_some_and(|c| c != 0);
+            if let Some(check) =
+                build_normalized_check(!keep_explicit_nonzero, !keep_explicit_nonzero)
+            {
+                CommandPair::FixAndCheck { fix: title, check }
+            } else {
+                CommandPair::FixOnly(title)
+            }
+        }
+        Some(false) => match issues_exit_code {
+            Some(0) => CommandPair::FixOnly(title),
+            Some(_) => {
+                // If an earlier `--fix=true` was overridden by `--fix=false`, still emit a clean
+                // read-only check command.
+                if fix_indices.len() > 1 {
+                    build_normalized_check(false, false)
+                        .map_or(CommandPair::FixOnly(title), CommandPair::CheckOnly)
+                } else {
+                    CommandPair::CheckOnly(title)
+                }
+            }
+            None => build_normalized_check(false, true)
+                .map_or(CommandPair::FixOnly(title), CommandPair::CheckOnly),
+        },
+        None => CommandPair::FixOnly(title),
+    }
+}
+
+/// `go vet` supports `-fix` (which rewrites Go sources). Plain `go vet` has no config file that
+/// enables fixes, so stripping known `-fix` flags yields a safe read-only check.
+fn infer_go_vet(cmd: &CommandSpec, sub_opts: &[String], title: String) -> CommandPair {
+    let mut effective_fix = false;
+    let mut strip_indices = HashSet::new();
+
+    for (idx, arg) in sub_opts.iter().enumerate() {
+        match parse_go_bool_flag(arg, None, "fix") {
+            GoBoolFlag::Valid(val) => {
+                effective_fix = val;
+                strip_indices.insert(idx);
+                continue;
+            }
+            GoBoolFlag::Invalid => return CommandPair::FixOnly(title),
+            GoBoolFlag::NotMatched => {}
+        }
+        // Reject custom analyzer flags containing `fix` (for example `-foo.fix`) or unknown `-fix*`.
+        if let Some(stripped) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) {
+            let name = stripped.split_once('=').map_or(stripped, |(n, _)| n);
+            let is_fix_segment = name
+                .rsplit('.')
+                .next()
+                .is_some_and(|seg| seg.eq_ignore_ascii_case("fix"));
+            if is_fix_segment || name.starts_with("fix") {
+                return CommandPair::FixOnly(title);
+            }
+        }
+    }
+
+    if effective_fix {
+        let (opts, rest) = split_options_and_rest(&cmd.args);
+        let mut new_args = Vec::with_capacity(cmd.args.len());
+        new_args.push(opts[0].clone());
+        for (idx, arg) in opts[1..].iter().enumerate() {
+            if !strip_indices.contains(&idx) {
+                new_args.push(arg.clone());
+            }
+        }
+        new_args.extend_from_slice(rest);
+        if let Some(check) = format_argv_roundtrip(&cmd.program, &new_args) {
+            return CommandPair::FixAndCheck { fix: title, check };
+        }
+        return CommandPair::FixOnly(title);
+    }
+
+    CommandPair::CheckOnly(title)
+}
+
+/// `go test` forwards unknown flags (such as `-update`) and everything after `-args` to test
+/// binaries, and flags like `-coverprofile` or `-o` write files. Only treat `go test` as read-only
+/// when every flag belongs to a conservative read-only allowlist.
+fn infer_go_test(sub_opts: &[String], title: String) -> CommandPair {
+    let mut i = 0usize;
+    while i < sub_opts.len() {
+        let arg = sub_opts[i].as_str();
+        let Some(stripped) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+            i += 1;
+            continue;
+        };
+        let (name, has_eq) = match stripped.split_once('=') {
+            Some((name, _)) => (name, true),
+            None => (stripped, false),
+        };
+        let is_bool_flag = matches!(
+            name,
+            "v" | "race"
+                | "short"
+                | "failfast"
+                | "json"
+                | "fullpath"
+                | "a"
+                | "n"
+                | "x"
+                | "trimpath"
+                | "msan"
+                | "asan"
+                | "cover"
+        );
+        let is_value_flag = matches!(
+            name,
+            "count"
+                | "run"
+                | "skip"
+                | "timeout"
+                | "tags"
+                | "p"
+                | "parallel"
+                | "shuffle"
+                | "benchtime"
+                | "list"
+                | "mod"
+                | "vet"
+                | "covermode"
+                | "coverpkg"
+                | "gcflags"
+                | "ldflags"
+                | "asmflags"
+                | "buildvcs"
+        );
+        if is_bool_flag {
+            i += 1;
+        } else if is_value_flag {
+            if !has_eq && i + 1 >= sub_opts.len() {
+                return CommandPair::FixOnly(title);
+            }
+            i += if has_eq { 1 } else { 2 };
+        } else {
+            return CommandPair::FixOnly(title);
+        }
+    }
+    CommandPair::CheckOnly(title)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1574,7 +1973,14 @@ mod tests {
             check("ruff check --fix"),
             CommandPair::FixAndCheck {
                 fix: "ruff check --fix".into(),
-                check: "ruff check --no-fix".into()
+                check: "ruff check --no-fix --no-fix-only".into()
+            }
+        );
+        assert_eq!(
+            check("ruff check --fix-only"),
+            CommandPair::FixAndCheck {
+                fix: "ruff check --fix-only".into(),
+                check: "ruff check --no-fix --no-fix-only".into()
             }
         );
         assert_eq!(
@@ -1583,7 +1989,11 @@ mod tests {
         );
         assert_eq!(
             check("ruff check --no-fix"),
-            CommandPair::CheckOnly("ruff check --no-fix".into())
+            CommandPair::FixOnly("ruff check --no-fix".into())
+        );
+        assert_eq!(
+            check("ruff check --no-fix --no-fix-only"),
+            CommandPair::CheckOnly("ruff check --no-fix --no-fix-only".into())
         );
         assert_eq!(
             check("cargo clippy --fix --allow-dirty"),
@@ -1596,7 +2006,39 @@ mod tests {
                 check: "shfmt -i 2 -d".into()
             }
         );
+        assert_eq!(
+            check("shfmt -w --diff=false"),
+            CommandPair::FixAndCheck {
+                fix: "shfmt -w --diff=false".into(),
+                check: "shfmt -d".into()
+            }
+        );
+        assert_eq!(
+            check("shfmt --w -d"),
+            CommandPair::FixAndCheck {
+                fix: "shfmt --w -d".into(),
+                check: "shfmt -d".into()
+            }
+        );
+        assert_eq!(
+            check("shfmt -d -w"),
+            CommandPair::FixAndCheck {
+                fix: "shfmt -d -w".into(),
+                check: "shfmt -d".into()
+            }
+        );
+        assert_eq!(
+            check("shfmt -w -l"),
+            CommandPair::FixAndCheck {
+                fix: "shfmt -w -l".into(),
+                check: "shfmt -d -l".into()
+            }
+        );
         assert_eq!(check("shfmt -d"), CommandPair::CheckOnly("shfmt -d".into()));
+        assert_eq!(
+            check("shfmt -d --diff=false"),
+            CommandPair::FixOnly("shfmt -d --diff=false".into())
+        );
         assert_eq!(check("shfmt -sw"), CommandPair::FixOnly("shfmt -sw".into()));
         assert_eq!(
             check("taplo fmt"),
@@ -1629,6 +2071,22 @@ mod tests {
             CommandPair::FixOnly("dprint fmt --stdin a.ts".into())
         );
         assert_eq!(
+            check("dprint fmt --skip-stable-format"),
+            CommandPair::FixOnly("dprint fmt --skip-stable-format".into())
+        );
+        assert_eq!(
+            check("dprint fmt --fail-on-change"),
+            CommandPair::FixOnly("dprint fmt --fail-on-change".into())
+        );
+        assert_eq!(
+            check("dprint fmt --lines 1-5"),
+            CommandPair::FixOnly("dprint fmt --lines 1-5".into())
+        );
+        assert_eq!(
+            check("dprint fmt --lines=1-5"),
+            CommandPair::FixOnly("dprint fmt --lines=1-5".into())
+        );
+        assert_eq!(
             check("black --line-length 100"),
             CommandPair::FixAndCheck {
                 fix: "black --line-length 100".into(),
@@ -1655,6 +2113,14 @@ mod tests {
             CommandPair::FixOnly("isort --diff".into())
         );
         assert_eq!(
+            check("isort --show-files"),
+            CommandPair::FixOnly("isort --show-files".into())
+        );
+        assert_eq!(
+            check("isort --show-config"),
+            CommandPair::FixOnly("isort --show-config".into())
+        );
+        assert_eq!(
             check("isort --check-only --diff"),
             CommandPair::CheckOnly("isort --check-only --diff".into())
         );
@@ -1666,7 +2132,35 @@ mod tests {
             check("golangci-lint run --fix"),
             CommandPair::FixAndCheck {
                 fix: "golangci-lint run --fix".into(),
-                check: "golangci-lint run --fix=false".into()
+                check: "golangci-lint run --fix=false --issues-exit-code=1".into()
+            }
+        );
+        assert_eq!(
+            check("golangci-lint run --fix=false --fix"),
+            CommandPair::FixAndCheck {
+                fix: "golangci-lint run --fix=false --fix".into(),
+                check: "golangci-lint run --fix=false --issues-exit-code=1".into()
+            }
+        );
+        assert_eq!(
+            check("golangci-lint run --fix --issues-exit-code=0"),
+            CommandPair::FixAndCheck {
+                fix: "golangci-lint run --fix --issues-exit-code=0".into(),
+                check: "golangci-lint run --fix=false --issues-exit-code=1".into()
+            }
+        );
+        assert_eq!(
+            check("golangci-lint run --fix --issues-exit-code 0"),
+            CommandPair::FixAndCheck {
+                fix: "golangci-lint run --fix --issues-exit-code 0".into(),
+                check: "golangci-lint run --fix=false --issues-exit-code=1".into()
+            }
+        );
+        assert_eq!(
+            check("golangci-lint run --fix --issues-exit-code=2"),
+            CommandPair::FixAndCheck {
+                fix: "golangci-lint run --fix --issues-exit-code=2".into(),
+                check: "golangci-lint run --fix=false --issues-exit-code=2".into()
             }
         );
         assert_eq!(
@@ -1675,11 +2169,45 @@ mod tests {
         );
         assert_eq!(
             check("golangci-lint run --fix=false"),
-            CommandPair::CheckOnly("golangci-lint run --fix=false".into())
+            CommandPair::CheckOnly("golangci-lint run --fix=false --issues-exit-code=1".into())
+        );
+        assert_eq!(
+            check("golangci-lint run --fix=false --issues-exit-code=0"),
+            CommandPair::FixOnly("golangci-lint run --fix=false --issues-exit-code=0".into())
         );
         assert_eq!(
             check("go vet ./..."),
             CommandPair::CheckOnly("go vet ./...".into())
+        );
+        assert_eq!(
+            check("go vet -fix ./..."),
+            CommandPair::FixAndCheck {
+                fix: "go vet -fix ./...".into(),
+                check: "go vet ./...".into()
+            }
+        );
+        assert_eq!(
+            check("go vet -fix=true ./..."),
+            CommandPair::FixAndCheck {
+                fix: "go vet -fix=true ./...".into(),
+                check: "go vet ./...".into()
+            }
+        );
+        assert_eq!(
+            check("go test -race -count=1 ./..."),
+            CommandPair::CheckOnly("go test -race -count=1 ./...".into())
+        );
+        assert_eq!(
+            check("go test ./... -args -update"),
+            CommandPair::FixOnly("go test ./... -args -update".into())
+        );
+        assert_eq!(
+            check("go test ./... -update"),
+            CommandPair::FixOnly("go test ./... -update".into())
+        );
+        assert_eq!(
+            check("go test -coverprofile=cov.out ./..."),
+            CommandPair::FixOnly("go test -coverprofile=cov.out ./...".into())
         );
         assert_eq!(check("gofmt -w"), CommandPair::FixOnly("gofmt -w".into()));
         assert_eq!(

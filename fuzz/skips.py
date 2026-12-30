@@ -679,16 +679,26 @@ class Repo:
         )
         # Without a backup/rollback (`--all`, `--diff`, `--no-stash`, or `--no-revert`) and
         # without `--continue-on-error` or serial execution, a sibling failure can cancel a
-        # parallel `format` writer mid-flight, so how far `format` wrote before termination is
-        # timing-dependent.
+        # parallel `format` writer mid-flight, so how far `format` wrote into working-tree `*.ts`
+        # files before termination is timing-dependent. Only mask `*.ts` working-tree diffs when
+        # `format` actually started and did not finish cleanly in both runs; keep checking the Git
+        # index and every non-`.ts` file strictly.
         no_revert = any(flag in args for flag in ("--all", "--diff", "--no-stash", "--no-revert"))
-        fail_fast_no_backup = (
+        format_started = self.rule_logged(output, "▶", "format") or self.rule_logged(
+            control_output, "▶", "format"
+        )
+        format_passed_both = self.rule_logged(output, "✓", "format") and self.rule_logged(
+            control_output, "✓", "format"
+        )
+        format_interrupted = (
             code != 0
             and no_revert
             and "--check" not in args
             and "--concurrent=false" not in args
             and "--continue-on-error" not in args
             and "format" in self.rules
+            and format_started
+            and not format_passed_both
         )
         problem = None
         if skipped and check_failed and code == 0:
@@ -701,7 +711,10 @@ class Repo:
             return None
         elif code != control:
             problem = f"exit {code} instead of {control}"
-        elif not fail_fast_no_backup and self.state(self.dir) != self.state(self.copy):
+        elif format_interrupted:
+            if self.non_format_state(self.dir) != self.non_format_state(self.copy):
+                problem = "the files differ"
+        elif self.state(self.dir) != self.state(self.copy):
             problem = "the files differ"
         if problem is None:
             return None
@@ -731,11 +744,60 @@ class Repo:
         self.log.append("repair")
 
     @staticmethod
+    def rule_logged(output, mark, rule):
+        prefix = f"{mark} "
+        for line in output.splitlines():
+            if line.startswith(prefix):
+                label = line[len(prefix) :].split(" (", 1)[0].split(": ")[-1]
+                if label == rule:
+                    return True
+        return False
+
+    @staticmethod
     def state(directory):
         return [
             subprocess.run(["git", *args], cwd=directory, capture_output=True, text=True).stdout
             for args in (["status", "--porcelain=v1", "-z", "-uall"], ["diff"])
         ]
+
+    @staticmethod
+    def non_format_state(directory):
+        """Compare everything `format` cannot touch: index diff, non-`.ts` diffs, and status
+        with only tracked `*.ts` working-tree status bits masked."""
+        status_raw = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "-uall"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+        ).stdout
+        parts = status_raw.split("\0")
+        masked = []
+        i = 0
+        while i < len(parts):
+            entry = parts[i]
+            if not entry:
+                i += 1
+                continue
+            xy, path = entry[:2], entry[3:]
+            # `format` only writes tracked `*.ts` working-tree files; preserve staged status `xy[0]`.
+            if path.endswith(".ts") and xy != "??":
+                entry = f"{xy[0]}* {path}"
+            masked.append(entry)
+            if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+                i += 1
+                if i < len(parts):
+                    masked.append(parts[i])
+            i += 1
+        index_diff = subprocess.run(
+            ["git", "diff", "--cached"], cwd=directory, capture_output=True, text=True
+        ).stdout
+        wt_diff = subprocess.run(
+            ["git", "diff", "--", ".", ":(exclude)*.ts"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+        ).stdout
+        return ["\0".join(masked), index_diff, wt_diff]
 
 
 def main():

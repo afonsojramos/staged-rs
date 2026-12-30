@@ -3860,29 +3860,41 @@ fn init_detects_polyglot_tools_and_migrates_polyglot_lint_staged_commands() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let generated: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(poly_repo.join("staged.json")).unwrap()).unwrap();
+    let raw_staged_json = fs::read_to_string(poly_repo.join("staged.json")).unwrap();
+    let generated: serde_json::Value = serde_json::from_str(&raw_staged_json).unwrap();
+    // Lint fixes (`ruff`) must be declared before formatting (`ruff-format`) so removing imports
+    // does not leave extra blank lines that fail `ruff format --check`.
+    assert!(
+        raw_staged_json.find("\"ruff\":").unwrap()
+            < raw_staged_json.find("\"ruff-format\":").unwrap(),
+        "expected `ruff` rule before `ruff-format` in:\n{raw_staged_json}"
+    );
+    assert_eq!(generated["ruff"]["files"], "*.{py,pyi}");
+    assert_eq!(generated["ruff"]["fix"], "ruff check --fix");
+    assert_eq!(
+        generated["ruff"]["check"],
+        "ruff check --no-fix --no-fix-only"
+    );
     assert_eq!(generated["ruff-format"]["files"], "*.{py,pyi}");
     assert_eq!(generated["ruff-format"]["fix"], "ruff format");
     assert_eq!(generated["ruff-format"]["check"], "ruff format --check");
-    assert_eq!(generated["ruff"]["fix"], "ruff check --fix");
-    assert_eq!(generated["ruff"]["check"], "ruff check --no-fix");
     assert_eq!(generated["go-vet"]["check"], "go vet ./...");
     assert_eq!(generated["go-vet"]["passFiles"], false);
     assert!(generated["go-vet"].get("fix").is_none());
     assert_eq!(
         generated["golangci-lint"]["check"],
-        "golangci-lint run --fix=false"
+        "golangci-lint run --fix=false --issues-exit-code=1"
     );
     assert_eq!(generated["golangci-lint"]["passFiles"], false);
     assert_eq!(generated["taplo"]["files"], "*.toml");
-    assert_eq!(generated["taplo"]["fix"], "taplo fmt");
+    assert!(generated["taplo"].get("fix").is_none());
     assert_eq!(generated["taplo"]["check"], "taplo fmt --check");
+    assert_eq!(generated["taplo"]["passFiles"], false);
     assert_eq!(generated["dprint"]["files"], "*");
     assert_eq!(generated["dprint"]["check"], "dprint check");
     assert_eq!(generated["dprint"]["passFiles"], false);
 
-    // Generated config must be accepted by `staged --dry-run`.
+    // Generated config must be accepted by `staged --dry-run` with `ruff` before `ruff-format`.
     fs::write(poly_repo.join("app.py"), "x = 1\n").unwrap();
     run_git(&poly_repo, &["add", "app.py"]);
     let dry = Command::new(env!("CARGO_BIN_EXE_staged"))
@@ -3894,6 +3906,11 @@ fn init_detects_polyglot_tools_and_migrates_polyglot_lint_staged_commands() {
         dry.status.success(),
         "{}",
         String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_out = String::from_utf8_lossy(&dry.stderr);
+    assert!(
+        dry_out.find("ruff check --fix").unwrap() < dry_out.find("ruff format").unwrap(),
+        "expected `ruff check --fix` scheduled before `ruff format`:\n{dry_out}"
     );
 
     // Migration of polyglot .lintstagedrc.json commands.
@@ -3934,4 +3951,118 @@ fn init_detects_polyglot_tools_and_migrates_polyglot_lint_staged_commands() {
 
     let _ = fs::remove_dir_all(&poly_repo);
     let _ = fs::remove_dir_all(&mig_repo);
+}
+
+#[cfg(unix)]
+#[test]
+fn init_ruff_runs_lint_fix_before_format_so_immediate_check_passes() {
+    let repo = temp_repo("init-ruff-order");
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    fs::write(
+        repo.join("pyproject.toml"),
+        "[project]\nname = \"demo\"\n[tool.ruff]\nfix-only = true\n",
+    )
+    .unwrap();
+    fs::write(repo.join(".gitignore"), "node_modules\n").unwrap();
+    // Fake `ruff` in node_modules/.bin that mirrors Ruff's lint-fix -> format interaction:
+    // `ruff check --fix` removes `import os` (leaving a leading blank line),
+    // `ruff format` strips leading blank lines,
+    // `ruff check --no-fix --no-fix-only` verifies both disable flags are passed and fails if
+    // `import os` remains, and `ruff format --check` fails if leading blank lines remain.
+    write_executable(
+        &repo.join("node_modules/.bin/ruff"),
+        r#"#!/bin/sh
+set -eu
+sub="$1"
+shift
+if [ "$sub" = "check" ]; then
+    mode="bare"
+    has_no_fix=0
+    has_no_fix_only=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --fix) mode="fix"; shift ;;
+            --no-fix) has_no_fix=1; shift ;;
+            --no-fix-only) has_no_fix_only=1; shift ;;
+            *) break ;;
+        esac
+    done
+    if [ "$mode" = "fix" ]; then
+        for f in "$@"; do
+            sed 's/^import os$//' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+        done
+        exit 0
+    fi
+    if [ "$has_no_fix" -ne 1 ] || [ "$has_no_fix_only" -ne 1 ]; then
+        echo "missing --no-fix --no-fix-only" >&2
+        exit 2
+    fi
+    for f in "$@"; do
+        if grep -q '^import os$' "$f"; then
+            exit 1
+        fi
+    done
+    exit 0
+elif [ "$sub" = "format" ]; then
+    check=0
+    if [ "${1:-}" = "--check" ]; then
+        check=1
+        shift
+    fi
+    for f in "$@"; do
+        first="$(head -n 1 "$f")"
+        if [ -z "$first" ]; then
+            if [ "$check" -eq 1 ]; then
+                echo "leading blank line in $f" >&2
+                exit 1
+            fi
+            sed '1{/^$/d;}' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+        fi
+    done
+    exit 0
+fi
+exit 2
+"#,
+    );
+
+    let init = Command::new(bin)
+        .current_dir(&repo)
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    fs::write(repo.join("app.py"), "import os\ndef f():\n    pass\n").unwrap();
+    run_git(&repo, &["add", "app.py", "pyproject.toml", ".gitignore"]);
+
+    let fix_run = Command::new(bin).current_dir(&repo).output().unwrap();
+    assert!(
+        fix_run.status.success(),
+        "fix run failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fix_run.stdout),
+        String::from_utf8_lossy(&fix_run.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("app.py")).unwrap(),
+        "def f():\n    pass\n"
+    );
+
+    let check_run = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--check"])
+        .output()
+        .unwrap();
+    assert!(
+        check_run.status.success(),
+        "immediate --check failed after single fix pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_run.stdout),
+        String::from_utf8_lossy(&check_run.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&repo);
 }

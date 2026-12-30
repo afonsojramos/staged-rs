@@ -677,6 +677,19 @@ class Repo:
         check_failed = any(
             "spec.json` failed (exit code 1" in line for line in control_output.splitlines()
         )
+        # Without a backup/rollback (`--all`, `--diff`, `--no-stash`, or `--no-revert`) and
+        # without `--continue-on-error` or serial execution, a sibling failure can cancel a
+        # parallel `format` writer mid-flight, so how far `format` wrote before termination is
+        # timing-dependent.
+        no_revert = any(flag in args for flag in ("--all", "--diff", "--no-stash", "--no-revert"))
+        fail_fast_no_backup = (
+            code != 0
+            and no_revert
+            and "--check" not in args
+            and "--concurrent=false" not in args
+            and "--continue-on-error" not in args
+            and "format" in self.rules
+        )
         problem = None
         if skipped and check_failed and code == 0:
             problem = "the skipped check fails"
@@ -688,7 +701,7 @@ class Repo:
             return None
         elif code != control:
             problem = f"exit {code} instead of {control}"
-        elif self.state(self.dir) != self.state(self.copy):
+        elif not fail_fast_no_backup and self.state(self.dir) != self.state(self.copy):
             problem = "the files differ"
         if problem is None:
             return None

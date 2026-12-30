@@ -1563,6 +1563,13 @@ fn infer_shfmt(cmd: &CommandSpec, opts: &[String], title: String) -> CommandPair
     let mut i = 0usize;
     while i < opts.len() {
         let arg = opts[i].as_str();
+        // Informational modes exit 0 without checking files.
+        if matches!(
+            arg,
+            "-version" | "--version" | "-h" | "--h" | "-help" | "--help"
+        ) {
+            return CommandPair::FixOnly(title);
+        }
         // Skip option values for shfmt flags that take a separate argument.
         if matches!(
             arg,
@@ -1661,19 +1668,26 @@ fn infer_shfmt(cmd: &CommandSpec, opts: &[String], title: String) -> CommandPair
 }
 
 /// `golangci-lint run` binds `--fix` and `--issues-exit-code` through pflag (later occurrences
-/// override earlier ones) and can also inherit `issues.fix: true` or `run.issues-exit-code: 0`
-/// from `.golangci.yml`.
+/// override earlier ones), can inherit `issues.fix: true` or `run.issues-exit-code: 0` from
+/// `.golangci.yml`, and can write report or profile files via output flags.
 fn infer_golangci_lint_run(cmd: &CommandSpec, sub_opts: &[String], title: String) -> CommandPair {
     let mut effective_fix: Option<bool> = None;
     let mut issues_exit_code: Option<i32> = None;
     let mut fix_indices = HashSet::new();
     let mut exit_code_indices = HashSet::new();
     let mut first_fix_pos: Option<usize> = None;
+    let mut prev_could_consume_next = false;
 
     let mut i = 0usize;
     while i < sub_opts.len() {
         let arg = sub_opts[i].as_str();
+        if matches!(arg, "-h" | "--help" | "--version") {
+            return CommandPair::FixOnly(title);
+        }
         if let Some(rest) = arg.strip_prefix("--fix") {
+            if prev_could_consume_next {
+                return CommandPair::FixOnly(title);
+            }
             let val = match rest {
                 "" => Some(true),
                 s if s.starts_with('=') => parse_go_bool_value(&s[1..]),
@@ -1691,6 +1705,9 @@ fn infer_golangci_lint_run(cmd: &CommandSpec, sub_opts: &[String], title: String
             continue;
         }
         if arg == "--issues-exit-code" {
+            if prev_could_consume_next {
+                return CommandPair::FixOnly(title);
+            }
             let Some(next) = sub_opts.get(i + 1) else {
                 return CommandPair::FixOnly(title);
             };
@@ -1704,6 +1721,9 @@ fn infer_golangci_lint_run(cmd: &CommandSpec, sub_opts: &[String], title: String
             continue;
         }
         if let Some(val) = arg.strip_prefix("--issues-exit-code=") {
+            if prev_could_consume_next {
+                return CommandPair::FixOnly(title);
+            }
             let Ok(code) = val.parse::<i32>() else {
                 return CommandPair::FixOnly(title);
             };
@@ -1714,6 +1734,74 @@ fn infer_golangci_lint_run(cmd: &CommandSpec, sub_opts: &[String], title: String
         }
         if arg.starts_with("--issues-exit-code") {
             return CommandPair::FixOnly(title);
+        }
+        // Reject flags that write reports or profiles to disk during `--check`.
+        if arg.starts_with("--cpu-profile-path")
+            || arg.starts_with("--mem-profile-path")
+            || arg.starts_with("--trace-path")
+        {
+            return CommandPair::FixOnly(title);
+        }
+        if arg.starts_with("--output.") {
+            let (flag_name, eq_val) = match arg.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (arg, None),
+            };
+            if flag_name.rsplit('.').next() == Some("path") {
+                let dest = if let Some(v) = eq_val {
+                    v
+                } else if let Some(next) = sub_opts.get(i + 1) {
+                    next.as_str()
+                } else {
+                    return CommandPair::FixOnly(title);
+                };
+                if !matches!(dest, "stdout" | "stderr") {
+                    return CommandPair::FixOnly(title);
+                }
+                prev_could_consume_next = false;
+                i += if eq_val.is_some() { 1 } else { 2 };
+                continue;
+            }
+        }
+        if arg == "--out-format" || arg.starts_with("--out-format=") {
+            let (val, step) = if let Some(v) = arg.strip_prefix("--out-format=") {
+                (v, 1)
+            } else if let Some(next) = sub_opts.get(i + 1) {
+                (next.as_str(), 2)
+            } else {
+                return CommandPair::FixOnly(title);
+            };
+            let writes_file = val.split(',').any(|spec| {
+                spec.split_once(':')
+                    .is_some_and(|(_, dest)| !matches!(dest, "stdout" | "stderr"))
+            });
+            if writes_file {
+                return CommandPair::FixOnly(title);
+            }
+            prev_could_consume_next = false;
+            i += step;
+            continue;
+        }
+        // Track whether an arbitrary bare flag could consume the next token as its string value
+        // (for example `--path-prefix --fix --fix`), so we never misparse its argument as `--fix`.
+        if arg.starts_with('-') && !arg.contains('=') {
+            let is_known_bool = matches!(
+                arg,
+                "-v" | "--verbose"
+                    | "--new"
+                    | "--whole-files"
+                    | "--fast-only"
+                    | "--fast"
+                    | "--no-config"
+                    | "--allow-parallel-runners"
+                    | "--allow-serial-runners"
+                    | "--show-stats"
+                    | "--tests"
+                    | "--issues-exit-code"
+            );
+            prev_could_consume_next = !is_known_bool;
+        } else {
+            prev_could_consume_next = false;
         }
         i += 1;
     }
@@ -1774,25 +1862,75 @@ fn infer_golangci_lint_run(cmd: &CommandSpec, sub_opts: &[String], title: String
     }
 }
 
-/// `go vet` supports `-fix` (which rewrites Go sources). Plain `go vet` has no config file that
-/// enables fixes, so stripping known `-fix` flags yields a safe read-only check.
+/// `go vet` supports `-fix` (which rewrites Go sources), `-fix -diff` (which checks diffs without
+/// writing and exits non-zero when changes are needed; `-diff` alone is rejected by `go vet`), and
+/// `-mod=mod` (which updates `go.mod`/`go.sum`).
 fn infer_go_vet(cmd: &CommandSpec, sub_opts: &[String], title: String) -> CommandPair {
     let mut effective_fix = false;
+    let mut effective_diff = false;
     let mut strip_indices = HashSet::new();
 
-    for (idx, arg) in sub_opts.iter().enumerate() {
+    let mut i = 0usize;
+    while i < sub_opts.len() {
+        let arg = sub_opts[i].as_str();
         match parse_go_bool_flag(arg, None, "fix") {
             GoBoolFlag::Valid(val) => {
                 effective_fix = val;
-                strip_indices.insert(idx);
+                strip_indices.insert(i);
+                i += 1;
                 continue;
             }
             GoBoolFlag::Invalid => return CommandPair::FixOnly(title),
             GoBoolFlag::NotMatched => {}
         }
-        // Reject custom analyzer flags containing `fix` (for example `-foo.fix`) or unknown `-fix*`.
+        match parse_go_bool_flag(arg, None, "diff") {
+            GoBoolFlag::Valid(val) => {
+                effective_diff = val;
+                strip_indices.insert(i);
+                i += 1;
+                continue;
+            }
+            GoBoolFlag::Invalid => return CommandPair::FixOnly(title),
+            GoBoolFlag::NotMatched => {}
+        }
         if let Some(stripped) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) {
-            let name = stripped.split_once('=').map_or(stripped, |(n, _)| n);
+            let (name, eq_val) = match stripped.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (stripped, None),
+            };
+            if name == "mod" {
+                let val = if let Some(v) = eq_val {
+                    v
+                } else if let Some(next) = sub_opts.get(i + 1) {
+                    next.as_str()
+                } else {
+                    return CommandPair::FixOnly(title);
+                };
+                if !matches!(val, "readonly" | "vendor") {
+                    return CommandPair::FixOnly(title);
+                }
+                i += if eq_val.is_some() { 1 } else { 2 };
+                continue;
+            }
+            if matches!(
+                name,
+                "tags"
+                    | "vettool"
+                    | "c"
+                    | "modfile"
+                    | "overlay"
+                    | "pkgdir"
+                    | "asmflags"
+                    | "gcflags"
+                    | "ldflags"
+            ) {
+                if eq_val.is_none() && i + 1 >= sub_opts.len() {
+                    return CommandPair::FixOnly(title);
+                }
+                i += if eq_val.is_some() { 1 } else { 2 };
+                continue;
+            }
+            // Reject custom analyzer flags containing `fix` (for example `-foo.fix`) or unknown `-fix*`.
             let is_fix_segment = name
                 .rsplit('.')
                 .next()
@@ -1801,8 +1939,17 @@ fn infer_go_vet(cmd: &CommandSpec, sub_opts: &[String], title: String) -> Comman
                 return CommandPair::FixOnly(title);
             }
         }
+        i += 1;
     }
 
+    if effective_fix && effective_diff {
+        // `go vet -fix -diff` is already a read-only diff check that fails on needed fixes.
+        return CommandPair::CheckOnly(title);
+    }
+    if !effective_fix && effective_diff {
+        // `go vet -diff` without `-fix` is rejected by Go itself.
+        return CommandPair::FixOnly(title);
+    }
     if effective_fix {
         let (opts, rest) = split_options_and_rest(&cmd.args);
         let mut new_args = Vec::with_capacity(cmd.args.len());
@@ -1823,8 +1970,8 @@ fn infer_go_vet(cmd: &CommandSpec, sub_opts: &[String], title: String) -> Comman
 }
 
 /// `go test` forwards unknown flags (such as `-update`) and everything after `-args` to test
-/// binaries, and flags like `-coverprofile` or `-o` write files. Only treat `go test` as read-only
-/// when every flag belongs to a conservative read-only allowlist.
+/// binaries, `-mod=mod` updates `go.mod`/`go.sum`, and flags like `-coverprofile` or `-o` write
+/// files. Only treat `go test` as read-only when every flag belongs to a conservative allowlist.
 fn infer_go_test(sub_opts: &[String], title: String) -> CommandPair {
     let mut i = 0usize;
     while i < sub_opts.len() {
@@ -1833,10 +1980,24 @@ fn infer_go_test(sub_opts: &[String], title: String) -> CommandPair {
             i += 1;
             continue;
         };
-        let (name, has_eq) = match stripped.split_once('=') {
-            Some((name, _)) => (name, true),
-            None => (stripped, false),
+        let (name, eq_val) = match stripped.split_once('=') {
+            Some((name, val)) => (name, Some(val)),
+            None => (stripped, None),
         };
+        if name == "mod" {
+            let val = if let Some(v) = eq_val {
+                v
+            } else if let Some(next) = sub_opts.get(i + 1) {
+                next.as_str()
+            } else {
+                return CommandPair::FixOnly(title);
+            };
+            if !matches!(val, "readonly" | "vendor") {
+                return CommandPair::FixOnly(title);
+            }
+            i += if eq_val.is_some() { 1 } else { 2 };
+            continue;
+        }
         let is_bool_flag = matches!(
             name,
             "v" | "race"
@@ -1845,12 +2006,12 @@ fn infer_go_test(sub_opts: &[String], title: String) -> CommandPair {
                 | "json"
                 | "fullpath"
                 | "a"
-                | "n"
                 | "x"
                 | "trimpath"
                 | "msan"
                 | "asan"
                 | "cover"
+                | "buildvcs"
         );
         let is_value_flag = matches!(
             name,
@@ -1863,23 +2024,20 @@ fn infer_go_test(sub_opts: &[String], title: String) -> CommandPair {
                 | "parallel"
                 | "shuffle"
                 | "benchtime"
-                | "list"
-                | "mod"
                 | "vet"
                 | "covermode"
                 | "coverpkg"
                 | "gcflags"
                 | "ldflags"
                 | "asmflags"
-                | "buildvcs"
         );
         if is_bool_flag {
             i += 1;
         } else if is_value_flag {
-            if !has_eq && i + 1 >= sub_opts.len() {
+            if eq_val.is_none() && i + 1 >= sub_opts.len() {
                 return CommandPair::FixOnly(title);
             }
-            i += if has_eq { 1 } else { 2 };
+            i += if eq_val.is_some() { 1 } else { 2 };
         } else {
             return CommandPair::FixOnly(title);
         }
@@ -2172,8 +2330,45 @@ mod tests {
             CommandPair::CheckOnly("golangci-lint run --fix=false --issues-exit-code=1".into())
         );
         assert_eq!(
+            check("shfmt -w --version"),
+            CommandPair::FixOnly("shfmt -w --version".into())
+        );
+        assert_eq!(
+            check("shfmt -w --help"),
+            CommandPair::FixOnly("shfmt -w --help".into())
+        );
+        assert_eq!(
             check("golangci-lint run --fix=false --issues-exit-code=0"),
             CommandPair::FixOnly("golangci-lint run --fix=false --issues-exit-code=0".into())
+        );
+        assert_eq!(
+            check("golangci-lint run --path-prefix --fix --fix"),
+            CommandPair::FixOnly("golangci-lint run --path-prefix --fix --fix".into())
+        );
+        assert_eq!(
+            check("golangci-lint run --path-prefix src --fix"),
+            CommandPair::FixAndCheck {
+                fix: "golangci-lint run --path-prefix src --fix".into(),
+                check: "golangci-lint run --path-prefix src --fix=false --issues-exit-code=1"
+                    .into()
+            }
+        );
+        assert_eq!(
+            check("golangci-lint run --fix --output.json.path=report.json"),
+            CommandPair::FixOnly("golangci-lint run --fix --output.json.path=report.json".into())
+        );
+        assert_eq!(
+            check("golangci-lint run --fix --output.json.path=stdout"),
+            CommandPair::FixAndCheck {
+                fix: "golangci-lint run --fix --output.json.path=stdout".into(),
+                check:
+                    "golangci-lint run --fix=false --output.json.path=stdout --issues-exit-code=1"
+                        .into()
+            }
+        );
+        assert_eq!(
+            check("golangci-lint run --fix --out-format=json:report.json"),
+            CommandPair::FixOnly("golangci-lint run --fix --out-format=json:report.json".into())
         );
         assert_eq!(
             check("go vet ./..."),
@@ -2194,8 +2389,63 @@ mod tests {
             }
         );
         assert_eq!(
+            check("go vet -fix -diff ./..."),
+            CommandPair::CheckOnly("go vet -fix -diff ./...".into())
+        );
+        assert_eq!(
+            check("go vet -fix=true -diff=true ./..."),
+            CommandPair::CheckOnly("go vet -fix=true -diff=true ./...".into())
+        );
+        assert_eq!(
+            check("go vet -fix -diff=false ./..."),
+            CommandPair::FixAndCheck {
+                fix: "go vet -fix -diff=false ./...".into(),
+                check: "go vet ./...".into()
+            }
+        );
+        assert_eq!(
+            check("go vet -mod=mod ./..."),
+            CommandPair::FixOnly("go vet -mod=mod ./...".into())
+        );
+        assert_eq!(
+            check("go vet -fix -mod mod ./..."),
+            CommandPair::FixOnly("go vet -fix -mod mod ./...".into())
+        );
+        assert_eq!(
+            check("go vet -mod=readonly ./..."),
+            CommandPair::CheckOnly("go vet -mod=readonly ./...".into())
+        );
+        assert_eq!(
             check("go test -race -count=1 ./..."),
             CommandPair::CheckOnly("go test -race -count=1 ./...".into())
+        );
+        assert_eq!(
+            check("go test -mod=readonly -buildvcs ./..."),
+            CommandPair::CheckOnly("go test -mod=readonly -buildvcs ./...".into())
+        );
+        assert_eq!(
+            check("go test -mod=mod ./..."),
+            CommandPair::FixOnly("go test -mod=mod ./...".into())
+        );
+        assert_eq!(
+            check("go test -mod mod ./..."),
+            CommandPair::FixOnly("go test -mod mod ./...".into())
+        );
+        assert_eq!(
+            check("go test -buildvcs -coverprofile=coverage.out ./..."),
+            CommandPair::FixOnly("go test -buildvcs -coverprofile=coverage.out ./...".into())
+        );
+        assert_eq!(
+            check("go test ./... -buildvcs -update"),
+            CommandPair::FixOnly("go test ./... -buildvcs -update".into())
+        );
+        assert_eq!(
+            check("go test -list . ./..."),
+            CommandPair::FixOnly("go test -list . ./...".into())
+        );
+        assert_eq!(
+            check("go test -n ./..."),
+            CommandPair::FixOnly("go test -n ./...".into())
         );
         assert_eq!(
             check("go test ./... -args -update"),

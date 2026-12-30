@@ -761,15 +761,10 @@ class Repo:
         ]
 
     @staticmethod
-    def non_format_state(directory):
-        """Compare everything `format` cannot touch: index diff, non-`.ts` diffs, and status
-        with only tracked `*.ts` working-tree status bits masked."""
-        status_raw = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-z", "-uall"],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-        ).stdout
+    def mask_format_status(status_raw):
+        """Normalize porcelain-v1 `-z` status so only unstaged content edits (`M`) on tracked
+        `*.ts` files are ignored. Staged statuses, deletions, untracked files, and all non-`.ts`
+        entries remain exact."""
         parts = status_raw.split("\0")
         masked = []
         i = 0
@@ -779,15 +774,31 @@ class Repo:
                 i += 1
                 continue
             xy, path = entry[:2], entry[3:]
-            # `format` only writes tracked `*.ts` working-tree files; preserve staged status `xy[0]`.
-            if path.endswith(".ts") and xy != "??":
+            has_orig = xy[0] in ("R", "C") or xy[1] in ("R", "C")
+            if path.endswith(".ts") and xy == " M":
+                # Clean vs unstaged-modified tracked `.ts` file: omit so both compare equal.
+                i += 2 if has_orig else 1
+                continue
+            if path.endswith(".ts") and xy != "??" and xy[0] != " " and xy[1] in (" ", "M"):
                 entry = f"{xy[0]}* {path}"
             masked.append(entry)
-            if xy[0] in ("R", "C") or xy[1] in ("R", "C"):
+            if has_orig:
                 i += 1
                 if i < len(parts):
                     masked.append(parts[i])
             i += 1
+        return "\0".join(masked)
+
+    @staticmethod
+    def non_format_state(directory):
+        """Compare everything `format` cannot touch: index diff, non-`.ts` diffs, and status
+        with only tracked `*.ts` working-tree content edits masked."""
+        status_raw = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "-uall"],
+            cwd=directory,
+            capture_output=True,
+            text=True,
+        ).stdout
         index_diff = subprocess.run(
             ["git", "diff", "--cached"], cwd=directory, capture_output=True, text=True
         ).stdout
@@ -797,10 +808,27 @@ class Repo:
             capture_output=True,
             text=True,
         ).stdout
-        return ["\0".join(masked), index_diff, wt_diff]
+        return [Repo.mask_format_status(status_raw), index_diff, wt_diff]
+
+
+def verify_mask_format_status():
+    """Deterministic self-check for `Repo.mask_format_status`."""
+    mask = Repo.mask_format_status
+    # Clean vs unstaged-modified tracked `.ts` file must compare equal.
+    assert mask("") == mask(" M app.ts\0")
+    assert mask(" M other.json\0") == mask(" M app.ts\0 M other.json\0")
+    # Staged `.ts` file with vs without unstaged edit must compare equal while preserving staged col.
+    assert mask("M  app.ts\0") == mask("MM app.ts\0")
+    assert mask("M  app.ts\0") != mask("A  app.ts\0")
+    # Untracked `.ts`, deleted `.ts`, and non-`.ts` changes remain distinct.
+    assert mask("") != mask("?? app.ts\0")
+    assert mask("") != mask(" D app.ts\0")
+    assert mask("") != mask(" M other.json\0")
+    assert mask("R  new.ts\0old.ts\0") == mask("RM new.ts\0old.ts\0")
 
 
 def main():
+    verify_mask_format_status()
     options = arguments(__doc__, count=200)
     totals, lock = Counter(), threading.Lock()
 

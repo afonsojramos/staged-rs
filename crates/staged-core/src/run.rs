@@ -421,8 +421,19 @@ pub fn run(
         .execute(&mut session, &mut resolver_guard)
         .map_err(|error| {
             resolver_guard.finish_ignored();
-            with_rollback(error, session.abandon())
+            let rollback = session.abandon();
+            if let Some(backup_ref) = session.take_discarded_backup_ref() {
+                sink.on_event(Event::BackupDiscarded {
+                    backup_ref: &backup_ref,
+                });
+            }
+            with_rollback(error, rollback)
         })?;
+    if let Some(backup_ref) = session.take_discarded_backup_ref() {
+        sink.on_event(Event::BackupDiscarded {
+            backup_ref: &backup_ref,
+        });
+    }
     resolver_guard.finish_ignored();
     let duration = started.elapsed();
     outcome.duration = duration;
@@ -1124,7 +1135,13 @@ impl Run<'_> {
             } else {
                 OnConflict::Keep
             };
-            match session.settle(&changes, staging, on_conflict)? {
+            let settled = session.settle(&changes, staging, on_conflict);
+            if let Some(backup_ref) = session.take_discarded_backup_ref() {
+                sink.on_event(Event::BackupDiscarded {
+                    backup_ref: &backup_ref,
+                });
+            }
+            match settled? {
                 Settled::Done => {}
                 Settled::Empty => ended.refused = Some(RunStatus::EmptyCommit),
                 Settled::Conflict(recovery) => {
@@ -1149,7 +1166,13 @@ impl Run<'_> {
             if let Some(reason) = reason {
                 sink.on_event(Event::RollbackStarted { reason });
             }
-            if let Some(recovery) = session.undo()? {
+            let undone = session.undo();
+            if let Some(backup_ref) = session.take_discarded_backup_ref() {
+                sink.on_event(Event::BackupDiscarded {
+                    backup_ref: &backup_ref,
+                });
+            }
+            if let Some(recovery) = undone? {
                 sink.on_event(Event::MergeConflict {
                     recovery: &recovery,
                 });

@@ -249,14 +249,10 @@ impl Reporter {
     }
 
     pub fn emit_error(&self, mode: &str, message: &str) {
-        self.emit_run_error(mode, message, true);
-    }
-
-    pub fn emit_run_error(&self, mode: &str, message: &str, backup_kept: bool) {
         match self {
             Self::Text(_) => say!("staged: {message}"),
             Self::Github(_) => github::emit_error("staged", message),
-            Self::Json(reporter) => reporter.print_error(mode, message, backup_kept),
+            Self::Json(reporter) => reporter.print_error(mode, message),
         }
     }
 

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::backup::BackupState;
 use super::changes::{
-    PreResolveSave, file_fingerprint, matches_raw_state, raw_file_state, raw_rel_path,
+    PreResolveSave, SavedEntry, file_fingerprint, matches_raw_state, raw_file_state, raw_rel_path,
 };
 use super::restore::{Left, Restore, is_attributes, is_version_of, with_options};
 use super::session::{GitSession, SessionPhase};
@@ -88,6 +88,7 @@ impl GitSession {
         let mut left = Left::default();
         let mut rollback_recovery = None;
         let pre_resolve_saves = self.pre_resolve_saves();
+        let pre_resolve_raw_saves = self.pre_resolve_raw_saves();
         let mut unhidden_saves: Vec<(String, PreResolveSave)> = Vec::new();
         let mut merged_hidden_files = Vec::new();
         if self.backup().is_some() {
@@ -189,7 +190,25 @@ impl GitSession {
                         let mut first_unknown_raw = None;
                         for raw_path in found.raw_files {
                             if ignored_raw.contains(raw_path.as_slice()) {
-                                if !deleted_raw.contains(raw_path.as_slice()) {
+                                if deleted_raw.contains(raw_path.as_slice())
+                                    || pre_resolve_raw_saves.contains_key(&raw_path)
+                                {
+                                    continue;
+                                }
+                                // Skip unchanged raw files (for example mtime-touched with a
+                                // broken clean filter) so rollback never overwrites on-disk bytes
+                                // with a filter-stripped blob.
+                                let still_matches = self
+                                    .baseline
+                                    .non_utf8_fingerprints
+                                    .get(&raw_path)
+                                    .is_some_and(|expected| {
+                                        matches_raw_state(
+                                            expected,
+                                            &raw_file_state(&self.snapshot.repo_root, &raw_path),
+                                        )
+                                    });
+                                if !still_matches {
                                     raw_to_restore.insert(raw_path);
                                 }
                             } else {
@@ -224,7 +243,9 @@ impl GitSession {
                 // Also restore any watched dirty non-UTF-8 file whose on-disk state diverged
                 // from its pre-run baseline even if `restore.changed` failed above.
                 for (raw_path, expected) in &self.baseline.non_utf8_fingerprints {
-                    if !deleted_raw.contains(raw_path.as_slice()) {
+                    if !deleted_raw.contains(raw_path.as_slice())
+                        && !pre_resolve_raw_saves.contains_key(raw_path)
+                    {
                         let actual = raw_file_state(&self.snapshot.repo_root, raw_path);
                         if !matches_raw_state(expected, &actual) {
                             raw_to_restore.insert(raw_path.clone());
@@ -245,11 +266,36 @@ impl GitSession {
             left = restore.first_try(to_restore, unsure);
 
             if !raw_to_restore.is_empty() {
-                let raw_list: Vec<Vec<u8>> = raw_to_restore.into_iter().collect();
-                if let Err(source) = restore.restore_raw_from_backup(&raw_list) {
+                let mut checkout_raw = Vec::new();
+                for raw_path in raw_to_restore {
+                    if let Some(copy) = backup.non_utf8_copies.get(&raw_path)
+                        && let Some(rel) = raw_rel_path(&raw_path)
+                    {
+                        if let Err(err) = copy.restore_to_path(&self.snapshot.repo_root, rel) {
+                            errors.push(GitError::FilesNotRestored {
+                                tree: backup.orig_worktree_tree.clone(),
+                                paths: vec![String::from_utf8_lossy(&raw_path).into_owned()],
+                                source: Box::new(err.into()),
+                            });
+                        }
+                    } else if restore.raw_has_filter(&raw_path) {
+                        errors.push(GitError::FilesNotRestored {
+                            tree: backup.orig_worktree_tree.clone(),
+                            paths: vec![String::from_utf8_lossy(&raw_path).into_owned()],
+                            source: Box::new(GitError::Spawn(std::io::Error::other(
+                                "cannot safely check out filtered non-UTF-8 path without raw copy",
+                            ))),
+                        });
+                    } else {
+                        checkout_raw.push(raw_path);
+                    }
+                }
+                if !checkout_raw.is_empty()
+                    && let Err(source) = restore.restore_raw_from_backup(&checkout_raw)
+                {
                     errors.push(GitError::FilesNotRestored {
                         tree: backup.orig_worktree_tree.clone(),
-                        paths: raw_list
+                        paths: checkout_raw
                             .iter()
                             .map(|raw| String::from_utf8_lossy(raw).into_owned())
                             .collect(),
@@ -265,7 +311,9 @@ impl GitSession {
             }
             if undo_tasks {
                 for raw_del in &self.snapshot.status.ignored_non_utf8_deleted {
-                    if let Some(rel) = raw_rel_path(raw_del) {
+                    if !pre_resolve_raw_saves.contains_key(raw_del)
+                        && let Some(rel) = raw_rel_path(raw_del)
+                    {
                         remove_worktree_deleted_safe_path(&self.snapshot.repo_root, rel);
                     }
                 }
@@ -306,8 +354,18 @@ impl GitSession {
                 errors.push(err.into());
             }
         }
+        for (raw_path, save) in &pre_resolve_raw_saves {
+            if !matches_raw_state(
+                &save.state,
+                &raw_file_state(&self.snapshot.repo_root, raw_path),
+            ) && let Some(rel) = raw_rel_path(raw_path)
+                && let Err(err) = save.content.restore_to_path(&self.snapshot.repo_root, rel)
+            {
+                errors.push(err.into());
+            }
+        }
 
-        if self.backup().is_some()
+        if let Some(backup) = self.backup()
             // After the checkout and save restores, because Git refuses all of them when one is
             // not on disk.
             && self.discarded_index().is_none()
@@ -315,22 +373,37 @@ impl GitSession {
             && (!self.snapshot.status.intent_to_add.is_empty()
                 || !self.snapshot.status.ignored_non_utf8_intent_to_add.is_empty())
         {
-            let stdin = encode_nul_raw_paths(
-                self.snapshot
-                    .status
-                    .intent_to_add
-                    .iter()
-                    .map(String::as_bytes)
-                    .chain(
-                        self.snapshot
-                            .status
-                            .ignored_non_utf8_intent_to_add
-                            .iter()
-                            .map(Vec::as_slice),
-                    ),
-            );
-            let args = ["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"];
-            let _ = self.edit_index(&self.git, |git| git.run_locked(&args, &stdin, &self.lock));
+            let deleted_utf8_saves: HashSet<&str> = unhidden_saves
+                .iter()
+                .filter(|(_, save)| matches!(save.content, SavedEntry::Deleted))
+                .map(|(path, _)| path.as_str())
+                .collect();
+            let ita_paths: Vec<Vec<u8>> = self
+                .snapshot
+                .status
+                .intent_to_add
+                .iter()
+                .filter(|path| !deleted_utf8_saves.contains(path.as_str()))
+                .map(|path| path.as_bytes().to_vec())
+                .chain(
+                    self.snapshot
+                        .status
+                        .ignored_non_utf8_intent_to_add
+                        .iter()
+                        .filter(|raw| {
+                            !pre_resolve_raw_saves
+                                .get(*raw)
+                                .is_some_and(|save| matches!(save.content, SavedEntry::Deleted))
+                        })
+                        .cloned(),
+                )
+                .collect();
+            if !ita_paths.is_empty() {
+                let index_tree = backup.orig_index_tree.clone();
+                if let Err(err) = self.restore_intent_to_add(&ita_paths, &index_tree) {
+                    errors.push(err);
+                }
+            }
         }
 
         if errors.is_empty() {
@@ -353,6 +426,69 @@ impl GitSession {
                 Err(GitError::Several(errors))
             }
         }
+    }
+
+    /// Restore pre-run `git add -N` entries stripped by `read-tree --reset`. Skips entries still
+    /// present in the index (for example when a killed task left `.git/index.lock` without
+    /// modifying the index), uses `-f` so gitignored entries originally added with `git add -f -N`
+    /// come back too, falls back to per-path restoration if a batch fails (so one missing path
+    /// cannot drop the rest), and propagates any unrecovered entries as
+    /// [`GitError::IndexNotRestored`].
+    fn restore_intent_to_add(&self, paths: &[Vec<u8>], index_tree: &str) -> Result<(), GitError> {
+        let missing = self.missing_from_index(paths);
+        let to_add: &[Vec<u8>] = missing.as_deref().unwrap_or(paths);
+        if to_add.is_empty() {
+            return Ok(());
+        }
+        let args = [
+            "add",
+            "-f",
+            "-N",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        let stdin = encode_nul_raw_paths(to_add.iter().map(Vec::as_slice));
+        if self
+            .edit_index(&self.git, |git| git.run_locked(&args, &stdin, &self.lock))
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let mut failed_paths = Vec::new();
+        let mut first_error = None;
+        for raw_path in to_add {
+            let single = encode_nul_raw_paths([raw_path.as_slice()]);
+            if let Err(err) =
+                self.edit_index(&self.git, |git| git.run_locked(&args, &single, &self.lock))
+            {
+                failed_paths.push(String::from_utf8_lossy(raw_path).into_owned());
+                first_error.get_or_insert(err);
+            }
+        }
+        if let Some(source) = first_error {
+            return Err(GitError::IndexNotRestored {
+                lock: self.index_lock(),
+                index_tree: index_tree.to_owned(),
+                paths: failed_paths,
+                source: Box::new(source),
+            });
+        }
+        Ok(())
+    }
+
+    fn missing_from_index(&self, paths: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+        let raw = self.git.run(&["ls-files", "-z"]).ok()?;
+        let in_index: HashSet<&[u8]> = raw
+            .split(|&b| b == 0)
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        Some(
+            paths
+                .iter()
+                .filter(|path| !in_index.contains(path.as_slice()))
+                .cloned()
+                .collect(),
+        )
     }
 
     pub(super) fn restore<'a>(&'a self, backup: &'a BackupState) -> Restore<'a> {
@@ -453,5 +589,60 @@ impl GitSession {
             .filter(|path| !path.is_empty())
             .map(|path| String::from_utf8_lossy(path).into_owned())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::git::inspect::{RepoLock, inspect_staged, resolve_repo_paths};
+    use crate::{CancelToken, RunOptions};
+
+    #[test]
+    fn restore_intent_to_add_recovers_valid_entries_when_one_is_missing_and_returns_error() {
+        let dir = std::env::temp_dir().join(format!("staged-ita-partial-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let git = Git::new(&dir);
+        git.run(&["init", "-q", "-b", "main"]).unwrap();
+        git.run(&["config", "user.name", "Test"]).unwrap();
+        git.run(&["config", "user.email", "t@e.com"]).unwrap();
+        fs::write(dir.join("a.ts"), "base\n").unwrap();
+        git.run(&["add", "a.ts"]).unwrap();
+        git.run(&["commit", "-q", "-m", "init"]).unwrap();
+
+        fs::write(dir.join("a.ts"), "staged\n").unwrap();
+        git.run(&["add", "a.ts"]).unwrap();
+        fs::write(dir.join("good-ita.txt"), "draft\n").unwrap();
+        git.run(&["add", "-N", "good-ita.txt"]).unwrap();
+
+        let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
+        let snap = inspect_staged(repo_root, git_dir, &dir, None, false, false, false).unwrap();
+        let lock = RepoLock::acquire(&snap.git_dir).unwrap();
+        let options = RunOptions::new(&dir);
+        let session = GitSession::begin(snap, lock, &options, &CancelToken::new());
+        let tree = git.run_string(&["write-tree"]).unwrap();
+        git.run(&["read-tree", "--reset", &tree]).unwrap();
+
+        let err = session
+            .restore_intent_to_add(
+                &[b"good-ita.txt".to_vec(), b"missing-ita.txt".to_vec()],
+                &tree,
+            )
+            .expect_err("missing ITA path must propagate as IndexNotRestored");
+        let GitError::IndexNotRestored { paths, .. } = err else {
+            panic!("expected IndexNotRestored, got: {err:?}");
+        };
+        assert_eq!(paths, vec!["missing-ita.txt"]);
+
+        let status = git.run_string(&["status", "--porcelain=v1"]).unwrap();
+        assert!(
+            status.lines().any(|line| line == " A good-ita.txt"),
+            "valid ITA path must still be restored when another path is missing:\n{status}"
+        );
+        drop(session);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

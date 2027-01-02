@@ -159,7 +159,8 @@ struct InFlightGuard<'a> {
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.abort.trigger();
+            // Avoid resuming a listener panic while already unwinding, which would abort the host.
+            self.abort.trigger_catching_panics();
             if let Some(cache) = self.inputs {
                 if self.is_writer {
                     cache.end_writer();

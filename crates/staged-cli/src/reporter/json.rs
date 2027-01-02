@@ -100,7 +100,7 @@ impl JsonReporter {
         emit_json(&payload);
     }
 
-    pub fn print_error(&self, mode: &str, error: &str, backup_kept: bool) {
+    pub fn print_error(&self, mode: &str, error: &str) {
         let events = self
             .events
             .lock()
@@ -109,7 +109,7 @@ impl JsonReporter {
         warnings.extend(events.extra_warnings.iter().cloned());
         let recovery = events.recovery.clone().map(|mut rec| {
             rec.restored = rec.restored && events.rollback_finished;
-            if !events.rollback_finished && backup_kept && rec.backup_ref.is_none() {
+            if !events.rollback_finished && rec.backup_ref.is_none() {
                 rec.backup_ref.clone_from(&events.backup_ref);
             }
             rec
@@ -218,6 +218,9 @@ impl EventSink for JsonReporter {
             }
             Event::BackupCreated { backup_ref, .. } => {
                 events.backup_ref = Some(backup_ref.to_owned());
+            }
+            Event::BackupDiscarded { .. } => {
+                events.backup_ref = None;
             }
             Event::MergeConflict { recovery, .. } => {
                 events.recovery = Some(JsonRecovery::from(recovery));

@@ -2867,7 +2867,9 @@ fn callback_output_over_16_mib_is_truncated_with_notice_and_flag() {
         let huge_cb = TaskAction::callback(
             "huge-cb",
             Arc::new(|_files: &[String], _cancel: &CancelToken| {
-                CallbackResult::ok("x".repeat(17 * 1024 * 1024))
+                let mut big = String::with_capacity(32 * 1024 * 1024);
+                big.push_str(&"x".repeat(20 * 1024 * 1024));
+                CallbackResult::ok(big)
             }),
         );
         Ok(vec![ResolvedTask::new("cb", vec![vec![huge_cb]], files)])
@@ -2889,6 +2891,11 @@ fn callback_output_over_16_mib_is_truncated_with_notice_and_flag() {
         cmd.stdout.len() <= 16 * 1024 * 1024 + 64,
         "callback output was not capped: {} bytes",
         cmd.stdout.len()
+    );
+    assert!(
+        cmd.stdout.capacity() <= 16 * 1024 * 1024 + 64,
+        "truncated callback output retained oversized allocation: capacity {} bytes",
+        cmd.stdout.capacity()
     );
     assert!(
         String::from_utf8_lossy(&cmd.stdout).ends_with("\n... [output truncated at 16 MiB]\n"),
@@ -2961,4 +2968,106 @@ fn parallel_step_sibling_sets_command_cancelled_while_independent_signal_death_d
     assert_eq!(outcome2.status, RunStatus::TaskFailed);
     assert_eq!(*sig_cmds.lock().unwrap(), vec![(None, false)]);
     assert!(!outcome2.task_results[0].outputs[0].cancelled);
+}
+
+#[test]
+fn in_flight_guard_drop_catches_panicking_cancel_listener_without_aborting_process() {
+    let exe = std::env::current_exe().expect("locate test binary");
+    let out = Command::new(exe)
+        .args([
+            "--exact",
+            "in_flight_guard_double_panic_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn child test process");
+    assert!(
+        out.status.success(),
+        "double panic during InFlightGuard::drop aborted child (status {:?}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+#[ignore = "child helper invoked by in_flight_guard_drop_catches_panicking_cancel_listener_without_aborting_process"]
+fn in_flight_guard_double_panic_child() {
+    use staged_core::{Access, resolver_fn};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let repo = Repo::new("in-flight-double-panic");
+    fs::write(repo.root.join("a.txt"), "hello\n").unwrap();
+    fs::write(repo.root.join("b.md"), "world\n").unwrap();
+    repo.git(&["add", "a.txt", "b.md"]);
+
+    let (armed_tx, armed_rx) = mpsc::channel();
+    let armed_rx = Arc::new(Mutex::new(armed_rx));
+    let (done_tx, done_rx) = mpsc::channel();
+    let done_rx = Arc::new(Mutex::new(done_rx));
+
+    let resolver = resolver_fn(move |_ctx: &ResolveContext<'_>| {
+        let tx = armed_tx.clone();
+        let d_tx = done_tx.clone();
+        let d_rx = Arc::clone(&done_rx);
+        let waiter = TaskAction::callback(
+            "panicking-listener-task",
+            Arc::new(move |_files: &[String], cancel: &CancelToken| {
+                let _panicker = cancel.on_cancel(|| panic!("listener panic during unwind"));
+                let d_tx_inner = d_tx.clone();
+                let _waker = cancel.on_cancel(move || {
+                    let _ = d_tx_inner.send(());
+                });
+                let _ = tx.send(());
+                let _ = d_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                CallbackResult::failed("cancelled")
+            }),
+        );
+        let peer = TaskAction::callback(
+            "peer-task",
+            Arc::new(|_files: &[String], _cancel: &CancelToken| CallbackResult::ok("ok")),
+        );
+        Ok(vec![
+            ResolvedTask::with_access(
+                "task-wait",
+                vec![vec![waiter]],
+                vec!["a.txt".to_owned()],
+                Access::Reads,
+            ),
+            ResolvedTask::with_access(
+                "task-panic-sink",
+                vec![vec![peer]],
+                vec!["b.md".to_owned()],
+                Access::Reads,
+            ),
+        ])
+    });
+
+    let sink = move |event: Event<'_>| {
+        if let Event::TaskStarted { label, .. } = event
+            && label == "task-panic-sink"
+        {
+            let _ = armed_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            panic!("sink panic inside TaskStarted");
+        }
+    };
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = staged_core::run(
+            &repo.options().with_concurrency(2),
+            &resolver,
+            &sink,
+            &CancelToken::new(),
+        );
+    }))
+    .is_err();
+    assert!(
+        panicked,
+        "expected sink panic to unwind cleanly without aborting"
+    );
 }

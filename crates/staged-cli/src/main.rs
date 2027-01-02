@@ -74,8 +74,8 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use staged_core::{
-    BackupMode, CacheMode, CancelToken, ChangePolicy, CommandResolver, EngineError, FileSelection,
-    GitError, HideMode, RunOptions, RunStatus, StaticRules,
+    BackupMode, CacheMode, CancelToken, ChangePolicy, CommandResolver, FileSelection, HideMode,
+    RunOptions, RunStatus, StaticRules,
 };
 
 use crate::config::{LoadOptions, RuleFilter, load_explicit_config};
@@ -499,17 +499,6 @@ impl Cli {
     }
 }
 
-fn backup_kept_on_error(err: &EngineError) -> bool {
-    !matches!(
-        err,
-        EngineError::Git(GitError::IndexNotRestored { .. })
-            | EngineError::RollbackFailed {
-                rollback: GitError::IndexNotRestored { .. },
-                ..
-            }
-    )
-}
-
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -931,7 +920,7 @@ fn main() -> ExitCode {
             }
         }
         Err(err) => {
-            reporter.emit_run_error(mode, &err.to_string(), backup_kept_on_error(&err));
+            reporter.emit_error(mode, &err.to_string());
             ExitCode::from(1)
         }
     }

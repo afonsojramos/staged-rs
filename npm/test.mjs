@@ -243,6 +243,7 @@ function checkLinuxFallbackSelection(cwd) {
 	assert.deepEqual(oldGlibc.names, ['staged-rs-linux-x64-musl']);
 	assert.match(oldGlibc.fallbackHint, /glibc >= 2\.28 \(found 2\.27\)/);
 	assert.match(oldGlibc.fallbackHint, /npm install --libc=musl staged-rs/);
+	assert.match(oldGlibc.fallbackHint, /pnpm add --libc=musl -D staged-rs/);
 
 	const missingLoader = selectCandidates({
 		platform: 'linux',
@@ -253,6 +254,7 @@ function checkLinuxFallbackSelection(cwd) {
 	assert.deepEqual(missingLoader.names, ['staged-rs-linux-arm64-musl']);
 	assert.match(missingLoader.fallbackHint, /\/lib\/ld-linux-aarch64\.so\.1/);
 	assert.match(missingLoader.fallbackHint, /npm install --libc=musl staged-rs/);
+	assert.match(missingLoader.fallbackHint, /pnpm add --libc=musl -D staged-rs/);
 	assert.match(missingLoader.fallbackHint, /nix-ld/);
 
 	assert.deepEqual(
@@ -281,16 +283,34 @@ function checkLinuxFallbackSelection(cwd) {
 	}
 }
 
-async function checkLinuxMuslOverrideInstall(registry) {
-	const muslCwd = join(base, 'project-musl');
+async function checkLinuxMuslOverrideInstall(registry, pkgManager) {
+	const muslCwd = join(base, `project-musl-${pkgManager}`);
 	mkdirSync(muslCwd);
 	writeFileSync(join(muslCwd, '.npmrc'), `registry=${registry}\n`);
-	writeFileSync(join(muslCwd, 'package.json'), '{ "name": "project-musl", "private": true }\n');
-	await manage('npm', ['install', '--libc=musl', '-D', 'staged-rs'], muslCwd);
-	const installed = readdirSync(join(muslCwd, 'node_modules')).filter(
-		(name) => !name.startsWith('.'),
+	writeFileSync(
+		join(muslCwd, 'package.json'),
+		`{ "name": "project-musl-${pkgManager}", "private": true }\n`,
 	);
-	assert.deepEqual(installed, ['staged-rs', `staged-rs-linux-${process.arch}-musl`]);
+	const args =
+		pkgManager === 'npm'
+			? ['install', '--libc=musl', '-D', 'staged-rs']
+			: ['add', '--libc=musl', '-D', 'staged-rs'];
+	await manage(pkgManager, args, muslCwd);
+	const muslPkg = `staged-rs-linux-${process.arch}-musl`;
+	if (pkgManager === 'npm') {
+		const installed = readdirSync(join(muslCwd, 'node_modules')).filter(
+			(name) => !name.startsWith('.'),
+		);
+		assert.deepEqual(installed, ['staged-rs', muslPkg]);
+	} else {
+		const launcherPath = realpathSync(join(muslCwd, LAUNCHER));
+		const resolved = createRequire(launcherPath).resolve(`${muslPkg}/package.json`);
+		assert.ok(resolved.endsWith(`${muslPkg}/package.json`), `expected ${muslPkg}, got ${resolved}`);
+		assert.throws(
+			() => createRequire(launcherPath).resolve(`staged-rs-linux-${process.arch}/package.json`),
+			'glibc package must not be installed when --libc=musl is requested',
+		);
+	}
 }
 
 const { registry, server } = await serve(await pack());
@@ -306,8 +326,10 @@ try {
 		await manage('npx', ['staged-rs', '--version'], cwd);
 		checkLinuxFallbackSelection(cwd);
 		if (process.platform === 'linux' && !isMusl) {
-			await checkLinuxMuslOverrideInstall(registry);
+			await checkLinuxMuslOverrideInstall(registry, 'npm');
 		}
+	} else if (manager === 'pnpm' && process.platform === 'linux' && !isMusl) {
+		await checkLinuxMuslOverrideInstall(registry, 'pnpm');
 	}
 	const version = execFileSync(process.execPath, [LAUNCHER, '--version'], { cwd, encoding: 'utf8' });
 	assert.equal(version.trim(), `staged ${VERSION}`);

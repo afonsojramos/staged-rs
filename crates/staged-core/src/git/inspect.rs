@@ -445,7 +445,14 @@ pub(crate) fn inspect_staged(
             parse_git_diff_raw_z(&raw_modes?)?.into_iter().collect()
         } else {
             let raw = git.run(&["ls-files", "--full-name", "--stage", "-z"])?;
-            parse_ls_files_regular_stage_z(&raw)?.into_iter().collect()
+            let staged_raw: HashSet<&[u8]> = status
+                .staged_files
+                .iter()
+                .map(|file| file.repo_path.as_bytes())
+                .collect();
+            parse_ls_files_regular_stage_z_filtered(&raw, Some(&staged_raw))?
+                .into_iter()
+                .collect()
         };
         status
             .staged_files
@@ -654,17 +661,33 @@ fn parse_git_diff_raw_z(raw: &[u8]) -> Result<Vec<String>, GitError> {
 /// Parse `git ls-files --full-name --stage -z` output into the regular (non-symlink,
 /// non-submodule) index paths.
 fn parse_ls_files_regular_stage_z(raw: &[u8]) -> Result<Vec<String>, GitError> {
+    parse_ls_files_regular_stage_z_filtered(raw, None)
+}
+
+/// Like [`parse_ls_files_regular_stage_z`], optionally restricting decoding to paths in
+/// `only_raw` so unrelated raw entries (such as non-UTF-8 intent-to-add placeholders on an
+/// initial commit) are skipped before UTF-8 validation.
+fn parse_ls_files_regular_stage_z_filtered(
+    raw: &[u8],
+    only_raw: Option<&HashSet<&[u8]>>,
+) -> Result<Vec<String>, GitError> {
     let mut paths = Vec::new();
     for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
             continue;
         };
+        let raw_path = &entry[tab + 1..];
+        if let Some(allowed) = only_raw
+            && !allowed.contains(raw_path)
+        {
+            continue;
+        }
         let meta = std::str::from_utf8(&entry[..tab]).unwrap_or("");
         let mode = meta.split_whitespace().next().unwrap_or("");
         if mode == "160000" || mode == "120000" {
             continue;
         }
-        paths.push(String::from_utf8(entry[tab + 1..].to_vec())?);
+        paths.push(String::from_utf8(raw_path.to_vec())?);
     }
     Ok(paths)
 }

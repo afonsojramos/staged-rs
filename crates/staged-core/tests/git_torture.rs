@@ -3863,3 +3863,322 @@ fn non_utf8_overwrite_to_index_and_resolver_overwrite_fail_and_restore() {
     );
     repo.assert_no_leftover_artifacts();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn concurrent_saves_to_raw_and_utf8_files_survive_no_op_resolver_and_rollback() {
+    use staged_core::{CommandResolver, ResolveContext, ResolveError, ResolvedTask, TaskAction};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct NoOpImpureResolver {
+        script: &'static str,
+    }
+    impl CommandResolver for NoOpImpureResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let files = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            Ok(vec![ResolvedTask::new(
+                "*.ts",
+                vec![vec![TaskAction::Command(sh_cmd(self.script))]],
+                files,
+            )])
+        }
+    }
+
+    let dirty_name = OsStr::from_bytes(b"raw-dirty-\xff.txt");
+    let gone_name = OsStr::from_bytes(b"raw-gone-\xff.txt");
+
+    // Part A: Saving dirty raw file, recreating deleted raw file, AND saving sibling UTF-8 file
+    // in `BackupCreated` with a no-op impure resolver must succeed and keep all 3 saves.
+    let repo = TempRepo::new("raw-utf8-pre-resolve-saves");
+    let dirty_path = repo.dir.join(dirty_name);
+    let gone_path = repo.dir.join(gone_name);
+    fs::write(&dirty_path, "base\n").unwrap();
+    fs::write(&gone_path, "base-gone\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.write("sibling.ts", "clean\n");
+    repo.commit_all("init");
+
+    fs::write(&dirty_path, "v1-dirty\n").unwrap();
+    fs::remove_file(&gone_path).unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    let d_cb = dirty_path.clone();
+    let g_cb = gone_path.clone();
+    let s_cb = repo.dir.join("sibling.ts");
+    let save_sink = move |event: Event<'_>| {
+        if matches!(event, Event::BackupCreated { .. }) {
+            fs::write(&d_cb, "v2-saved-after-backup\n").unwrap();
+            fs::write(&g_cb, "recreated-after-backup\n").unwrap();
+            fs::write(&s_cb, "sibling-saved-after-backup\n").unwrap();
+        }
+    };
+    let ok = staged_core::run(
+        &repo.options(),
+        &NoOpImpureResolver { script: "true" },
+        &save_sink,
+        &CancelToken::new(),
+    )
+    .expect("concurrent saves during BackupCreated must not fail no-op impure resolver");
+    assert_eq!(ok.status, RunStatus::Success);
+    assert_eq!(
+        fs::read_to_string(&dirty_path).unwrap(),
+        "v2-saved-after-backup\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&gone_path).unwrap(),
+        "recreated-after-backup\n"
+    );
+    assert_eq!(repo.read("sibling.ts"), "sibling-saved-after-backup\n");
+    repo.assert_no_leftover_artifacts();
+
+    // Part B: Same concurrent saves followed by a failing task that clobbers all 3 files ->
+    // rollback must preserve all 3 v2 saves (never rolling back to v1 or deleting recreated raw).
+    fs::write(&dirty_path, "v1-dirty\n").unwrap();
+    fs::remove_file(&gone_path).unwrap();
+    repo.write("sibling.ts", "clean\n");
+    let d_cb2 = dirty_path.clone();
+    let g_cb2 = gone_path.clone();
+    let s_cb2 = repo.dir.join("sibling.ts");
+    let save_sink2 = move |event: Event<'_>| {
+        if matches!(event, Event::BackupCreated { .. }) {
+            fs::write(&d_cb2, "v2-keep-on-rollback\n").unwrap();
+            fs::write(&g_cb2, "recreated-keep-on-rollback\n").unwrap();
+            fs::write(&s_cb2, "sibling-keep-on-rollback\n").unwrap();
+        }
+    };
+    let fail = staged_core::run(
+        &repo.options(),
+        &NoOpImpureResolver {
+            script: "LC_ALL=C sh -c 'for f in raw-*; do printf \"clobber\\n\" > \"$f\"; done; printf \"clobber\\n\" > sibling.ts'; exit 1",
+        },
+        &save_sink2,
+        &CancelToken::new(),
+    )
+    .expect("rollback with concurrent raw + UTF-8 saves must succeed cleanly");
+    assert_eq!(fail.status, RunStatus::TaskFailed);
+    assert_eq!(
+        fs::read_to_string(&dirty_path).unwrap(),
+        "v2-keep-on-rollback\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&gone_path).unwrap(),
+        "recreated-keep-on-rollback\n"
+    );
+    assert_eq!(repo.read("sibling.ts"), "sibling-keep-on-rollback\n");
+    repo.assert_no_leftover_artifacts();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dirty_non_utf8_with_lossy_and_broken_filter_keeps_exact_user_bytes_on_rollback() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TempRepo::new("non-utf8-lossy-filter");
+    let gate = repo.dir.join(".break-filter");
+    let clean_sh = repo.dir.join("clean.sh");
+    let smudge_sh = repo.dir.join("smudge.sh");
+    fs::write(
+        &clean_sh,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then exit 1; fi\ngrep -v '^OUTPUT:' || true\n",
+            gate.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &smudge_sh,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then exit 1; fi\ncat\n",
+            gate.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&clean_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&smudge_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    repo.git(&[
+        "config",
+        "filter.nb.clean",
+        &format!("sh '{}'", clean_sh.display()),
+    ]);
+    repo.git(&[
+        "config",
+        "filter.nb.smudge",
+        &format!("sh '{}'", smudge_sh.display()),
+    ]);
+    repo.git(&["config", "filter.nb.required", "true"]);
+
+    repo.write(".gitattributes", "*.nb filter=nb\n");
+    let nb_name = OsStr::from_bytes(b"note-\xff.nb");
+    let nb_path = repo.dir.join(nb_name);
+    fs::write(&nb_path, "cell1\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+
+    // On-disk file has both code and notebook output that the clean filter strips.
+    let precious = "cell1\ncell2\nOUTPUT: precious-only-on-disk\n";
+    fs::write(&nb_path, precious).unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    // Part A: Failing task touches `note-\xff.nb` mtime (without modifying bytes) and breaks
+    // required clean + smudge filters. Rollback must leave the exact on-disk bytes untouched.
+    let touch_script = format!(
+        "LC_ALL=C sh -c 'for f in note-*; do touch \"$f\"; done; touch \"{}\"' ; exit 1",
+        gate.display()
+    );
+    let outcome_a = run_on_a(&repo, &touch_script, RunOptions::default())
+        .expect("touched unchanged raw file with broken filter must not fail rollback");
+    assert_eq!(outcome_a.status, RunStatus::TaskFailed);
+    assert_eq!(fs::read_to_string(&nb_path).unwrap(), precious);
+    let _ = fs::remove_file(&gate);
+    repo.assert_no_leftover_artifacts();
+
+    // Part B: Failing task OVERWRITES `note-\xff.nb` AND breaks required clean + smudge filters.
+    // Rollback must restore exact on-disk bytes (including stripped OUTPUT) from the raw copy.
+    let clobber_script = format!(
+        "LC_ALL=C sh -c 'for f in note-*; do printf \"clobbered\\n\" > \"$f\"; done; touch \"{}\"' ; exit 1",
+        gate.display()
+    );
+    let outcome_b = run_on_a(&repo, &clobber_script, RunOptions::default())
+        .expect("overwritten raw file with broken filter must restore from raw copy");
+    assert_eq!(outcome_b.status, RunStatus::TaskFailed);
+    assert_eq!(fs::read_to_string(&nb_path).unwrap(), precious);
+    let _ = fs::remove_file(&gate);
+    repo.assert_no_leftover_artifacts();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_file_symlink_type_swap_with_matching_bytes_fails_check_and_restores() {
+    use staged_core::ChangePolicy;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let repo = TempRepo::new("non-utf8-type-swap");
+    let swap_name = OsStr::from_bytes(b"swap-\xff.txt");
+    let swap_path = repo.dir.join(swap_name);
+    fs::write(&swap_path, "base\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+
+    // Direction 1: Dirty regular file containing "target" replaced by symlink -> "target".
+    fs::write(&swap_path, "target").unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    let to_symlink = "LC_ALL=C sh -c 'for f in swap-*; do rm \"$f\"; ln -s target \"$f\"; done'";
+    let err1 = run_on_a(
+        &repo,
+        to_symlink,
+        RunOptions::default().with_change_policy(ChangePolicy::FailOnAny),
+    )
+    .expect_err("file->symlink swap with identical bytes must fail --check");
+    assert!(matches!(err1, EngineError::Git(GitError::InvalidUtf8(_))));
+    let meta1 = fs::symlink_metadata(&swap_path).unwrap();
+    assert!(meta1.file_type().is_file(), "must restore regular file");
+    assert_eq!(fs::read_to_string(&swap_path).unwrap(), "target");
+    repo.assert_no_leftover_artifacts();
+
+    // Direction 2: Dirty symlink -> "target" replaced by regular file containing "target".
+    fs::remove_file(&swap_path).unwrap();
+    symlink("target", &swap_path).unwrap();
+    let to_file =
+        "LC_ALL=C sh -c 'for f in swap-*; do rm \"$f\"; printf \"target\" > \"$f\"; done'";
+    let err2 = run_on_a(
+        &repo,
+        to_file,
+        RunOptions::default().with_change_policy(ChangePolicy::FailOnAny),
+    )
+    .expect_err("symlink->file swap with identical bytes must fail --check");
+    assert!(matches!(err2, EngineError::Git(GitError::InvalidUtf8(_))));
+    let meta2 = fs::symlink_metadata(&swap_path).unwrap();
+    assert!(meta2.file_type().is_symlink(), "must restore symlink");
+    assert_eq!(fs::read_link(&swap_path).unwrap().to_str(), Some("target"));
+    repo.assert_no_leftover_artifacts();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rollback_restores_utf8_and_forced_ignored_non_utf8_intent_to_add_entries_and_initial_commit() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // 1. Initial commit (no HEAD) with staged UTF-8 file + unrelated non-UTF-8 intent-to-add.
+    let init_repo = TempRepo::new("initial-commit-raw-ita");
+    let init_raw = init_repo.dir.join(OsStr::from_bytes(b"init-ita-\xff.txt"));
+    fs::write(&init_raw, "draft\n").unwrap();
+    init_repo.write("a.ts", "hello\n");
+    init_repo.git(&["add", "a.ts"]);
+    assert!(
+        Command::new("git")
+            .current_dir(&init_repo.dir)
+            .arg("add")
+            .arg("-N")
+            .arg(OsStr::from_bytes(b"init-ita-\xff.txt"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ok = run_on_a(&init_repo, "true", RunOptions::default())
+        .expect("initial commit with unrelated raw ITA entry must succeed");
+    assert_eq!(ok.status, RunStatus::Success);
+    init_repo.assert_no_leftover_artifacts();
+
+    // 2. Rollback restores both a regular UTF-8 ITA entry and a forced gitignored raw ITA entry.
+    let repo = TempRepo::new("rollback-forced-raw-ita");
+    repo.write(".gitignore", "ign-*\n");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    repo.write("normal-ita.txt", "utf8-ita\n");
+    repo.git(&["add", "-N", "normal-ita.txt"]);
+    let raw_ign = OsStr::from_bytes(b"ign-\xff.txt");
+    fs::write(repo.dir.join(raw_ign), "ignored-raw-ita\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&repo.dir)
+            .arg("add")
+            .arg("-f")
+            .arg("-N")
+            .arg(raw_ign)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let failed = run_on_a(&repo, "echo broken > a.ts; exit 1", RunOptions::default())
+        .expect("rollback with forced ignored raw ITA entry must succeed");
+    assert_eq!(failed.status, RunStatus::TaskFailed);
+    let raw_status = Command::new("git")
+        .current_dir(&repo.dir)
+        .args(["status", "--porcelain=v1", "-z"])
+        .output()
+        .unwrap()
+        .stdout;
+    let entries: Vec<&[u8]> = raw_status
+        .split(|&b| b == 0)
+        .filter(|e| !e.is_empty())
+        .collect();
+    assert!(
+        entries.contains(&b" A normal-ita.txt".as_slice()),
+        "normal ITA entry missing after rollback: {entries:?}"
+    );
+    assert!(
+        entries.contains(&b" A ign-\xff.txt".as_slice()),
+        "forced ignored raw ITA entry missing after rollback: {entries:?}"
+    );
+    repo.assert_no_leftover_artifacts();
+}

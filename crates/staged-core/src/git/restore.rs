@@ -108,6 +108,32 @@ impl Restore<'_> {
             .or_else(|_| self.git.run_locked(CHECK_OUT, &stdin, self.lock))
     }
 
+    /// Whether a raw (non-UTF-8) path has an active Git filter configured, so rollback never runs
+    /// destructive `checkout-index -f` on a filtered raw path without a safe raw byte copy.
+    pub(crate) fn raw_has_filter(&self, raw_path: &[u8]) -> bool {
+        let names: HashSet<&str> = self
+            .filters_off()
+            .iter()
+            .filter_map(|option| option.strip_prefix("filter."))
+            .filter_map(|option| option.rsplit_once('.'))
+            .map(|(name, _)| name)
+            .collect();
+        if names.is_empty() {
+            return false;
+        }
+        let stdin = encode_nul_raw_paths([raw_path]);
+        let args = ["check-attr", "-z", "--stdin", "filter"];
+        let Ok(raw) = self.git.run_with_stdin(&args, Some(&stdin)) else {
+            return true;
+        };
+        let fields: Vec<&[u8]> = raw.split(|&byte| byte == 0).collect();
+        fields
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .any(|[_, _, value]| std::str::from_utf8(value).is_ok_and(|it| names.contains(it)))
+    }
+
     pub(crate) fn first_try(&self, files: BTreeSet<String>, mut unsure: Vec<String>) -> Left {
         unsure.retain(|path| !files.contains(path));
         let (files, _) = self.write(files);

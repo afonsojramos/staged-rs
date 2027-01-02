@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::changes::{SavedEntry, raw_repo_path};
 use super::interrupted::{AtRisk, Progress, Vaulted, delete_run_dir, now_nanos};
 use super::session::{GitSession, SessionPhase, WorktreeTouch};
 use super::vault::{
@@ -43,6 +44,9 @@ pub(super) struct BackupState {
     /// Copies of the files that the user took out of Git and kept on disk ([`Status::kept`](super::inspect::Status::kept)).
     /// They come first in the vault, before the files that `--hide-all` moves there.
     pub(super) kept_copies: Vec<VaultedFile>,
+    /// Raw on-disk copies of pre-existing dirty non-UTF-8 tracked files so rollback can restore
+    /// their exact user bytes even if a Git clean/smudge filter is lossy or broken.
+    pub(super) non_utf8_copies: HashMap<Vec<u8>, SavedEntry>,
 }
 
 /// Namespace for backup refs. `refs/` is shared by every worktree of a repository, so each run
@@ -162,6 +166,7 @@ impl GitSession {
             UntrackedBackupSnapshot::default()
         };
         let kept_copies = self.copy_kept(run_dir)?;
+        let non_utf8_copies = self.copy_dirty_non_utf8(run_dir);
 
         let (backup_ref, backup_commit, stash_compatible) = if self.policy.backup.creates_backup() {
             let backup_commit = self.create_backup_commit(
@@ -197,8 +202,34 @@ impl GitSession {
             orig_worktree_tree,
             stash_compatible,
             kept_copies,
+            non_utf8_copies,
         };
         Ok(backup)
+    }
+
+    /// Capture raw on-disk copies of pre-existing dirty non-UTF-8 tracked files (excluding
+    /// pre-existing worktree deletions) so rollback can restore exact bytes without invoking
+    /// potentially lossy or broken Git filters.
+    fn copy_dirty_non_utf8(&self, run_dir: &Path) -> HashMap<Vec<u8>, SavedEntry> {
+        let deleted: HashSet<&[u8]> = self
+            .snapshot
+            .status
+            .ignored_non_utf8_deleted
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
+        let mut copies = HashMap::new();
+        for raw_path in &self.snapshot.status.ignored_non_utf8_unstaged {
+            if deleted.contains(raw_path.as_slice()) {
+                continue;
+            }
+            if let Some(abs) = raw_repo_path(&self.snapshot.repo_root, raw_path)
+                && let Some((entry, _)) = SavedEntry::capture(&abs, run_dir)
+            {
+                copies.insert(raw_path.clone(), entry);
+            }
+        }
+        copies
     }
 
     /// Copy the files that the user took out of Git and kept on disk. Tasks can change them, and
@@ -445,10 +476,16 @@ impl GitSession {
             if let (Some(backup_ref), Some(backup_commit)) =
                 (&backup.backup_ref, &backup.backup_commit)
             {
-                let _ = self.git.raw(
-                    &["update-ref", "--no-deref", "-d", backup_ref, backup_commit],
-                    None,
-                );
+                let deleted = self
+                    .git
+                    .raw(
+                        &["update-ref", "--no-deref", "-d", backup_ref, backup_commit],
+                        None,
+                    )
+                    .is_ok_and(|out| out.status.success());
+                if deleted {
+                    self.discarded_backup_ref = Some(backup_ref.clone());
+                }
             }
             delete_run_dir(&backup.run_dir);
         }

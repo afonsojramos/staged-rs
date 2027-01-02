@@ -999,129 +999,275 @@ fn match_simple(tokens: &[Token], text: &str) -> bool {
 /// polynomial instead of exponential.
 type SliceMemo = HashMap<(usize, usize, usize), bool>;
 
+/// Tracks visited `(ti, ci)` states in [`match_tokens_iterative`], using a flat dense table for
+/// small state spaces and a sparse set for large ones so a mismatched prefix allocates O(1).
+enum VisitedStates {
+    Dense { cols: usize, bits: Vec<bool> },
+    Sparse(std::collections::HashSet<(usize, usize)>),
+}
+
+impl VisitedStates {
+    const DENSE_LIMIT: usize = 16_384;
+
+    fn new(rows: usize, cols: usize) -> Self {
+        match rows.checked_mul(cols) {
+            Some(total) if total <= Self::DENSE_LIMIT => Self::Dense {
+                cols,
+                bits: vec![false; total],
+            },
+            _ => Self::Sparse(std::collections::HashSet::new()),
+        }
+    }
+
+    fn contains(&self, ti: usize, ci: usize) -> bool {
+        match self {
+            Self::Dense { cols, bits } => bits[ti * *cols + ci],
+            Self::Sparse(set) => set.contains(&(ti, ci)),
+        }
+    }
+
+    fn insert(&mut self, ti: usize, ci: usize) -> bool {
+        match self {
+            Self::Dense { cols, bits } => {
+                let slot = &mut bits[ti * *cols + ci];
+                if *slot {
+                    false
+                } else {
+                    *slot = true;
+                    true
+                }
+            }
+            Self::Sparse(set) => set.insert((ti, ci)),
+        }
+    }
+}
+
 fn match_tokens(tokens: &[Token], text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     let mut slice_memo = SliceMemo::new();
-    match_tokens_dp(tokens, &chars, 0, &mut slice_memo)
+    match_tokens_iterative(tokens, &chars, 0, &mut slice_memo, &mut 0)
 }
 
-/// Iterative bottom-up DP over `(ti, ci)` so long flat sequences of optional tokens (such as
-/// thousands of `?(a)` extglobs) consume constant stack space. Nested extglob/group alternatives
-/// recurse only across nesting depth, which is bounded by [`MAX_NESTING_DEPTH`].
-fn match_tokens_dp(
+/// Forward reachability-guided iterative matcher over `(ti, ci)` using an explicit work list.
+///
+/// Only states reachable from `(0, 0)` are ever expanded (so a mismatched prefix stops in O(1)
+/// without evaluating trailing extglob/group alternatives), and long flat sequences of optional
+/// tokens consume O(1) call-stack frames. Nested extglob/group alternatives recurse only across
+/// nesting depth, which is bounded by [`MAX_NESTING_DEPTH`].
+fn match_tokens_iterative(
     tokens: &[Token],
     chars: &[char],
     base: usize,
     slice_memo: &mut SliceMemo,
+    visited_count: &mut usize,
 ) -> bool {
     let n = tokens.len();
     let m = chars.len();
-    let cols = m + 1;
-    let mut dp = vec![false; (n + 1) * cols];
-    dp[n * cols + m] = true;
+    let mut visited = VisitedStates::new(n + 1, m + 1);
+    let mut stack = vec![(0usize, 0usize)];
+    visited.insert(0, 0);
 
-    for ti in (0..n).rev() {
-        let token = &tokens[ti];
-        for ci in (0..=m).rev() {
-            let result = match token {
-                Token::Literal(expected) => {
-                    ci < m && chars[ci] == *expected && dp[(ti + 1) * cols + (ci + 1)]
+    let push =
+        |stack: &mut Vec<(usize, usize)>, visited: &mut VisitedStates, ti: usize, ci: usize| {
+            if visited.insert(ti, ci) {
+                stack.push((ti, ci));
+            }
+        };
+
+    while let Some((ti, ci)) = stack.pop() {
+        *visited_count += 1;
+        if ti == n {
+            if ci == m {
+                return true;
+            }
+            continue;
+        }
+        match &tokens[ti] {
+            Token::Literal(expected) => {
+                if ci < m && chars[ci] == *expected {
+                    push(&mut stack, &mut visited, ti + 1, ci + 1);
                 }
-                Token::AnyChar => ci < m && chars[ci] != '/' && dp[(ti + 1) * cols + (ci + 1)],
-                Token::CharClass { negated, items } => {
-                    if ci < m && chars[ci] != '/' {
-                        let ch = chars[ci];
-                        let in_set = items.iter().any(|item| match *item {
-                            ClassItem::Single(c) => ch == c,
-                            ClassItem::Range(a, b) => ch >= a && ch <= b,
-                            ClassItem::Posix(class) => class.matches(ch),
-                        });
-                        (*negated != in_set) && dp[(ti + 1) * cols + (ci + 1)]
-                    } else {
-                        false
+            }
+            Token::AnyChar => {
+                if ci < m && chars[ci] != '/' {
+                    push(&mut stack, &mut visited, ti + 1, ci + 1);
+                }
+            }
+            Token::CharClass { negated, items } => {
+                if ci < m && chars[ci] != '/' {
+                    let ch = chars[ci];
+                    let in_set = items.iter().any(|item| match *item {
+                        ClassItem::Single(c) => ch == c,
+                        ClassItem::Range(a, b) => ch >= a && ch <= b,
+                        ClassItem::Posix(class) => class.matches(ch),
+                    });
+                    if *negated != in_set {
+                        push(&mut stack, &mut visited, ti + 1, ci + 1);
                     }
                 }
-                Token::Star => {
-                    dp[(ti + 1) * cols + ci]
-                        || (ci < m && chars[ci] != '/' && dp[ti * cols + (ci + 1)])
+            }
+            Token::Star => {
+                if ci < m && chars[ci] != '/' {
+                    push(&mut stack, &mut visited, ti, ci + 1);
                 }
-                Token::GlobStar => dp[(ti + 1) * cols + ci] || (ci < m && dp[ti * cols + (ci + 1)]),
-                // Always the last token.
-                Token::ItselfOrBelow => ci == m || chars[ci] == '/',
-                Token::GlobStarSlash => {
-                    dp[(ti + 1) * cols + ci]
-                        || (ci..m).any(|k| chars[k] == '/' && dp[(ti + 1) * cols + (k + 1)])
+                push(&mut stack, &mut visited, ti + 1, ci);
+            }
+            Token::GlobStar => {
+                if ci < m {
+                    push(&mut stack, &mut visited, ti, ci + 1);
                 }
-                Token::Group(alts) => (ci..=m).any(|end| {
-                    dp[(ti + 1) * cols + end]
-                        && alts
-                            .iter()
-                            .any(|alt| match_slice(alt, chars, base, ci, end, slice_memo))
-                }),
-                Token::ExtGlob {
-                    kind,
-                    alts,
-                    allows_slash,
-                } => {
-                    let limit = if *allows_slash {
-                        m
-                    } else {
-                        chars[ci..]
-                            .iter()
-                            .position(|&c| c == '/')
-                            .map_or(m, |off| ci + off)
-                    };
-                    match kind {
-                        ExtGlobKind::ExactlyOne => (ci..=limit).any(|end| {
-                            dp[(ti + 1) * cols + end]
-                                && alts
-                                    .iter()
-                                    .any(|alt| match_slice(alt, chars, base, ci, end, slice_memo))
-                        }),
-                        ExtGlobKind::ZeroOrOne => {
-                            dp[(ti + 1) * cols + ci]
-                                || (ci..=limit).any(|end| {
-                                    dp[(ti + 1) * cols + end]
-                                        && alts.iter().any(|alt| {
-                                            match_slice(alt, chars, base, ci, end, slice_memo)
-                                        })
-                                })
-                        }
-                        ExtGlobKind::ZeroOrMore => {
-                            dp[(ti + 1) * cols + ci]
-                                || ((ci + 1)..=limit).any(|end| {
-                                    dp[ti * cols + end]
-                                        && alts.iter().any(|alt| {
-                                            match_slice(alt, chars, base, ci, end, slice_memo)
-                                        })
-                                })
-                        }
-                        ExtGlobKind::OneOrMore => {
-                            (dp[(ti + 1) * cols + ci]
-                                && alts
-                                    .iter()
-                                    .any(|alt| match_slice(alt, chars, base, ci, ci, slice_memo)))
-                                || ((ci + 1)..=limit).any(|end| {
-                                    (dp[(ti + 1) * cols + end] || dp[ti * cols + end])
-                                        && alts.iter().any(|alt| {
-                                            match_slice(alt, chars, base, ci, end, slice_memo)
-                                        })
-                                })
-                        }
-                        ExtGlobKind::Not => (ci..=limit).any(|end| {
-                            dp[(ti + 1) * cols + end]
-                                && !alts
-                                    .iter()
-                                    .any(|alt| match_slice(alt, chars, base, ci, end, slice_memo))
-                        }),
+                push(&mut stack, &mut visited, ti + 1, ci);
+            }
+            // Always the last token.
+            Token::ItselfOrBelow => {
+                if ci == m || chars[ci] == '/' {
+                    return true;
+                }
+            }
+            Token::GlobStarSlash => {
+                push(&mut stack, &mut visited, ti + 1, ci);
+                for (off, &ch) in chars[ci..].iter().enumerate() {
+                    if ch == '/' {
+                        push(&mut stack, &mut visited, ti + 1, ci + off + 1);
                     }
                 }
-            };
-            dp[ti * cols + ci] = result;
+            }
+            Token::Group(alts) => {
+                for end in ci..=m {
+                    if !visited.contains(ti + 1, end)
+                        && alts.iter().any(|alt| {
+                            match_slice(alt, chars, base, ci, end, slice_memo, visited_count)
+                        })
+                    {
+                        push(&mut stack, &mut visited, ti + 1, end);
+                    }
+                }
+            }
+            Token::ExtGlob {
+                kind,
+                alts,
+                allows_slash,
+            } => {
+                let limit = if *allows_slash {
+                    m
+                } else {
+                    chars[ci..]
+                        .iter()
+                        .position(|&c| c == '/')
+                        .map_or(m, |off| ci + off)
+                };
+                match kind {
+                    ExtGlobKind::ExactlyOne => {
+                        for end in ci..=limit {
+                            if !visited.contains(ti + 1, end)
+                                && alts.iter().any(|alt| {
+                                    match_slice(
+                                        alt,
+                                        chars,
+                                        base,
+                                        ci,
+                                        end,
+                                        slice_memo,
+                                        visited_count,
+                                    )
+                                })
+                            {
+                                push(&mut stack, &mut visited, ti + 1, end);
+                            }
+                        }
+                    }
+                    ExtGlobKind::ZeroOrOne => {
+                        push(&mut stack, &mut visited, ti + 1, ci);
+                        for end in (ci + 1)..=limit {
+                            if !visited.contains(ti + 1, end)
+                                && alts.iter().any(|alt| {
+                                    match_slice(
+                                        alt,
+                                        chars,
+                                        base,
+                                        ci,
+                                        end,
+                                        slice_memo,
+                                        visited_count,
+                                    )
+                                })
+                            {
+                                push(&mut stack, &mut visited, ti + 1, end);
+                            }
+                        }
+                    }
+                    ExtGlobKind::ZeroOrMore => {
+                        push(&mut stack, &mut visited, ti + 1, ci);
+                        for end in (ci + 1)..=limit {
+                            if !visited.contains(ti, end)
+                                && alts.iter().any(|alt| {
+                                    match_slice(
+                                        alt,
+                                        chars,
+                                        base,
+                                        ci,
+                                        end,
+                                        slice_memo,
+                                        visited_count,
+                                    )
+                                })
+                            {
+                                push(&mut stack, &mut visited, ti, end);
+                            }
+                        }
+                    }
+                    ExtGlobKind::OneOrMore => {
+                        if !visited.contains(ti + 1, ci)
+                            && alts.iter().any(|alt| {
+                                match_slice(alt, chars, base, ci, ci, slice_memo, visited_count)
+                            })
+                        {
+                            push(&mut stack, &mut visited, ti + 1, ci);
+                        }
+                        for end in (ci + 1)..=limit {
+                            if (!visited.contains(ti + 1, end) || !visited.contains(ti, end))
+                                && alts.iter().any(|alt| {
+                                    match_slice(
+                                        alt,
+                                        chars,
+                                        base,
+                                        ci,
+                                        end,
+                                        slice_memo,
+                                        visited_count,
+                                    )
+                                })
+                            {
+                                push(&mut stack, &mut visited, ti + 1, end);
+                                push(&mut stack, &mut visited, ti, end);
+                            }
+                        }
+                    }
+                    ExtGlobKind::Not => {
+                        for end in ci..=limit {
+                            if !visited.contains(ti + 1, end)
+                                && !alts.iter().any(|alt| {
+                                    match_slice(
+                                        alt,
+                                        chars,
+                                        base,
+                                        ci,
+                                        end,
+                                        slice_memo,
+                                        visited_count,
+                                    )
+                                })
+                            {
+                                push(&mut stack, &mut visited, ti + 1, end);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
-    dp[0]
+    false
 }
 
 fn match_slice(
@@ -1131,6 +1277,7 @@ fn match_slice(
     start: usize,
     end: usize,
     slice_memo: &mut SliceMemo,
+    visited_count: &mut usize,
 ) -> bool {
     if tokens.is_empty() {
         return start == end;
@@ -1139,7 +1286,13 @@ fn match_slice(
     if let Some(&cached) = slice_memo.get(&key) {
         return cached;
     }
-    let result = match_tokens_dp(tokens, &chars[start..end], base + start, slice_memo);
+    let result = match_tokens_iterative(
+        tokens,
+        &chars[start..end],
+        base + start,
+        slice_memo,
+        visited_count,
+    );
     slice_memo.insert(key, result);
     result
 }
@@ -1534,5 +1687,33 @@ mod tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn mismatched_prefix_does_not_expand_trailing_extglob_alternatives() {
+        let pattern = "src/@(a/b|c)/**";
+        let path = format!("{}x", "d/".repeat(2_000));
+        let (_, tokens) = parse_branch_tokens(pattern, false).unwrap();
+        let chars: Vec<char> = path.chars().collect();
+        let mut slice_memo = SliceMemo::new();
+        let mut visited_count = 0usize;
+        let started = std::time::Instant::now();
+        let matched =
+            match_tokens_iterative(&tokens, &chars, 0, &mut slice_memo, &mut visited_count);
+        assert!(!matched);
+        assert!(
+            visited_count <= 2,
+            "mismatched prefix expanded too many states: {visited_count}"
+        );
+        assert!(
+            slice_memo.is_empty(),
+            "mismatched prefix should not evaluate trailing alternatives: {} memo entries",
+            slice_memo.len()
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "mismatched prefix took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

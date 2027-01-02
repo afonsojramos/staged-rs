@@ -261,6 +261,13 @@ pub enum Event<'a> {
         /// `true` when a recovery patch or preserved backup was left on disk for the user.
         preserved_recovery: bool,
     },
+    /// The pinned backup snapshot created by [`Event::BackupCreated`] was deleted because the
+    /// repository no longer needs it.
+    #[non_exhaustive]
+    BackupDiscarded {
+        /// Ref name (`refs/staged-backup/<id>`) that was deleted.
+        backup_ref: &'a str,
+    },
     /// The run finished with a final [`RunStatus`].
     #[non_exhaustive]
     Completed {

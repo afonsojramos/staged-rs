@@ -62,8 +62,9 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
 }
 
 /// Cap an in-memory byte buffer (such as [`crate::TaskCallback`] output) at
-/// [`MAX_CAPTURED_OUTPUT`] bytes, appending [`TRUNCATED_NOTICE_16MIB`] when truncated.
-pub(crate) fn truncate_output(mut bytes: Vec<u8>) -> (Vec<u8>, bool) {
+/// [`MAX_CAPTURED_OUTPUT`] bytes, appending [`TRUNCATED_NOTICE_16MIB`] when truncated and
+/// releasing any oversized capacity.
+pub(crate) fn truncate_output(bytes: Vec<u8>) -> (Vec<u8>, bool) {
     if bytes.len() <= MAX_CAPTURED_OUTPUT {
         return (bytes, false);
     }
@@ -71,9 +72,10 @@ pub(crate) fn truncate_output(mut bytes: Vec<u8>) -> (Vec<u8>, bool) {
     while end > 0 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
         end -= 1;
     }
-    bytes.truncate(end);
-    bytes.extend_from_slice(TRUNCATED_NOTICE_16MIB);
-    (bytes, true)
+    let mut bounded = Vec::with_capacity(end + TRUNCATED_NOTICE_16MIB.len());
+    bounded.extend_from_slice(&bytes[..end]);
+    bounded.extend_from_slice(TRUNCATED_NOTICE_16MIB);
+    (bounded, true)
 }
 
 fn read_pipe(mut reader: impl Read, max_output: Option<usize>) -> std::io::Result<(Vec<u8>, bool)> {

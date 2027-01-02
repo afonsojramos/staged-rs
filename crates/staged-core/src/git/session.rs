@@ -125,6 +125,8 @@ pub(crate) struct GitSession {
     pub(super) commit_indexes: CommitIndexes,
     pub(super) phase: SessionPhase,
     pub(super) baseline: PreTaskBaseline,
+    /// Backup ref actually deleted by [`Self::discard_backup`], awaiting [`crate::Event::BackupDiscarded`].
+    pub(super) discarded_backup_ref: Option<String>,
 }
 
 impl GitSession {
@@ -165,7 +167,13 @@ impl GitSession {
                 non_utf8_fingerprints,
                 ..PreTaskBaseline::default()
             },
+            discarded_backup_ref: None,
         }
+    }
+
+    /// Take the pinned backup ref deleted by [`Self::discard_backup`], if any.
+    pub(crate) fn take_discarded_backup_ref(&mut self) -> Option<String> {
+        self.discarded_backup_ref.take()
     }
 
     /// Whether this session created a backup that requires cleanup or rollback.

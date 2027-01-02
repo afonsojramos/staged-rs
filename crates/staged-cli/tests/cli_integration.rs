@@ -4520,13 +4520,93 @@ fn codex_r1_cli_regressions() {
         std::path::Path::new(patch_path).is_file(),
         "patch must exist on disk"
     );
+    let backup_ref = rec["backupRef"]
+        .as_str()
+        .expect("backupRef must be preserved on failed rollback");
     assert!(
-        rec["backupRef"]
-            .as_str()
-            .is_some_and(|r| r.starts_with("refs/staged-backup/")),
-        "backupRef must be preserved on failed rollback: {flt_json}"
+        backup_ref.starts_with("refs/staged-backup/"),
+        "unexpected backupRef: {flt_json}"
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&flt_repo)
+            .args(["rev-parse", "--verify", backup_ref])
+            .status()
+            .unwrap()
+            .success(),
+        "advertised backupRef {backup_ref} must resolve in Git"
     );
     let _ = fs::remove_dir_all(&flt_repo);
+
+    // 3b. P2 #6: Merge conflict where worktree restores succeed, `read-tree` + `diff-index` both
+    //     fail (discarding the backup ref with a CommandFailed error) must report `backupRef: null`
+    //     instead of advertising a deleted ref.
+    let idx_fail_repo = temp_repo("r2-json-conflict-discarded-backup");
+    let break_index_gate = idx_fail_repo.join(".break-index-restore");
+    let fake_bin = idx_fail_repo.join(".fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+    write_executable(
+        &fake_bin.join("git"),
+        &format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then\n  for arg in \"$@\"; do\n    case \"$arg\" in\n      read-tree|diff-index) echo 'simulated index cmd failure' >&2; exit 1 ;;\n    esac\n  done\nfi\nexec '{}' \"$@\"\n",
+            break_index_gate.display(),
+            real_git
+        ),
+    );
+    fs::write(idx_fail_repo.join("a.txt"), "line1\n").unwrap();
+    fs::write(
+        idx_fail_repo.join("staged.json"),
+        format!(
+            r#"{{ "edit": {{ "files": "*.txt", "fix": "sh -c 'printf \"task-edit\\n\" > a.txt; touch \"{}\"'", "passFiles": false }} }}"#,
+            break_index_gate.display()
+        ),
+    )
+    .unwrap();
+    run_git(&idx_fail_repo, &["add", "a.txt", "staged.json"]);
+    run_git(&idx_fail_repo, &["commit", "-q", "-m", "init"]);
+    fs::write(idx_fail_repo.join("a.txt"), "staged-edit\n").unwrap();
+    run_git(&idx_fail_repo, &["add", "a.txt"]);
+    fs::write(idx_fail_repo.join("a.txt"), "unstaged-conflict\n").unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let idx_fail_out = Command::new(bin)
+        .current_dir(&idx_fail_repo)
+        .env("PATH", &path_env)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(idx_fail_out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&idx_fail_out.stderr), "");
+    let idx_fail_json: serde_json::Value = serde_json::from_slice(&idx_fail_out.stdout).unwrap();
+    assert_eq!(idx_fail_json["status"], "error", "{idx_fail_json}");
+    let rec2 = &idx_fail_json["recovery"];
+    assert_eq!(rec2["restored"], false, "{idx_fail_json}");
+    assert_eq!(rec2["conflictedFiles"], serde_json::json!(["a.txt"]));
+    assert!(rec2["patchPath"].as_str().is_some());
+    assert!(
+        rec2["backupRef"].is_null(),
+        "discarded backup ref must NOT be advertised in JSON error recovery: {idx_fail_json}"
+    );
+    let _ = fs::remove_file(&break_index_gate);
+    assert_eq!(
+        run_git(&idx_fail_repo, &["for-each-ref", "refs/staged-backup"]).trim(),
+        "",
+        "backup ref should have been discarded"
+    );
+    let _ = fs::remove_dir_all(&idx_fail_repo);
 
     // 4. P2 #9: Nested parallel step in ONE rule emits only 1 `::error` in `--format github`,
     //    while an independent signal death (`kill -9 $$`) still emits `::error`.

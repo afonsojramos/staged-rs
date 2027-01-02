@@ -46,7 +46,7 @@ function selectCandidates({
 			names: [muslName],
 			fallbackHint:
 				`The standard FHS dynamic linker (${loaderPath}) was not found, so the static musl binary (${muslName}) is required.\n` +
-				'Install the musl binary with `npm install --libc=musl staged-rs` (or `npm_config_libc=musl pnpm add -D staged-rs`), ' +
+				'Install the musl binary with `npm install --libc=musl staged-rs` (or `pnpm add --libc=musl -D staged-rs`), ' +
 				'enable `nix-ld` on NixOS, or install with `cargo install staged-cli`.',
 		};
 	}
@@ -60,7 +60,7 @@ function selectCandidates({
 			names: [muslName],
 			fallbackHint:
 				`${name} requires glibc >= 2.28 (found ${major}.${minor}), so the static musl binary (${muslName}) is required.\n` +
-				'Install the musl binary with `npm install --libc=musl staged-rs` (or `npm_config_libc=musl pnpm add -D staged-rs`), ' +
+				'Install the musl binary with `npm install --libc=musl staged-rs` (or `pnpm add --libc=musl -D staged-rs`), ' +
 				'or install with `cargo install staged-cli`.',
 		};
 	}

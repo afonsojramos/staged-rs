@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.0](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.5.1...staged-cli-v0.6.0) (2027-01-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* harden staged-core pre-1.0 API, CLI diagnostics, CI, and npm packaging ([#48](https://github.com/afonsojramos/staged-rs/issues/48))
+
+### Features
+
+* harden staged-core pre-1.0 API, CLI diagnostics, CI, and npm packaging ([#48](https://github.com/afonsojramos/staged-rs/issues/48)) ([bd0626d](https://github.com/afonsojramos/staged-rs/commit/bd0626d8a6a3b782922be70066d2098848f7b067))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.5.1 to 0.6.0
+
 ## [0.5.1](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.5.0...staged-cli-v0.5.1) (2026-12-30)
 
 

@@ -1,4 +1,4 @@
 {
-  "crates/staged-core": "0.5.1",
-  "crates/staged-cli": "0.5.1"
+  "crates/staged-core": "0.6.0",
+  "crates/staged-cli": "0.6.0"
 }

@@ -1,25 +1,25 @@
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{
     Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::CancelToken;
 use crate::events::{Event, EventSink};
 use crate::platform;
 use crate::resolver::CommandSpec;
+use crate::{CancelInner, CancelToken};
 
 /// Default maximum command-line byte budget before chunking file arguments.
-/// Conservative margin below Windows' 32,767-char `CreateProcessW` cap and Unix `ARG_MAX`.
-#[cfg(windows)]
-pub const DEFAULT_MAX_ARG_LENGTH: usize = 24 * 1024;
-#[cfg(not(windows))]
-pub const DEFAULT_MAX_ARG_LENGTH: usize = 128 * 1024;
+///
+/// Uses 4 KiB on Windows (leaving a safe margin below `cmd.exe`'s 8,191-character limit for
+/// `node_modules/.bin/*.cmd` shims and batch argument quoting) and 128 KiB on Unix (well below
+/// `ARG_MAX`).
+pub const DEFAULT_MAX_ARG_LENGTH: usize = if cfg!(windows) { 4 * 1024 } else { 128 * 1024 };
 
 /// Maximum bytes kept per stdout or stderr stream of one command invocation.
 /// Excess output is still drained so the child never blocks on a full pipe.
@@ -28,7 +28,7 @@ const MAX_CAPTURED_OUTPUT: usize = 16 * 1024 * 1024;
 const TRUNCATED_NOTICE_16MIB: &[u8] = b"\n... [output truncated at 16 MiB]\n";
 const TRUNCATED_NOTICE_GENERIC: &[u8] = b"\n... [output truncated]\n";
 
-fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
+fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut truncated = false;
@@ -58,23 +58,23 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
         };
         buf.extend_from_slice(notice);
     }
-    buf
+    (buf, truncated)
 }
 
-fn read_pipe(mut reader: impl Read, max_output: Option<usize>) -> std::io::Result<Vec<u8>> {
+fn read_pipe(mut reader: impl Read, max_output: Option<usize>) -> std::io::Result<(Vec<u8>, bool)> {
     if let Some(limit) = max_output {
         Ok(read_bounded(reader, limit))
     } else {
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf)?;
-        Ok(buf)
+        Ok((buf, false))
     }
 }
 
 fn collect_pipe_output(
     stream: &str,
-    joined: thread::Result<std::io::Result<Vec<u8>>>,
-) -> std::io::Result<Vec<u8>> {
+    joined: thread::Result<std::io::Result<(Vec<u8>, bool)>>,
+) -> std::io::Result<(Vec<u8>, bool)> {
     joined.map_err(|_| std::io::Error::other(format!("process {stream} reader thread panicked")))?
 }
 
@@ -85,16 +85,30 @@ pub enum ProcessOutput {
     /// The child process tree exited on its own.
     Exited(Output),
     /// `should_stop` returned `true`, so the process tree was terminated and reaped.
-    Stopped { stdout: Vec<u8>, stderr: Vec<u8> },
+    #[non_exhaustive]
+    Stopped {
+        /// Captured standard output bytes collected before termination.
+        stdout: Vec<u8>,
+        /// Captured standard error bytes collected before termination.
+        stderr: Vec<u8>,
+    },
 }
 
+/// Captured output and timing from one command invocation (or argument chunk) or callback step.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CommandOutput {
+    /// Display title of the command or callback.
     pub command: String,
+    /// Process exit code, or `None` if terminated by a signal or cancellation.
     pub exit_code: Option<i32>,
+    /// Captured standard output bytes (bounded to 16 MiB).
     pub stdout: Vec<u8>,
+    /// Captured standard error bytes (bounded to 16 MiB).
     pub stderr: Vec<u8>,
+    /// `true` when `stdout` or `stderr` exceeded the 16 MiB capture cap and was truncated.
+    pub truncated: bool,
+    /// Elapsed wall-clock duration of this invocation.
     pub duration: Duration,
 }
 
@@ -112,13 +126,29 @@ pub(crate) enum ExecOutcome {
 
 /// Partition `files` into sequential chunks whose combined command-line length stays
 /// within `max_arg_length`. Always includes at least one file per chunk.
+///
+/// A `max_arg_length` of `0` disables chunking (matching `lint-staged` 17).
 pub(crate) fn chunk_files(
     base_len: usize,
     files: &[String],
     max_arg_length: usize,
 ) -> Vec<&[String]> {
+    chunk_files_with_cost(base_len, files, max_arg_length, |file| {
+        file.len().saturating_add(3)
+    })
+}
+
+fn chunk_files_with_cost(
+    base_len: usize,
+    files: &[String],
+    max_arg_length: usize,
+    arg_cost: impl Fn(&str) -> usize,
+) -> Vec<&[String]> {
     if files.is_empty() {
         return Vec::new();
+    }
+    if max_arg_length == 0 {
+        return vec![files];
     }
 
     let mut chunks = Vec::new();
@@ -126,13 +156,10 @@ pub(crate) fn chunk_files(
 
     while start < files.len() {
         let mut end = start + 1;
-        // Reserve 3 extra bytes per arg (space + optional quoting slack).
-        let mut current_len = base_len
-            .saturating_add(files[start].len())
-            .saturating_add(3);
+        let mut current_len = base_len.saturating_add(arg_cost(&files[start]));
 
         while end < files.len() {
-            let next_cost = files[end].len().saturating_add(3);
+            let next_cost = arg_cost(&files[end]);
             if current_len.saturating_add(next_cost) > max_arg_length {
                 break;
             }
@@ -147,6 +174,51 @@ pub(crate) fn chunk_files(
     chunks
 }
 
+/// Whether `program` invokes `cmd.exe` (directly or through a `.cmd`/`.bat` batch shim) on
+/// Windows, where command lines are subject to `cmd.exe`'s 8,191-character cap and `^` escaping.
+fn is_windows_batch_program(program: &OsStr) -> bool {
+    let path = Path::new(program);
+    let has_batch_ext = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    if has_batch_ext {
+        return true;
+    }
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe")
+        })
+}
+
+/// Conservative command-line byte estimate for one argument passed to a Windows `.cmd`/`.bat`
+/// shim, accounting for `^`-escaped metacharacters (`&`, `|`, `<`, `>`, `^`, `(`, `)`, `%`, `!`,
+/// `"`, `;`, `,`, `=`) plus quoting and spaces.
+fn windows_batch_arg_cost(arg: &str) -> usize {
+    let extra_escapes = arg
+        .bytes()
+        .filter(|&b| {
+            matches!(
+                b,
+                b'&' | b'|'
+                    | b'<'
+                    | b'>'
+                    | b'^'
+                    | b'('
+                    | b')'
+                    | b'%'
+                    | b'!'
+                    | b'"'
+                    | b';'
+                    | b','
+                    | b'='
+            )
+        })
+        .count();
+    arg.len().saturating_add(extra_escapes).saturating_add(4)
+}
+
 /// Shared inputs for running the actions of one run.
 pub(crate) struct ExecContext<'a> {
     pub repo_root: &'a Path,
@@ -157,8 +229,8 @@ pub(crate) struct ExecContext<'a> {
     /// Extra environment variable overrides for every spawned command.
     pub task_env: &'a [(OsString, Option<OsString>)],
     pub cancel: &'a CancelToken,
-    /// Set when another action failed and the run is stopping.
-    pub abort: &'a Arc<AtomicBool>,
+    /// Triggered when another action fails and the run is stopping.
+    pub abort: &'a Arc<CancelInner>,
     /// Exists while a Git command writes the index.
     pub index_lock: &'a Path,
     pub sink: &'a dyn EventSink,
@@ -188,9 +260,11 @@ pub(crate) fn execute_command_spec(
 ) -> ExecOutcome {
     let ExecContext {
         repo_root,
+        canonical_root,
         default_cwd,
         max_arg_length,
         continue_on_error,
+        task_env,
         cancel,
         abort,
         sink,
@@ -198,16 +272,70 @@ pub(crate) fn execute_command_spec(
     } = *ctx;
     let cwd = command_cwd(spec, repo_root, default_cwd);
     let display = spec.title.clone();
+    let abs_cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let bin_dirs = collect_node_modules_bins(&abs_cwd, repo_root, Some(canonical_root));
+    let resolved = resolve_program_and_path(&spec.program, &abs_cwd, &bin_dirs, task_env);
+    let (resolved_program, augmented_path) = match resolved {
+        Ok(pair) => pair,
+        Err(error) => {
+            if cancel.is_cancelled() || abort.is_triggered() {
+                sink.on_event(Event::CommandSkipped {
+                    task_index,
+                    command: &display,
+                    chunk_index: 0,
+                    chunk_total: 1,
+                });
+                return ExecOutcome::Cancelled(Vec::new());
+            }
+            sink.on_event(Event::CommandStarted {
+                task_index,
+                command: &display,
+                chunk_index: 0,
+                chunk_total: 1,
+            });
+            sink.on_event(Event::CommandSpawnFailed {
+                task_index,
+                command: &display,
+                chunk_index: 0,
+                chunk_total: 1,
+                error: &error,
+            });
+            return ExecOutcome::SpawnError {
+                command: display,
+                error,
+                outputs: Vec::new(),
+            };
+        }
+    };
 
-    let base_len = spec.program.len()
-        + spec
-            .args
-            .iter()
-            .map(|a| a.len().saturating_add(3))
-            .sum::<usize>();
+    let batch_shim = cfg!(windows) && is_windows_batch_program(&resolved_program);
+    let program_len = resolved_program
+        .as_encoded_bytes()
+        .len()
+        .max(spec.program.len());
+    let base_len = if batch_shim {
+        // Reserve room for `cmd.exe /d /c ""` plus npm shim expansion (`node "%~dp0\..." %*`).
+        program_len.saturating_add(64).saturating_add(
+            spec.args
+                .iter()
+                .map(|a| windows_batch_arg_cost(a))
+                .sum::<usize>(),
+        )
+    } else {
+        program_len.saturating_add(
+            spec.args
+                .iter()
+                .map(|a| a.len().saturating_add(3))
+                .sum::<usize>(),
+        )
+    };
 
     let chunks: Vec<&[String]> = if spec.append_files && !files.is_empty() {
-        chunk_files(base_len, files, max_arg_length)
+        if batch_shim {
+            chunk_files_with_cost(base_len, files, max_arg_length, windows_batch_arg_cost)
+        } else {
+            chunk_files(base_len, files, max_arg_length)
+        }
     } else {
         vec![&[]]
     };
@@ -218,11 +346,13 @@ pub(crate) fn execute_command_spec(
     let mut first_spawn_error: Option<std::io::Error> = None;
 
     for (chunk_index, chunk) in chunks.into_iter().enumerate() {
-        if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
-            for _ in chunk_index..chunk_total {
+        if cancel.is_cancelled() || abort.is_triggered() {
+            for skipped_index in chunk_index..chunk_total {
                 sink.on_event(Event::CommandSkipped {
                     task_index,
                     command: &display,
+                    chunk_index: skipped_index,
+                    chunk_total,
                 });
             }
             return ExecOutcome::Cancelled(outputs);
@@ -236,7 +366,14 @@ pub(crate) fn execute_command_spec(
         });
 
         let started = Instant::now();
-        let run_res = spawn_and_wait_cancellable(spec, chunk, cwd, ctx);
+        let run_res = spawn_and_wait_cancellable(
+            spec,
+            &resolved_program,
+            augmented_path.as_deref(),
+            chunk,
+            &abs_cwd,
+            ctx,
+        );
         let duration = started.elapsed();
 
         match run_res {
@@ -244,13 +381,17 @@ pub(crate) fn execute_command_spec(
                 exit_code,
                 stdout,
                 stderr,
+                truncated,
             }) => {
                 sink.on_event(Event::CommandFinished {
                     task_index,
                     command: &display,
+                    chunk_index,
+                    chunk_total,
                     exit_code,
                     stdout: &stdout,
                     stderr: &stderr,
+                    truncated,
                     duration,
                 });
                 let success = exit_code == Some(0);
@@ -259,28 +400,38 @@ pub(crate) fn execute_command_spec(
                     exit_code,
                     stdout,
                     stderr,
+                    truncated,
                     duration,
                 });
                 if !success {
                     any_failed = true;
                     if !continue_on_error {
-                        for _ in (chunk_index + 1)..chunk_total {
+                        for skipped_index in (chunk_index + 1)..chunk_total {
                             sink.on_event(Event::CommandSkipped {
                                 task_index,
                                 command: &display,
+                                chunk_index: skipped_index,
+                                chunk_total,
                             });
                         }
                         return ExecOutcome::Failed(outputs);
                     }
                 }
             }
-            Ok(SpawnWaitResult::Cancelled { stdout, stderr }) => {
+            Ok(SpawnWaitResult::Cancelled {
+                stdout,
+                stderr,
+                truncated,
+            }) => {
                 sink.on_event(Event::CommandFinished {
                     task_index,
                     command: &display,
+                    chunk_index,
+                    chunk_total,
                     exit_code: None,
                     stdout: &stdout,
                     stderr: &stderr,
+                    truncated,
                     duration,
                 });
                 outputs.push(CommandOutput {
@@ -288,12 +439,15 @@ pub(crate) fn execute_command_spec(
                     exit_code: None,
                     stdout,
                     stderr,
+                    truncated,
                     duration,
                 });
-                for _ in (chunk_index + 1)..chunk_total {
+                for skipped_index in (chunk_index + 1)..chunk_total {
                     sink.on_event(Event::CommandSkipped {
                         task_index,
                         command: &display,
+                        chunk_index: skipped_index,
+                        chunk_total,
                     });
                 }
                 return ExecOutcome::Cancelled(outputs);
@@ -302,13 +456,17 @@ pub(crate) fn execute_command_spec(
                 sink.on_event(Event::CommandSpawnFailed {
                     task_index,
                     command: &display,
+                    chunk_index,
+                    chunk_total,
                     error: &error,
                 });
                 if !continue_on_error {
-                    for _ in (chunk_index + 1)..chunk_total {
+                    for skipped_index in (chunk_index + 1)..chunk_total {
                         sink.on_event(Event::CommandSkipped {
                             task_index,
                             command: &display,
+                            chunk_index: skipped_index,
+                            chunk_total,
                         });
                     }
                     return ExecOutcome::SpawnError {
@@ -340,35 +498,33 @@ enum SpawnWaitResult {
         exit_code: Option<i32>,
         stdout: Vec<u8>,
         stderr: Vec<u8>,
+        truncated: bool,
     },
     Cancelled {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
+        truncated: bool,
     },
 }
 
 fn spawn_and_wait_cancellable(
     spec: &CommandSpec,
+    resolved_program: &OsStr,
+    augmented_path: Option<&OsStr>,
     extra_files: &[String],
-    cwd: &Path,
+    abs_cwd: &Path,
     ctx: &ExecContext<'_>,
 ) -> std::io::Result<SpawnWaitResult> {
     let ExecContext {
-        repo_root,
-        canonical_root,
         task_env,
         cancel,
         abort,
         index_lock,
         ..
     } = *ctx;
-    let abs_cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-    let bin_dirs = collect_node_modules_bins(&abs_cwd, repo_root, Some(canonical_root));
-    let (resolved_program, augmented_path) =
-        resolve_program_and_path(&spec.program, &abs_cwd, &bin_dirs, task_env)?;
 
-    let mut cmd = Command::new(&resolved_program);
-    cmd.current_dir(&abs_cwd)
+    let mut cmd = Command::new(resolved_program);
+    cmd.current_dir(abs_cwd)
         .args(&spec.args)
         .args(extra_files)
         .stdin(Stdio::null())
@@ -393,24 +549,33 @@ fn spawn_and_wait_cancellable(
     }
 
     let tree = ProcessTree::spawn(&mut cmd)?;
-    match tree.collect_output(None, Some(MAX_CAPTURED_OUTPUT), |_| {
-        if cancel.is_cancelled() || abort.load(Ordering::Acquire) {
-            if cfg!(windows) {
-                let_git_write_the_index(index_lock);
+    let (output, truncated) = tree.collect_output_with_truncation(
+        None,
+        Some(MAX_CAPTURED_OUTPUT),
+        |_| {
+            if cancel.is_cancelled() || abort.is_triggered() {
+                if cfg!(windows) {
+                    let_git_write_the_index(index_lock);
+                }
+                true
+            } else {
+                false
             }
-            true
-        } else {
-            false
-        }
-    })? {
+        },
+        usize::MAX,
+    )?;
+    match output {
         ProcessOutput::Exited(output) => Ok(SpawnWaitResult::Exited {
             exit_code: output.status.code(),
             stdout: output.stdout,
             stderr: output.stderr,
+            truncated,
         }),
-        ProcessOutput::Stopped { stdout, stderr } => {
-            Ok(SpawnWaitResult::Cancelled { stdout, stderr })
-        }
+        ProcessOutput::Stopped { stdout, stderr } => Ok(SpawnWaitResult::Cancelled {
+            stdout,
+            stderr,
+            truncated,
+        }),
     }
 }
 
@@ -440,7 +605,17 @@ pub struct ProcessTree {
     is_over: bool,
 }
 
+impl fmt::Debug for ProcessTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProcessTree")
+            .field("pid", &self.child.id())
+            .field("is_over", &self.is_over)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ProcessTree {
+    /// Spawn `cmd` inside its own Unix process group or Windows Job Object.
     pub fn spawn(cmd: &mut Command) -> std::io::Result<Self> {
         Self::spawn_inner(cmd, false)
     }
@@ -550,9 +725,20 @@ impl ProcessTree {
         self,
         stdin: Option<&[u8]>,
         max_output: Option<usize>,
+        should_stop: impl FnMut(Duration) -> bool,
+        spawns_left: usize,
+    ) -> std::io::Result<ProcessOutput> {
+        self.collect_output_with_truncation(stdin, max_output, should_stop, spawns_left)
+            .map(|(output, _)| output)
+    }
+
+    fn collect_output_with_truncation(
+        self,
+        stdin: Option<&[u8]>,
+        max_output: Option<usize>,
         mut should_stop: impl FnMut(Duration) -> bool,
         mut spawns_left: usize,
-    ) -> std::io::Result<ProcessOutput> {
+    ) -> std::io::Result<(ProcessOutput, bool)> {
         thread::scope(|scope| {
             // Keep `tree` owned inside the scope so any early return or panic kills and reaps
             // the child tree (closing child pipe ends) BEFORE `thread::scope` joins already-spawned
@@ -601,11 +787,11 @@ impl ProcessTree {
 
             let stdout = match out_joined {
                 Some(joined) => collect_pipe_output("stdout", joined),
-                None => Ok(Vec::new()),
+                None => Ok((Vec::new(), false)),
             };
             let stderr = match err_joined {
                 Some(joined) => collect_pipe_output("stderr", joined),
-                None => Ok(Vec::new()),
+                None => Ok((Vec::new(), false)),
             };
             if let Some(Err(_)) = writer_joined {
                 return Err(std::io::Error::other(
@@ -613,16 +799,24 @@ impl ProcessTree {
                 ));
             }
 
-            match exited_status {
-                Some(status) => Ok(ProcessOutput::Exited(Output {
-                    status,
-                    stdout: stdout?,
-                    stderr: stderr?,
-                })),
-                None => Ok(ProcessOutput::Stopped {
-                    stdout: stdout.unwrap_or_default(),
-                    stderr: stderr.unwrap_or_default(),
-                }),
+            if let Some(status) = exited_status {
+                let (stdout, out_trunc) = stdout?;
+                let (stderr, err_trunc) = stderr?;
+                Ok((
+                    ProcessOutput::Exited(Output {
+                        status,
+                        stdout,
+                        stderr,
+                    }),
+                    out_trunc || err_trunc,
+                ))
+            } else {
+                let (stdout, out_trunc) = stdout.unwrap_or_default();
+                let (stderr, err_trunc) = stderr.unwrap_or_default();
+                Ok((
+                    ProcessOutput::Stopped { stdout, stderr },
+                    out_trunc || err_trunc,
+                ))
             }
         })
     }
@@ -965,7 +1159,8 @@ mod tests {
         let mut input = vec![b'a'; 100];
         input.extend_from_slice(&[b'b'; 50]);
         let mut cursor = std::io::Cursor::new(input);
-        let out = read_bounded(&mut cursor, 40);
+        let (out, truncated) = read_bounded(&mut cursor, 40);
+        assert!(truncated);
         assert_eq!(cursor.position(), 150, "reader must be drained to EOF");
         assert!(out.starts_with(&[b'a'; 40]));
         assert!(out.ends_with(TRUNCATED_NOTICE_GENERIC));
@@ -989,8 +1184,10 @@ mod tests {
             "{panic_err}"
         );
 
-        let ok = collect_pipe_output("stdout", Ok(Ok(b"hello".to_vec()))).unwrap();
+        let (ok, truncated) =
+            collect_pipe_output("stdout", Ok(Ok((b"hello".to_vec(), false)))).unwrap();
         assert_eq!(ok, b"hello");
+        assert!(!truncated);
     }
 
     #[cfg(unix)]
@@ -1210,6 +1407,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn chunk_files_zero_limit_disables_chunking_and_batch_cost_counts_metachars() {
+        let files: Vec<String> = (0..50).map(|i| format!("src/file_{i}.ts")).collect();
+        let chunks = chunk_files(100, &files, 0);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].len(), 50);
+
+        // Windows batch cost accounts for escaping `&`, `^`, `%`, and quoting spaces.
+        assert!(windows_batch_arg_cost("a&b^c%d.ts") > "a&b^c%d.ts".len() + 3);
+        let batch_chunks = chunk_files_with_cost(100, &files, 300, windows_batch_arg_cost);
+        assert!(batch_chunks.len() > 1);
+        assert_eq!(
+            batch_chunks.iter().map(|c| c.len()).sum::<usize>(),
+            files.len()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn relative_and_empty_path_entries_resolve_against_task_cwd() {
@@ -1251,7 +1465,7 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
 
         let spec = CommandSpec::new("cwd-only-tool", Vec::new());
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(CancelInner::default());
         let cancel = CancelToken::new();
         let lock_path = dir.join("index.lock");
         let ctx = ExecContext {

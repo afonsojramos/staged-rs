@@ -767,11 +767,10 @@ fn host_callbacks_always_run() {
     struct Resolver(Arc<Mutex<usize>>);
     impl CommandResolver for Resolver {
         fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
-            let steps = vec![vec![TaskAction::Callback {
-                title: "count".into(),
-                cwd: None,
-                callback: Arc::new(Count(self.0.clone())),
-            }]];
+            let steps = vec![vec![TaskAction::callback(
+                "count",
+                Arc::new(Count(self.0.clone())),
+            )]];
             let files = ctx.staged_files.iter().map(|f| f.repo_path.clone());
             Ok(vec![ResolvedTask::new("callback", steps, files.collect())])
         }
@@ -798,7 +797,7 @@ fn unobservable_repositories_turn_the_cache_off() {
     struct Reasons(Mutex<Vec<String>>);
     impl EventSink for Reasons {
         fn on_event(&self, event: Event<'_>) {
-            if let Event::CacheUnavailable { reason } = event {
+            if let Event::CacheUnavailable { reason, .. } = event {
                 self.0.lock().unwrap().push(reason.to_owned());
             }
         }
@@ -2639,11 +2638,7 @@ fn callback_with_inputs_reports_unusable_in_run_and_plan() {
     struct CallbackWithInputs;
     impl CommandResolver for CallbackWithInputs {
         fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
-            let steps = vec![vec![TaskAction::Callback {
-                title: "js-check".into(),
-                cwd: None,
-                callback: Arc::new(OkCallback),
-            }]];
+            let steps = vec![vec![TaskAction::callback("js-check", Arc::new(OkCallback))]];
             let mut task =
                 ResolvedTask::with_access("cb", steps, vec!["a.txt".to_owned()], Access::Reads);
             task.inputs = Some(staged_core::Inputs::new(
@@ -3168,13 +3163,15 @@ fn impure_hidden_pre_resolve_save_survives_rollback_conflict_and_cold_check() {
                 Event::UnstagedHidden { .. } => {
                     fs::write(self.root.join("partial.ts"), &self.partial_content).unwrap();
                 }
-                Event::MergeConflict { recovery } => {
+                Event::MergeConflict { recovery, .. } => {
                     self.merge_conflicts
                         .lock()
                         .unwrap()
                         .push(recovery.conflicted_files.clone());
                 }
-                Event::RollbackFinished { preserved_recovery } => {
+                Event::RollbackFinished {
+                    preserved_recovery, ..
+                } => {
                     self.rollback_preserved
                         .lock()
                         .unwrap()

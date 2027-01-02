@@ -6,9 +6,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::cache::Store;
 use crate::cache::plan::{CacheEnv, CachePlan, CachePlanMode, hidden_paths};
@@ -21,9 +20,10 @@ use crate::git::settle::{OnConflict, Settled, Staging};
 use crate::git::vault::UNTRACKED_VAULT_DIR_NAME;
 use crate::git::{Git, GitError};
 use crate::{
-    Access, BackupRef, CancelToken, CommandResolver, EngineError, Event, EventSink, FileSelection,
-    InterruptedBackup, NoopEventSink, RecoveryInfo, ResolveContext, ResolveError, ResolvedTask,
-    RollbackReason, RunOptions, RunOutcome, RunStatus, StagedFile, TaskResult, resolver, scheduler,
+    Access, BackupRef, CancelInner, CancelToken, CommandResolver, EngineError, Event, EventSink,
+    FileSelection, InterruptedBackup, NoopEventSink, RecoveryInfo, ResolveContext, ResolveError,
+    ResolvedTask, RollbackReason, RunOptions, RunOutcome, RunStatus, StagedFile, TaskResult,
+    resolver, scheduler,
 };
 
 /// Whether a planned task will be skipped by the cache during execution.
@@ -49,8 +49,11 @@ pub enum CacheStatus {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PlannedTask {
+    /// Zero-based index of the task in declaration order.
     pub task_index: usize,
+    /// Display label (rule name or glob key) of the task.
     pub label: String,
+    /// Declared or inferred file access mode (`Writes`, `Reads`, or `Unknown`).
     pub access: Access,
     /// Repo-relative paths (with forward slashes) matched by this rule.
     pub files: Vec<String>,
@@ -66,7 +69,9 @@ pub struct PlannedTask {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RunPlan {
+    /// Absolute path to the Git repository root.
     pub repo_root: PathBuf,
+    /// Files selected for this run (staged, `--all`, or `--diff`).
     pub staged_files: Vec<StagedFile>,
     /// True when the resolver needs to execute dynamic config code (skipped during dry-run).
     pub impure_config: bool,
@@ -74,6 +79,7 @@ pub struct RunPlan {
     pub cancelled: bool,
     /// Reason why `--cache` (`CacheMode::All`) cannot skip tasks without `inputs` on this repo.
     pub cache_unavailable: Option<String>,
+    /// Planned tasks in declaration order, annotated with dependency and cache status.
     pub tasks: Vec<PlannedTask>,
 }
 
@@ -232,7 +238,7 @@ pub fn plan(
         ));
     }
 
-    let mut git = Git::new(&snapshot.repo_root).with_no_optional_locks();
+    let mut git = Git::for_repo(&snapshot.repo_root, &snapshot.git_dir).with_no_optional_locks();
     if let Some(ref idx) = snapshot.explicit_index_env {
         git = git.with_index(idx);
     }
@@ -411,16 +417,18 @@ pub fn run(
     // shutting down resolver workers while `RepoLock` is still held and before `session.abandon()`
     // rolls back the working tree.
     let mut resolver_guard = resolver_guard;
-    let outcome = run
+    let mut outcome = run
         .execute(&mut session, &mut resolver_guard)
         .map_err(|error| {
             resolver_guard.finish_ignored();
             with_rollback(error, session.abandon())
         })?;
     resolver_guard.finish_ignored();
+    let duration = started.elapsed();
+    outcome.duration = duration;
     sink.on_event(Event::Completed {
         status: outcome.status,
-        duration: started.elapsed(),
+        duration,
     });
     Ok(outcome)
 }
@@ -433,11 +441,17 @@ fn inspect_repo(
     no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let cwd = &options.cwd;
+    let hide_all_unstaged = options.hide.hides_all_unstaged();
     let hide_all = options.hide.hides_untracked();
     let mut snapshot = match &options.selection {
-        FileSelection::All => {
-            inspect::inspect_all(repo_root, git_dir, cwd, hide_all, no_optional_locks)?
-        }
+        FileSelection::All => inspect::inspect_all(
+            repo_root,
+            git_dir,
+            cwd,
+            hide_all_unstaged,
+            hide_all,
+            no_optional_locks,
+        )?,
         FileSelection::Diff { range, diff_filter } => {
             let range = resolver::split_shell_words(range);
             inspect::inspect_diff(
@@ -446,6 +460,7 @@ fn inspect_repo(
                 cwd,
                 &range,
                 diff_filter.as_deref().unwrap_or("ACMR"),
+                hide_all_unstaged,
                 hide_all,
                 no_optional_locks,
             )?
@@ -455,6 +470,7 @@ fn inspect_repo(
             git_dir,
             cwd,
             diff_filter.as_deref(),
+            hide_all_unstaged,
             hide_all,
             no_optional_locks,
         )?,
@@ -838,7 +854,7 @@ impl Run<'_> {
                 .iter()
                 .map(|file| (file.repo_path.as_str(), file))
                 .collect();
-            let abort = Arc::new(AtomicBool::new(false));
+            let abort = Arc::new(CancelInner::default());
             let index_lock = session.index_lock();
             let exec = ExecContext {
                 repo_root: &session.snapshot().repo_root,
@@ -1010,6 +1026,7 @@ impl Run<'_> {
             modified_files: ended.modified_files,
             recovery: ended.recovery,
             task_results,
+            duration: Duration::ZERO,
         })
     }
 
@@ -1165,7 +1182,7 @@ fn report_interrupted_runs(
     git_dir: &Path,
     sink: &dyn EventSink,
 ) {
-    let mut git = Git::new(repo_root);
+    let mut git = Git::for_repo(repo_root, git_dir);
     if let (_, Some(index)) = inspect::resolve_index_file(git_dir, repo_root) {
         git = git.with_index(index);
     }

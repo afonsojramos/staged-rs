@@ -23,9 +23,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
+use staged_core::__private::relative_slash_path;
 use staged_core::{
     CancelToken, CommandResolver, FilePatterns, ResolveContext, ResolveError, ResolvedTask,
-    TaskAction, relative_slash_path,
+    TaskAction,
 };
 
 use crate::config::{
@@ -272,31 +273,86 @@ impl DiscoveredConfigResolver {
 
     fn load(&self, plan: &Plan, ctx: &ResolveContext<'_>) -> Result<Vec<Scope>, ConfigError> {
         let places = Places::new(ctx.repo_root, &self.cwd);
-        let programs = plan.found.iter().filter(|it| it.config.rules().is_none());
-        let programs: Vec<&Path> = programs.map(|it| it.config.path.as_path()).collect();
-        let ts_hint = plan.others.iter().any(|config| {
-            config.rules().is_none() && crate::js_config::is_ts_config_path(&config.path)
-        });
-        let mut loaded = self
-            .programs
-            .load_with_ts_hint(&programs, ts_hint, ctx)?
-            .into_iter();
-        let mut usable: Vec<(&Found, Arc<LoadedConfig>)> = Vec::new();
-        let mut unreadable = Vec::new();
+        // Group candidates by directory (preserving `plan.found`'s sorted directory and
+        // precedence order) and evaluate dynamic configs round-by-round across unresolved
+        // directories. This preserves single-batch loading across monorepo packages while ensuring
+        // a shadowed lower-precedence dynamic JS/TS config in the same directory is never executed
+        // once a higher-precedence config succeeds.
+        let mut groups: Vec<Vec<&Found>> = Vec::new();
         for found in &plan.found {
-            let config = match found.config.rules() {
-                Some(config) => Arc::clone(config),
-                None => match loaded.next().expect("a result for every program") {
-                    Ok(config) => Arc::new(config),
+            if let Some(last) = groups.last_mut()
+                && last[0].config.dir() == found.config.dir()
+            {
+                last.push(found);
+            } else {
+                groups.push(vec![found]);
+            }
+        }
+
+        let ts_hint = plan
+            .found
+            .iter()
+            .map(|it| &it.config)
+            .chain(plan.others.iter())
+            .any(|config| {
+                config.rules().is_none() && crate::js_config::is_ts_config_path(&config.path)
+            });
+
+        let mut resolved: Vec<Option<(&Found, Arc<LoadedConfig>)>> = vec![None; groups.len()];
+        let mut next_idx = vec![0usize; groups.len()];
+        let mut unreadable = Vec::new();
+
+        loop {
+            let mut batch: Vec<(usize, &Found)> = Vec::new();
+            for (group_idx, candidates) in groups.iter().enumerate() {
+                if resolved[group_idx].is_some() {
+                    continue;
+                }
+                if let Some(&found) = candidates.get(next_idx[group_idx]) {
+                    next_idx[group_idx] += 1;
+                    if let Some(config) = found.config.rules() {
+                        resolved[group_idx] = Some((found, Arc::clone(config)));
+                    } else {
+                        batch.push((group_idx, found));
+                    }
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            let batch_paths: Vec<&Path> = batch
+                .iter()
+                .map(|(_, found)| found.config.path.as_path())
+                .collect();
+            let results = self
+                .programs
+                .load_with_ts_hint(&batch_paths, ts_hint, ctx)?;
+            for ((group_idx, found), result) in batch.into_iter().zip(results) {
+                match result {
+                    Ok(config) => {
+                        resolved[group_idx] = Some((found, Arc::new(config)));
+                    }
                     Err(error) if error.is_unreadable() => {
                         unreadable.push((found, error));
-                        continue;
                     }
                     Err(error) => return Err(error),
-                },
-            };
-            usable.push((found, config));
+                }
+            }
         }
+
+        let mut shadowed_static = false;
+        let mut shadowed_programs: Vec<Arc<ConfigFile>> = Vec::new();
+        for (group_idx, candidates) in groups.iter().enumerate() {
+            for found in &candidates[next_idx[group_idx]..] {
+                if found.config.rules().is_some() {
+                    shadowed_static = true;
+                } else {
+                    shadowed_programs.push(Arc::clone(&found.config));
+                }
+            }
+        }
+
+        let usable: Vec<(&Found, Arc<LoadedConfig>)> = resolved.into_iter().flatten().collect();
         for (found, error) in unreadable {
             let works = |(other, _): &(&Found, _)| other.config.dir() == found.config.dir();
             if !found.own.is_empty() && !usable.iter().any(works) {
@@ -310,15 +366,17 @@ impl DiscoveredConfigResolver {
             [(only, _)] => self.can_run_at_start(&only.config, &places),
             _ => false,
         };
-        let is_alone = is_open && !plan.has_other && !self.any_works(&plan.others, ctx)?;
+        let is_alone = is_open
+            && !plan.has_other
+            && !shadowed_static
+            && !self.any_works(&plan.others, ctx)?
+            && !self.any_works(&shadowed_programs, ctx)?;
         if usable.is_empty() && is_alone {
             return Err(ConfigError::NotFound);
         }
         if !usable.iter().any(|(_, config)| config.needs_node()) {
             self.programs.end();
         }
-        let mut dirs = HashSet::new();
-        usable.retain(|(found, _)| dirs.insert(found.config.dir()));
         let first_outside = usable.iter().position(|(_, it)| it.reaches_outside());
         let closest: HashMap<usize, usize> = usable
             .iter()

@@ -1,13 +1,24 @@
+use std::collections::HashMap;
 use std::fmt;
 
+/// Error returned when compiling a glob pattern fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GlobError {
+    /// The pattern was empty (or contained only leading `!` negation characters).
     EmptyPattern,
+    /// A `[...]` character class was never closed.
     UnclosedBracket(String),
+    /// An extglob `*(...)` / `!(...)` group was never closed.
     UnclosedParen(String),
+    /// A `{...}` brace group was never closed.
     UnclosedBrace(String),
+    /// Brace expansion exceeded the built-in alternative limit (`4096`).
     TooManyAlternatives(String),
+    /// Nested extglobs or brace groups exceeded the maximum nesting depth (`32`).
+    TooDeeplyNested(String),
+    /// Double negation (`!!pattern`) in a pattern list where only a single leading `!` is allowed.
+    InvalidNegation(String),
 }
 
 impl fmt::Display for GlobError {
@@ -26,6 +37,14 @@ impl fmt::Display for GlobError {
             Self::TooManyAlternatives(pattern) => write!(
                 f,
                 "the braces in glob pattern `{pattern}` stand for more than {MAX_BRACE_EXPANSIONS} patterns"
+            ),
+            Self::TooDeeplyNested(pattern) => write!(
+                f,
+                "glob pattern `{pattern}` exceeds maximum nesting depth ({MAX_NESTING_DEPTH})"
+            ),
+            Self::InvalidNegation(pattern) => write!(
+                f,
+                "double negation `{pattern}` is not supported in a file pattern list; write one `!` to exclude"
             ),
         }
     }
@@ -266,7 +285,7 @@ enum Token {
 }
 
 impl GlobPattern {
-    pub fn compile(pattern: &str) -> Result<Self, GlobError> {
+    pub(crate) fn compile(pattern: &str) -> Result<Self, GlobError> {
         if pattern.is_empty() {
             return Err(GlobError::EmptyPattern);
         }
@@ -306,7 +325,7 @@ impl GlobPattern {
     }
 
     /// Match a forward-slash normalized path against this pattern.
-    pub fn is_match(&self, path: &str) -> bool {
+    pub(crate) fn is_match(&self, path: &str) -> bool {
         let normalized = path.strip_prefix("./").unwrap_or(path);
         let basename = normalized.rsplit('/').next().unwrap_or(normalized);
         let (parents, below) = split_parents(normalized);
@@ -389,17 +408,19 @@ fn contains_unescaped_slash(s: &str) -> bool {
 }
 
 const MAX_BRACE_EXPANSIONS: usize = 4096;
+const MAX_NESTING_DEPTH: usize = 32;
 
 /// Expand brace groups `{a,b}` that occur at paren-depth 0.
 /// Braces inside extglob parentheses `!(*.{ts,tsx})` are preserved for the token parser so
 /// they stay scoped inside the extglob instead of turning into a top-level OR.
 fn expand_top_level_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
     let mut out = Vec::new();
-    match expand_top_level_braces_bounded(pattern, &mut out) {
+    match expand_top_level_braces_bounded(pattern, 0, &mut out) {
         // Name the whole pattern, not the part that was one too many.
         Err(GlobError::TooManyAlternatives(_)) => {
             Err(GlobError::TooManyAlternatives(pattern.to_owned()))
         }
+        Err(GlobError::TooDeeplyNested(_)) => Err(GlobError::TooDeeplyNested(pattern.to_owned())),
         result => result.map(|()| out),
     }
 }
@@ -416,7 +437,14 @@ fn parse_posix_class(chars: &[char], i: usize) -> Option<(PosixClass, usize)> {
     Some((class, i + 2 + rel_end + 2))
 }
 
-fn expand_top_level_braces_bounded(pattern: &str, out: &mut Vec<String>) -> Result<(), GlobError> {
+fn expand_top_level_braces_bounded(
+    pattern: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> Result<(), GlobError> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(GlobError::TooDeeplyNested(pattern.to_owned()));
+    }
     if out.len() >= MAX_BRACE_EXPANSIONS {
         return Err(GlobError::TooManyAlternatives(pattern.to_owned()));
     }
@@ -469,7 +497,7 @@ fn expand_top_level_braces_bounded(pattern: &str, out: &mut Vec<String>) -> Resu
                     let suffix: String = chars[close_idx + 1..].iter().collect();
                     for part in parts {
                         let combined = format!("{prefix}{part}{suffix}");
-                        expand_top_level_braces_bounded(&combined, out)?;
+                        expand_top_level_braces_bounded(&combined, depth + 1, out)?;
                     }
                     return Ok(());
                 }
@@ -616,8 +644,19 @@ fn expand_range(spec: &str) -> Option<Vec<String>> {
 }
 
 fn parse_tokens(input: &str, full_pattern: &str) -> Result<Vec<Token>, GlobError> {
+    parse_tokens_with_depth(input, full_pattern, 0)
+}
+
+fn parse_tokens_with_depth(
+    input: &str,
+    full_pattern: &str,
+    depth: usize,
+) -> Result<Vec<Token>, GlobError> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(GlobError::TooDeeplyNested(full_pattern.to_owned()));
+    }
     let chars: Vec<char> = input.chars().collect();
-    let (tokens, _) = parse_seq(&chars, 0, None, full_pattern)?;
+    let (tokens, _) = parse_seq(&chars, 0, None, full_pattern, depth)?;
     Ok(tokens)
 }
 
@@ -626,7 +665,11 @@ fn parse_seq(
     mut i: usize,
     stop_char: Option<char>,
     full_pattern: &str,
+    depth: usize,
 ) -> Result<(Vec<Token>, usize), GlobError> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(GlobError::TooDeeplyNested(full_pattern.to_owned()));
+    }
     let mut tokens = Vec::new();
     // Track literal nested parentheses (such as `!(src/app/(auth)/login.tsx)`) so their closing
     // `)` does not prematurely terminate an enclosing extglob.
@@ -663,7 +706,7 @@ fn parse_seq(
                 _ => None,
             };
             if let Some(kind) = kind {
-                let (alts, next_i) = parse_extglob_alts(chars, i + 2, full_pattern)?;
+                let (alts, next_i) = parse_extglob_alts(chars, i + 2, full_pattern, depth + 1)?;
                 let allows_slash = alts.iter().any(|alt| tokens_may_match_slash(alt));
                 tokens.push(Token::ExtGlob {
                     kind,
@@ -681,7 +724,7 @@ fn parse_seq(
         {
             let mut alts = Vec::with_capacity(parts.len());
             for part in parts {
-                alts.push(parse_tokens(&part, full_pattern)?);
+                alts.push(parse_tokens_with_depth(&part, full_pattern, depth + 1)?);
             }
             tokens.push(Token::Group(alts));
             i = close_idx + 1;
@@ -757,10 +800,14 @@ fn parse_extglob_alts(
     chars: &[char],
     mut i: usize,
     full_pattern: &str,
+    depth: usize,
 ) -> Result<(Vec<Vec<Token>>, usize), GlobError> {
+    if depth > MAX_NESTING_DEPTH {
+        return Err(GlobError::TooDeeplyNested(full_pattern.to_owned()));
+    }
     let mut alts = Vec::new();
     loop {
-        let (alt, next_i) = parse_seq(chars, i, Some(')'), full_pattern)?;
+        let (alt, next_i) = parse_seq(chars, i, Some(')'), full_pattern, depth)?;
         alts.push(alt);
         if next_i >= chars.len() {
             return Err(GlobError::UnclosedParen(full_pattern.to_owned()));
@@ -947,20 +994,29 @@ fn match_simple(tokens: &[Token], text: &str) -> bool {
     }
 }
 
+/// Shared cache of `(alt_slice_ptr, abs_start, abs_end) -> bool` across all nested extglob and
+/// brace group sub-evaluations in a single [`match_tokens`] call, keeping nested extglob matching
+/// polynomial instead of exponential.
+type SliceMemo = HashMap<(usize, usize, usize), bool>;
+
 fn match_tokens(tokens: &[Token], text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     let cols = chars.len() + 1;
     let mut memo = vec![None; (tokens.len() + 1) * cols];
-    match_dp(tokens, &chars, 0, 0, cols, &mut memo)
+    let mut slice_memo = SliceMemo::new();
+    match_dp(tokens, &chars, 0, 0, 0, cols, &mut memo, &mut slice_memo)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_dp(
     tokens: &[Token],
     chars: &[char],
+    base: usize,
     ti: usize,
     ci: usize,
     cols: usize,
     memo: &mut [Option<bool>],
+    slice_memo: &mut SliceMemo,
 ) -> bool {
     let key = ti * cols + ci;
     if let Some(cached) = memo[key] {
@@ -974,12 +1030,12 @@ fn match_dp(
             Token::Literal(expected) => {
                 ci < chars.len()
                     && chars[ci] == *expected
-                    && match_dp(tokens, chars, ti + 1, ci + 1, cols, memo)
+                    && match_dp(tokens, chars, base, ti + 1, ci + 1, cols, memo, slice_memo)
             }
             Token::AnyChar => {
                 ci < chars.len()
                     && chars[ci] != '/'
-                    && match_dp(tokens, chars, ti + 1, ci + 1, cols, memo)
+                    && match_dp(tokens, chars, base, ti + 1, ci + 1, cols, memo, slice_memo)
             }
             Token::CharClass { negated, items } => {
                 if ci < chars.len() && chars[ci] != '/' {
@@ -990,33 +1046,36 @@ fn match_dp(
                         ClassItem::Posix(class) => class.matches(ch),
                     });
                     let ok = if *negated { !in_set } else { in_set };
-                    ok && match_dp(tokens, chars, ti + 1, ci + 1, cols, memo)
+                    ok && match_dp(tokens, chars, base, ti + 1, ci + 1, cols, memo, slice_memo)
                 } else {
                     false
                 }
             }
             Token::Star => {
                 // Zero characters, or consume one non-`/` char and keep Star.
-                match_dp(tokens, chars, ti + 1, ci, cols, memo)
+                match_dp(tokens, chars, base, ti + 1, ci, cols, memo, slice_memo)
                     || (ci < chars.len()
                         && chars[ci] != '/'
-                        && match_dp(tokens, chars, ti, ci + 1, cols, memo))
+                        && match_dp(tokens, chars, base, ti, ci + 1, cols, memo, slice_memo))
             }
             Token::GlobStar => {
-                match_dp(tokens, chars, ti + 1, ci, cols, memo)
-                    || (ci < chars.len() && match_dp(tokens, chars, ti, ci + 1, cols, memo))
+                match_dp(tokens, chars, base, ti + 1, ci, cols, memo, slice_memo)
+                    || (ci < chars.len()
+                        && match_dp(tokens, chars, base, ti, ci + 1, cols, memo, slice_memo))
             }
             // Always the last token.
             Token::ItselfOrBelow => ci == chars.len() || chars[ci] == '/',
             Token::GlobStarSlash => {
                 // Match zero segments (`**/foo` -> `foo`), or consume up to and including a `/`.
-                if match_dp(tokens, chars, ti + 1, ci, cols, memo) {
+                if match_dp(tokens, chars, base, ti + 1, ci, cols, memo, slice_memo) {
                     true
                 } else {
                     let mut k = ci;
                     let mut found = false;
                     while k < chars.len() {
-                        if chars[k] == '/' && match_dp(tokens, chars, ti + 1, k + 1, cols, memo) {
+                        if chars[k] == '/'
+                            && match_dp(tokens, chars, base, ti + 1, k + 1, cols, memo, slice_memo)
+                        {
                             found = true;
                             break;
                         }
@@ -1025,35 +1084,79 @@ fn match_dp(
                     found
                 }
             }
-            Token::Group(alts) => match_span_any(alts, chars, ci, true, tokens, ti + 1, cols, memo),
+            Token::Group(alts) => match_span_any(
+                alts,
+                chars,
+                base,
+                ci,
+                true,
+                tokens,
+                ti + 1,
+                cols,
+                memo,
+                slice_memo,
+            ),
             Token::ExtGlob {
                 kind,
                 alts,
                 allows_slash,
             } => match kind {
-                ExtGlobKind::ExactlyOne => {
-                    match_span_any(alts, chars, ci, *allows_slash, tokens, ti + 1, cols, memo)
-                }
+                ExtGlobKind::ExactlyOne => match_span_any(
+                    alts,
+                    chars,
+                    base,
+                    ci,
+                    *allows_slash,
+                    tokens,
+                    ti + 1,
+                    cols,
+                    memo,
+                    slice_memo,
+                ),
                 ExtGlobKind::ZeroOrOne => {
-                    match_dp(tokens, chars, ti + 1, ci, cols, memo)
+                    match_dp(tokens, chars, base, ti + 1, ci, cols, memo, slice_memo)
                         || match_span_any(
                             alts,
                             chars,
+                            base,
                             ci,
                             *allows_slash,
                             tokens,
                             ti + 1,
                             cols,
                             memo,
+                            slice_memo,
                         )
                 }
                 ExtGlobKind::ZeroOrMore => {
-                    match_dp(tokens, chars, ti + 1, ci, cols, memo)
-                        || match_repeat(alts, chars, ci, *allows_slash, tokens, ti, cols, memo)
+                    match_dp(tokens, chars, base, ti + 1, ci, cols, memo, slice_memo)
+                        || match_repeat(
+                            alts,
+                            chars,
+                            base,
+                            ci,
+                            *allows_slash,
+                            tokens,
+                            ti,
+                            cols,
+                            memo,
+                            slice_memo,
+                        )
                 }
                 ExtGlobKind::OneOrMore => {
                     // Consume at least one non-empty match (or allow empty match to advance).
-                    match_one_or_more(alts, chars, ci, *allows_slash, tokens, ti, cols, memo)
+                    match_one_or_more(
+                        alts,
+                        chars,
+                        base,
+                        ci,
+                        *allows_slash,
+                        tokens,
+                        ti,
+                        cols,
+                        memo,
+                        slice_memo,
+                    )
                 }
                 ExtGlobKind::Not => {
                     // Try every end position (stopping at `/` unless an alternative allows `/`).
@@ -1067,9 +1170,12 @@ fn match_dp(
                     };
                     let mut found = false;
                     for end in ci..=limit {
-                        let slice = &chars[ci..end];
-                        let any_alt_matches = alts.iter().any(|alt| match_slice(alt, slice));
-                        if !any_alt_matches && match_dp(tokens, chars, ti + 1, end, cols, memo) {
+                        let any_alt_matches = alts
+                            .iter()
+                            .any(|alt| match_slice(alt, chars, base, ci, end, slice_memo));
+                        if !any_alt_matches
+                            && match_dp(tokens, chars, base, ti + 1, end, cols, memo, slice_memo)
+                        {
                             found = true;
                             break;
                         }
@@ -1084,22 +1190,50 @@ fn match_dp(
     result
 }
 
-fn match_slice(tokens: &[Token], slice: &[char]) -> bool {
+fn match_slice(
+    tokens: &[Token],
+    chars: &[char],
+    base: usize,
+    start: usize,
+    end: usize,
+    slice_memo: &mut SliceMemo,
+) -> bool {
+    if tokens.is_empty() {
+        return start == end;
+    }
+    let key = (tokens.as_ptr() as usize, base + start, base + end);
+    if let Some(&cached) = slice_memo.get(&key) {
+        return cached;
+    }
+    let slice = &chars[start..end];
     let cols = slice.len() + 1;
     let mut memo = vec![None; (tokens.len() + 1) * cols];
-    match_dp(tokens, slice, 0, 0, cols, &mut memo)
+    let result = match_dp(
+        tokens,
+        slice,
+        base + start,
+        0,
+        0,
+        cols,
+        &mut memo,
+        slice_memo,
+    );
+    slice_memo.insert(key, result);
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
 fn match_span_any(
     alts: &[Vec<Token>],
     chars: &[char],
+    base: usize,
     ci: usize,
     allows_slash: bool,
     outer_tokens: &[Token],
     next_ti: usize,
     cols: usize,
     memo: &mut [Option<bool>],
+    slice_memo: &mut SliceMemo,
 ) -> bool {
     let limit = if allows_slash {
         chars.len()
@@ -1110,9 +1244,19 @@ fn match_span_any(
             .map_or(chars.len(), |off| ci + off)
     };
     for end in ci..=limit {
-        let slice = &chars[ci..end];
-        if alts.iter().any(|alt| match_slice(alt, slice))
-            && match_dp(outer_tokens, chars, next_ti, end, cols, memo)
+        if alts
+            .iter()
+            .any(|alt| match_slice(alt, chars, base, ci, end, slice_memo))
+            && match_dp(
+                outer_tokens,
+                chars,
+                base,
+                next_ti,
+                end,
+                cols,
+                memo,
+                slice_memo,
+            )
         {
             return true;
         }
@@ -1124,12 +1268,14 @@ fn match_span_any(
 fn match_repeat(
     alts: &[Vec<Token>],
     chars: &[char],
+    base: usize,
     ci: usize,
     allows_slash: bool,
     outer_tokens: &[Token],
     cur_ti: usize,
     cols: usize,
     memo: &mut [Option<bool>],
+    slice_memo: &mut SliceMemo,
 ) -> bool {
     let limit = if allows_slash {
         chars.len()
@@ -1141,9 +1287,19 @@ fn match_repeat(
     };
     // Require strict progress (`end > ci`) on recursive steps so empty alternatives cannot loop.
     for end in (ci + 1)..=limit {
-        let slice = &chars[ci..end];
-        if alts.iter().any(|alt| match_slice(alt, slice))
-            && match_dp(outer_tokens, chars, cur_ti, end, cols, memo)
+        if alts
+            .iter()
+            .any(|alt| match_slice(alt, chars, base, ci, end, slice_memo))
+            && match_dp(
+                outer_tokens,
+                chars,
+                base,
+                cur_ti,
+                end,
+                cols,
+                memo,
+                slice_memo,
+            )
         {
             return true;
         }
@@ -1155,12 +1311,14 @@ fn match_repeat(
 fn match_one_or_more(
     alts: &[Vec<Token>],
     chars: &[char],
+    base: usize,
     ci: usize,
     allows_slash: bool,
     outer_tokens: &[Token],
     cur_ti: usize,
     cols: usize,
     memo: &mut [Option<bool>],
+    slice_memo: &mut SliceMemo,
 ) -> bool {
     let limit = if allows_slash {
         chars.len()
@@ -1171,16 +1329,45 @@ fn match_one_or_more(
             .map_or(chars.len(), |off| ci + off)
     };
     // If an alternative matches empty string, allow transitioning straight to `cur_ti + 1`.
-    if alts.iter().any(|alt| match_slice(alt, &[]))
-        && match_dp(outer_tokens, chars, cur_ti + 1, ci, cols, memo)
+    if alts
+        .iter()
+        .any(|alt| match_slice(alt, chars, base, ci, ci, slice_memo))
+        && match_dp(
+            outer_tokens,
+            chars,
+            base,
+            cur_ti + 1,
+            ci,
+            cols,
+            memo,
+            slice_memo,
+        )
     {
         return true;
     }
     for end in (ci + 1)..=limit {
-        let slice = &chars[ci..end];
-        if alts.iter().any(|alt| match_slice(alt, slice))
-            && (match_dp(outer_tokens, chars, cur_ti + 1, end, cols, memo)
-                || match_dp(outer_tokens, chars, cur_ti, end, cols, memo))
+        if alts
+            .iter()
+            .any(|alt| match_slice(alt, chars, base, ci, end, slice_memo))
+            && (match_dp(
+                outer_tokens,
+                chars,
+                base,
+                cur_ti + 1,
+                end,
+                cols,
+                memo,
+                slice_memo,
+            ) || match_dp(
+                outer_tokens,
+                chars,
+                base,
+                cur_ti,
+                end,
+                cols,
+                memo,
+                slice_memo,
+            ))
         {
             return true;
         }
@@ -1535,5 +1722,34 @@ mod tests {
                 "expected {{**,src}}/** to match {path}"
             );
         }
+    }
+
+    #[test]
+    fn nested_extglob_redos_runs_in_polynomial_time() {
+        let pattern = "*(*(*(*(*(a)))))b";
+        let compiled = GlobPattern::compile(pattern).unwrap();
+        let started = std::time::Instant::now();
+        assert!(!compiled.is_match(&"a".repeat(28)));
+        assert!(compiled.is_match(&format!("{}b", "a".repeat(28))));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "nested extglob took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn deeply_nested_patterns_return_too_deeply_nested_error() {
+        let deep_extglob = format!("{}a{}", "*(".repeat(40), ")".repeat(40));
+        assert_eq!(
+            GlobPattern::compile(&deep_extglob).unwrap_err(),
+            GlobError::TooDeeplyNested(deep_extglob)
+        );
+
+        let deep_braces = format!("{}b{}", "{a,".repeat(40), "}".repeat(40));
+        assert_eq!(
+            GlobPattern::compile(&deep_braces).unwrap_err(),
+            GlobError::TooDeeplyNested(deep_braces)
+        );
     }
 }

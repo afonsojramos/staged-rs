@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
-use std::io::{BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -276,6 +276,11 @@ pub(super) fn parse_stdin(
     options: &LoadOptions,
 ) -> Result<StaticConfig, ConfigError> {
     let mut stdin = BufReader::new(stdin);
+    if let Ok(buf) = stdin.fill_buf()
+        && buf.starts_with(&[0xEF, 0xBB, 0xBF])
+    {
+        stdin.consume(3);
+    }
     let mut json = serde_json::Deserializer::from_reader(&mut stdin);
     let ordered =
         OrderedRules::deserialize(&mut json).map_err(|err| ConfigError::Stdin(err.to_string()))?;

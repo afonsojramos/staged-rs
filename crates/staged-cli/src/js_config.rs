@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use staged_core::__private::{ProcessOutput, ProcessTree, relative_slash_path};
 use staged_core::{
-    CallbackResult, CancelToken, CommandResolver, CommandSpec, Inputs, ProcessOutput, ProcessTree,
-    ResolveContext, ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
+    CallbackResult, CancelToken, CommandResolver, CommandSpec, Inputs, ResolveContext,
+    ResolveError, ResolvedTask, StagedFile, TaskAction, TaskCallback,
 };
 
 use crate::config::{
@@ -206,7 +207,7 @@ async function prepare(commands, files, maxArgLength, passFiles, depth = 0) {
   const prepared = toAction(resolved);
   const fits = (entry) =>
     Array.isArray(entry) ? entry.every(fits) : (entry.command?.length ?? 0) <= maxArgLength;
-  if (!isFn || files.length <= 1 || fits(prepared)) {
+  if (!isFn || maxArgLength === 0 || files.length <= 1 || fits(prepared)) {
     return [prepared];
   }
   const mid = Math.ceil(files.length / 2);
@@ -1074,15 +1075,17 @@ impl LoadedJsConfig {
     fn to_action(&self, action: ValidatedJsAction, dir: Option<&Path>) -> Option<TaskAction> {
         let cwd = dir.map(Path::to_path_buf);
         match action {
-            ValidatedJsAction::Task { task_id, title } => Some(TaskAction::Callback {
-                title,
-                callback: Arc::new(JsTaskCallback {
+            ValidatedJsAction::Task { task_id, title } => {
+                let cb = Arc::new(JsTaskCallback {
                     config: self.id,
                     id: task_id,
                     node: Arc::clone(&self.node),
-                }),
-                cwd,
-            }),
+                });
+                Some(match cwd {
+                    Some(dir) => TaskAction::callback_in(title, dir, cb),
+                    None => TaskAction::callback(title, cb),
+                })
+            }
             ValidatedJsAction::Command { text, append_files } => {
                 let mut spec = CommandSpec::parse_command_string(&text)?;
                 spec.append_files = append_files;
@@ -1168,7 +1171,7 @@ impl ExplicitProgramResolver {
     pub fn config_path(&self, repo_root: &Path) -> String {
         let root = canonicalize_clean(repo_root);
         let path = canonicalize_clean(&self.path);
-        staged_core::relative_slash_path(&path, &root)
+        relative_slash_path(&path, &root)
     }
 }
 

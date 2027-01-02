@@ -1410,3 +1410,31 @@ fn flags_can_be_repeated_and_negated() {
     );
     assert_eq!(repo.run("", &["--no-verbose"]), Ok(Vec::new()));
 }
+
+/// When a higher-precedence dynamic JS config succeeds in a directory, any shadowed lower-precedence
+/// dynamic JS config in the same directory must never be loaded or executed.
+#[test]
+fn shadowed_dynamic_js_config_is_never_executed() {
+    if !has_node() {
+        return;
+    }
+    let repo = Repo::with(&[("x.ts", "")]);
+    let poison_marker = repo.root.join(".git/shadowed-ran");
+    repo.write(
+        "staged.config.mjs",
+        "export default { '*.ts': (files) => `echo ran winner ${files.join(' ')}` };\n",
+    );
+    repo.write(
+        "lint-staged.config.js",
+        &format!(
+            "const fs = require('node:fs');\n\
+             fs.writeFileSync({poison_marker:?}, 'ran');\n\
+             throw new Error('shadowed config must never execute');\n"
+        ),
+    );
+    assert_eq!(repo.run("", &[]), Ok(vec!["winner x.ts".to_owned()]));
+    assert!(
+        !poison_marker.exists(),
+        "shadowed lower-precedence JS config was executed!"
+    );
+}

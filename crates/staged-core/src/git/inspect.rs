@@ -9,10 +9,13 @@ use std::time::{Duration, Instant};
 
 use super::{Git, GitError, join_scoped};
 
+/// Whether a selected file also has unstaged working-tree edits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StagedState {
+    /// Index and working tree match (no unstaged modifications on disk).
     FullyStaged,
+    /// File has both staged changes in the index and additional unstaged changes on disk.
     PartiallyStaged,
 }
 
@@ -26,6 +29,7 @@ pub struct StagedFile {
     pub abs_path: PathBuf,
     /// Path relative to `RunOptions::cwd` (forward-slash normalized).
     pub cwd_rel_path: String,
+    /// Whether the file also has unstaged changes on disk.
     pub state: StagedState,
 }
 
@@ -80,11 +84,14 @@ pub(crate) struct Status {
     /// Files whose deletion is staged, and that the user kept on disk (`git rm --cached`). Git
     /// has their content nowhere.
     pub kept: Vec<String>,
+    /// Raw repo-relative byte paths of pre-existing unrelated unstaged tracked files whose names
+    /// are not valid UTF-8 and will neither be staged nor hidden by this run.
+    pub ignored_non_utf8_unstaged: Vec<Vec<u8>>,
 }
 
 impl Status {
     /// Fails cleanly when `git write-tree` would fail, before anything changes.
-    pub fn merged(self) -> Result<Self, GitError> {
+    pub(crate) fn merged(self) -> Result<Self, GitError> {
         if self.unmerged.is_empty() {
             Ok(self)
         } else {
@@ -143,7 +150,7 @@ impl Drop for Held {
 }
 
 impl RepoLock {
-    pub fn acquire(git_dir: &Path) -> Result<Self, GitError> {
+    pub(crate) fn acquire(git_dir: &Path) -> Result<Self, GitError> {
         let path = git_dir.join(LOCK_FILE_NAME);
         let registration = InProcessRegistration::claim(git_dir, &path)?;
 
@@ -275,13 +282,13 @@ impl Drop for InProcessRegistration {
 }
 
 /// File name of the per-worktree run lock inside `git_dir`.
-pub const LOCK_FILE_NAME: &str = "staged.lock";
+pub(crate) const LOCK_FILE_NAME: &str = "staged.lock";
 /// File name of the fallback lock marker inside `git_dir`, used only where advisory locks fail.
-pub const MARKER_FILE_NAME: &str = "staged.lock.pid";
+pub(crate) const MARKER_FILE_NAME: &str = "staged.lock.pid";
 
 /// Resolve `repo_root` and `git_dir` without mutating repository state.
-pub fn resolve_repo_paths(search_dir: &Path) -> Result<(PathBuf, PathBuf), GitError> {
-    let probe = Git::new(search_dir);
+pub(crate) fn resolve_repo_paths(search_dir: &Path) -> Result<(PathBuf, PathBuf), GitError> {
+    let probe = Git::new(search_dir).with_c_locale();
     let rev = probe
         .run_string(&[
             "rev-parse",
@@ -290,7 +297,24 @@ pub fn resolve_repo_paths(search_dir: &Path) -> Result<(PathBuf, PathBuf), GitEr
             "--git-dir",
         ])
         .map_err(|err| match err {
-            GitError::CommandFailed { .. } => GitError::NotARepo,
+            GitError::CommandFailed { stderr, code, cmd } => {
+                let lower = stderr.to_ascii_lowercase();
+                if lower.contains("not a git repository")
+                    || lower.contains("must be run in a work tree")
+                {
+                    GitError::NotARepo
+                } else if lower.contains("unknown option") && lower.contains("path-format") {
+                    GitError::CommandFailed {
+                        cmd,
+                        code,
+                        stderr: format!(
+                            "{stderr} (staged requires Git 2.32.0 or later with `--path-format=absolute`)"
+                        ),
+                    }
+                } else {
+                    GitError::CommandFailed { cmd, code, stderr }
+                }
+            }
             other => other,
         })?;
 
@@ -365,12 +389,13 @@ pub(crate) fn inspect_staged(
     git_dir: PathBuf,
     cwd: &Path,
     diff_filter: Option<&str>,
+    hide_all_unstaged: bool,
     include_untracked: bool,
     no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
 
-    let mut git = Git::new(&repo_root);
+    let mut git = Git::for_repo(&repo_root, &git_dir);
     if let Some(ref idx) = explicit_index_env {
         git = git.with_index(idx);
     }
@@ -397,8 +422,14 @@ pub(crate) fn inspect_staged(
 
     // Without a filter, a staged deletion leaves nothing to check.
     let with_deleted = diff_filter.is_some();
-    let mut status =
-        parse_porcelain_z(&raw_status?, &Paths::new(&repo_root, cwd), with_deleted)?.merged()?;
+    let mut status = parse_porcelain_z(
+        &raw_status?,
+        &Paths::new(&repo_root, cwd),
+        with_deleted,
+        hide_all_unstaged,
+        include_untracked,
+    )?
+    .merged()?;
 
     // Authoritatively filter staged files by their Git index mode (excluding `120000` symlinks
     // and `160000` submodules, even for `AD`/`MD`/`AT`/`MT`/`TT` or Windows `core.symlinks=false`),
@@ -456,6 +487,7 @@ pub(crate) fn inspect_all(
     repo_root: PathBuf,
     git_dir: PathBuf,
     cwd: &Path,
+    hide_all_unstaged: bool,
     include_untracked: bool,
     no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
@@ -466,6 +498,7 @@ pub(crate) fn inspect_all(
         cwd,
         &list,
         parse_ls_files_regular_stage_z,
+        hide_all_unstaged,
         include_untracked,
         no_optional_locks,
     )?;
@@ -479,12 +512,14 @@ pub(crate) fn inspect_all(
 
 /// Like [`inspect_staged`], but the files to check are those that changed in a range, for example
 /// `origin/main...HEAD` (`--diff`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn inspect_diff(
     repo_root: PathBuf,
     git_dir: PathBuf,
     cwd: &Path,
     diff_args: &[String],
     diff_filter: &str,
+    hide_all_unstaged: bool,
     include_untracked: bool,
     no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
@@ -497,23 +532,26 @@ pub(crate) fn inspect_diff(
         cwd,
         &args,
         parse_git_diff_raw_z,
+        hide_all_unstaged,
         include_untracked,
         no_optional_locks,
     )
 }
 
 /// Inspect the repository, with the files that the Git command `list` prints.
+#[allow(clippy::too_many_arguments)]
 fn inspect_listed(
     repo_root: PathBuf,
     git_dir: PathBuf,
     cwd: &Path,
     list: &[&str],
     parse: impl Fn(&[u8]) -> Result<Vec<String>, GitError>,
+    hide_all_unstaged: bool,
     include_untracked: bool,
     no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let (index_file, explicit_index_env) = resolve_index_file(&git_dir, &repo_root);
-    let mut git = Git::new(&repo_root);
+    let mut git = Git::for_repo(&repo_root, &git_dir);
     if let Some(ref idx) = explicit_index_env {
         git = git.with_index(idx);
     }
@@ -529,7 +567,13 @@ fn inspect_listed(
     });
     let head_oid = head_oid?;
     let paths = Paths::new(&repo_root, cwd);
-    let mut status = parse_porcelain_z(&raw_status?, &paths, false)?;
+    let mut status = parse_porcelain_z(
+        &raw_status?,
+        &paths,
+        false,
+        hide_all_unstaged,
+        include_untracked,
+    )?;
 
     let partial: HashSet<&str> = status.partially_staged.iter().map(String::as_str).collect();
     let files = parse(&raw_files?)?
@@ -651,6 +695,8 @@ fn parse_porcelain_z(
     raw: &[u8],
     paths: &Paths<'_>,
     with_deleted: bool,
+    hide_all_unstaged: bool,
+    include_untracked: bool,
 ) -> Result<Status, GitError> {
     let mut status = Status::default();
     let mut iter = raw.split(|&b| b == 0).filter(|entry| !entry.is_empty());
@@ -661,26 +707,51 @@ fn parse_porcelain_z(
         }
         let x = entry[0];
         let y = entry[1];
-        let repo_path = String::from_utf8(entry[3..].to_vec())?;
+        let raw_path = &entry[3..];
 
         // In porcelain v1 -z, renames/copies emit a second NUL-terminated original path.
         if matches!(x, b'R' | b'C') {
             let _orig_path = iter.next();
         }
 
+        if (x, y) == (b'!', b'!') {
+            continue;
+        }
+
+        let is_untracked = (x, y) == (b'?', b'?');
+        let is_unmerged =
+            x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D');
+        let is_unstaged_only = x == b' ' && !is_unmerged;
+
+        // An unrelated unstaged or ignored/untracked non-UTF-8 file that this run will neither
+        // stage nor hide must not crash the entire run. Keep its raw path bytes so post-task diff
+        // can distinguish pre-existing untouched dirt from new task mutations.
+        let repo_path = match String::from_utf8(raw_path.to_vec()) {
+            Ok(path) => path,
+            Err(err) => {
+                if is_untracked && !include_untracked {
+                    continue;
+                }
+                if is_unstaged_only && !hide_all_unstaged {
+                    if matches!(y, b'M' | b'T' | b'D' | b'A') {
+                        status.ignored_non_utf8_unstaged.push(raw_path.to_vec());
+                    }
+                    continue;
+                }
+                return Err(err.into());
+            }
+        };
+
         // Record untracked non-ignored files for `--hide-all` (skip nested git repos ending with
-        // `/` and directory entries); skip ignored files.
-        if (x, y) == (b'?', b'?') {
+        // `/` and directory entries).
+        if is_untracked {
             if !repo_path.ends_with('/') {
                 status.untracked_files.push(repo_path);
             }
             continue;
         }
-        if (x, y) == (b'!', b'!') {
-            continue;
-        }
 
-        if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D') {
+        if is_unmerged {
             status.unmerged.push(repo_path);
             continue;
         }

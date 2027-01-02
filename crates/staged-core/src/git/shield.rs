@@ -84,7 +84,7 @@ enum Reason {
 }
 
 impl Shield {
-    pub fn raise(cancel: &CancelToken) -> Arc<Self> {
+    pub(crate) fn raise(cancel: &CancelToken) -> Arc<Self> {
         Self::with_patience(cancel, PATIENCE)
     }
 
@@ -142,7 +142,7 @@ impl Shield {
     }
 
     /// Like [`Command::output`], with something to write to stdin. The caller sets up the pipes.
-    pub fn output(
+    pub(crate) fn output(
         self: &Arc<Self>,
         mut command: Command,
         stdin: Option<&[u8]>,

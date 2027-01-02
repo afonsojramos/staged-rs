@@ -56,6 +56,8 @@ pub struct PreservedBackup {
     pub stash_compatible: bool,
 }
 
+/// Recovery information produced when restoring hidden unstaged edits conflicts with task
+/// modifications.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RecoveryInfo {
@@ -69,6 +71,7 @@ pub struct RecoveryInfo {
     /// Preserved backup directory and optional pinned ref. Always `None` when [`Self::restored`] is
     /// `true`.
     pub backup: Option<PreservedBackup>,
+    /// Repo-relative paths whose hidden unstaged edits conflicted with task changes.
     pub conflicted_files: Vec<String>,
 }
 
@@ -494,7 +497,7 @@ mod tests {
         fs::write(dir.join("sub/third.txt"), "third\n").unwrap();
 
         let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
-        let snap = inspect_staged(repo_root, git_dir, &dir, None, true, false).unwrap();
+        let snap = inspect_staged(repo_root, git_dir, &dir, None, true, true, false).unwrap();
         let lock = RepoLock::acquire(&snap.git_dir).unwrap();
         let options = RunOptions::new(&dir).with_hide(HideMode::All);
         let mut session = GitSession::begin(snap, lock, &options, &CancelToken::new());

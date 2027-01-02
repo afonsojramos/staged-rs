@@ -192,11 +192,10 @@ impl CommandResolver for CallbackResolver {
         if matched.is_empty() {
             return Ok(Vec::new());
         }
-        let steps = vec![vec![TaskAction::Callback {
-            title: "replace".to_owned(),
-            callback: Arc::clone(&self.callback),
-            cwd: None,
-        }]];
+        let steps = vec![vec![TaskAction::callback(
+            "replace",
+            Arc::clone(&self.callback),
+        )]];
         let files = matched.into_iter().map(|f| f.repo_path.clone()).collect();
         Ok(vec![ResolvedTask::new(self.pattern, steps, files)])
     }
@@ -1308,10 +1307,7 @@ fn diff_mode_continue_on_error_and_hide_partially_staged_parity() {
     )]);
     let diff_opts = repo
         .options()
-        .with_selection(FileSelection::Diff {
-            range: "HEAD~1..HEAD".to_owned(),
-            diff_filter: None,
-        })
+        .with_selection(FileSelection::diff("HEAD~1..HEAD"))
         .with_relative(true);
     let diff_res =
         staged_core::run(&diff_opts, &diff_rules, &NoopEventSink, &CancelToken::new()).unwrap();
@@ -1783,7 +1779,7 @@ fn hide_all_preserves_untracked_save_between_backup_and_hide_and_partial_hide_fa
     )
     .expect_err("expected concurrent modification error");
     assert!(
-        matches!(err, EngineError::Git(GitError::ConcurrentModification { ref path }) if path == "draft"),
+        matches!(err, EngineError::Git(GitError::ConcurrentModification { ref path, .. }) if path == "draft"),
         "unexpected error: {err:?}"
     );
     assert_eq!(repo.read("draft"), "updated\n");
@@ -2063,7 +2059,7 @@ fn a_panic_in_the_event_sink_brings_hidden_edits_back() {
     struct PanicWhenHidden;
     impl EventSink for PanicWhenHidden {
         fn on_event(&self, event: Event<'_>) {
-            if let Event::UnstagedHidden { file_count } = event {
+            if let Event::UnstagedHidden { file_count, .. } = event {
                 panic!("{file_count} hidden");
             }
         }
@@ -2368,7 +2364,7 @@ fn refusing_symlink_obstructed_hide_preserves_outside_file() {
     assert!(
         matches!(
             err,
-            EngineError::Git(GitError::UnsafeHideObstruction { ref path, ref obstruction })
+            EngineError::Git(GitError::UnsafeHideObstruction { ref path, ref obstruction, .. })
                 if path == "sub/x" && obstruction == "sub"
         ),
         "unexpected error: {err:?}"
@@ -2813,14 +2809,8 @@ fn fail_on_changes_sees_what_a_task_stages() {
         "echo new > new.md && git add new.md",
     ] {
         for (backup, selection) in [
-            (
-                BackupMode::StashAndRevert,
-                FileSelection::Staged { diff_filter: None },
-            ),
-            (
-                BackupMode::None,
-                FileSelection::Staged { diff_filter: None },
-            ),
+            (BackupMode::StashAndRevert, FileSelection::staged()),
+            (BackupMode::None, FileSelection::staged()),
             (BackupMode::None, FileSelection::All),
         ] {
             let repo = TempRepo::new("staged-change");
@@ -2969,8 +2959,10 @@ impl EventSink for EndReport {
                 self.cancel.iter().for_each(CancelToken::cancel);
                 return;
             }
-            Event::RollbackStarted { reason } => format!("{reason:?} started"),
-            Event::RollbackFinished { preserved_recovery } => {
+            Event::RollbackStarted { reason, .. } => format!("{reason:?} started"),
+            Event::RollbackFinished {
+                preserved_recovery, ..
+            } => {
                 format!("finished, patch: {preserved_recovery}")
             }
             Event::MergeConflict { .. } => "conflict".to_owned(),
@@ -3433,7 +3425,10 @@ fn a_failed_rollback_does_not_replace_the_first_error() {
     let script = "echo task >> b.ts; git add b.ts; echo more >> b.ts; echo other > .git/index.lock";
     let error = run_on_a(&repo, script, RunOptions::default()).expect_err("the index is locked");
     let message = error.to_string();
-    let EngineError::RollbackFailed { error, rollback } = error else {
+    let EngineError::RollbackFailed {
+        error, rollback, ..
+    } = error
+    else {
         panic!("{message}");
     };
     assert!(
@@ -3506,7 +3501,10 @@ fn non_utf8_modified_file_surfaces_invalid_utf8_instead_of_silently_skipping() {
     let err = run_on_a(&repo, script, RunOptions::default())
         .expect_err("non-UTF-8 modified tracked file must not be silently dropped");
     let message = err.to_string();
-    let EngineError::RollbackFailed { error, rollback } = &err else {
+    let EngineError::RollbackFailed {
+        error, rollback, ..
+    } = &err
+    else {
         panic!("expected RollbackFailed with ChangesUnknown, got: {message}");
     };
     assert!(
@@ -3532,4 +3530,54 @@ fn non_utf8_modified_file_surfaces_invalid_utf8_instead_of_silently_skipping() {
     );
     let backups = repo.git(&["for-each-ref", "refs/staged-backup"]);
     assert_eq!(backups.lines().count(), 1, "backup ref must be retained");
+}
+
+#[test]
+fn broken_git_config_surfaces_command_failed_instead_of_not_a_repo() {
+    let repo = TempRepo::new("broken-git-config");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    // Corrupt `.git/config` so `git rev-parse` fails with a config parse error instead of
+    // "not a git repository".
+    fs::write(repo.git_dir().join("config"), "[broken\n").unwrap();
+
+    let rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd("true")])]);
+    let err = staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new())
+        .expect_err("corrupt .git/config must fail");
+    assert!(
+        matches!(err, EngineError::Git(GitError::CommandFailed { .. })),
+        "expected GitError::CommandFailed for broken .git/config, got: {err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unrelated_unstaged_non_utf8_tracked_file_does_not_fail_run() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = TempRepo::new("unrelated-non-utf8");
+    let bad_name = OsStr::from_bytes(b"unrelated-\xff.txt");
+    let bad_path = repo.dir.join(bad_name);
+    fs::write(&bad_path, "base\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+
+    // Leave an unrelated unstaged modification on the non-UTF-8 file, while staging `a.ts`.
+    fs::write(&bad_path, "unstaged-user-edit\n").unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    let outcome = run_on_a(&repo, "printf 'formatted\\n' > a.ts", RunOptions::default())
+        .expect("unrelated unstaged non-UTF-8 file must not fail run");
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content("a.ts"), "formatted\n");
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "unstaged-user-edit\n"
+    );
+    repo.assert_no_leftover_artifacts();
 }

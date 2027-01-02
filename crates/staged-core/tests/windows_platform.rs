@@ -336,11 +336,10 @@ fn windows_batched_partial_merge_handles_short_and_overlong_prefixed_paths() {
     impl CommandResolver for DeepResolver {
         fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
             let matched = ctx.matching_files(&FilePatterns::glob("*.ts"))?;
-            let steps = vec![vec![TaskAction::Callback {
-                title: "deep-fmt".to_owned(),
-                callback: Arc::new(ReplaceCallback),
-                cwd: None,
-            }]];
+            let steps = vec![vec![TaskAction::callback(
+                "deep-fmt",
+                Arc::new(ReplaceCallback),
+            )]];
             let files = matched.into_iter().map(|f| f.repo_path.clone()).collect();
             Ok(vec![ResolvedTask::new("*.ts", steps, files)])
         }
@@ -462,7 +461,7 @@ fn windows_batched_partial_merge_handles_short_and_overlong_prefixed_paths() {
 fn windows_process_tree_resumes_repeated_spawns_cleanly() {
     use std::time::Duration;
 
-    use staged_core::{ProcessOutput, ProcessTree};
+    use staged_core::__private::{ProcessOutput, ProcessTree};
 
     let started = Instant::now();
     for iter in 0..20 {
@@ -484,4 +483,61 @@ fn windows_process_tree_resumes_repeated_spawns_cleanly() {
         "windows ProcessTree spawn+attach+resume x20 elapsed: {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn windows_cmd_shim_chunks_250_files_within_cmd_exe_limit() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let repo = WinRepo::new("cmd-chunk-250");
+    let count_log = repo.path().join("node_modules/.bin/chunk-count.log");
+    repo.write(
+        "node_modules/.bin/count-files.mjs",
+        &format!(
+            "import fs from 'node:fs';\n\
+             const args = process.argv.slice(2);\n\
+             fs.appendFileSync({:?}, args.join('\\n') + '\\n');\n",
+            count_log.to_string_lossy()
+        ),
+    );
+    repo.write(
+        "node_modules/.bin/count-files.cmd",
+        "@ECHO OFF\r\nnode \"%~dp0\\count-files.mjs\" %*\r\n",
+    );
+    repo.write(".gitignore", "node_modules/\n");
+    repo.write("init.txt", "base\n");
+    repo.git(&["add", ".gitignore", "init.txt"]);
+    repo.git(&["commit", "-m", "init"]);
+
+    for i in 0..250 {
+        repo.write(
+            &format!("src/components/long_component_name_{i:04} (a&b).ts"),
+            &format!("export const n = {i};\n"),
+        );
+    }
+    repo.git(&["add", "src"]);
+
+    // Use the default Windows `DEFAULT_MAX_ARG_LENGTH` (no override!) to verify real `.cmd`
+    // invocations chunk safely below cmd.exe's 8,191-character limit even with `&` and spaces.
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![CommandSpec::new("count-files", vec![])],
+    )]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success, "{outcome:?}");
+    assert!(
+        outcome.task_results[0].outputs.len() > 1,
+        "expected multiple chunks for 250 files through .cmd shim, got {}",
+        outcome.task_results[0].outputs.len()
+    );
+    let recorded: Vec<String> = fs::read_to_string(&count_log)
+        .expect("chunk-count.log")
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(recorded.len(), 250);
 }

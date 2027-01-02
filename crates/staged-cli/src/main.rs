@@ -126,6 +126,18 @@ fn parse_concurrent(raw: &str) -> Result<ConcurrentArg, String> {
     }
 }
 
+/// Parse `--max-arg-length`: accepts non-negative integers (`0` disables chunking) and `Infinity`
+/// (case-insensitive, matching `lint-staged`, also mapped to `0` to disable chunking).
+fn parse_max_arg_length(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("infinity") {
+        return Ok(0);
+    }
+    trimmed
+        .parse::<usize>()
+        .map_err(|_| format!("expected a non-negative integer or `Infinity`, got `{raw}`"))
+}
+
 #[derive(Debug, Subcommand)]
 enum SubCommand {
     /// Generate a `staged.json` by migrating an existing `lint-staged` config or detecting tools.
@@ -149,7 +161,7 @@ struct Cli {
     config: Option<PathBuf>,
 
     /// Run in this directory: only check files in it, and run all commands there.
-    #[arg(long = "cwd")]
+    #[arg(long = "cwd", global = true)]
     cwd: Option<PathBuf>,
 
     /// Optional explicit Git repository root.
@@ -295,7 +307,12 @@ struct Cli {
     no_stash: bool,
 
     /// Suppress console output.
-    #[arg(short = 'q', long = "quiet", overrides_with = "no_quiet")]
+    #[arg(
+        short = 'q',
+        long = "quiet",
+        global = true,
+        overrides_with = "no_quiet"
+    )]
     quiet: bool,
 
     /// Pass file paths relative to cwd instead of absolute paths.
@@ -316,11 +333,17 @@ struct Cli {
     verbose: bool,
 
     /// Output format (`text`, `json`, or `github`).
-    #[arg(long = "format", value_enum, default_value_t = OutputFormat::Text)]
+    #[arg(
+        long = "format",
+        value_enum,
+        global = true,
+        default_value_t = OutputFormat::Text
+    )]
     format: OutputFormat,
 
-    /// Maximum command-line length (bytes) before chunking file arguments.
-    #[arg(long = "max-arg-length")]
+    /// Maximum command-line length (bytes) before chunking file arguments (`0` or `Infinity`
+    /// disables chunking).
+    #[arg(long = "max-arg-length", value_parser = parse_max_arg_length)]
     max_arg_length: Option<usize>,
 
     #[command(flatten)]
@@ -350,7 +373,7 @@ struct Negated {
     no_hide_unstaged: bool,
     #[arg(long, hide = true)]
     no_hide_all: bool,
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, global = true)]
     no_quiet: bool,
     #[arg(long, hide = true)]
     no_relative: bool,
@@ -623,8 +646,9 @@ fn main() -> ExitCode {
                         reporter::emit_cancelled(cli.format, mode, &warnings);
                         return ExitCode::from(130);
                     }
-                    reporter::emit_error(cli.format, mode, &err, &warnings);
-                    return ExitCode::from(1);
+                    let code = if err.is_usage() { 2 } else { 1 };
+                    reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
+                    return ExitCode::from(code);
                 }
             }
         }
@@ -661,7 +685,7 @@ fn main() -> ExitCode {
         colors_enabled()
     };
 
-    if !cli.dry_run && !stash {
+    if !cli.dry_run && !stash && !(cli.check && !cli.no_stash && (cli.all || has_diff)) {
         let reason = if cli.diff.is_some() {
             "--diff"
         } else if resolved_diff_base.is_some() {
@@ -690,11 +714,11 @@ fn main() -> ExitCode {
         .as_ref()
         .map(|resolved| resolved.base_ref.clone());
     let selection = if cli.all {
-        FileSelection::All
+        FileSelection::all()
     } else if let Some(range) = cli.diff {
-        FileSelection::Diff {
-            range,
-            diff_filter: cli.diff_filter,
+        match cli.diff_filter {
+            Some(filter) => FileSelection::diff_with_filter(range, filter),
+            None => FileSelection::diff(range),
         }
     } else if let Some(resolved) = resolved_diff_base {
         if cli.debug && !cli.quiet && cli.format == OutputFormat::Text {
@@ -704,14 +728,20 @@ fn main() -> ExitCode {
                 resolved.range
             );
         }
-        FileSelection::Diff {
-            range: resolved.range,
-            diff_filter: cli.diff_filter,
+        match cli.diff_filter {
+            Some(filter) => FileSelection::diff_with_filter(resolved.range, filter),
+            None => FileSelection::diff(resolved.range),
         }
     } else {
-        FileSelection::Staged {
-            diff_filter: cli.diff_filter,
+        match cli.diff_filter {
+            Some(filter) => FileSelection::staged_with_filter(filter),
+            None => FileSelection::staged(),
         }
+    };
+    let selection_kind = match &selection {
+        FileSelection::All => reporter::SelectionKind::All,
+        FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
+        _ => reporter::SelectionKind::Staged,
     };
     let backup = if !stash {
         BackupMode::None
@@ -784,6 +814,7 @@ fn main() -> ExitCode {
     let reporter = Reporter::new(
         ReporterOptions {
             format: cli.format,
+            selection: selection_kind,
             verbose: cli.verbose,
             quiet: cli.quiet,
             debug: cli.debug,
@@ -803,7 +834,7 @@ fn main() -> ExitCode {
             path,
             options.relative,
             load,
-            filter,
+            filter.clone(),
         ))
     } else {
         CliResolver::Discovered(DiscoveredConfigResolver::new(
@@ -811,24 +842,18 @@ fn main() -> ExitCode {
             load,
             options.cwd.clone(),
             explicit_cwd,
-            filter,
+            filter.clone(),
         ))
-    };
-    let selection_kind = match &options.selection {
-        FileSelection::All => reporter::SelectionKind::All,
-        FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
-        _ => reporter::SelectionKind::Staged,
     };
 
     if cli.dry_run {
         return match staged_core::plan(&options, resolver.as_resolver(), &cancel) {
             Ok(plan) => {
                 if plan.cancelled {
-                    if cli.format == OutputFormat::Json {
-                        reporter.emit_plan(&plan, selection_kind, diff_base_ref.as_deref(), &[]);
-                    }
+                    reporter.emit_cancelled(mode);
                     return ExitCode::from(130);
                 }
+                filter.warn_unmatched(&warnings);
                 let impure_configs = if plan.impure_config {
                     resolver.impure_config_paths(&plan.repo_root)
                 } else {
@@ -843,7 +868,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
+                reporter.emit_error(mode, &err.to_string());
                 ExitCode::from(1)
             }
         };
@@ -853,6 +878,9 @@ fn main() -> ExitCode {
     reporter.flush();
     match result {
         Ok(outcome) => {
+            if outcome.status != RunStatus::Cancelled {
+                filter.warn_unmatched(&warnings);
+            }
             reporter.finish_run(
                 &outcome,
                 selection_kind,
@@ -869,26 +897,42 @@ fn main() -> ExitCode {
             }
         }
         Err(err) => {
-            reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
+            reporter.emit_error(mode, &err.to_string());
             ExitCode::from(1)
         }
     }
 }
 
-/// Node.js's color rules, which lint-staged follows: `FORCE_COLOR` decides first (empty, `1`,
-/// `true`, `2`, and `3` turn colors on, any other value off), then `NO_COLOR`,
-/// `NODE_DISABLE_COLORS`, and `TERM=dumb` turn them off, else colors follow whether stdout is a
-/// terminal.
+/// Color rules following `FORCE_COLOR` and `no-color.org`: `FORCE_COLOR` decides first (empty, `1`,
+/// `true`, `2`, and `3` turn colors on, any other value off), then a non-empty `NO_COLOR`,
+/// `NODE_DISABLE_COLORS`, and `TERM=dumb` turn them off, else colors follow whether stderr is a
+/// terminal (where text output is written).
 fn colors_enabled() -> bool {
-    if let Some(force) = std::env::var_os("FORCE_COLOR") {
+    colors_enabled_with(
+        std::env::var_os("FORCE_COLOR").as_deref(),
+        std::env::var_os("NO_COLOR").as_deref(),
+        std::env::var_os("NODE_DISABLE_COLORS").as_deref(),
+        std::env::var_os("TERM").as_deref(),
+        std::io::stderr().is_terminal(),
+    )
+}
+
+fn colors_enabled_with(
+    force_color: Option<&std::ffi::OsStr>,
+    no_color: Option<&std::ffi::OsStr>,
+    node_disable_colors: Option<&std::ffi::OsStr>,
+    term: Option<&std::ffi::OsStr>,
+    stderr_is_tty: bool,
+) -> bool {
+    if let Some(force) = force_color {
         return ["", "1", "true", "2", "3"]
             .iter()
             .any(|value| force == *value);
     }
-    let disabled = std::env::var_os("NO_COLOR").is_some()
-        || std::env::var_os("NODE_DISABLE_COLORS").is_some()
-        || std::env::var_os("TERM").is_some_and(|term| term == "dumb");
-    !disabled && std::io::stdout().is_terminal()
+    let disabled = no_color.is_some_and(|v| !v.is_empty())
+        || node_disable_colors.is_some_and(|v| !v.is_empty())
+        || term.is_some_and(|t| t == "dumb");
+    !disabled && stderr_is_tty
 }
 
 #[cfg(test)]
@@ -961,5 +1005,65 @@ mod tests {
         assert!(qualified.matches(Some("packages/web"), "lint"));
         assert!(!qualified.matches(Some("packages/api"), "lint"));
         assert!(!qualified.matches(None, "lint"));
+    }
+
+    #[test]
+    fn colors_global_flags_and_max_arg_length_parsing() {
+        use std::ffi::OsStr;
+
+        // Empty `NO_COLOR=""` must not disable color on a TTY per no-color.org.
+        assert!(colors_enabled_with(
+            None,
+            Some(OsStr::new("")),
+            None,
+            None,
+            true
+        ));
+        assert!(!colors_enabled_with(
+            None,
+            Some(OsStr::new("1")),
+            None,
+            None,
+            true
+        ));
+        assert!(colors_enabled_with(
+            Some(OsStr::new("1")),
+            Some(OsStr::new("1")),
+            None,
+            None,
+            false
+        ));
+        assert!(!colors_enabled_with(
+            None,
+            None,
+            None,
+            Some(OsStr::new("dumb")),
+            true
+        ));
+        assert!(!colors_enabled_with(None, None, None, None, false));
+
+        // `--max-arg-length` accepts `0` and `Infinity` (both disable chunking).
+        assert_eq!(parse_max_arg_length("0").unwrap(), 0);
+        assert_eq!(parse_max_arg_length("Infinity").unwrap(), 0);
+        assert_eq!(parse_max_arg_length("infinity").unwrap(), 0);
+        assert_eq!(parse_max_arg_length("4096").unwrap(), 4096);
+        assert!(parse_max_arg_length("-1").is_err());
+
+        // Global flags work after the `init` subcommand.
+        let cli = Cli::try_parse_from([
+            "staged",
+            "init",
+            "--dry-run",
+            "--format",
+            "json",
+            "--quiet",
+            "--cwd",
+            "sub",
+        ])
+        .unwrap();
+        assert_eq!(cli.format, OutputFormat::Json);
+        assert!(cli.quiet);
+        assert_eq!(cli.cwd, Some(PathBuf::from("sub")));
+        assert!(matches!(cli.command, Some(SubCommand::Init(ref a)) if a.dry_run));
     }
 }

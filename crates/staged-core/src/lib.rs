@@ -1,3 +1,5 @@
+#![warn(missing_docs, missing_debug_implementations, unreachable_pub)]
+
 //! Embeddable, zero-dependency Rust engine for running tasks on Git staged files.
 //!
 //! Call [`run()`] with [`RunOptions`], a [`CommandResolver`] (such as [`StaticRules`] or a host
@@ -26,15 +28,16 @@ mod scheduler;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 pub use crate::access::Access;
 pub use crate::cache::CacheMode;
 pub use crate::events::{Event, EventSink, InterruptedBackup, NoopEventSink, RollbackReason};
-pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH, ProcessOutput, ProcessTree};
+pub use crate::exec::{CommandOutput, DEFAULT_MAX_ARG_LENGTH};
 pub use crate::git::GitError;
-pub use crate::git::inspect::{StagedFile, StagedState, relative_slash_path};
+pub use crate::git::inspect::{StagedFile, StagedState};
 pub use crate::git::settle::{BackupRef, PreservedBackup, RecoveryInfo};
 pub use crate::glob::GlobError;
 pub use crate::inputs::Inputs;
@@ -46,46 +49,236 @@ pub use crate::resolver::{
 pub use crate::run::{CacheStatus, PlannedTask, RunPlan, clear_cache, plan, run};
 pub use crate::scheduler::TaskResult;
 
-/// Cancels a run. The CLI does this on SIGINT, SIGTERM, or SIGHUP, and an embedding host does it from
-/// its own signal handling.
-#[derive(Debug, Clone, Default)]
-pub struct CancelToken {
-    /// Caller/run cancellation counter. Calling [`Self::cancel`] always increments this shared
-    /// counter, including from inside a [`TaskCallback`].
-    signals: Arc<AtomicU32>,
-    /// Optional read-only fail-fast abort signal observed by [`Self::is_cancelled`] without
-    /// mutating [`Self::signals`].
-    abort: Option<Arc<AtomicBool>>,
+/// Workspace-internal utilities shared with `staged-cli` and platform integration tests.
+///
+/// Not part of `staged-core`'s SemVer-covered public API.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::exec::{ProcessOutput, ProcessTree};
+    pub use crate::git::inspect::relative_slash_path;
 }
 
-impl CancelToken {
-    pub fn new() -> Self {
-        Self::default()
+type CancelCallback = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+pub(crate) struct CancelInner {
+    signals: AtomicU32,
+    next_id: AtomicU64,
+    listeners: Mutex<Vec<(u64, CancelCallback)>>,
+}
+
+impl fmt::Debug for CancelInner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelInner")
+            .field("signals", &self.signals.load(Ordering::Acquire))
+            .finish_non_exhaustive()
+    }
+}
+
+impl CancelInner {
+    pub(crate) fn trigger(&self) {
+        let prev = self.signals.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            let callbacks = {
+                let mut guard = self
+                    .listeners
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                std::mem::take(&mut *guard)
+            };
+            for (_, cb) in callbacks {
+                cb();
+            }
+        }
     }
 
-    /// Call this once for every signal. The first one ends the tasks, and then the run puts the files in
-    /// order. It waits up to 30 seconds for a Git command that hangs, and less after a few more signals.
-    pub fn cancel(&self) {
-        self.signals.fetch_add(1, Ordering::Release);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.signals() > 0
-            || self
-                .abort
-                .as_deref()
-                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    pub(crate) fn is_triggered(&self) -> bool {
+        self.signals.load(Ordering::Acquire) > 0
     }
 
     pub(crate) fn signals(&self) -> u32 {
         self.signals.load(Ordering::Acquire)
     }
 
-    /// Create a view of `self` that also observes `abort` in [`Self::is_cancelled`]. Calling
-    /// [`Self::cancel`] on the returned token still cancels the shared caller token.
-    pub(crate) fn with_abort(&self, abort: Arc<AtomicBool>) -> Self {
+    /// Register `callback` if not already triggered; returns `Ok(id)` when registered or
+    /// `Err(callback)` when already triggered so the caller can invoke it without holding the lock.
+    fn register(&self, callback: CancelCallback) -> Result<u64, CancelCallback> {
+        let mut guard = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.signals.load(Ordering::Acquire) > 0 {
+            return Err(callback);
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        guard.push((id, callback));
+        Ok(id)
+    }
+
+    fn unregister(&self, id: u64) {
+        let mut guard = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(pos) = guard.iter().position(|(entry_id, _)| *entry_id == id) {
+            let _ = guard.swap_remove(pos);
+        }
+    }
+}
+
+/// Guard returned by [`CancelToken::on_cancel`] that unregisters the callback when dropped.
+///
+/// Call [`Self::disarm`] to keep the callback registered for the lifetime of the [`CancelToken`].
+#[must_use = "dropping a CancelGuard unregisters the cancellation callback; keep it alive or call disarm()"]
+pub struct CancelGuard {
+    registrations: Vec<(Arc<CancelInner>, u64)>,
+}
+
+impl fmt::Debug for CancelGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CancelGuard")
+            .field("active", &!self.registrations.is_empty())
+            .finish()
+    }
+}
+
+impl CancelGuard {
+    /// Keep the callback registered even after this guard is dropped.
+    pub fn disarm(mut self) {
+        self.registrations.clear();
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        for (inner, id) in self.registrations.drain(..) {
+            inner.unregister(id);
+        }
+    }
+}
+
+/// Cancels a run. The CLI does this on SIGINT, SIGTERM, or SIGHUP, and an embedding host does it from
+/// its own signal handling.
+///
+/// ```
+/// use std::sync::Arc;
+/// use std::sync::atomic::{AtomicBool, Ordering};
+/// use staged_core::CancelToken;
+///
+/// let token = CancelToken::new();
+/// let notified = Arc::new(AtomicBool::new(false));
+/// let flag = Arc::clone(&notified);
+/// let _guard = token.on_cancel(move || flag.store(true, Ordering::Release));
+///
+/// assert!(!token.is_cancelled());
+/// token.cancel();
+/// assert!(token.is_cancelled());
+/// assert!(notified.load(Ordering::Acquire));
+/// ```
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken {
+    /// Caller/run cancellation state. Calling [`Self::cancel`] always increments this shared
+    /// counter and fires registered listeners, including from inside a [`TaskCallback`].
+    caller: Arc<CancelInner>,
+    /// Optional read-only fail-fast abort signal observed by [`Self::is_cancelled`] and
+    /// [`Self::on_cancel`] without mutating [`Self::caller`].
+    abort: Option<Arc<CancelInner>>,
+}
+
+impl CancelToken {
+    /// Create a fresh, uncancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Call this once for every signal. The first one ends the tasks, fires all registered
+    /// [`Self::on_cancel`] callbacks, and then the run puts the files in order. It waits up to
+    /// 30 seconds for a Git command that hangs, and less after a few more signals.
+    pub fn cancel(&self) {
+        self.caller.trigger();
+    }
+
+    /// Returns `true` if [`Self::cancel`] has been called or a sibling task triggered fail-fast
+    /// cancellation on this callback view.
+    pub fn is_cancelled(&self) -> bool {
+        self.caller.is_triggered() || self.abort.as_deref().is_some_and(CancelInner::is_triggered)
+    }
+
+    /// Register a callback invoked at most once when this token is cancelled (either via
+    /// [`Self::cancel`] or fail-fast abort).
+    ///
+    /// If the token is already cancelled, `callback` runs immediately before returning an inert
+    /// [`CancelGuard`]. Dropping the returned guard unregisters the callback if it has not yet
+    /// run. Callbacks must not call [`Self::on_cancel`] on the same token.
+    pub fn on_cancel(&self, callback: impl FnOnce() + Send + 'static) -> CancelGuard {
+        let Some(abort) = &self.abort else {
+            return match self.caller.register(Box::new(callback)) {
+                Ok(id) => CancelGuard {
+                    registrations: vec![(Arc::clone(&self.caller), id)],
+                },
+                Err(cb) => {
+                    cb();
+                    CancelGuard {
+                        registrations: Vec::new(),
+                    }
+                }
+            };
+        };
+
+        if self.is_cancelled() {
+            callback();
+            return CancelGuard {
+                registrations: Vec::new(),
+            };
+        }
+
+        let shared: Arc<Mutex<Option<CancelCallback>>> =
+            Arc::new(Mutex::new(Some(Box::new(callback))));
+        let fire_once = |slot: &Arc<Mutex<Option<CancelCallback>>>| {
+            let maybe_cb = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(cb) = maybe_cb {
+                cb();
+            }
+        };
+
+        let mut registrations = Vec::with_capacity(2);
+        let s1 = Arc::clone(&shared);
+        match self.caller.register(Box::new(move || fire_once(&s1))) {
+            Ok(id) => registrations.push((Arc::clone(&self.caller), id)),
+            Err(cb) => {
+                cb();
+                return CancelGuard {
+                    registrations: Vec::new(),
+                };
+            }
+        }
+        let s2 = Arc::clone(&shared);
+        match abort.register(Box::new(move || fire_once(&s2))) {
+            Ok(id) => registrations.push((Arc::clone(abort), id)),
+            Err(cb) => {
+                for (inner, id) in registrations {
+                    inner.unregister(id);
+                }
+                cb();
+                return CancelGuard {
+                    registrations: Vec::new(),
+                };
+            }
+        }
+
+        CancelGuard { registrations }
+    }
+
+    pub(crate) fn signals(&self) -> u32 {
+        self.caller.signals()
+    }
+
+    /// Create a view of `self` that also observes `abort` in [`Self::is_cancelled`] and
+    /// [`Self::on_cancel`]. Calling [`Self::cancel`] on the returned token still cancels the
+    /// shared caller token.
+    pub(crate) fn with_abort(&self, abort: Arc<CancelInner>) -> Self {
         Self {
-            signals: Arc::clone(&self.signals),
+            caller: Arc::clone(&self.caller),
             abort: Some(abort),
         }
     }
@@ -98,7 +291,11 @@ pub enum FileSelection {
     /// Staged files in the Git index (default pre-commit mode).
     /// When `diff_filter` is set, overrides Git's default `--diff-filter` (with `D`, tasks receive
     /// deleted paths too).
-    Staged { diff_filter: Option<String> },
+    #[non_exhaustive]
+    Staged {
+        /// Optional `git diff --diff-filter` override (for example `"ACMRD"`).
+        diff_filter: Option<String>,
+    },
     /// All tracked regular files in the repository (`--all`).
     ///
     /// Tasks can then change files that only have unstaged changes. When tasks see those changes,
@@ -111,8 +308,11 @@ pub enum FileSelection {
     /// and forwarded directly as arguments to `git diff`. Embedders accepting untrusted ref names
     /// should validate them (for example rejecting leading `-` flags or whitespace) before passing
     /// them here.
+    #[non_exhaustive]
     Diff {
+        /// Git diff range passed to `git diff` (for example `"origin/main...HEAD"`).
         range: String,
+        /// Optional `git diff --diff-filter` override (defaults to `"ACMR"` when `None`).
         diff_filter: Option<String>,
     },
 }
@@ -124,20 +324,24 @@ impl Default for FileSelection {
 }
 
 impl FileSelection {
+    /// Select staged files using Git's default diff filter.
     pub fn staged() -> Self {
         Self::Staged { diff_filter: None }
     }
 
+    /// Select staged files using an explicit `--diff-filter` value (for example `"ACMRD"`).
     pub fn staged_with_filter(filter: impl Into<String>) -> Self {
         Self::Staged {
             diff_filter: Some(filter.into()),
         }
     }
 
+    /// Select all tracked regular files in the repository.
     pub fn all() -> Self {
         Self::All
     }
 
+    /// Select files changed across `range` with the default `"ACMR"` diff filter.
     pub fn diff(range: impl Into<String>) -> Self {
         Self::Diff {
             range: range.into(),
@@ -145,6 +349,7 @@ impl FileSelection {
         }
     }
 
+    /// Select files changed across `range` using an explicit `--diff-filter` value.
     pub fn diff_with_filter(range: impl Into<String>, filter: impl Into<String>) -> Self {
         Self::Diff {
             range: range.into(),
@@ -242,6 +447,19 @@ impl ChangePolicy {
 ///
 /// Construct with [`RunOptions::new`] or [`RunOptions::default`] and customize with builder
 /// methods or field mutation.
+///
+/// ```
+/// use staged_core::{BackupMode, ChangePolicy, FileSelection, RunOptions};
+///
+/// let options = RunOptions::new(".")
+///     .with_selection(FileSelection::diff("origin/main...HEAD"))
+///     .with_backup(BackupMode::None)
+///     .with_change_policy(ChangePolicy::FailOnAny)
+///     .with_concurrency(4);
+///
+/// assert_eq!(options.concurrency, 4);
+/// assert_eq!(options.change_policy, ChangePolicy::FailOnAny);
+/// ```
 #[derive(Debug, Clone)]
 #[must_use]
 #[non_exhaustive]
@@ -265,11 +483,12 @@ pub struct RunOptions {
     pub relative: bool,
     /// Run all tasks to completion even if one fails before rolling back (`--continue-on-error`).
     pub continue_on_error: bool,
-    /// Max tasks that run in parallel (defaults to available parallelism).
+    /// Max tasks that run in parallel (defaults to available parallelism; values `< 1` run serially).
     pub concurrency: usize,
     /// Which tasks to skip because they already passed (`--cache`, `--no-cache`).
     pub cache: CacheMode,
-    /// Max command-line length before chunking file arguments (24KB Win / 128KB Unix).
+    /// Max command-line length before chunking file arguments (defaults to [`DEFAULT_MAX_ARG_LENGTH`];
+    /// `Some(0)` disables chunking).
     pub max_arg_length: Option<usize>,
     /// Extra environment variable overrides for every spawned task command, such as `FORCE_COLOR`,
     /// `NO_COLOR`, or a host-managed `PATH`.
@@ -312,61 +531,76 @@ impl RunOptions {
         }
     }
 
+    /// Override automatic Git repository root discovery.
     pub fn with_repo_root(mut self, repo_root: impl Into<PathBuf>) -> Self {
         self.repo_root = Some(repo_root.into());
         self
     }
 
+    /// Choose which files the run inspects ([`FileSelection::Staged`], [`FileSelection::All`], or
+    /// [`FileSelection::Diff`]).
     pub fn with_selection(mut self, selection: FileSelection) -> Self {
         self.selection = selection;
         self
     }
 
+    /// Configure whether a backup ref is created and whether failures roll back.
     pub fn with_backup(mut self, backup: BackupMode) -> Self {
         self.backup = backup;
         self
     }
 
+    /// Configure which unstaged and untracked files are hidden while tasks run.
     pub fn with_hide(mut self, hide: HideMode) -> Self {
         self.hide = hide;
         self
     }
 
+    /// Configure how task modifications to tracked files are handled.
     pub fn with_change_policy(mut self, change_policy: ChangePolicy) -> Self {
         self.change_policy = change_policy;
         self
     }
 
+    /// Allow tasks to undo all staged changes without failing with [`RunStatus::EmptyCommit`].
     pub fn with_allow_empty(mut self, allow_empty: bool) -> Self {
         self.allow_empty = allow_empty;
         self
     }
 
+    /// Pass matched file paths relative to each command's working directory instead of absolute
+    /// paths.
     pub fn with_relative(mut self, relative: bool) -> Self {
         self.relative = relative;
         self
     }
 
+    /// Continue running remaining tasks after a failure instead of failing fast.
     pub fn with_continue_on_error(mut self, continue_on_error: bool) -> Self {
         self.continue_on_error = continue_on_error;
         self
     }
 
+    /// Set the maximum number of tasks allowed to execute concurrently (clamped to at least `1`).
     pub fn with_concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency.max(1);
         self
     }
 
+    /// Configure task pass caching ([`CacheMode::Off`], [`CacheMode::Inputs`], or
+    /// [`CacheMode::All`]).
     pub fn with_cache(mut self, cache: CacheMode) -> Self {
         self.cache = cache;
         self
     }
 
+    /// Override the command-line byte budget used for argument chunking (`0` disables chunking).
     pub fn with_max_arg_length(mut self, max_arg_length: usize) -> Self {
         self.max_arg_length = Some(max_arg_length);
         self
     }
 
+    /// Replace all environment variable overrides applied to spawned task commands.
     pub fn with_task_env(mut self, task_env: Vec<(OsString, Option<OsString>)>) -> Self {
         self.task_env = task_env;
         self
@@ -390,20 +624,34 @@ impl RunOptions {
     }
 }
 
+/// High-level terminal status of a completed [`run()`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RunStatus {
+    /// All matching tasks succeeded and any task edits were settled cleanly.
     Success,
+    /// No files were selected for the run (for example, nothing staged or empty diff).
     NoStagedFiles,
+    /// Selected files did not match any configured task.
     NoMatchingTasks,
+    /// At least one task command or callback failed (or failed to spawn), or resolver teardown
+    /// failed after tasks finished.
     TaskFailed,
+    /// Tasks modified tracked files (or staged changes under [`ChangePolicy::FailOnAny`]) in
+    /// violation of [`RunOptions::change_policy`].
     FailedOnChanges,
+    /// Tasks reverted all staged changes, leaving an empty commit while
+    /// [`RunOptions::allow_empty`] was `false`.
     EmptyCommit,
+    /// Hidden unstaged edits conflicted with task modifications during 3-way merge.
     MergeConflict,
+    /// The run stopped because [`CancelToken::cancel`] was triggered.
     Cancelled,
 }
 
 impl RunStatus {
+    /// Returns `true` for non-error completion statuses ([`Self::Success`],
+    /// [`Self::NoStagedFiles`], or [`Self::NoMatchingTasks`]).
     pub fn is_success(self) -> bool {
         matches!(
             self,
@@ -412,35 +660,51 @@ impl RunStatus {
     }
 }
 
+/// Final summary returned by [`run()`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RunOutcome {
+    /// Overall status of the run.
     pub status: RunStatus,
+    /// Repo-relative paths of tracked files modified by tasks (staged on success, or offending
+    /// paths under [`RunStatus::FailedOnChanges`]).
     pub modified_files: Vec<String>,
+    /// Recovery instructions and patch/backup locations when a merge conflict occurred.
     pub recovery: Option<RecoveryInfo>,
+    /// Per-task execution results in completion/index order.
     pub task_results: Vec<TaskResult>,
+    /// Total wall-clock duration of the run.
+    pub duration: Duration,
 }
 
 impl RunOutcome {
-    /// An outcome without files and tasks.
+    /// Create an empty outcome with the given [`RunStatus`], zero duration, and no files or tasks.
     pub fn new(status: RunStatus) -> Self {
         Self {
             status,
             modified_files: Vec::new(),
             recovery: None,
             task_results: Vec::new(),
+            duration: Duration::ZERO,
         }
     }
 }
 
+/// Error returned by [`run()`] or [`plan()`] when setup, Git plumbing, resolution, or rollback
+/// fails.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EngineError {
+    /// A Git command, lock acquisition, backup, or index operation failed.
     Git(GitError),
+    /// The caller-supplied [`CommandResolver`] failed before tasks could run.
     Resolve(ResolveError),
     /// The run failed, and then its rollback did too.
+    #[non_exhaustive]
     RollbackFailed {
+        /// The original error that triggered rollback.
         error: Box<Self>,
+        /// The Git error encountered while trying to restore the repository.
         rollback: GitError,
     },
 }
@@ -533,5 +797,59 @@ mod tests {
         let wrapped = EngineError::from(index_err);
         assert_eq!(chain_len(&wrapped), 2);
         assert!(wrapped.source().unwrap().is::<GitError>());
+    }
+
+    #[test]
+    fn on_cancel_fires_once_and_supports_already_cancelled_guard_and_disarm() {
+        use std::sync::atomic::AtomicUsize;
+
+        let token = CancelToken::new();
+        let fired = Arc::new(AtomicUsize::new(0));
+
+        // Guard dropped before cancel unregisters the callback.
+        let dropped_flag = Arc::clone(&fired);
+        let guard = token.on_cancel(move || {
+            dropped_flag.fetch_add(10, Ordering::SeqCst);
+        });
+        drop(guard);
+
+        // Disarmed guard stays registered.
+        let disarmed_flag = Arc::clone(&fired);
+        token
+            .on_cancel(move || {
+                disarmed_flag.fetch_add(1, Ordering::SeqCst);
+            })
+            .disarm();
+
+        // Live guard fires once when cancelled, even on repeated cancel() calls.
+        let live_flag = Arc::clone(&fired);
+        let _live_guard = token.on_cancel(move || {
+            live_flag.fetch_add(100, Ordering::SeqCst);
+        });
+
+        assert_eq!(fired.load(Ordering::SeqCst), 0);
+        token.cancel();
+        token.cancel();
+        assert_eq!(fired.load(Ordering::SeqCst), 101);
+
+        // Registering on an already-cancelled token invokes the callback immediately.
+        let late_flag = Arc::clone(&fired);
+        let _late_guard = token.on_cancel(move || {
+            late_flag.fetch_add(1000, Ordering::SeqCst);
+        });
+        assert_eq!(fired.load(Ordering::SeqCst), 1101);
+
+        // View with abort fires exactly once even if both abort and caller cancel trigger.
+        let caller = CancelToken::new();
+        let abort = Arc::new(CancelInner::default());
+        let view = caller.with_abort(Arc::clone(&abort));
+        let view_count = Arc::new(AtomicUsize::new(0));
+        let vc = Arc::clone(&view_count);
+        let _view_guard = view.on_cancel(move || {
+            vc.fetch_add(1, Ordering::SeqCst);
+        });
+        abort.trigger();
+        caller.cancel();
+        assert_eq!(view_count.load(Ordering::SeqCst), 1);
     }
 }

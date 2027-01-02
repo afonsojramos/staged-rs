@@ -1,11 +1,35 @@
 //! The Git commands that find configs. `staged-core` runs all others.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use staged_core::{CancelToken, ProcessOutput, ProcessTree};
+use staged_core::__private::{ProcessOutput, ProcessTree};
+use staged_core::CancelToken;
+
+/// Failure resolving `--diff-base`, distinguishing CLI usage errors (exit code 2) from
+/// repository or Git runtime failures (exit code 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiffBaseError {
+    Usage(String),
+    Runtime(String),
+}
+
+impl DiffBaseError {
+    pub fn is_usage(&self) -> bool {
+        matches!(self, Self::Usage(_))
+    }
+}
+
+impl fmt::Display for DiffBaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(msg) | Self::Runtime(msg) => f.write_str(msg),
+        }
+    }
+}
 
 /// Base ref and concrete commit range resolved for `--diff-base`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +46,7 @@ pub fn resolve_diff_base(
     explicit_repo_root: Option<&Path>,
     explicit_base: Option<&str>,
     cancel: &CancelToken,
-) -> Result<ResolvedDiffBase, String> {
+) -> Result<ResolvedDiffBase, DiffBaseError> {
     let env_vars = [
         ("GITHUB_BASE_REF", std::env::var("GITHUB_BASE_REF").ok()),
         (
@@ -39,50 +63,66 @@ fn resolve_diff_base_with_env(
     explicit_base: Option<&str>,
     ci_env: &[(&str, Option<String>)],
     cancel: &CancelToken,
-) -> Result<ResolvedDiffBase, String> {
+) -> Result<ResolvedDiffBase, DiffBaseError> {
     let dir = explicit_repo_root.unwrap_or(cwd);
     let stop = AtomicBool::new(false);
+
+    // Validate explicit CLI ref syntax before probing Git so bad usage returns exit code 2 even
+    // outside a repository.
+    let validated_explicit = match explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_base_ref(raw, "--diff-base").map_err(DiffBaseError::Usage)?),
+        None => None,
+    };
 
     // Ensure we are inside a Git repository before probing refs.
     run_cancellable(dir, &["rev-parse", "--git-dir"], &stop, cancel).map_err(|err| {
         if cancel.is_cancelled() {
-            err
+            DiffBaseError::Runtime(err)
         } else {
-            format!("cannot resolve `--diff-base`: not inside a Git repository ({err})")
+            DiffBaseError::Runtime(format!(
+                "cannot resolve `--diff-base`: not inside a Git repository ({err})"
+            ))
         }
     })?;
 
-    if resolve_commit_ref(dir, "HEAD", &stop, cancel)?.is_none() {
-        return Err("cannot resolve `--diff-base`: repository has no commits yet".to_owned());
+    if resolve_commit_ref(dir, "HEAD", &stop, cancel)
+        .map_err(DiffBaseError::Runtime)?
+        .is_none()
+    {
+        return Err(DiffBaseError::Runtime(
+            "cannot resolve `--diff-base`: repository has no commits yet".to_owned(),
+        ));
     }
 
-    let (display_ref, verified_oid) = match explicit_base.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => {
-            let base = validate_base_ref(raw, "--diff-base")?;
-            let Some(oid) = resolve_commit_ref(dir, base, &stop, cancel)? else {
-                return Err(format!(
+    let (display_ref, verified_oid) = match validated_explicit {
+        Some(base) => {
+            let Some(oid) =
+                resolve_commit_ref(dir, base, &stop, cancel).map_err(DiffBaseError::Runtime)?
+            else {
+                return Err(DiffBaseError::Runtime(format!(
                     "diff base `{base}` does not resolve to a commit in this repository"
-                ));
+                )));
             };
             (base.to_owned(), oid)
         }
-        None => detect_base_ref(dir, ci_env, &stop, cancel)?,
+        None => detect_base_ref(dir, ci_env, &stop, cancel).map_err(DiffBaseError::Runtime)?,
     };
 
     let merge_base_output =
-        run_cancellable_output(dir, &["merge-base", &verified_oid, "HEAD"], &stop, cancel)?;
+        run_cancellable_output(dir, &["merge-base", &verified_oid, "HEAD"], &stop, cancel)
+            .map_err(DiffBaseError::Runtime)?;
     if !merge_base_output.status.success() {
-        return Err(format!(
+        return Err(DiffBaseError::Runtime(format!(
             "could not find a merge base between `{display_ref}` and `HEAD` (shallow clone or unrelated histories). Fetch more history (for example: `actions/checkout` with `fetch-depth: 0`) or pass `--diff` explicitly."
-        ));
+        )));
     }
     let merge_base = String::from_utf8_lossy(&merge_base_output.stdout)
         .trim()
         .to_owned();
     if merge_base.is_empty() || merge_base.chars().any(char::is_whitespace) {
-        return Err(format!(
+        return Err(DiffBaseError::Runtime(format!(
             "unexpected `git merge-base` output for `{display_ref}` and `HEAD`"
-        ));
+        )));
     }
 
     Ok(ResolvedDiffBase {
@@ -348,8 +388,22 @@ fn command(root: &Path, args: &[&str]) -> Command {
     command
         .current_dir(root)
         .env("GIT_LITERAL_PATHSPECS", "1")
-        .args(["-c", "core.quotepath=false"])
-        .args(args);
+        .args(["-c", "core.quotepath=false"]);
+    // Preserve relative Git path env vars (for example `GIT_DIR=../.git GIT_WORK_TREE=..` from a
+    // subdirectory) when `current_dir` changes to `root`.
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+        if let Some(val) = std::env::var_os(key)
+            && !val.is_empty()
+        {
+            let path = Path::new(&val);
+            if path.is_relative()
+                && let Ok(abs) = std::path::absolute(path)
+            {
+                command.env(key, abs);
+            }
+        }
+    }
+    command.args(args);
     command
 }
 
@@ -521,6 +575,8 @@ mod tests {
             &cancel,
         )
         .unwrap_err();
+        assert!(!missing.is_usage());
+        let missing = missing.to_string();
         assert!(missing.contains("GITHUB_BASE_REF"), "{missing}");
         assert!(missing.contains("fetch"), "{missing}");
 
@@ -540,7 +596,8 @@ mod tests {
             &[("GITHUB_BASE_REF", Some("v0.4.0".to_owned()))],
             &cancel,
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(tag_via_env.contains("GITHUB_BASE_REF"), "{tag_via_env}");
 
         let ghost_tag_via_env = resolve_diff_base_with_env(
@@ -550,7 +607,8 @@ mod tests {
             &[("GITHUB_BASE_REF", Some("ghost".to_owned()))],
             &cancel,
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(
             ghost_tag_via_env.contains("GITHUB_BASE_REF"),
             "{ghost_tag_via_env}"
@@ -561,15 +619,21 @@ mod tests {
         assert_eq!(tag_explicit.base_ref, "v0.4.0");
         assert_eq!(tag_explicit.range, format!("{base_oid}..HEAD"));
 
-        // 5. Explicit ref works and rejects option-like or range values.
+        // 5. Explicit ref works and rejects option-like or range values as Usage errors.
         let explicit =
             resolve_diff_base_with_env(&work, None, Some("trunk"), &[], &cancel).unwrap();
         assert_eq!(explicit.base_ref, "trunk");
         assert_eq!(explicit.range, format!("{base_oid}..HEAD"));
 
-        assert!(resolve_diff_base_with_env(&work, None, Some("--evil"), &[], &cancel).is_err());
         assert!(
-            resolve_diff_base_with_env(&work, None, Some("trunk..HEAD"), &[], &cancel).is_err()
+            resolve_diff_base_with_env(&work, None, Some("--evil"), &[], &cancel)
+                .unwrap_err()
+                .is_usage()
+        );
+        assert!(
+            resolve_diff_base_with_env(&work, None, Some("trunk..HEAD"), &[], &cancel)
+                .unwrap_err()
+                .is_usage()
         );
 
         let _ = fs::remove_dir_all(&work);

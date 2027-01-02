@@ -90,6 +90,10 @@ pub(super) struct PreTaskBaseline {
     /// Pre-task disk fingerprints so pre-existing unstaged edits on partially-staged files are not
     /// mistaken for task mutations.
     pub(super) fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
+    /// Pre-task disk fingerprints for unrelated non-UTF-8 unstaged tracked files so untouched
+    /// pre-existing edits do not fail `task_changes()`, while task mutations to them still fail
+    /// with [`GitError::InvalidUtf8`].
+    pub(super) non_utf8_fingerprints: HashMap<Vec<u8>, Option<Fingerprint>>,
     /// `None` when no code of a resolver ran.
     pub(super) resolver: Option<ResolverWatch>,
     /// Tree of the index right before the tasks. `None` when nothing needs the comparison or when
@@ -128,7 +132,7 @@ impl GitSession {
         options: &RunOptions,
         cancel: &CancelToken,
     ) -> Self {
-        let mut git = Git::new(&snapshot.repo_root);
+        let mut git = Git::for_repo(&snapshot.repo_root, &snapshot.git_dir);
         if let Some(ref idx) = snapshot.explicit_index_env {
             git = git.with_index(idx);
         }

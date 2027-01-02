@@ -4,6 +4,9 @@
   "title": "staged configuration",
   "description": "Configuration for staged-rs (named rules and lint-staged 17 glob-keyed rules).",
   "type": "object",
+  "propertyNames": {
+    "minLength": 1
+  },
   "anyOf": [
     {
       "not": { "required": ["$schema"] },
@@ -87,7 +90,7 @@
       "pattern": "\\S"
     },
     "commandList": {
-      "description": "A shell command string, a sequential list of commands, or a list with nested parallel command arrays.",
+      "description": "A command string (split into argv without a shell), a sequential list of commands, or a list with nested parallel command arrays.",
       "oneOf": [
         { "type": "string" },
         {

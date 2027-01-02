@@ -1404,7 +1404,7 @@ const root = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
 const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
 const KNOWN = new Set([
   '$schema', '$id', 'title', 'description', 'default', '$defs',
-  '$ref', 'type', 'minProperties', 'required', 'properties', 'additionalProperties',
+  '$ref', 'type', 'minProperties', 'propertyNames', 'required', 'properties', 'additionalProperties',
   'minItems', 'maxItems', 'items', 'contains', 'minLength', 'pattern',
   'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else',
 ]);
@@ -1438,6 +1438,7 @@ function validate(schema, v) {
   if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
     const keys = Object.keys(v);
     if ('minProperties' in schema && keys.length < schema.minProperties) return false;
+    if ('propertyNames' in schema && !keys.every((k) => validate(schema.propertyNames, k))) return false;
     if ('required' in schema && !schema.required.every((k) => Object.prototype.hasOwnProperty.call(v, k))) return false;
     const props = schema.properties || {};
     for (const [k, sub] of Object.entries(props)) {
@@ -1473,6 +1474,10 @@ for (const raw of cases.invalid) {
     console.error('schema.json accepted invalid case: ' + raw);
     process.exit(1);
   }
+}
+if (validate(root, { '': 'echo hi' })) {
+  console.error('schema.json accepted empty rule key');
+  process.exit(1);
 }
 ";
         let payload = serde_json::json!({
@@ -4065,4 +4070,285 @@ exit 2
     );
 
     let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn pre_1_0_cli_hardening_regressions() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    // 1. Global flags after `init`, JS lint-before-format ordering, and `.stagedrc.json` shadowing warning.
+    let init_repo = temp_repo("p10-init");
+    fs::write(
+        init_repo.join("package.json"),
+        r#"{ "devDependencies": { "oxfmt": "^0.1.0", "oxlint": "^0.1.0" } }"#,
+    )
+    .unwrap();
+    fs::write(init_repo.join(".stagedrc.json"), r#"{ "*.ts": "true" }"#).unwrap();
+
+    let preview = Command::new(bin)
+        .current_dir(&init_repo)
+        .args(["init", "--dry-run", "--format", "json", "--from-tools"])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&preview.stderr), "");
+    let preview_str = String::from_utf8_lossy(&preview.stdout);
+    let lint_pos = preview_str.find("\"lint\"").expect("lint rule present");
+    let fmt_pos = preview_str.find("\"format\"").expect("format rule present");
+    assert!(
+        lint_pos < fmt_pos,
+        "expected lint before format in generated staged.json:\n{preview_str}"
+    );
+
+    let forced = Command::new(bin)
+        .current_dir(&init_repo)
+        .args(["init", "--force", "--from-tools", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+    let forced_json: serde_json::Value = serde_json::from_slice(&forced.stdout).unwrap();
+    assert!(
+        forced_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains(".stagedrc.json")),
+        "expected .stagedrc.json precedence warning: {forced_json}"
+    );
+    let _ = fs::remove_dir_all(&init_repo);
+
+    // 2. UTF-8 BOM config files (JSON, YAML, TOML, package.json, and stdin) parse cleanly.
+    let bom_repo = temp_repo("p10-bom");
+    fs::write(bom_repo.join("a.txt"), "hello\n").unwrap();
+    run_git(&bom_repo, &["add", "a.txt"]);
+    for (name, body) in [
+        ("bom.json", "\u{feff}{\"*.txt\": \"true\"}"),
+        ("bom.yaml", "\u{feff}'*.txt': 'true'\n"),
+        ("bom.toml", "\u{feff}\"*.txt\" = \"true\"\n"),
+        (
+            "package.json",
+            "\u{feff}{\"name\":\"demo\",\"staged\":{\"*.txt\":\"true\"}}",
+        ),
+    ] {
+        fs::write(bom_repo.join(name), body).unwrap();
+        let out = Command::new(bin)
+            .current_dir(&bom_repo)
+            .args(["--config", name, "--dry-run", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "BOM config {name} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["files"], serde_json::json!(["a.txt"]));
+        assert!(
+            json.get("stagedFiles").is_none(),
+            "dry-run JSON should expose `files`, not `stagedFiles`: {json}"
+        );
+    }
+    let mut stdin_child = Command::new(bin)
+        .current_dir(&bom_repo)
+        .args(["--config", "-", "--dry-run"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stdin_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("\u{feff}{\"*.txt\":\"true\"}\n".as_bytes())
+        .unwrap();
+    let stdin_out = stdin_child.wait_with_output().unwrap();
+    assert!(
+        stdin_out.status.success(),
+        "BOM stdin failed: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+
+    // 3. `--diff-base` syntax errors return exit code 2, missing ref returns exit code 1.
+    for bad in ["main..HEAD", "--evil"] {
+        let out = Command::new(bin)
+            .current_dir(&bom_repo)
+            .args(["--diff-base", bad])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for bad `--diff-base {bad}`, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let missing_ref = Command::new(bin)
+        .current_dir(&bom_repo)
+        .args(["--diff-base", "no-such-branch-xyz"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_ref.status.code(), Some(1));
+
+    // 4. `--only` / `--skip` typo warnings, `--check --all` / `--check --diff` warning suppression,
+    //    `--max-arg-length Infinity` / `0`, JSON task metadata (`access`, `files`, `truncated`),
+    //    and selection-aware empty messages (`no changed files found.`).
+    fs::write(
+        bom_repo.join("staged.json"),
+        r#"{
+  "lint": { "files": "*.txt", "check": "sh -c 'echo count=$#' sh" },
+  "fmt": { "files": "*.txt", "fix": "sh -c 'true' sh", "check": "sh -c 'true' sh" }
+}"#,
+    )
+    .unwrap();
+    run_git(&bom_repo, &["add", "staged.json"]);
+    run_git(&bom_repo, &["commit", "-m", "add config"]);
+
+    // `--check --all` suppresses spurious backup data-loss warning and reports rich JSON fields.
+    let check_all = Command::new(bin)
+        .current_dir(&bom_repo)
+        .args([
+            "--check",
+            "--all",
+            "--format",
+            "json",
+            "--max-arg-length",
+            "Infinity",
+        ])
+        .output()
+        .unwrap();
+    assert!(check_all.status.success());
+    let ca_json: serde_json::Value = serde_json::from_slice(&check_all.stdout).unwrap();
+    assert!(
+        ca_json["warnings"].as_array().unwrap().is_empty(),
+        "expected no backup warning on --check --all: {ca_json}"
+    );
+    assert_eq!(ca_json["tasks"][0]["access"], "check");
+    assert_eq!(ca_json["tasks"][0]["files"], serde_json::json!(["a.txt"]));
+    assert_eq!(ca_json["tasks"][0]["commands"][0]["truncated"], false);
+
+    // Unmatched `--only` / `--skip` selector warns clearly.
+    let typo = Command::new(bin)
+        .current_dir(&bom_repo)
+        .args([
+            "--all", "--only", "lint", "--skip", "typoo", "--format", "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(typo.status.success());
+    let typo_json: serde_json::Value = serde_json::from_slice(&typo.stdout).unwrap();
+    assert!(
+        typo_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("typoo")),
+        "expected unmatched --skip warning: {typo_json}"
+    );
+
+    // Empty diff prints `no changed files found.` instead of `no staged files found.`.
+    let empty_diff = Command::new(bin)
+        .current_dir(&bom_repo)
+        .args(["--check", "--diff", "HEAD..HEAD"])
+        .output()
+        .unwrap();
+    assert!(empty_diff.status.success());
+    let ed_err = String::from_utf8_lossy(&empty_diff.stderr);
+    assert!(
+        ed_err.contains("no changed files found."),
+        "expected selection-aware message: {ed_err}"
+    );
+    assert!(
+        !ed_err.contains("Skipping backup"),
+        "expected no backup warning on --check --diff: {ed_err}"
+    );
+
+    // 5. Relative `GIT_DIR=../.git` + `GIT_WORK_TREE=..` from a subdirectory succeeds.
+    let sub = bom_repo.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("s.txt"), "hi\n").unwrap();
+    run_git(&bom_repo, &["add", "sub/s.txt"]);
+    let rel_git = Command::new(bin)
+        .current_dir(&sub)
+        .env("GIT_DIR", "../.git")
+        .env("GIT_WORK_TREE", "..")
+        .args(["--check", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        rel_git.status.success(),
+        "relative GIT_DIR/GIT_WORK_TREE failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&rel_git.stdout),
+        String::from_utf8_lossy(&rel_git.stderr)
+    );
+    let rg_json: serde_json::Value = serde_json::from_slice(&rel_git.stdout).unwrap();
+    assert_eq!(rg_json["status"], "success");
+
+    // 6. GitHub reporter: fail-fast cancelled sibling emits NO `::error` annotation, and dry-run
+    //    prints `waits for:`.
+    let gh_repo = temp_repo("p10-github");
+    fs::write(
+        gh_repo.join("staged.json"),
+        r#"{
+  "fast-fail": { "files": "*.a", "check": "sh -c 'sleep 0.1; echo real-err >&2; exit 1'" },
+  "slow-sibling": { "files": "*.b", "check": "sh -c 'sleep 10'" },
+  "fixer": { "files": "*.c", "fix": "sh -c 'true'" },
+  "checker": { "files": "*.c", "check": "sh -c 'true'" }
+}"#,
+    )
+    .unwrap();
+    fs::write(gh_repo.join("one.a"), "a\n").unwrap();
+    fs::write(gh_repo.join("two.b"), "b\n").unwrap();
+    fs::write(gh_repo.join("three.c"), "c\n").unwrap();
+    run_git(
+        &gh_repo,
+        &["add", "staged.json", "one.a", "two.b", "three.c"],
+    );
+
+    let gh_dry = Command::new(bin)
+        .current_dir(&gh_repo)
+        .args(["--dry-run", "--format", "github", "--only", "fixer,checker"])
+        .output()
+        .unwrap();
+    assert!(gh_dry.status.success());
+    let gh_dry_out = String::from_utf8_lossy(&gh_dry.stdout);
+    assert!(
+        gh_dry_out.contains("waits for: fixer"),
+        "expected waits for in github plan:\n{gh_dry_out}"
+    );
+
+    let gh_fail = Command::new(bin)
+        .current_dir(&gh_repo)
+        .args([
+            "--format",
+            "github",
+            "--concurrent",
+            "2",
+            "--only",
+            "fast-fail,slow-sibling",
+        ])
+        .output()
+        .unwrap();
+    assert!(!gh_fail.status.success());
+    let gh_out = String::from_utf8_lossy(&gh_fail.stdout);
+    let error_lines: Vec<&str> = gh_out
+        .lines()
+        .filter(|line| line.starts_with("::error "))
+        .collect();
+    assert_eq!(
+        error_lines.len(),
+        1,
+        "expected exactly 1 ::error annotation (not for cancelled sibling):\n{gh_out}"
+    );
+    assert!(error_lines[0].contains("real-err"), "{error_lines:?}");
+
+    let _ = fs::remove_dir_all(&bom_repo);
+    let _ = fs::remove_dir_all(&gh_repo);
 }

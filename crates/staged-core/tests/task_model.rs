@@ -193,11 +193,7 @@ struct CallbackResolver(Arc<EditCallback>);
 
 impl CommandResolver for CallbackResolver {
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
-        let steps = vec![vec![TaskAction::Callback {
-            title: "edit in JS".to_owned(),
-            callback: self.0.clone(),
-            cwd: None,
-        }]];
+        let steps = vec![vec![TaskAction::callback("edit in JS", self.0.clone())]];
         let files = ctx.staged_files.iter().map(|f| f.repo_path.clone());
         Ok(vec![ResolvedTask::new("*.txt", steps, files.collect())])
     }
@@ -738,10 +734,7 @@ fn diff_mode_ignores_uncommitted_edits_made_before_the_tasks() {
     let rules = StaticRules::new(vec![StaticRule::new("a.txt", vec![sh("true")])]);
     let options = repo
         .options()
-        .with_selection(FileSelection::Diff {
-            range: "HEAD~1".to_owned(),
-            diff_filter: None,
-        })
+        .with_selection(FileSelection::diff("HEAD~1"))
         .with_change_policy(ChangePolicy::FailOnUnstaged);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(
@@ -906,9 +899,9 @@ fn diff_filter_without_diff_and_all_mode() {
     )]);
 
     // `--diff-filter=A` selects only newly added files.
-    let opts = repo.options().with_selection(FileSelection::Staged {
-        diff_filter: Some("A".into()),
-    });
+    let opts = repo
+        .options()
+        .with_selection(FileSelection::staged_with_filter("A"));
     let outcome = staged_core::run(&opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
     assert_eq!(fs::read_to_string(&log_file).unwrap(), "fresh.txt\n");
@@ -932,7 +925,6 @@ fn diff_filter_without_diff_and_all_mode() {
 /// - staged symlinks (`AD`, `AT`) are excluded by Git index mode rather than `lstat`;
 /// - `--all` skips tracked files deleted in the working tree;
 /// - `--diff --diff-filter=D` excludes deleted symlinks.
-#[cfg(unix)]
 #[cfg(unix)]
 #[test]
 fn symlink_index_mode_and_deleted_files_in_all_and_diff() {
@@ -985,10 +977,9 @@ fn symlink_index_mode_and_deleted_files_in_all_and_diff() {
     let _ = fs::remove_file(&log_file);
     repo.git(&["rm", "old-link.txt", "gone.txt"]);
     repo.git(&["commit", "-m", "delete-link-and-file"]);
-    let diff_opts = repo.options().with_selection(FileSelection::Diff {
-        range: "HEAD~1..HEAD".into(),
-        diff_filter: Some("D".into()),
-    });
+    let diff_opts = repo
+        .options()
+        .with_selection(FileSelection::diff_with_filter("HEAD~1..HEAD", "D"));
     let outcome =
         staged_core::run(&diff_opts, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
@@ -1156,13 +1147,7 @@ fn hidden_file_with_a_lossy_filter_is_not_a_task_change() {
 /// stays out of the index, also when a task fails.
 #[test]
 fn all_and_diff_keep_unstaged_changes_out_of_the_index() {
-    for selection in [
-        FileSelection::All,
-        FileSelection::Diff {
-            range: "HEAD~1".to_owned(),
-            diff_filter: None,
-        },
-    ] {
+    for selection in [FileSelection::All, FileSelection::diff("HEAD~1")] {
         for (backup, fails) in [
             (BackupMode::None, false),
             (BackupMode::None, true),
@@ -1237,10 +1222,7 @@ fn diff_works_next_to_conflicts_but_not_with_a_backup() {
     let rules = StaticRules::new(vec![StaticRule::new("b.txt", vec![sh("echo x >> b.txt")])]);
     let options = repo
         .options()
-        .with_selection(FileSelection::Diff {
-            range: "HEAD~2..HEAD".to_owned(),
-            diff_filter: None,
-        })
+        .with_selection(FileSelection::diff("HEAD~2..HEAD"))
         .with_backup(BackupMode::None);
     let outcome = staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
     assert_eq!(outcome.status, RunStatus::Success);
@@ -1300,9 +1282,9 @@ fn a_task_can_get_and_restore_deleted_files() {
             fs::write(repo.root.join(".git/info/exclude"), "a.txt\n").unwrap();
         }
         let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh(script)])]);
-        let options = repo.options().with_selection(FileSelection::Staged {
-            diff_filter: Some("ACMRD".to_owned()),
-        });
+        let options = repo
+            .options()
+            .with_selection(FileSelection::staged_with_filter("ACMRD"));
         let outcome =
             staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
         assert_eq!(outcome.status, status, "{script}");
@@ -1315,13 +1297,7 @@ fn a_task_can_get_and_restore_deleted_files() {
 /// would stage these changes too.
 #[test]
 fn a_fix_in_a_file_with_only_unstaged_changes_is_not_staged() {
-    for selection in [
-        FileSelection::All,
-        FileSelection::Diff {
-            range: "HEAD".to_owned(),
-            diff_filter: None,
-        },
-    ] {
+    for selection in [FileSelection::All, FileSelection::diff("HEAD")] {
         for (fails, adds) in [(false, ""), (true, ""), (false, "git add -- \"$@\";")] {
             let repo = Repo::new("drafts");
             fs::write(repo.root.join("a.txt"), "draft\n").unwrap();
@@ -1359,13 +1335,7 @@ fn a_fix_in_a_file_with_only_unstaged_changes_is_not_staged() {
 /// become empty.
 #[test]
 fn all_and_diff_notice_an_empty_commit() {
-    for selection in [
-        FileSelection::All,
-        FileSelection::Diff {
-            range: "HEAD~1".to_owned(),
-            diff_filter: None,
-        },
-    ] {
+    for selection in [FileSelection::All, FileSelection::diff("HEAD~1")] {
         let repo = Repo::new("empty-commit");
         fs::write(repo.root.join("a.txt"), "second\n").unwrap();
         repo.git(&["commit", "-q", "-am", "second"]);
@@ -1472,11 +1442,7 @@ fn a_resolver_hears_when_no_task_runs_any_more() {
                 return Ok(Vec::new());
             };
             let passes = task.map_err(|error| ResolveError::Custom(error.to_owned()))?;
-            let action = TaskAction::Callback {
-                title: "task".to_owned(),
-                callback: Arc::new(Callback(passes)),
-                cwd: None,
-            };
+            let action = TaskAction::callback("task", Arc::new(Callback(passes)));
             let files = ctx.staged_files.iter().map(|it| it.repo_path.clone());
             Ok(vec![ResolvedTask::new(
                 "task",
@@ -1542,7 +1508,6 @@ fn a_resolver_hears_when_no_task_runs_any_more() {
 }
 
 #[cfg(unix)]
-#[cfg(unix)]
 #[test]
 fn a_process_tree_ends_with_everything_it_started() {
     use std::io::{BufRead, BufReader};
@@ -1559,7 +1524,7 @@ fn a_process_tree_ends_with_everything_it_started() {
     // The second one does not react to a request to end.
     let script = "sleep 30 & echo $!; (trap '' TERM; sleep 30) & echo $!; wait";
     command.args(["-c", script]).stdout(Stdio::piped());
-    let mut tree = staged_core::ProcessTree::spawn(&mut command).unwrap();
+    let mut tree = staged_core::__private::ProcessTree::spawn(&mut command).unwrap();
     let stdout = BufReader::new(tree.take_stdout().unwrap());
     let pids: Vec<String> = stdout.lines().take(2).map(Result::unwrap).collect();
     assert!(pids.iter().all(|pid| is_running(pid)), "{pids:?}");
@@ -1571,7 +1536,7 @@ fn a_process_tree_ends_with_everything_it_started() {
     let mut command = Command::new("sh");
     let script = "sleep 30 >&2 & echo $!; exit 7";
     command.args(["-c", script]).stdout(Stdio::piped());
-    let mut tree = staged_core::ProcessTree::spawn(&mut command).unwrap();
+    let mut tree = staged_core::__private::ProcessTree::spawn(&mut command).unwrap();
     let stdout = BufReader::new(tree.take_stdout().unwrap());
     let pid = stdout.lines().next().unwrap().unwrap();
     let status = loop {
@@ -1588,7 +1553,6 @@ fn a_process_tree_ends_with_everything_it_started() {
 
 /// After `git rm --cached`, only the disk has the file. A rollback restores its bytes and its
 /// permissions, although Git would change both.
-#[cfg(unix)]
 #[cfg(unix)]
 #[test]
 fn a_file_that_left_git_is_restored_exactly() {
@@ -1620,8 +1584,9 @@ fn a_file_that_left_git_is_restored_exactly() {
                 } else {
                     HideMode::PartiallyStaged
                 })
-                .with_selection(FileSelection::Staged {
-                    diff_filter: diff_filter.map(str::to_owned),
+                .with_selection(match diff_filter {
+                    Some(filter) => FileSelection::staged_with_filter(filter),
+                    None => FileSelection::staged(),
                 });
             let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh(script)])]);
             staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new())
@@ -1651,14 +1616,9 @@ fn a_task_does_not_get_a_directory_in_the_place_of_a_file() {
     fs::write(repo.root.join("a.txt/draft"), "draft\n").unwrap();
     let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![sh("rm -rf \"$@\"")])]);
     for selection in [
-        FileSelection::Staged {
-            diff_filter: Some("ACMRD".to_owned()),
-        },
+        FileSelection::staged_with_filter("ACMRD"),
         FileSelection::All,
-        FileSelection::Diff {
-            range: "HEAD".to_owned(),
-            diff_filter: Some("ACMRD".to_owned()),
-        },
+        FileSelection::diff_with_filter("HEAD", "ACMRD"),
     ] {
         let options = repo.options().with_selection(selection);
         staged_core::run(&options, &rules, &NoopEventSink, &CancelToken::new()).unwrap();
@@ -1724,11 +1684,7 @@ fn task_callback_observes_live_cancel_token() {
                 .iter()
                 .map(|f| f.repo_path.clone())
                 .collect();
-            let steps = vec![vec![TaskAction::Callback {
-                title: "cancellable".to_owned(),
-                callback: self.0.clone(),
-                cwd: None,
-            }]];
+            let steps = vec![vec![TaskAction::callback("cancellable", self.0.clone())]];
             Ok(vec![ResolvedTask::new("*.txt", steps, files)])
         }
     }
@@ -1824,20 +1780,12 @@ fn failed_sibling_cancels_active_callback_and_respects_continue_on_error() {
             Ok(vec![
                 ResolvedTask::new(
                     "failing",
-                    vec![vec![TaskAction::Callback {
-                        title: "fail".to_owned(),
-                        callback: self.failing.clone(),
-                        cwd: None,
-                    }]],
+                    vec![vec![TaskAction::callback("fail", self.failing.clone())]],
                     files.clone(),
                 ),
                 ResolvedTask::new(
                     "waiting",
-                    vec![vec![TaskAction::Callback {
-                        title: "wait".to_owned(),
-                        callback: self.waiting.clone(),
-                        cwd: None,
-                    }]],
+                    vec![vec![TaskAction::callback("wait", self.waiting.clone())]],
                     files,
                 ),
             ])
@@ -2035,18 +1983,16 @@ fn callback_calling_cancel_cancels_the_run_and_skips_later_steps() {
                 .map(|f| f.repo_path.clone())
                 .collect();
             let steps = vec![
-                vec![TaskAction::Callback {
-                    title: "step-1-cancels".to_owned(),
-                    callback: Arc::new(SelfCancellingCallback {
+                vec![TaskAction::callback(
+                    "step-1-cancels",
+                    Arc::new(SelfCancellingCallback {
                         succeed: self.succeed,
                     }),
-                    cwd: None,
-                }],
-                vec![TaskAction::Callback {
-                    title: "step-2-skipped".to_owned(),
-                    callback: Arc::new(MustNotRunCallback(Arc::clone(&self.second_ran))),
-                    cwd: None,
-                }],
+                )],
+                vec![TaskAction::callback(
+                    "step-2-skipped",
+                    Arc::new(MustNotRunCallback(Arc::clone(&self.second_ran))),
+                )],
             ];
             Ok(vec![ResolvedTask::new("*.txt", steps, files)])
         }
@@ -2107,21 +2053,17 @@ fn recovery_info_and_run_options_builders_cover_typed_api() {
                 .iter()
                 .map(|f| f.repo_path.clone())
                 .collect();
-            let steps = vec![vec![TaskAction::Callback {
-                title: "rewrite".to_owned(),
-                callback: Arc::new(RewriteCallback),
-                cwd: None,
-            }]];
+            let steps = vec![vec![TaskAction::callback(
+                "rewrite",
+                Arc::new(RewriteCallback),
+            )]];
             Ok(vec![ResolvedTask::new("*.txt", steps, files)])
         }
     }
 
     let opts = RunOptions::new("/tmp/project")
         .with_repo_root("/tmp")
-        .with_selection(FileSelection::Diff {
-            range: "main...HEAD".to_owned(),
-            diff_filter: Some("AM".to_owned()),
-        })
+        .with_selection(FileSelection::diff_with_filter("main...HEAD", "AM"))
         .with_backup(BackupMode::StashOnly)
         .with_hide(HideMode::Unstaged)
         .with_change_policy(ChangePolicy::FailOnAny)
@@ -2549,13 +2491,12 @@ fn plan_observes_cancellation_during_final_task_materialization() {
         fn resolve(&self, _ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
             Ok(vec![ResolvedTask::new(
                 "drop-cancels",
-                vec![vec![TaskAction::Callback {
-                    title: "cb".to_owned(),
-                    cwd: None,
-                    callback: Arc::new(CancelOnDropCallback {
+                vec![vec![TaskAction::callback(
+                    "cb",
+                    Arc::new(CancelOnDropCallback {
                         cancel: self.cancel.clone(),
                     }),
-                }]],
+                )]],
                 vec!["a.txt".to_owned()],
             )])
         }
@@ -2739,4 +2680,172 @@ fn closure_and_builder_embedding_api_works_end_to_end() {
     assert_eq!(plan.tasks.len(), 1);
     assert_eq!(plan.tasks[0].label, "lint");
     assert_eq!(plan.tasks[0].commands, vec![vec!["noop".to_owned()]]);
+}
+
+#[test]
+fn double_negation_in_file_patterns_rejected_except_extglob() {
+    use staged_core::{FilePatterns, GlobError, ResolveError};
+
+    let err = FilePatterns::list(["*.ts", "!!keep.ts"])
+        .compile()
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ResolveError::InvalidGlob {
+                source: GlobError::InvalidNegation(_),
+                ..
+            }
+        ),
+        "expected InvalidNegation for double negation, got: {err:?}"
+    );
+
+    // `!!(a|b).ts` is a negated extglob (`!` followed by `!(a|b).ts`), so it stays valid.
+    let compiled = FilePatterns::list(["*.ts", "!!(a|b).ts"])
+        .compile()
+        .expect("negated extglob `!!(a|b).ts` should remain valid");
+    assert!(compiled.matches("a.ts"));
+    assert!(compiled.matches("b.ts"));
+    assert!(!compiled.matches("c.ts"));
+}
+
+#[test]
+fn on_cancel_fires_on_sibling_fail_fast_abort_and_exposes_rich_metadata() {
+    use staged_core::{Access, Inputs, resolver_fn};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let repo = Repo::new("fail-fast-on-cancel-and-meta");
+    fs::write(repo.root.join("a.txt"), "hello\n").unwrap();
+    fs::write(repo.root.join("b.md"), "world\n").unwrap();
+    repo.git(&["add", "a.txt", "b.md"]);
+
+    // Verify `Inputs` accessors directly.
+    let inputs = Inputs::new(
+        &repo.root,
+        &repo.root,
+        vec!["*.txt".to_owned(), "!ignored.txt".to_owned()],
+    )
+    .unwrap();
+    assert_eq!(inputs.dir(), repo.root.as_path());
+    assert_eq!(inputs.include_patterns().collect::<Vec<_>>(), ["*.txt"]);
+    assert_eq!(
+        inputs.exclude_patterns().collect::<Vec<_>>(),
+        ["!ignored.txt"]
+    );
+    assert!(inputs.covers("a.txt"));
+    assert!(!inputs.covers("ignored.txt"));
+
+    // Verify `CancelToken::on_cancel` fires inside a concurrent callback when a sibling task fails.
+    let (started_tx, started_rx) = mpsc::channel();
+    let started_rx = Arc::new(Mutex::new(started_rx));
+    let (cancelled_tx, cancelled_rx) = mpsc::channel();
+    let cancelled_rx = Arc::new(Mutex::new(cancelled_rx));
+    let callback_saw_on_cancel = Arc::new(AtomicBool::new(false));
+    let saw_flag = Arc::clone(&callback_saw_on_cancel);
+
+    let resolver = resolver_fn(move |_ctx: &ResolveContext<'_>| {
+        let tx = started_tx.clone();
+        let ctx_cancel = cancelled_tx.clone();
+        let c_rx = Arc::clone(&cancelled_rx);
+        let flag = Arc::clone(&saw_flag);
+        let waiter = TaskAction::callback(
+            "waiter",
+            Arc::new(move |_files: &[String], cancel: &CancelToken| {
+                let c_tx = ctx_cancel.clone();
+                let f = Arc::clone(&flag);
+                let _guard = cancel.on_cancel(move || {
+                    f.store(true, Ordering::SeqCst);
+                    let _ = c_tx.send(());
+                });
+                let _ = tx.send(());
+                let woke = c_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .is_ok();
+                CallbackResult::new(!woke, "")
+            }),
+        );
+
+        let s_rx = Arc::clone(&started_rx);
+        let failer = TaskAction::callback(
+            "failer",
+            Arc::new(move |_files: &[String], _cancel: &CancelToken| {
+                let _ = s_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                CallbackResult::failed("boom")
+            }),
+        );
+        Ok(vec![
+            ResolvedTask::with_access(
+                "slow-task",
+                vec![vec![waiter]],
+                vec!["a.txt".to_owned()],
+                Access::Reads,
+            ),
+            ResolvedTask::with_access(
+                "fast-fail",
+                vec![vec![failer]],
+                vec!["b.md".to_owned()],
+                Access::Reads,
+            ),
+        ])
+    });
+
+    let cancelled_events: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+    let sink = |event: Event<'_>| {
+        if let Event::TaskFinished {
+            label, cancelled, ..
+        } = event
+        {
+            cancelled_events
+                .lock()
+                .unwrap()
+                .push((label.to_owned(), cancelled));
+        }
+    };
+
+    let options = repo.options().with_concurrency(2);
+    let outcome = staged_core::run(&options, &resolver, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert!(outcome.duration > Duration::ZERO);
+    assert!(
+        callback_saw_on_cancel.load(Ordering::SeqCst),
+        "expected sibling fail-fast abort to trigger CancelToken::on_cancel"
+    );
+    assert_eq!(outcome.task_results.len(), 2);
+    let slow = outcome
+        .task_results
+        .iter()
+        .find(|t| t.label == "slow-task")
+        .unwrap();
+    assert_eq!(slow.access, Access::Reads);
+    assert_eq!(slow.files, vec!["a.txt"]);
+
+    // Verify `CommandFinished` reports `chunk_index`, `chunk_total`, and `truncated` when output
+    // exceeds the 16 MiB per-stream cap.
+    let mut big = sh("dd if=/dev/zero bs=1048576 count=17 2>/dev/null");
+    big.title = "big-output".into();
+    let rules = StaticRules::new(vec![StaticRule::new("*.txt", vec![big])]);
+    let cmd_meta: Mutex<Vec<(usize, usize, bool)>> = Mutex::new(Vec::new());
+    let meta_sink = |event: Event<'_>| {
+        if let Event::CommandFinished {
+            chunk_index,
+            chunk_total,
+            truncated,
+            ..
+        } = event
+        {
+            cmd_meta
+                .lock()
+                .unwrap()
+                .push((chunk_index, chunk_total, truncated));
+        }
+    };
+    let meta_outcome =
+        staged_core::run(&repo.options(), &rules, &meta_sink, &CancelToken::new()).unwrap();
+    assert_eq!(meta_outcome.status, RunStatus::Success);
+    assert_eq!(*cmd_meta.lock().unwrap(), vec![(0, 1, true)]);
+    assert!(meta_outcome.task_results[0].outputs[0].truncated);
 }

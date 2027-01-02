@@ -1,11 +1,13 @@
 mod js_validation;
 mod static_formats;
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use staged_core::{Access, CancelToken, StaticRules};
 
@@ -22,17 +24,29 @@ use self::static_formats::{
     parse_manifest_for_migration, parse_package_manifest, parse_stdin,
 };
 
+#[derive(Debug, Default)]
+struct RuleFilterState {
+    evaluated: AtomicBool,
+    matched_only: Mutex<HashSet<usize>>,
+    matched_skip: Mutex<HashSet<usize>>,
+}
+
 /// Rule filter parsed from `--only` and `--skip`, supporting brace-aware comma lists and
 /// scope-qualified selectors (`<dir>: <rule>`).
 #[derive(Debug, Clone, Default)]
 pub struct RuleFilter {
     only: Vec<String>,
     skip: Vec<String>,
+    state: Arc<RuleFilterState>,
 }
 
 impl RuleFilter {
     pub fn new(only: Vec<String>, skip: Vec<String>) -> Self {
-        Self { only, skip }
+        Self {
+            only,
+            skip,
+            state: Arc::new(RuleFilterState::default()),
+        }
     }
 
     /// Parse repeatable CLI filter arguments into rule selectors, splitting on commas only
@@ -54,23 +68,72 @@ impl RuleFilter {
     /// Whether a rule `rule_name` belonging to optional repo-relative `scope_dir` (e.g.
     /// `Some("packages/web")` or `None` for the root/explicit config) should run.
     pub fn matches(&self, scope_dir: Option<&str>, rule_name: &str) -> bool {
-        if !self.only.is_empty()
-            && !self
-                .only
-                .iter()
-                .any(|selector| selector_matches(scope_dir, rule_name, selector))
-        {
-            return false;
+        self.state.evaluated.store(true, Ordering::Release);
+        let mut only_hit = self.only.is_empty();
+        if !self.only.is_empty() {
+            let mut matched = self
+                .state
+                .matched_only
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, selector) in self.only.iter().enumerate() {
+                if selector_matches(scope_dir, rule_name, selector) {
+                    matched.insert(idx);
+                    only_hit = true;
+                }
+            }
         }
-        if !self.skip.is_empty()
-            && self
-                .skip
-                .iter()
-                .any(|selector| selector_matches(scope_dir, rule_name, selector))
-        {
-            return false;
+        let mut skip_hit = false;
+        if !self.skip.is_empty() {
+            let mut matched = self
+                .state
+                .matched_skip
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, selector) in self.skip.iter().enumerate() {
+                if selector_matches(scope_dir, rule_name, selector) {
+                    matched.insert(idx);
+                    skip_hit = true;
+                }
+            }
         }
-        true
+        only_hit && !skip_hit
+    }
+
+    /// Emit warnings for any `--only` or `--skip` selectors that did not match any configured rule
+    /// once rules have been inspected.
+    pub fn warn_unmatched(&self, warnings: &WarningSink) {
+        if !self.state.evaluated.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.only.is_empty() {
+            let matched = self
+                .state
+                .matched_only
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, selector) in self.only.iter().enumerate() {
+                if !matched.contains(&idx) {
+                    warnings.emit(format_args!(
+                        "⚠ `--only` selector `{selector}` did not match any configured rule."
+                    ));
+                }
+            }
+        }
+        if !self.skip.is_empty() {
+            let matched = self
+                .state
+                .matched_skip
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, selector) in self.skip.iter().enumerate() {
+                if !matched.contains(&idx) {
+                    warnings.emit(format_args!(
+                        "⚠ `--skip` selector `{selector}` did not match any configured rule."
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -568,13 +631,15 @@ impl From<LoadedJsConfig> for LoadedConfig {
     }
 }
 
-/// Like Node.js, this replaces what is not UTF-8.
+/// Like Node.js, this replaces invalid UTF-8 sequences and strips a leading UTF-8 BOM so
+/// Windows-authored JSON, YAML, and TOML config files parse cleanly.
 pub(super) fn read(path: &Path) -> Result<String, ConfigError> {
     let bytes = fs::read(path).map_err(|error| ConfigError::Io {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
 }
 
 pub fn is_manifest(name: impl AsRef<OsStr>) -> bool {

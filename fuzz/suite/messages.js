@@ -5,8 +5,8 @@ const NO_STASH = (reason) =>
 	`Skipping backup because \`${reason}\` was used. This might result in data loss.`;
 
 const MEANINGS = [
-	[/no staged files found/, () => 'could not find any staged files.'],
-	[/no staged files match/, () => 'could not find any staged files matching configured tasks.'],
+	[/no (?:staged|changed|tracked) files found/, () => 'could not find any staged files.'],
+	[/no (?:staged|changed|tracked) files match/, () => 'could not find any staged files matching configured tasks.'],
 	[/no staged configuration found/, () => 'could not find any valid configuration.'],
 	[/not inside a git working tree/, () => 'Current directory is not a git directory!'],
 	[/Skipping backup because `(--[\w-]+)`/, (flag) =>

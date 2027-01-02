@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,6 +39,7 @@ fn unique_stop_token(body: &str) -> String {
 pub struct GithubReporter {
     pub(super) options: ReporterOptions,
     buffered: Mutex<Vec<BufferedOutput>>,
+    cancelled_tasks: Mutex<HashSet<usize>>,
 }
 
 impl GithubReporter {
@@ -45,6 +47,7 @@ impl GithubReporter {
         Self {
             options,
             buffered: Mutex::new(Vec::new()),
+            cancelled_tasks: Mutex::new(HashSet::new()),
         }
     }
 
@@ -53,7 +56,11 @@ impl GithubReporter {
             .buffered
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        flush_github_buffered(&mut buffered);
+        let cancelled = self
+            .cancelled_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        flush_github_buffered(&mut buffered, &cancelled);
     }
 }
 
@@ -101,11 +108,15 @@ pub fn emit_failed_on_changes(modified_files: &[String], check_mode: bool) {
     }
 }
 
-fn flush_github_buffered(buffered: &mut Vec<BufferedOutput>) {
+fn flush_github_buffered(buffered: &mut Vec<BufferedOutput>, cancelled_tasks: &HashSet<usize>) {
     for entry in buffered.drain(..) {
         let failed = entry.exit_code != Some(0);
+        let cancelled_sibling =
+            entry.exit_code.is_none() && cancelled_tasks.contains(&entry.task_index);
         let ms = entry.duration.as_millis();
-        let group_title = if failed {
+        let group_title = if cancelled_sibling {
+            format!("✖ `{}` (cancelled, {ms}ms)", entry.command)
+        } else if failed {
             if let Some(code) = entry.exit_code {
                 format!("✖ `{}` (exit code {code}, {ms}ms)", entry.command)
             } else {
@@ -128,7 +139,7 @@ fn flush_github_buffered(buffered: &mut Vec<BufferedOutput>) {
         emit_quoted_block(&combined);
         say_out!("::endgroup::");
 
-        if failed {
+        if failed && !cancelled_sibling {
             let summary = summarize_failure(&entry);
             emit_error(&format!("staged: {}", entry.command), &summary);
         }
@@ -169,27 +180,49 @@ impl EventSink for GithubReporter {
         match event {
             Event::NoStagedFiles => {
                 if show_info {
-                    say_out!("staged: no staged files found.");
+                    let kind = self.options.selection.adjective();
+                    say_out!("staged: no {kind} files found.");
                 }
             }
             Event::NoMatchingTasks => {
                 if show_info {
-                    say_out!("staged: no staged files match any configured task.");
+                    let kind = self.options.selection.adjective();
+                    say_out!("staged: no {kind} files match any configured task.");
                 }
             }
-            Event::InterruptedRunRestored { files } => {
+            Event::InterruptedRunRestored { files, .. } => {
                 emit_warning(&format!(
                     "An earlier run did not finish. Restored the unstaged changes it had hidden: {}",
                     shorten(files)
                 ));
             }
-            Event::InterruptedRunFound { backup } => {
-                emit_warning(&format!(
+            Event::InterruptedRunFound { backup, .. } => {
+                let mut msg = format!(
                     "An earlier run did not finish. Its backup is preserved in {}.",
                     backup.run_dir.display()
-                ));
+                );
+                if !backup.files.is_empty() {
+                    let _ = write!(msg, "\nChanged files: {}", shorten(&backup.files));
+                }
+                if let Some(diff_cmd) = backup.diff_command() {
+                    let _ = write!(msg, "\nSee the changes: {diff_cmd}");
+                }
+                if !backup.untracked_files.is_empty()
+                    && let Some(vault_dir) = &backup.vault_dir
+                {
+                    let _ = write!(
+                        msg,
+                        "\nUntracked files: {} (saved in {})",
+                        shorten(&backup.untracked_files),
+                        vault_dir.display()
+                    );
+                }
+                if let Some(delete_cmd) = backup.delete_ref_command() {
+                    let _ = write!(msg, "\nDelete the backup: {delete_cmd}");
+                }
+                emit_warning(&msg);
             }
-            Event::CacheUnavailable { reason } => {
+            Event::CacheUnavailable { reason, .. } => {
                 if show_info {
                     emit_warning(&format!("`--cache` is off for this run because {reason}."));
                 }
@@ -210,6 +243,7 @@ impl EventSink for GithubReporter {
                 }
             }
             Event::CommandFinished {
+                task_index,
                 command,
                 exit_code,
                 stdout,
@@ -223,6 +257,7 @@ impl EventSink for GithubReporter {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(BufferedOutput {
+                            task_index,
                             command: command.to_owned(),
                             exit_code,
                             duration,
@@ -238,38 +273,61 @@ impl EventSink for GithubReporter {
                 );
             }
             Event::TaskFinished {
+                task_index,
                 label,
                 success,
+                cancelled,
                 duration,
                 ..
             } => {
+                if cancelled {
+                    self.cancelled_tasks
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(task_index);
+                }
                 if show_info {
                     let ms = duration.as_millis();
                     let label = sanitize_single_line(label);
                     if success {
                         say_out!("✓ {label} ({ms}ms)");
+                    } else if cancelled {
+                        say_out!("✖ {label} cancelled ({ms}ms)");
                     } else {
                         say_out!("✖ {label} failed ({ms}ms)");
                     }
                 }
             }
-            Event::ResolverFailed { error } => {
+            Event::ResolverFailed { error, .. } => {
                 let msg = match error {
                     ResolveError::Custom(message) => message.clone(),
                     other => other.to_string(),
                 };
                 emit_error("staged", &msg);
             }
-            Event::MergeConflict { recovery } => {
-                emit_error(
-                    "staged",
-                    &format!(
-                        "Merge conflict restoring unstaged changes for: {}",
-                        recovery.conflicted_files.join(", ")
-                    ),
+            Event::MergeConflict { recovery, .. } => {
+                let mut msg = format!(
+                    "Merge conflict restoring unstaged changes for: {}",
+                    recovery.conflicted_files.join(", ")
                 );
+                if let Some(ref patch) = recovery.patch_path {
+                    let _ = write!(msg, "\nRecovery patch: {}", patch.display());
+                }
+                if let Some(ref backup) = recovery.backup {
+                    if let Some(ref backup_ref) = backup.backup_ref {
+                        let _ = write!(msg, "\nBackup ref: {}", backup_ref.name);
+                    }
+                    if let Some(apply_cmd) = recovery.stash_apply_command() {
+                        let _ = write!(msg, "\nRestore command: {apply_cmd}");
+                    }
+                    if let Some(delete_cmd) = recovery.delete_ref_command() {
+                        let _ = write!(msg, "\nDelete backup ref: {delete_cmd}");
+                    }
+                    let _ = write!(msg, "\nBackup dir: {}", backup.dir.display());
+                }
+                emit_error("staged", &msg);
             }
-            Event::RollbackStarted { reason } => {
+            Event::RollbackStarted { reason, .. } => {
                 if show_info {
                     let why = match reason {
                         RollbackReason::TaskFailed => "task failure",
@@ -282,7 +340,9 @@ impl EventSink for GithubReporter {
                     say_out!("↩ Rolling back working tree and index ({why})...");
                 }
             }
-            Event::RollbackFinished { preserved_recovery } => {
+            Event::RollbackFinished {
+                preserved_recovery, ..
+            } => {
                 if show_info {
                     if preserved_recovery {
                         say_out!(
@@ -365,6 +425,20 @@ pub fn print_plan(
             sanitize_single_line(&task.label),
             task.files.len()
         );
+        if !task.waits_for.is_empty() {
+            let deps: Vec<&str> = task
+                .waits_for
+                .iter()
+                .filter_map(|&idx| plan.tasks.get(idx).map(|dep| dep.label.as_str()))
+                .collect();
+            if !deps.is_empty() {
+                let _ = writeln!(
+                    body,
+                    "    waits for: {}",
+                    sanitize_single_line(&deps.join(", "))
+                );
+            }
+        }
         let files_display = if verbose {
             task.files.join(", ")
         } else {
@@ -433,17 +507,35 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Strip ANSI CSI escape sequences so command diagnostics remain clean in GitHub annotations.
+/// Strip ANSI CSI (`\x1b[...`) and OSC (`\x1b]...\x07` / `\x1b]...\x1b\\`) escape sequences so
+/// command diagnostics remain clean in GitHub annotations.
 pub(super) fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for next in chars.by_ref() {
-                if ('@'..='~').contains(&next) {
-                    break;
+        if ch == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
                 }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => out.push(ch),
             }
         } else {
             out.push(ch);
@@ -464,5 +556,9 @@ mod tests {
             "packages/a%2Cb%3Ac%25d%0A"
         );
         assert_eq!(strip_ansi("\x1b[31merror\x1b[0m: bad"), "error: bad");
+        assert_eq!(
+            strip_ansi("\x1b]8;;https://example.com\x07link\x1b]8;;\x07 \x1b]0;title\x1b\\ok"),
+            "link ok"
+        );
     }
 }

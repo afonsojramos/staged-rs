@@ -145,6 +145,7 @@ impl SelectionKind {
 }
 
 pub(super) struct BufferedOutput {
+    pub task_index: usize,
     pub command: String,
     pub exit_code: Option<i32>,
     pub duration: Duration,
@@ -172,6 +173,7 @@ impl ColorMode {
 #[derive(Debug, Clone, Copy)]
 pub struct ReporterOptions {
     pub format: OutputFormat,
+    pub selection: SelectionKind,
     pub verbose: bool,
     pub quiet: bool,
     pub debug: bool,
@@ -243,6 +245,20 @@ impl Reporter {
             Self::Json(reporter) => {
                 reporter.print_run(outcome, selection, diff_base);
             }
+        }
+    }
+
+    pub fn emit_error(&self, mode: &str, message: &str) {
+        match self {
+            Self::Text(_) => say!("staged: {message}"),
+            Self::Github(_) => github::emit_error("staged", message),
+            Self::Json(reporter) => reporter.print_error(mode, message),
+        }
+    }
+
+    pub fn emit_cancelled(&self, mode: &str) {
+        if let Self::Json(reporter) = self {
+            reporter.print_cancelled(mode);
         }
     }
 
@@ -818,28 +834,32 @@ impl EventSink for TerminalReporter {
             Event::RepoInspected {
                 staged_count,
                 partial_count,
+                ..
             } => {
                 if show_info && (verbose || debug) {
+                    let kind = self.options.selection.adjective();
                     self.with_output(|| {
                         say!(
-                            "{pfx}staged: found {staged_count} staged file(s) ({partial_count} partially staged)"
+                            "{pfx}staged: found {staged_count} {kind} file(s) ({partial_count} partially staged)"
                         );
                     });
                 }
             }
             Event::NoStagedFiles => {
                 if show_info {
-                    self.with_output(|| say!("{pfx}staged: no staged files found."));
+                    let kind = self.options.selection.adjective();
+                    self.with_output(|| say!("{pfx}staged: no {kind} files found."));
                 }
             }
             Event::NoMatchingTasks => {
                 if show_info {
+                    let kind = self.options.selection.adjective();
                     self.with_output(|| {
-                        say!("{pfx}staged: no staged files match any configured task.");
+                        say!("{pfx}staged: no {kind} files match any configured task.");
                     });
                 }
             }
-            Event::InterruptedRunRestored { files } => {
+            Event::InterruptedRunRestored { files, .. } => {
                 let mark = style("↩", "33", c);
                 self.with_output(|| {
                     say!(
@@ -848,7 +868,7 @@ impl EventSink for TerminalReporter {
                     );
                 });
             }
-            Event::InterruptedRunFound { backup } => {
+            Event::InterruptedRunFound { backup, .. } => {
                 let mark = style("⚠", "33", c);
                 self.with_output(|| {
                     if backup.files.is_empty() && backup.untracked_files.is_empty() {
@@ -898,7 +918,7 @@ impl EventSink for TerminalReporter {
                     }
                 });
             }
-            Event::CacheUnavailable { reason } => {
+            Event::CacheUnavailable { reason, .. } => {
                 if show_info {
                     let mark = style("⚠", "33", c);
                     self.with_output(|| {
@@ -923,12 +943,12 @@ impl EventSink for TerminalReporter {
                     self.with_output(|| say!("{pfx}{mark} {label} {note}"));
                 }
             }
-            Event::BackupCreated { backup_ref } => {
+            Event::BackupCreated { backup_ref, .. } => {
                 if show_info && (verbose || debug) {
                     self.with_output(|| say!("{pfx}staged: backup pinned at {backup_ref}"));
                 }
             }
-            Event::UnstagedHidden { file_count } => {
+            Event::UnstagedHidden { file_count, .. } => {
                 if show_info && (debug || (verbose && file_count > 0)) {
                     self.with_output(|| {
                         say!("{pfx}staged: hid unstaged changes for {file_count} file(s)");
@@ -939,6 +959,7 @@ impl EventSink for TerminalReporter {
                 task_index,
                 label,
                 file_count,
+                ..
             } => {
                 if debug {
                     self.with_output(|| {
@@ -952,6 +973,7 @@ impl EventSink for TerminalReporter {
                 task_index,
                 label,
                 file_count,
+                ..
             } => {
                 if show_info {
                     let mark = style("▶", "36", c);
@@ -982,6 +1004,7 @@ impl EventSink for TerminalReporter {
                 }
             }
             Event::CommandFinished {
+                task_index,
                 command,
                 exit_code,
                 stdout,
@@ -1027,6 +1050,7 @@ impl EventSink for TerminalReporter {
                             // Buffer command bodies while parallel tasks run so output blocks do
                             // not interleave with progress lines; flushed cleanly on completion.
                             state.buffered.push(BufferedOutput {
+                                task_index,
                                 command: command.to_owned(),
                                 exit_code,
                                 duration,
@@ -1053,7 +1077,9 @@ impl EventSink for TerminalReporter {
                 task_index,
                 label,
                 success,
+                cancelled,
                 duration,
+                ..
             } => {
                 if let Some(progress) = &self.progress {
                     progress.task_finished(task_index);
@@ -1065,6 +1091,10 @@ impl EventSink for TerminalReporter {
                             let mark = style("✓", "32", c);
                             let time = style(&format!("({ms}ms)"), "2", c);
                             say!("{pfx}{mark} {label} {time}");
+                        } else if cancelled {
+                            let mark = style("✖", "33", c);
+                            let time = style(&format!("({ms}ms)"), "2", c);
+                            say!("{pfx}{mark} {label} cancelled {time}");
                         } else {
                             let mark = style("✖", "31", c);
                             let time = style(&format!("({ms}ms)"), "2", c);
@@ -1073,21 +1103,21 @@ impl EventSink for TerminalReporter {
                     });
                 }
             }
-            Event::ResolverFailed { error } => {
+            Event::ResolverFailed { error, .. } => {
                 let mark = style("✖", "31", c);
                 self.with_output(|| match error {
                     ResolveError::Custom(message) => say!("{pfx}{mark} {message}"),
                     error => say!("{pfx}{mark} {error}"),
                 });
             }
-            Event::ApplyingChanges { targeted_count } => {
+            Event::ApplyingChanges { targeted_count, .. } => {
                 if show_info && (verbose || debug) {
                     self.with_output(|| {
                         say!("{pfx}staged: applying modifications across {targeted_count} file(s)");
                     });
                 }
             }
-            Event::MergeConflict { recovery } => {
+            Event::MergeConflict { recovery, .. } => {
                 let mark = style("✖", "31", c);
                 self.with_output(|| {
                     say!(
@@ -1097,7 +1127,7 @@ impl EventSink for TerminalReporter {
                     print_recovery(recovery);
                 });
             }
-            Event::RollbackStarted { reason } => {
+            Event::RollbackStarted { reason, .. } => {
                 if let Some(progress) = &self.progress {
                     progress.stop();
                 }
@@ -1116,7 +1146,9 @@ impl EventSink for TerminalReporter {
                     });
                 }
             }
-            Event::RollbackFinished { preserved_recovery } => {
+            Event::RollbackFinished {
+                preserved_recovery, ..
+            } => {
                 if show_info {
                     let mark = style("↩", "33", c);
                     self.with_output(|| {
@@ -1130,7 +1162,9 @@ impl EventSink for TerminalReporter {
                     });
                 }
             }
-            Event::Completed { status, duration } => {
+            Event::Completed {
+                status, duration, ..
+            } => {
                 drop(state);
                 if let Some(progress) = &self.progress {
                     progress.stop();
@@ -1301,6 +1335,7 @@ mod tests {
     fn live_progress_gating_respects_tty_ci_term_and_flags() {
         let base = ReporterOptions {
             format: OutputFormat::Text,
+            selection: SelectionKind::Staged,
             verbose: false,
             quiet: false,
             debug: false,

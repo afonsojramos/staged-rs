@@ -9,17 +9,27 @@ use crate::git::inspect::StagedFile;
 use crate::glob::{GlobError, GlobPattern};
 use crate::inputs::Inputs;
 
+/// Error returned by [`CommandResolver`] or pattern compilation.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ResolveError {
+    /// A glob pattern failed to compile.
+    #[non_exhaustive]
     InvalidGlob {
+        /// The invalid pattern text.
         pattern: String,
+        /// Detailed glob compilation error.
         source: GlobError,
     },
+    /// An entry in [`Inputs`] was invalid or ambiguous.
+    #[non_exhaustive]
     InvalidInput {
+        /// The invalid input entry text.
         pattern: String,
+        /// Explanation of why the entry is invalid.
         reason: String,
     },
+    /// Host-defined resolution failure message.
     Custom(String),
     /// Files with unstaged changes, which nobody else has a copy of.
     ChangedEdits(String),
@@ -54,10 +64,14 @@ impl std::error::Error for ResolveError {
 }
 
 /// Input handed to a [`CommandResolver`] after staged files are discovered.
+#[derive(Debug)]
 #[non_exhaustive]
 pub struct ResolveContext<'a> {
+    /// Absolute path to the Git repository root.
     pub repo_root: &'a Path,
+    /// Working directory where patterns and relative paths are anchored.
     pub cwd: &'a Path,
+    /// Files selected for this run (staged, `--all`, or `--diff`).
     pub staged_files: &'a [StagedFile],
     /// Command-line budget the engine chunks appended file arguments to. A host that generates
     /// commands with file names already interpolated (lint-staged function tasks) uses it to
@@ -153,6 +167,15 @@ impl FilePatterns {
 
     /// Files that match any of the globs, except those that match a glob after a leading `!`.
     /// With only such exceptions, every other file matches.
+    ///
+    /// ```
+    /// use staged_core::FilePatterns;
+    ///
+    /// let compiled = FilePatterns::list(["*.ts", "!*.gen.ts"]).compile()?;
+    /// assert!(compiled.matches("src/app.ts"));
+    /// assert!(!compiled.matches("src/types.gen.ts"));
+    /// # Ok::<(), staged_core::ResolveError>(())
+    /// ```
     pub fn list<S: Into<String>>(patterns: impl IntoIterator<Item = S>) -> Self {
         let mut list = Self::default();
         for pattern in patterns {
@@ -188,11 +211,22 @@ impl FilePatterns {
         &self.exclude
     }
 
+    /// Compile all inclusion and exclusion globs into a reusable matcher.
     pub fn compile(&self) -> Result<CompiledPatterns, ResolveError> {
-        let compile = |patterns: &[String]| {
+        let compile = |patterns: &[String], reject_leading_negation: bool| {
             patterns
                 .iter()
                 .map(|pattern| {
+                    if reject_leading_negation
+                        && pattern.starts_with('!')
+                        && !pattern.starts_with("!(")
+                    {
+                        let raw = format!("!{pattern}");
+                        return Err(ResolveError::InvalidGlob {
+                            pattern: raw.clone(),
+                            source: GlobError::InvalidNegation(raw),
+                        });
+                    }
                     let glob = GlobPattern::compile(pattern).map_err(|source| {
                         ResolveError::InvalidGlob {
                             pattern: pattern.clone(),
@@ -204,8 +238,8 @@ impl FilePatterns {
                 .collect::<Result<Vec<_>, ResolveError>>()
         };
         Ok(CompiledPatterns {
-            include: compile(&self.include)?,
-            exclude: compile(&self.exclude)?,
+            include: compile(&self.include, false)?,
+            exclude: compile(&self.exclude, true)?,
         })
     }
 }
@@ -231,6 +265,16 @@ impl CompiledPatterns {
     }
 }
 
+/// Specification of an external command executed as part of a task step.
+///
+/// ```
+/// use staged_core::CommandSpec;
+///
+/// let spec = CommandSpec::parse_command_string("oxlint --fix").unwrap();
+/// assert_eq!(spec.program, "oxlint");
+/// assert_eq!(spec.args, ["--fix"]);
+/// assert!(spec.append_files);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CommandSpec {
@@ -248,6 +292,7 @@ pub struct CommandSpec {
 }
 
 impl CommandSpec {
+    /// Create a command from an explicit program name/path and fixed arguments.
     pub fn new(program: impl Into<String>, args: Vec<String>) -> Self {
         let program = program.into();
         let title = if args.is_empty() {
@@ -309,12 +354,14 @@ impl CommandSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CallbackResult {
+    /// `true` if the callback succeeded, `false` if it failed.
     pub success: bool,
     /// Output to report for the step, like a command's captured output.
     pub output: String,
 }
 
 impl CallbackResult {
+    /// Create a callback result with explicit `success` and captured `output`.
     pub fn new(success: bool, output: impl Into<String>) -> Self {
         Self {
             success,
@@ -322,10 +369,12 @@ impl CallbackResult {
         }
     }
 
+    /// Create a successful callback result with captured `output`.
     pub fn ok(output: impl Into<String>) -> Self {
         Self::new(true, output)
     }
 
+    /// Create a failed callback result with captured diagnostic `output`.
     pub fn failed(output: impl Into<String>) -> Self {
         Self::new(false, output)
     }
@@ -354,9 +403,14 @@ where
 #[derive(Clone)]
 #[non_exhaustive]
 pub enum TaskAction {
+    /// Spawn an external command described by [`CommandSpec`].
     Command(CommandSpec),
+    /// Run an in-process host [`TaskCallback`].
+    #[non_exhaustive]
     Callback {
+        /// Display title reported in lifecycle events.
         title: String,
+        /// Host callback invoked with formatted matched file paths and a [`CancelToken`].
         callback: Arc<dyn TaskCallback>,
         /// Optional working directory for formatting `--relative` file paths passed to the
         /// callback (defaults to `RunOptions::cwd`).
@@ -365,10 +419,12 @@ pub enum TaskAction {
 }
 
 impl TaskAction {
+    /// Wrap a [`CommandSpec`] as a [`TaskAction::Command`].
     pub fn command(spec: CommandSpec) -> Self {
         Self::Command(spec)
     }
 
+    /// Wrap an in-process [`TaskCallback`] as a [`TaskAction::Callback`].
     pub fn callback(title: impl Into<String>, callback: Arc<dyn TaskCallback>) -> Self {
         Self::Callback {
             title: title.into(),
@@ -377,6 +433,8 @@ impl TaskAction {
         }
     }
 
+    /// Wrap an in-process [`TaskCallback`] with an explicit working directory for `--relative`
+    /// file path formatting.
     pub fn callback_in(
         title: impl Into<String>,
         cwd: impl Into<PathBuf>,
@@ -389,6 +447,7 @@ impl TaskAction {
         }
     }
 
+    /// Display title of this command or callback.
     pub fn title(&self) -> &str {
         match self {
             Self::Command(spec) => &spec.title,
@@ -420,6 +479,7 @@ impl From<CommandSpec> for TaskAction {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ResolvedTask {
+    /// Display name (or glob key for `lint-staged` rules) of the task.
     pub label: String,
     /// Steps run in order. The actions inside one step run in parallel, like a nested array in a
     /// lint-staged config: `["a", ["b", "c"], "d"]` is three steps, the second with two actions.
@@ -511,6 +571,7 @@ pub trait CommandResolver: Send + Sync {
     /// rollback or lock release (even on early exits, errors, panics, or [`crate::plan()`]).
     fn started(&self, _repo_root: &Path, _cancel: &CancelToken) {}
 
+    /// Map the selected files in `ctx` into tasks to execute in declaration order.
     fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError>;
 
     /// Called whenever [`Self::started`] ran, before the run keeps or undoes changes and before
@@ -533,6 +594,14 @@ pub trait CommandResolver: Send + Sync {
 pub struct FnResolver<F> {
     resolve: F,
     pure: bool,
+}
+
+impl<F> fmt::Debug for FnResolver<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FnResolver")
+            .field("pure", &self.pure)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<F> FnResolver<F> {
@@ -572,7 +641,9 @@ where
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct StaticRule {
+    /// Display label (rule name or glob key).
     pub label: String,
+    /// Glob patterns selecting files for this rule.
     pub files: FilePatterns,
     /// Steps run in order; the commands inside one step run in parallel.
     pub steps: Vec<Vec<CommandSpec>>,
@@ -617,24 +688,28 @@ impl StaticRule {
         }
     }
 
+    /// Override the display label of this rule.
     #[must_use]
     pub fn with_label(mut self, label: impl Into<String>) -> Self {
         self.label = label.into();
         self
     }
 
+    /// Replace the file selection patterns of this rule.
     #[must_use]
     pub fn with_files(mut self, files: FilePatterns) -> Self {
         self.files = files;
         self
     }
 
+    /// Declare whether this rule reads or writes its matched files.
     #[must_use]
     pub fn with_access(mut self, access: Access) -> Self {
         self.access = Some(access);
         self
     }
 
+    /// Set the `inputs` globs used for content-addressed skipping on read-only rules.
     #[must_use]
     pub fn with_inputs(mut self, inputs: Vec<String>) -> Self {
         self.inputs = inputs;
@@ -668,10 +743,12 @@ impl StaticRule {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct StaticRules {
+    /// Ordered list of rules evaluated against selected files.
     pub rules: Vec<StaticRule>,
 }
 
 impl StaticRules {
+    /// Create a [`StaticRules`] resolver from an ordered list of [`StaticRule`] definitions.
     pub fn new(rules: Vec<StaticRule>) -> Self {
         Self { rules }
     }

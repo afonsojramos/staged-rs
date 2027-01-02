@@ -33,7 +33,7 @@ impl TaskChanges {
     }
 
     /// Combine a filtered `unstaged` list with any index changes, without duplicates.
-    pub fn paths_with_unstaged(&self, unstaged: &[String]) -> Vec<String> {
+    pub(crate) fn paths_with_unstaged(&self, unstaged: &[String]) -> Vec<String> {
         let unstaged_set: HashSet<&String> = unstaged.iter().collect();
         let staged = self
             .index
@@ -43,7 +43,7 @@ impl TaskChanges {
     }
 
     /// Every tracked file that is not as it was.
-    pub fn files(&self) -> Vec<String> {
+    pub(crate) fn files(&self) -> Vec<String> {
         [self.unstaged.as_slice(), &self.self_staged].concat()
     }
 }
@@ -324,6 +324,14 @@ impl GitSession {
                     .flatten()
             })
         };
+        let mut non_utf8 = HashMap::new();
+        for raw_path in &self.snapshot.status.ignored_non_utf8_unstaged {
+            let fp = raw_repo_path(&self.snapshot.repo_root, raw_path)
+                .and_then(|abs| file_fingerprint(&abs));
+            non_utf8.insert(raw_path.clone(), fp);
+        }
+        self.baseline.non_utf8_fingerprints = non_utf8;
+
         let before = self.worktree_changes()?;
         let mut map = HashMap::with_capacity(before.len());
         let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
@@ -431,9 +439,11 @@ impl GitSession {
             .any(|path| !hidden.contains(path.as_str()));
         if has_unhidden_edits
             && let Some(backup) = self.backup()
-            && let Ok(changed_since_backup) = changed_files(
+            && let Ok(changed_since_backup) = changed_files_filtered(
                 &self.git.with_index(&backup.backup_index),
                 &["-c", "core.hooksPath=/dev/null"],
+                &self.snapshot.repo_root,
+                &self.baseline.non_utf8_fingerprints,
             )
         {
             for path in changed_since_backup {
@@ -625,7 +635,12 @@ impl GitSession {
     fn worktree_changes(&self) -> Result<Vec<String>, GitError> {
         let mut changes = Vec::new();
         let compared = self.edit_index(&self.git, |git| {
-            changes = changed_files(git, &[])?;
+            changes = changed_files_filtered(
+                git,
+                &[],
+                &self.snapshot.repo_root,
+                &self.baseline.non_utf8_fingerprints,
+            )?;
             Ok(())
         });
         if self.discarded_index().is_none() {
@@ -637,7 +652,12 @@ impl GitSession {
             Some(backup) if backup.base_index.exists() => {
                 // No hook of the user has to know about this copy.
                 let no_hooks = ["-c", "core.hooksPath=/dev/null"];
-                changed_files(&self.git.with_index(&backup.base_index), &no_hooks)
+                changed_files_filtered(
+                    &self.git.with_index(&backup.base_index),
+                    &no_hooks,
+                    &self.snapshot.repo_root,
+                    &self.baseline.non_utf8_fingerprints,
+                )
             }
             _ => Ok(Vec::new()),
         }
@@ -810,8 +830,15 @@ impl GitSession {
     }
 }
 
-/// Tracked files on disk that differ from the index of `git`.
-fn changed_files(git: &Git, options: &[&str]) -> Result<Vec<String>, GitError> {
+/// Tracked files on disk that differ from the index of `git`, ignoring pre-existing untouched
+/// unrelated non-UTF-8 unstaged paths while still returning [`GitError::InvalidUtf8`] if a task
+/// created or mutated any non-UTF-8 path.
+fn changed_files_filtered(
+    git: &Git,
+    options: &[&str],
+    repo_root: &Path,
+    ignored_non_utf8: &HashMap<Vec<u8>, Option<Fingerprint>>,
+) -> Result<Vec<String>, GitError> {
     let diff = [
         "diff",
         "--name-only",
@@ -820,10 +847,36 @@ fn changed_files(git: &Git, options: &[&str]) -> Result<Vec<String>, GitError> {
         "--ignore-submodules=all",
     ];
     let raw = git.run(&[options, &diff].concat())?;
-    raw.split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8(s.to_vec()).map_err(GitError::from))
-        .collect()
+    let mut out = Vec::new();
+    for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        match String::from_utf8(entry.to_vec()) {
+            Ok(path) => out.push(path),
+            Err(err) => {
+                if let Some(expected_fp) = ignored_non_utf8.get(entry) {
+                    let current_fp =
+                        raw_repo_path(repo_root, entry).and_then(|abs| file_fingerprint(&abs));
+                    if &current_fp == expected_fp {
+                        continue;
+                    }
+                }
+                return Err(err.into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
+fn raw_repo_path(repo_root: &Path, raw_rel: &[u8]) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    Some(repo_root.join(OsStr::from_bytes(raw_rel)))
+}
+
+#[cfg(not(unix))]
+fn raw_repo_path(_repo_root: &Path, _raw_rel: &[u8]) -> Option<PathBuf> {
+    None
 }
 
 /// Deterministic streaming fingerprint (`(len, sha256, executable)`) of a file or symlink

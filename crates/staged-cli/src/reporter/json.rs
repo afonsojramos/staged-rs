@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde::Serialize;
 use staged_core::{
@@ -15,6 +15,7 @@ const SCHEMA_VERSION: u32 = 1;
 struct JsonEvents {
     extra_warnings: Vec<String>,
     interrupted_backups: Vec<JsonInterruptedBackup>,
+    recovery: Option<JsonRecovery>,
     resolver_error: Option<String>,
     run_duration: Option<Duration>,
 }
@@ -23,7 +24,6 @@ struct JsonEvents {
 /// payload to stdout on completion.
 pub struct JsonReporter {
     warnings: Arc<WarningSink>,
-    started_at: Instant,
     events: Mutex<JsonEvents>,
 }
 
@@ -31,7 +31,6 @@ impl JsonReporter {
     pub fn new(warnings: Arc<WarningSink>) -> Self {
         Self {
             warnings,
-            started_at: Instant::now(),
             events: Mutex::new(JsonEvents::default()),
         }
     }
@@ -49,15 +48,15 @@ impl JsonReporter {
         let mut warnings = self.warnings.snapshot();
         warnings.extend(events.extra_warnings.iter().cloned());
 
-        let duration = events
-            .run_duration
-            .unwrap_or_else(|| self.started_at.elapsed());
+        let duration = events.run_duration.unwrap_or(outcome.duration);
         let tasks = outcome
             .task_results
             .iter()
             .map(|task| JsonTaskResult {
                 task_index: task.task_index,
                 label: task.label.clone(),
+                access: access_str(task.access),
+                files: task.files.clone(),
                 success: task.success,
                 cancelled: task.cancelled,
                 cached: task.cached,
@@ -70,6 +69,7 @@ impl JsonReporter {
                         command: cmd.command.clone(),
                         exit_code: cmd.exit_code,
                         duration_ms: duration_ms(cmd.duration),
+                        truncated: cmd.truncated,
                         stdout: String::from_utf8_lossy(&cmd.stdout).into_owned(),
                         stderr: String::from_utf8_lossy(&cmd.stderr).into_owned(),
                     })
@@ -87,11 +87,44 @@ impl JsonReporter {
             modified_files: outcome.modified_files.clone(),
             warnings,
             tasks,
-            recovery: outcome.recovery.as_ref().map(JsonRecovery::from),
+            recovery: outcome
+                .recovery
+                .as_ref()
+                .map(JsonRecovery::from)
+                .or_else(|| events.recovery.clone()),
             interrupted_backups: events.interrupted_backups.clone(),
             error: events.resolver_error.clone(),
         };
         emit_json(&payload);
+    }
+
+    pub fn print_error(&self, mode: &str, error: &str) {
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut warnings = self.warnings.snapshot();
+        warnings.extend(events.extra_warnings.iter().cloned());
+        let payload = JsonErrorReport {
+            schema_version: SCHEMA_VERSION,
+            mode,
+            status: "error",
+            error,
+            warnings: &warnings,
+            recovery: events.recovery.as_ref(),
+            interrupted_backups: &events.interrupted_backups,
+        };
+        emit_json(&payload);
+    }
+
+    pub fn print_cancelled(&self, mode: &str) {
+        let events = self
+            .events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut warnings = self.warnings.snapshot();
+        warnings.extend(events.extra_warnings.iter().cloned());
+        print_cancelled(mode, &warnings);
     }
 
     pub fn print_plan(
@@ -108,7 +141,7 @@ impl JsonReporter {
             selection: selection.as_str(),
             diff_base: diff_base.map(str::to_owned),
             repo_root: plan.repo_root.display().to_string(),
-            staged_files: plan
+            files: plan
                 .staged_files
                 .iter()
                 .map(|file| file.repo_path.clone())
@@ -132,11 +165,7 @@ impl JsonReporter {
                     JsonPlannedTask {
                         task_index: task.task_index,
                         label: task.label.clone(),
-                        access: match task.access {
-                            Access::Writes => "fix",
-                            Access::Reads => "check",
-                            _ => "unknown",
-                        },
+                        access: access_str(task.access),
                         files: task.files.clone(),
                         commands: task.commands.clone(),
                         waits_for: task.waits_for.clone(),
@@ -157,7 +186,7 @@ impl EventSink for JsonReporter {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match event {
-            Event::CacheUnavailable { reason } => {
+            Event::CacheUnavailable { reason, .. } => {
                 events
                     .extra_warnings
                     .push(format!("`--cache` is off for this run because {reason}."));
@@ -167,18 +196,21 @@ impl EventSink for JsonReporter {
                     .extra_warnings
                     .push(format!("{label} is never skipped: in `inputs`, {reason}."));
             }
-            Event::InterruptedRunRestored { files } => {
+            Event::InterruptedRunRestored { files, .. } => {
                 events.extra_warnings.push(format!(
                     "An earlier run did not finish. Restored the unstaged changes it had hidden: {}",
                     files.join(", ")
                 ));
             }
-            Event::InterruptedRunFound { backup } => {
+            Event::InterruptedRunFound { backup, .. } => {
                 events
                     .interrupted_backups
                     .push(JsonInterruptedBackup::from(backup));
             }
-            Event::ResolverFailed { error } => {
+            Event::MergeConflict { recovery, .. } => {
+                events.recovery = Some(JsonRecovery::from(recovery));
+            }
+            Event::ResolverFailed { error, .. } => {
                 events.resolver_error = Some(match error {
                     ResolveError::Custom(message) => message.clone(),
                     other => other.to_string(),
@@ -199,6 +231,8 @@ pub fn print_error(mode: &str, error: &str, warnings: &[String]) {
         status: "error",
         error,
         warnings,
+        recovery: None,
+        interrupted_backups: &[],
     };
     emit_json(&payload);
 }
@@ -223,7 +257,13 @@ pub fn print_cancelled(mode: &str, warnings: &[String]) {
     emit_json(&payload);
 }
 
-pub fn print_init<T: Serialize>(dry_run: bool, path: &str, source: &str, config: &T) {
+pub fn print_init<T: Serialize>(
+    dry_run: bool,
+    path: &str,
+    source: &str,
+    config: &T,
+    warnings: &[String],
+) {
     let payload = JsonInitReport {
         schema_version: SCHEMA_VERSION,
         mode: "init",
@@ -232,6 +272,7 @@ pub fn print_init<T: Serialize>(dry_run: bool, path: &str, source: &str, config:
         path,
         source,
         config,
+        warnings,
     };
     emit_json(&payload);
 }
@@ -244,6 +285,14 @@ fn emit_json<T: Serialize>(value: &T) {
 
 fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn access_str(access: Access) -> &'static str {
+    match access {
+        Access::Writes => "fix",
+        Access::Reads => "check",
+        _ => "unknown",
+    }
 }
 
 fn status_str(status: RunStatus) -> &'static str {
@@ -286,6 +335,8 @@ struct JsonRunReport {
 struct JsonTaskResult {
     task_index: usize,
     label: String,
+    access: &'static str,
+    files: Vec<String>,
     success: bool,
     cancelled: bool,
     cached: bool,
@@ -300,11 +351,12 @@ struct JsonCommandOutput {
     command: String,
     exit_code: Option<i32>,
     duration_ms: u64,
+    truncated: bool,
     stdout: String,
     stderr: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonRecovery {
     conflicted_files: Vec<String>,
@@ -365,7 +417,7 @@ struct JsonPlanReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     diff_base: Option<String>,
     repo_root: String,
-    staged_files: Vec<String>,
+    files: Vec<String>,
     impure_config: bool,
     impure_configs: Vec<String>,
     cache_unavailable: Option<String>,
@@ -395,6 +447,10 @@ struct JsonErrorReport<'a> {
     status: &'static str,
     error: &'a str,
     warnings: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<&'a JsonRecovery>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    interrupted_backups: &'a [JsonInterruptedBackup],
 }
 
 #[derive(Serialize)]
@@ -425,4 +481,6 @@ struct JsonInitReport<'a, T: Serialize> {
     path: &'a str,
     source: &'a str,
     config: &'a T,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    warnings: &'a [String],
 }

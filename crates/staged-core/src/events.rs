@@ -5,13 +5,19 @@ use crate::RunStatus;
 use crate::git::settle::{BackupRef, RecoveryInfo};
 use crate::resolver::ResolveError;
 
+/// Why the engine is rolling back the working tree and index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RollbackReason {
+    /// A task command or callback failed (or failed to spawn).
     TaskFailed,
+    /// Tasks modified tracked files (or staged changes under `--check`).
     FailedOnChanges,
+    /// Restoring hidden unstaged edits conflicted with task modifications.
     MergeConflict,
+    /// The run was cancelled via [`crate::CancelToken`].
     Cancelled,
+    /// An impure [`crate::CommandResolver`] returned an error.
     ResolveFailed,
 }
 
@@ -54,110 +60,208 @@ impl InterruptedBackup {
     }
 }
 
-/// Lifecycle events. New variants may be added in minor releases, so hosts should ignore the
-/// ones they do not handle.
+/// Lifecycle events emitted during [`crate::run()`].
+///
+/// Both the enum and every struct variant are `#[non_exhaustive]`, so hosts should include `..`
+/// when destructuring variants and a wildcard arm for future events.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Event<'a> {
+    /// Git status inspection finished.
+    #[non_exhaustive]
     RepoInspected {
+        /// Number of files selected for matching.
         staged_count: usize,
+        /// Number of partially staged files with unstaged working-tree edits.
         partial_count: usize,
     },
+    /// No files were selected for the run.
     NoStagedFiles,
+    /// Selected files did not match any configured task.
     NoMatchingTasks,
     /// An earlier run was killed before it could restore the working tree, or its rollback failed.
     /// The unstaged edits it had hidden are now back.
+    #[non_exhaustive]
     InterruptedRunRestored {
+        /// Repo-relative paths whose hidden edits were automatically restored.
         files: &'a [String],
     },
     /// An earlier run was killed, or its rollback failed, and its backup has edits that are not on
     /// disk. The files changed since, so only the user can tell which version counts.
+    #[non_exhaustive]
     InterruptedRunFound {
+        /// Details and recovery commands for the preserved backup.
         backup: &'a InterruptedBackup,
     },
     /// `RunOptions::cache` has no effect on this run.
+    #[non_exhaustive]
     CacheUnavailable {
+        /// Human-readable reason whole-repository caching is disabled for this run.
         reason: &'a str,
     },
     /// The task declares inputs, but it can never be skipped.
+    #[non_exhaustive]
     InputsUnusable {
+        /// Zero-based index of the task in declaration order.
         task_index: usize,
+        /// Display label of the task.
         label: &'a str,
+        /// Human-readable explanation of why `inputs` cannot be digested.
         reason: &'a str,
     },
     /// The task was skipped because it already passed in exactly this state.
+    #[non_exhaustive]
     TaskCached {
+        /// Zero-based index of the task in declaration order.
         task_index: usize,
+        /// Display label of the task.
         label: &'a str,
+        /// Number of files matched by the task.
         file_count: usize,
     },
+    /// Backup commit was pinned at a private ref under `refs/staged-backup/`.
+    #[non_exhaustive]
     BackupCreated {
+        /// Full Git ref name (for example `"refs/staged-backup/0123456789abcdef"`).
         backup_ref: &'a str,
     },
+    /// Unstaged tracked and/or untracked edits were hidden before running tasks.
+    #[non_exhaustive]
     UnstagedHidden {
+        /// Total count of hidden tracked and untracked files.
         file_count: usize,
     },
+    /// A task was queued for scheduling.
+    #[non_exhaustive]
     TaskQueued {
+        /// Zero-based index of the task in declaration order.
         task_index: usize,
+        /// Display label of the task.
         label: &'a str,
+        /// Number of files matched by the task.
         file_count: usize,
     },
+    /// A worker started executing the task.
+    #[non_exhaustive]
     TaskStarted {
+        /// Zero-based index of the task in declaration order.
         task_index: usize,
+        /// Display label of the task.
         label: &'a str,
+        /// Number of files matched by the task.
         file_count: usize,
     },
+    /// A command invocation (or argument chunk) started.
+    #[non_exhaustive]
     CommandStarted {
+        /// Zero-based index of the owning task.
         task_index: usize,
+        /// Display title of the command or callback.
         command: &'a str,
+        /// Zero-based index of this argument chunk.
         chunk_index: usize,
+        /// Total number of argument chunks for this command.
         chunk_total: usize,
     },
+    /// A command invocation (or callback) finished or was terminated.
+    #[non_exhaustive]
     CommandFinished {
+        /// Zero-based index of the owning task.
         task_index: usize,
+        /// Display title of the command or callback.
         command: &'a str,
+        /// Zero-based index of this argument chunk.
+        chunk_index: usize,
+        /// Total number of argument chunks for this command.
+        chunk_total: usize,
+        /// Process exit code, or `None` if terminated by a signal / cancellation.
         exit_code: Option<i32>,
+        /// Captured standard output bytes (bounded to 16 MiB per stream).
         stdout: &'a [u8],
+        /// Captured standard error bytes (bounded to 16 MiB per stream).
         stderr: &'a [u8],
+        /// `true` when `stdout` or `stderr` exceeded the capture limit and was truncated.
+        truncated: bool,
+        /// Elapsed execution time of this invocation.
         duration: Duration,
     },
     /// A command could not be started, for example because the program does not exist.
+    #[non_exhaustive]
     CommandSpawnFailed {
+        /// Zero-based index of the owning task.
         task_index: usize,
+        /// Display title of the command.
         command: &'a str,
+        /// Zero-based index of the chunk that failed to spawn.
+        chunk_index: usize,
+        /// Total number of argument chunks for this command.
+        chunk_total: usize,
+        /// Underlying OS spawn error.
         error: &'a std::io::Error,
     },
     /// A command or callback was skipped because an earlier step failed or the run was cancelled.
+    #[non_exhaustive]
     CommandSkipped {
+        /// Zero-based index of the owning task.
         task_index: usize,
+        /// Display title of the command or callback.
         command: &'a str,
+        /// Zero-based index of the skipped chunk.
+        chunk_index: usize,
+        /// Total number of argument chunks for this command.
+        chunk_total: usize,
     },
+    /// A task finished executing all its steps (or stopped early due to failure/cancellation).
+    #[non_exhaustive]
     TaskFinished {
+        /// Zero-based index of the task in declaration order.
         task_index: usize,
+        /// Display label of the task.
         label: &'a str,
+        /// `true` if every step in the task succeeded.
         success: bool,
+        /// `true` if the task stopped because of cancellation or fail-fast abort.
+        cancelled: bool,
+        /// Elapsed wall-clock duration of the task.
         duration: Duration,
     },
     /// Code of a resolver failed when no task ran any more. The run fails as with a failed task.
+    #[non_exhaustive]
     ResolverFailed {
+        /// Error returned by [`crate::CommandResolver::finished`].
         error: &'a ResolveError,
     },
+    /// Staging task modifications and merging hidden edits back.
+    #[non_exhaustive]
     ApplyingChanges {
+        /// Number of unique repo-relative files matched by executed tasks.
         targeted_count: usize,
     },
     /// Hidden edits overlap what the tasks changed. Emitted whenever a conflict produces recovery
     /// information, whether or not the run also failed for another reason or rolls back afterward.
+    #[non_exhaustive]
     MergeConflict {
+        /// Patch path, backup location, and conflicted file list.
         recovery: &'a RecoveryInfo,
     },
+    /// Working tree and index rollback is starting.
+    #[non_exhaustive]
     RollbackStarted {
+        /// Reason the rollback was triggered.
         reason: RollbackReason,
     },
+    /// Working tree and index rollback completed.
+    #[non_exhaustive]
     RollbackFinished {
+        /// `true` when a recovery patch or preserved backup was left on disk for the user.
         preserved_recovery: bool,
     },
+    /// The run finished with a final [`RunStatus`].
+    #[non_exhaustive]
     Completed {
+        /// Final status of the run.
         status: RunStatus,
+        /// Total wall-clock duration of the run.
         duration: Duration,
     },
 }
@@ -165,6 +269,7 @@ pub enum Event<'a> {
 /// Structured lifecycle sink so callers (the standalone CLI or another host) own all
 /// formatting, logging, and snapshot output without hardcoded stdout in `staged-core`.
 pub trait EventSink: Send + Sync {
+    /// Handle one lifecycle event emitted synchronously by the engine.
     fn on_event(&self, event: Event<'_>);
 }
 

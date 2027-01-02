@@ -30,7 +30,7 @@ pub(crate) struct Shield {
 }
 
 impl Shield {
-    pub fn raise(cancel: &CancelToken) -> Arc<Self> {
+    pub(crate) fn raise(cancel: &CancelToken) -> Arc<Self> {
         Self::with_patience(cancel, PATIENCE)
     }
 
@@ -44,7 +44,7 @@ impl Shield {
         })
     }
 
-    pub fn output(&self, mut command: Command, stdin: Option<&[u8]>) -> io::Result<Output> {
+    pub(crate) fn output(&self, mut command: Command, stdin: Option<&[u8]>) -> io::Result<Output> {
         let tree = ProcessTree::spawn_shielded(&mut command)?;
         let started = Instant::now();
         match tree.collect_output(stdin, None, |_| {

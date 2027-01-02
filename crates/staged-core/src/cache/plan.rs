@@ -80,7 +80,7 @@ pub(crate) struct CachePlan {
 }
 
 impl CachePlan {
-    pub fn new(
+    pub(crate) fn new(
         options: &RunOptions,
         env: CacheEnv<'_>,
         tasks: &[ResolvedTask],
@@ -254,7 +254,7 @@ impl CachePlan {
     /// Always starts with an empty snapshot rather than reusing a planning-phase snapshot so
     /// edits made during `BackupCreated` / `UnstagedHidden` callbacks or concurrent saves cannot
     /// poison the starting digest of a task execution.
-    pub fn inputs_cache<'a>(
+    pub(crate) fn inputs_cache<'a>(
         &'a self,
         options: &'a RunOptions,
         session: &'a GitSession,
@@ -302,7 +302,7 @@ impl CachePlan {
 
     /// Remember the tasks with inputs that passed, and forget those that failed. Call it before a
     /// rollback, which hides what the tasks changed.
-    pub fn record_inputs(
+    pub(crate) fn record_inputs(
         &mut self,
         options: &RunOptions,
         session: &GitSession,
@@ -318,11 +318,14 @@ impl CachePlan {
         self.store.update(passed, &results.failed);
     }
 
-    pub fn all_cached(&self) -> bool {
+    pub(crate) fn all_cached(&self) -> bool {
         self.cached.iter().all(|&hit| hit)
     }
 
-    pub fn report_all_cached(tasks: &[ResolvedTask], sink: &dyn EventSink) -> Vec<TaskResult> {
+    pub(crate) fn report_all_cached(
+        tasks: &[ResolvedTask],
+        sink: &dyn EventSink,
+    ) -> Vec<TaskResult> {
         tasks
             .iter()
             .enumerate()
@@ -340,7 +343,12 @@ impl CachePlan {
     /// Remember the tasks that passed in the state of the whole repository, unless anything changed
     /// since it was captured: then they saw content that the digests do not describe. Forget the
     /// tasks that failed.
-    pub fn record(&mut self, options: &RunOptions, session: &GitSession, results: &[TaskResult]) {
+    pub(crate) fn record(
+        &mut self,
+        options: &RunOptions,
+        session: &GitSession,
+        results: &[TaskResult],
+    ) {
         // Without its index the run is over, and nothing it saw will be committed.
         if session.discarded_index().is_some() {
             return;

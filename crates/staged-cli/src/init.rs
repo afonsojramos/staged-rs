@@ -246,6 +246,15 @@ pub fn run(
         return ExitCode::from(1);
     }
 
+    // `.stagedrc.json` has higher discovery precedence than `staged.json` in `CANDIDATE_FILES`.
+    // Warn when `--force` writes `staged.json` beside it so the user knows why `staged.json`
+    // would be shadowed until `.stagedrc.json` is removed.
+    if !dry_run && args.force && dir.join(".stagedrc.json").is_file() {
+        warnings.emit(
+            "⚠ `.stagedrc.json` takes precedence over `staged.json` in this directory; remove `.stagedrc.json` so `staged` loads the newly generated `staged.json`.",
+        );
+    }
+
     match format {
         OutputFormat::Json => {
             // Serialize ordered rule pairs directly so declaration order is never sorted away by
@@ -255,6 +264,7 @@ pub fn run(
                 &dest.display().to_string(),
                 &plan.source,
                 &OrderedInitConfig(&plan),
+                &warnings.snapshot(),
             );
         }
         OutputFormat::Github => {
@@ -753,15 +763,20 @@ fn infer_command_pair(cmd: &CommandSpec) -> CommandPair {
                 "--fix=true",
                 "--fix-suggestions",
                 "--fix-dangerously",
-                "--fix-dry-run",
             ];
-            let has_unknown_fix = opts
-                .iter()
-                .any(|a| a.starts_with("--fix") && !fix_flags.contains(&a.as_str()));
+            let has_fix_dry_run = bin == "eslint" && opts.iter().any(|a| a == "--fix-dry-run");
+            let has_unknown_fix = opts.iter().any(|a| {
+                a.starts_with("--fix")
+                    && !fix_flags.contains(&a.as_str())
+                    && !(bin == "eslint" && a == "--fix-dry-run")
+            });
             if has_unknown_fix {
                 return CommandPair::FixOnly(title);
             }
-            if opts.iter().any(|a| fix_flags.contains(&a.as_str())) {
+            let has_mutating_fix = opts.iter().any(|a| fix_flags.contains(&a.as_str()));
+            if has_mutating_fix && has_fix_dry_run {
+                CommandPair::FixOnly(title)
+            } else if has_mutating_fix {
                 if let Some(check) = build_check_without_flags(cmd, &fix_flags) {
                     CommandPair::FixAndCheck { fix: title, check }
                 } else {
@@ -1124,36 +1139,8 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
         ));
     }
 
-    if has_oxfmt {
-        detected.push("oxfmt");
-        rules.push((
-            unique_name("format", &mut used),
-            GeneratedRule {
-                files: FilesValue::Single(
-                    "*.{js,jsx,ts,tsx,mjs,cjs,mts,cts,json,md,yaml,yml,css,html}".to_owned(),
-                ),
-                fix: Some(CommandValue::Single("oxfmt".to_owned())),
-                check: Some(CommandValue::Single("oxfmt --check".to_owned())),
-                pass_files: true,
-                inputs: None,
-            },
-        ));
-    } else if has_prettier && !has_biome {
-        detected.push("prettier");
-        rules.push((
-            unique_name("format", &mut used),
-            GeneratedRule {
-                files: FilesValue::Single(
-                    "*.{js,jsx,ts,tsx,mjs,cjs,mts,cts,json,md,yaml,yml,css,html}".to_owned(),
-                ),
-                fix: Some(CommandValue::Single("prettier --write".to_owned())),
-                check: Some(CommandValue::Single("prettier --check".to_owned())),
-                pass_files: true,
-                inputs: None,
-            },
-        ));
-    }
-
+    // Emit JS/TS linters before formatters so lint autofixes are formatted cleanly in the same
+    // pre-commit run rather than failing a subsequent `--check` format pass.
     if has_oxlint {
         detected.push("oxlint");
         rules.push((
@@ -1181,6 +1168,36 @@ fn detect_tools(dir: &Path) -> Result<InitPlan, String> {
                 files: FilesValue::Single("*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}".to_owned()),
                 fix: Some(CommandValue::Single("eslint --fix".to_owned())),
                 check: Some(CommandValue::Single("eslint".to_owned())),
+                pass_files: true,
+                inputs: None,
+            },
+        ));
+    }
+
+    if has_oxfmt {
+        detected.push("oxfmt");
+        rules.push((
+            unique_name("format", &mut used),
+            GeneratedRule {
+                files: FilesValue::Single(
+                    "*.{js,jsx,ts,tsx,mjs,cjs,mts,cts,json,md,yaml,yml,css,html}".to_owned(),
+                ),
+                fix: Some(CommandValue::Single("oxfmt".to_owned())),
+                check: Some(CommandValue::Single("oxfmt --check".to_owned())),
+                pass_files: true,
+                inputs: None,
+            },
+        ));
+    } else if has_prettier && !has_biome {
+        detected.push("prettier");
+        rules.push((
+            unique_name("format", &mut used),
+            GeneratedRule {
+                files: FilesValue::Single(
+                    "*.{js,jsx,ts,tsx,mjs,cjs,mts,cts,json,md,yaml,yml,css,html}".to_owned(),
+                ),
+                fix: Some(CommandValue::Single("prettier --write".to_owned())),
+                check: Some(CommandValue::Single("prettier --check".to_owned())),
                 pass_files: true,
                 inputs: None,
             },
@@ -2104,6 +2121,14 @@ mod tests {
         assert_eq!(
             check("eslint --fix=false"),
             CommandPair::FixOnly("eslint --fix=false".into())
+        );
+        assert_eq!(
+            check("eslint --fix-dry-run"),
+            CommandPair::CheckOnly("eslint --fix-dry-run".into())
+        );
+        assert_eq!(
+            check("eslint --fix --fix-dry-run"),
+            CommandPair::FixOnly("eslint --fix --fix-dry-run".into())
         );
         // End-of-options `--` protects positional arguments from flag rewriting.
         assert_eq!(

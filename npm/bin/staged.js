@@ -6,6 +6,7 @@
 
 const { spawn } = require('node:child_process');
 const { accessSync, closeSync, constants, existsSync, openSync, readSync } = require('node:fs');
+const os = require('node:os');
 const { dirname, join } = require('node:path');
 
 const { version, optionalDependencies } = require('../package.json');
@@ -25,21 +26,48 @@ function candidates() {
 	if (process.platform !== 'linux') {
 		return [name];
 	}
-	// Some package managers install both. The musl binary runs everywhere, but it is slower.
-	return hasGlibc() ? [name, `${name}-musl`] : [`${name}-musl`];
+	const isX64 = process.arch === 'x64';
+	const hasGlibcLoader = existsSync(
+		isX64 ? '/lib64/ld-linux-x86-64.so.2' : '/lib/ld-linux-aarch64.so.1',
+	);
+	// Without the standard FHS dynamic linker (Alpine, NixOS without nix-ld, static distroless),
+	// the glibc binary cannot execute at all.
+	if (!hasGlibcLoader) {
+		return [`${name}-musl`];
+	}
+	const version = readRuntimeGlibcVersion();
+	if (version) {
+		const [major, minor] = version;
+		// The glibc binaries are built on manylinux_2_28 and require glibc >= 2.28.
+		return major > 2 || (major === 2 && minor >= 28)
+			? [name, `${name}-musl`]
+			: [`${name}-musl`];
+	}
+	const hasMuslLoader = existsSync(`/lib/ld-musl-${isX64 ? 'x86_64' : 'aarch64'}.so.1`);
+	return hasMuslLoader ? [`${name}-musl`, name] : [name, `${name}-musl`];
 }
 
-function hasGlibc() {
-	const isX64 = process.arch === 'x64';
-	if (!existsSync(isX64 ? '/lib64/ld-linux-x86-64.so.2' : '/lib/ld-linux-aarch64.so.1')) {
-		return false;
+function parseGlibcVersion(raw) {
+	if (typeof raw !== 'string') {
+		return null;
 	}
-	if (!existsSync(`/lib/ld-musl-${isX64 ? 'x86_64' : 'aarch64'}.so.1`)) {
-		return true;
+	const match = /^(\d+)\.(\d+)/.exec(raw.trim());
+	if (!match) {
+		return null;
 	}
-	// A system can have both, or imitate glibc. This report takes a few milliseconds.
-	process.report.excludeNetwork = true;
-	return Boolean(process.report.getReport().header.glibcVersionRuntime);
+	return [Number(match[1]), Number(match[2])];
+}
+
+function readRuntimeGlibcVersion() {
+	try {
+		if (!process.report || typeof process.report.getReport !== 'function') {
+			return null;
+		}
+		process.report.excludeNetwork = true;
+		return parseGlibcVersion(process.report.getReport()?.header?.glibcVersionRuntime);
+	} catch {
+		return null;
+	}
 }
 
 /** The path of the binary in a package. Throws when it cannot run. */
@@ -109,7 +137,13 @@ if (!isWindows && process.execve) {
 
 const child = spawn(binary, args, { stdio: 'inherit' });
 child.on('error', (error) => fail(error.message));
-child.on('exit', (code) => process.exit(code ?? 1));
+child.on('exit', (code, signal) => {
+	if (code !== null) {
+		process.exit(code);
+	}
+	const signalNumber = signal && os.constants.signals[signal];
+	process.exit(signalNumber ? 128 + signalNumber : 1);
+});
 // `staged` still has to put the files in order after a signal, and Git must not go on before that.
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
 	process.on(signal, () => {

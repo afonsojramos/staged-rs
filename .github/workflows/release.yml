@@ -224,10 +224,11 @@ jobs:
 
   publish:
     name: Publish to crates.io
-    needs: prepare
+    needs: [prepare, npm-build]
     if: >-
       !cancelled() &&
       needs.prepare.result == 'success' &&
+      (needs.npm-build.result == 'success' || needs.npm-build.result == 'skipped') &&
       needs.prepare.outputs.do_crates == 'true'
     runs-on: ubuntu-latest
     permissions:

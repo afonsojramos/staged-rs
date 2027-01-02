@@ -28,7 +28,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { DIST, TARGETS, VERSION, binaryName, build } from './build.mjs';
 
 const [binary, manager = 'npm'] = process.argv.slice(2);
-const isMusl = process.platform === 'linux' && !process.report.getReport().header.glibcVersionRuntime;
+const isMusl =
+	process.platform === 'linux' && !process.report?.getReport?.()?.header?.glibcVersionRuntime;
 const isWindows = process.platform === 'win32';
 const system = isWindows ? 'windows' : process.platform;
 const machine = `${system}-${process.arch}${isMusl ? '-musl' : ''}`;
@@ -226,6 +227,9 @@ try {
 	if (manager === 'npm') {
 		const installed = readdirSync(join(cwd, 'node_modules')).filter((name) => !name.startsWith('.'));
 		assert.deepEqual(installed, ['staged-rs', `staged-rs-${machine}`]);
+		const bundledSchema = readFileSync(join(cwd, 'node_modules', 'staged-rs', 'schema.json'), 'utf8');
+		const rootSchema = readFileSync(join(import.meta.dirname, '..', 'schema.json'), 'utf8');
+		assert.equal(bundledSchema, rootSchema, 'bundled schema.json must match root schema.json');
 		await manage('npx', ['staged-rs', '--version'], cwd);
 	}
 	const version = execFileSync(process.execPath, [LAUNCHER, '--version'], { cwd, encoding: 'utf8' });

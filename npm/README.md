@@ -18,12 +18,13 @@ Generate `staged.json` from an existing `lint-staged` config or detected project
 npx staged-rs init
 ```
 
-Or create `staged.json` directly:
+Or create `staged.json` directly (editor schema is bundled at `node_modules/staged-rs/schema.json`):
 
 ```json
 {
-	"format": { "files": "*.{ts,tsx,json,md}", "fix": "oxfmt", "check": "oxfmt --check" },
-	"lint": { "files": "*.{ts,tsx}", "fix": "oxlint --fix", "check": "oxlint" }
+	"$schema": "./node_modules/staged-rs/schema.json",
+	"lint": { "files": "*.{ts,tsx}", "fix": "oxlint --fix", "check": "oxlint" },
+	"format": { "files": "*.{ts,tsx,json,md}", "fix": "oxfmt", "check": "oxfmt --check" }
 }
 ```
 

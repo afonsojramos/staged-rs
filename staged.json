@@ -1,0 +1,13 @@
+{
+  "$schema": "./schema.json",
+  "rustfmt": {
+    "files": "*.rs",
+    "check": "cargo fmt --all -- --check",
+    "passFiles": false
+  },
+  "clippy": {
+    "files": "*.rs",
+    "check": "cargo clippy --workspace --all-targets -- -D warnings",
+    "passFiles": false
+  }
+}

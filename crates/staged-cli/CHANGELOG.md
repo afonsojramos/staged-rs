@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.5.1](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.5.0...staged-cli-v0.5.1) (2026-12-30)
+
+
+### Features
+
+* **cli:** expand staged init polyglot tools, fix skips fuzzer flake, and refresh npm README ([#45](https://github.com/afonsojramos/staged-rs/issues/45)) ([7607c50](https://github.com/afonsojramos/staged-rs/commit/7607c502fc91d2c9039a11b68194495931f60253))
+
+
+### Dependencies
+
+* The following workspace dependencies were updated
+  * dependencies
+    * staged-core bumped from 0.5.0 to 0.5.1
+
 ## [0.5.0](https://github.com/afonsojramos/staged-rs/compare/staged-cli-v0.4.0...staged-cli-v0.5.0) (2026-12-29)
 
 

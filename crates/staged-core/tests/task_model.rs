@@ -3074,3 +3074,66 @@ fn in_flight_guard_double_panic_child() {
         "expected sink panic to unwind cleanly without aborting"
     );
 }
+
+#[test]
+fn cancelled_prepare_run_and_plan_return_cancelled_instead_of_error() {
+    struct TrackingResolver(Arc<Mutex<Vec<bool>>>);
+    impl CommandResolver for TrackingResolver {
+        fn resolve(&self, _ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            Ok(Vec::new())
+        }
+        fn finished(&self, succeeded: bool) -> Result<(), ResolveError> {
+            self.0.lock().unwrap().push(succeeded);
+            Ok(())
+        }
+    }
+
+    // 1. Pre-cancelled `run()` in a directory where `resolve_repo_paths` fails returns
+    //    `RunStatus::Cancelled` (and emits `Event::Completed { status: Cancelled }`), not `Err`.
+    let not_a_repo = std::env::temp_dir().join(format!("staged-not-repo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&not_a_repo);
+    fs::create_dir_all(&not_a_repo).unwrap();
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let completed = Mutex::new(Vec::<RunStatus>::new());
+    let sink = |event: Event<'_>| {
+        if let Event::Completed { status, .. } = event {
+            completed.lock().unwrap().push(status);
+        }
+    };
+    let outcome = staged_core::run(
+        &RunOptions::new(&not_a_repo),
+        &StaticRules::new(Vec::new()),
+        &sink,
+        &cancel,
+    )
+    .expect("cancelled prepare_run should return Ok(Cancelled)");
+    assert_eq!(outcome.status, RunStatus::Cancelled);
+    assert_eq!(*completed.lock().unwrap(), vec![RunStatus::Cancelled]);
+
+    let plan = staged_core::plan(
+        &RunOptions::new(&not_a_repo),
+        &StaticRules::new(Vec::new()),
+        &cancel,
+    )
+    .expect("cancelled plan prepare_run should return Ok(cancelled)");
+    assert!(plan.cancelled);
+    let _ = fs::remove_dir_all(&not_a_repo);
+
+    // 2. Cancelled `run()` when `inspect_repo` fails (e.g. invalid diff range) still returns
+    //    `RunStatus::Cancelled` and shuts down the resolver cleanly.
+    let repo = Repo::new("cancelled-inspect");
+    let finished = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let outcome = staged_core::run(
+        &repo
+            .options()
+            .with_selection(staged_core::FileSelection::diff("nonexistent..range")),
+        &TrackingResolver(Arc::clone(&finished)),
+        &NoopEventSink,
+        &cancel,
+    )
+    .expect("cancelled inspect_repo should return Ok(Cancelled)");
+    assert_eq!(outcome.status, RunStatus::Cancelled);
+    assert_eq!(*finished.lock().unwrap(), vec![false]);
+}

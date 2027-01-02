@@ -1361,9 +1361,12 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","check":[["","lint"]]}}"#,
         r#"{"lint":{"files":"*","check":"lint","inputs":["*","!(a|b)"," !","!\uFEFF","!!(a|b)"]}}"#,
         r#"{"files":{"files":"*.ts","fix":"fmt"},"fix":{"files":"*.rs","fix":"rustfmt"}}"#,
+        r#"{"./$id.tsx":"echo ok","[$]route.tsx":"echo ok"}"#,
     ];
     let invalid_cases = [
         r#"{"$schema":"https://example.net/s.json"}"#,
+        r#"{"$extends":"./base.json","*.ts":"echo ok"}"#,
+        r#"{"$options":{"concurrency":4},"*.ts":"echo ok"}"#,
         r#"{"files":"*.ts","fix":"fmt"}"#,
         r#"{"lint":{"files":"*","fix":"fmt","inputs":["*"]}}"#,
         r#"{"lint":{"files":"*","fix":null,"check":null}}"#,
@@ -4726,4 +4729,169 @@ fn codex_r1_cli_regressions() {
         String::from_utf8_lossy(&quieted.stderr)
     );
     let _ = fs::remove_dir_all(&quiet_repo);
+}
+
+#[test]
+fn pre_1_0_gap_fixes_reserved_dollar_keys_versioned_schema_diff_base_init_and_json_cancel() {
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    // 1. Reserved `$`-prefixed top-level keys are rejected across JSON, TOML, YAML, and JS.
+    let repo = temp_repo("gap-reserved-dollar");
+    fs::write(repo.join("a.ts"), "export const a = 1;\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+
+    let configs: &[(&str, &str)] = &[
+        (
+            "bad.json",
+            r#"{ "$extends": "./base.json", "*.ts": "true" }"#,
+        ),
+        ("bad.toml", "\"$options\" = \"true\"\n\"*.ts\" = \"true\"\n"),
+        ("bad.yaml", "$extends: ./base.yaml\n\"*.ts\": \"true\"\n"),
+        (
+            "bad.mjs",
+            "export default { $extends: './base.mjs', '*.ts': 'true' };\n",
+        ),
+    ];
+    for (name, body) in configs {
+        let path = repo.join(name);
+        fs::write(&path, body).unwrap();
+        let out = Command::new(bin)
+            .current_dir(&repo)
+            .args(["--config", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "expected {name} to fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("reserved") && stderr.contains("$schema"),
+            "expected reserved-key error for {name}, got:\n{stderr}"
+        );
+    }
+
+    // Dynamic JS config (Node.js bridge) also rejects reserved `$`-prefixed keys.
+    if Command::new("node").arg("--version").output().is_ok() {
+        let dyn_path = repo.join("bad-dynamic.mjs");
+        fs::write(
+            &dyn_path,
+            "export default { $options: { concurrency: 2 }, '*.ts': (files) => `true ${files.join(' ')}` };\n",
+        )
+        .unwrap();
+        let out = Command::new(bin)
+            .current_dir(&repo)
+            .args(["--config", dyn_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("reserved") && stderr.contains("$schema"),
+            "expected reserved-key error from Node bridge, got:\n{stderr}"
+        );
+    }
+
+    // 2. `staged init` emits a release-tag-pinned `$schema` URL matching CARGO_PKG_VERSION.
+    let init_repo = temp_repo("gap-versioned-schema");
+    fs::write(init_repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let init_out = Command::new(bin)
+        .current_dir(&init_repo)
+        .args(["init", "--dry-run", "--from-tools", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_json: serde_json::Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    let expected_schema = format!(
+        "https://raw.githubusercontent.com/afonsojramos/staged-rs/staged-cli-v{}/schema.json",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(init_json["config"]["$schema"], expected_schema);
+
+    // 3. `staged --diff-base init` fails with exit 2 instead of treating `init` as a Git ref,
+    //    while `staged --diff-base=init` still targets a literal ref named `init`.
+    run_git(&repo, &["commit", "-m", "initial"]);
+    let db_init = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--diff-base", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        db_init.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&db_init.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&db_init.stderr)
+            .contains("flag `--diff-base` cannot be used with `staged init`")
+    );
+
+    let db_init_json = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--diff-base", "init", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(db_init_json.status.code(), Some(2));
+    assert_eq!(db_init_json.stderr, b"");
+    let db_json: serde_json::Value = serde_json::from_slice(&db_init_json.stdout).unwrap();
+    assert_eq!(db_json["mode"], "init");
+    assert_eq!(db_json["status"], "error");
+
+    let db_eq_init = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--diff-base=init"])
+        .output()
+        .unwrap();
+    let db_eq_stderr = String::from_utf8_lossy(&db_eq_init.stderr);
+    assert_eq!(db_eq_init.status.code(), Some(1), "stderr: {db_eq_stderr}");
+    assert!(
+        db_eq_stderr.contains("diff base `init` does not resolve to a commit"),
+        "expected diff-base ref resolution error for `--diff-base=init`, got:\n{db_eq_stderr}"
+    );
+
+    // 4. Monomorphic `--format json` cancellation shape on `mode: "run"` (Ctrl+C during stdin wait).
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        let mut child = Command::new(bin)
+            .current_dir(&repo)
+            .args(["--config", "-", "--all", "--format", "json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin_guard = child.stdin.take().unwrap();
+        std::thread::sleep(Duration::from_millis(120));
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        unsafe {
+            libc::kill(pid, libc::SIGINT);
+        }
+        drop(stdin_guard);
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(130),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stderr, b"");
+        let cancel_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(cancel_json["schemaVersion"], 1);
+        assert_eq!(cancel_json["mode"], "run");
+        assert_eq!(cancel_json["status"], "cancelled");
+        assert_eq!(cancel_json["selection"], "all");
+        assert!(cancel_json["durationMs"].is_u64());
+        assert!(cancel_json["modifiedFiles"].is_array());
+        assert!(cancel_json["tasks"].is_array());
+        assert!(cancel_json["warnings"].is_array());
+    }
+
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&init_repo);
 }

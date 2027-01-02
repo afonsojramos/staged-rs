@@ -5,7 +5,7 @@ use staged_core::{Access, CommandSpec, FilePatterns, StaticRule, StaticRules};
 
 use super::{
     ConfigError, GIT_ADD_WARNING, LoadOptions, MigrationRule, RULE_WITHOUT_NAME, SCHEMA_KEY,
-    StaticConfig, fix_braces, select_named_rule,
+    StaticConfig, fix_braces, reserved_top_level_key_error, select_named_rule,
 };
 use crate::js_text;
 
@@ -190,6 +190,13 @@ pub(crate) fn validate_raw_js_config(
             RawJsEntry::Ignored => continue,
             RawJsEntry::Named { key, .. } | RawJsEntry::Value { key, .. } if key == SCHEMA_KEY => {
                 continue;
+            }
+            RawJsEntry::Named { key, .. } | RawJsEntry::Value { key, .. }
+                if key.starts_with('$') =>
+            {
+                return Err(fail(
+                    reserved_top_level_key_error(&key).expect("checked leading `$`"),
+                ));
             }
             RawJsEntry::Named { key, rule: named } => {
                 if named.has_task {

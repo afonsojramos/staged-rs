@@ -376,14 +376,92 @@ struct Negated {
     no_verbose: bool,
 }
 
+/// Flags whose next argument token is always a flag value (not a subcommand or another flag).
+fn takes_separate_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-c" | "--config"
+            | "--cwd"
+            | "--repo-root"
+            | "-p"
+            | "--concurrent"
+            | "--concurrency"
+            | "--diff"
+            | "--diff-filter"
+            | "--only"
+            | "--skip"
+            | "--format"
+            | "--max-arg-length"
+            | "--dir"
+    )
+}
+
+/// Normalize raw argv before clap parsing so `--diff-base init` never greedily swallows the
+/// `init` subcommand as a Git ref (pass `--diff-base=init` to target a branch literally named
+/// `init`).
+fn parse_cli_from<I, T>(raw_args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let raw: Vec<std::ffi::OsString> = raw_args.into_iter().map(Into::into).collect();
+    let mut normalized = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    let mut after_double_dash = false;
+    let mut expect_value = false;
+    while i < raw.len() {
+        let arg = &raw[i];
+        if i == 0 {
+            normalized.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if after_double_dash {
+            normalized.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if expect_value {
+            expect_value = false;
+            normalized.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            normalized.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--diff-base" && raw.get(i + 1).is_some_and(|next| next == "init") {
+            normalized.push(std::ffi::OsString::from("--diff-base="));
+            i += 1;
+            continue;
+        }
+        if let Some(s) = arg.to_str()
+            && takes_separate_value(s)
+        {
+            expect_value = true;
+        }
+        normalized.push(arg.clone());
+        i += 1;
+    }
+    Cli::try_parse_from(normalized)
+}
+
 /// Inspect raw CLI arguments before clap exits on a parse error so `--format json` invocations
 /// still emit a structured JSON error report on stdout with empty stderr.
 fn raw_args_request_json() -> (bool, &'static str) {
     let mut format_is_json = false;
     let mut mode = "run";
     let mut args = std::env::args_os().skip(1).peekable();
+    let mut expect_value = false;
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
+        if expect_value {
+            expect_value = false;
+            continue;
+        }
         if s == "--" {
             break;
         }
@@ -395,10 +473,13 @@ fn raw_args_request_json() -> (bool, &'static str) {
             mode = "dry-run";
         } else if let Some(val) = s.strip_prefix("--format=") {
             format_is_json = val.eq_ignore_ascii_case("json");
-        } else if s == "--format"
-            && let Some(next) = args.peek()
-        {
-            format_is_json = next.to_string_lossy().eq_ignore_ascii_case("json");
+        } else if s == "--format" {
+            if let Some(next) = args.peek() {
+                format_is_json = next.to_string_lossy().eq_ignore_ascii_case("json");
+            }
+            expect_value = true;
+        } else if takes_separate_value(&s) {
+            expect_value = true;
         }
     }
     (format_is_json, mode)
@@ -500,7 +581,7 @@ impl Cli {
 }
 
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let cli = match parse_cli_from(std::env::args_os()) {
         Ok(cli) => cli,
         Err(err) => {
             if !err.use_stderr() {
@@ -548,6 +629,18 @@ fn main() -> ExitCode {
     } else {
         "run"
     };
+    let initial_selection_kind = if cli.all {
+        reporter::SelectionKind::All
+    } else if cli.diff.is_some() || cli.diff_base.is_some() {
+        reporter::SelectionKind::Diff
+    } else {
+        reporter::SelectionKind::Staged
+    };
+    let initial_diff_base = cli
+        .diff_base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let only = match RuleFilter::parse_list(&cli.only) {
         Ok(list) => list,
@@ -619,7 +712,13 @@ fn main() -> ExitCode {
             Ok(config) => config,
             Err(err) => {
                 if cancel.is_cancelled() {
-                    reporter::emit_cancelled(cli.format, mode, &warnings);
+                    reporter::emit_cancelled(
+                        cli.format,
+                        mode,
+                        initial_selection_kind,
+                        initial_diff_base,
+                        &warnings,
+                    );
                     return ExitCode::from(130);
                 }
                 reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
@@ -629,7 +728,13 @@ fn main() -> ExitCode {
         None => None,
     };
     if cancel.is_cancelled() {
-        reporter::emit_cancelled(cli.format, mode, &warnings);
+        reporter::emit_cancelled(
+            cli.format,
+            mode,
+            initial_selection_kind,
+            initial_diff_base,
+            &warnings,
+        );
         return ExitCode::from(130);
     }
     // Any other config that the user names is a program.
@@ -666,7 +771,13 @@ fn main() -> ExitCode {
                 Ok(resolved) => Some(resolved),
                 Err(err) => {
                     if cancel.is_cancelled() {
-                        reporter::emit_cancelled(cli.format, mode, &warnings);
+                        reporter::emit_cancelled(
+                            cli.format,
+                            mode,
+                            initial_selection_kind,
+                            initial_diff_base,
+                            &warnings,
+                        );
                         return ExitCode::from(130);
                     }
                     let code = if err.is_usage() { 2 } else { 1 };
@@ -873,7 +984,7 @@ fn main() -> ExitCode {
         return match staged_core::plan(&options, resolver.as_resolver(), &cancel) {
             Ok(plan) => {
                 if plan.cancelled {
-                    reporter.emit_cancelled(mode);
+                    reporter.emit_cancelled(mode, selection_kind, diff_base_ref.as_deref());
                     return ExitCode::from(130);
                 }
                 filter.warn_unmatched(&warnings);
@@ -891,6 +1002,10 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
+                if cancel.is_cancelled() {
+                    reporter.emit_cancelled(mode, selection_kind, diff_base_ref.as_deref());
+                    return ExitCode::from(130);
+                }
                 reporter.emit_error(mode, &err.to_string());
                 ExitCode::from(1)
             }
@@ -1104,8 +1219,23 @@ mod tests {
             (&["staged", "--cwd=-q", "init"], false),
         ];
         for (argv, expected_quiet) in cases {
-            let parsed = Cli::try_parse_from(*argv).unwrap();
+            let parsed = parse_cli_from(*argv).unwrap();
             assert_eq!(parsed.effective_quiet(), *expected_quiet, "argv = {argv:?}");
         }
+
+        // `--diff-base init` yields the `init` subcommand (for `incompatible_init_flag`),
+        // whereas `--diff-base=init` and `--diff-base origin/main` keep their ref values.
+        let db_init = parse_cli_from(["staged", "--diff-base", "init"]).unwrap();
+        assert!(db_init.diff_base.is_some());
+        assert!(matches!(db_init.command, Some(SubCommand::Init(_))));
+        assert_eq!(incompatible_init_flag(&db_init), Some("--diff-base"));
+
+        let db_eq_init = parse_cli_from(["staged", "--diff-base=init"]).unwrap();
+        assert_eq!(db_eq_init.diff_base.as_deref(), Some("init"));
+        assert!(db_eq_init.command.is_none());
+
+        let db_main = parse_cli_from(["staged", "--diff-base", "origin/main"]).unwrap();
+        assert_eq!(db_main.diff_base.as_deref(), Some("origin/main"));
+        assert!(db_main.command.is_none());
     }
 }

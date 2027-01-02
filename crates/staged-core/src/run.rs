@@ -173,18 +173,35 @@ fn prepare_run<'a>(
     let search_dir = options.repo_root.as_deref().unwrap_or(&options.cwd);
 
     // The lock comes first, so that nobody looks at a repository in which another run hides files.
-    let (repo_root, git_dir) = inspect::resolve_repo_paths(search_dir)?;
-    let lock = RepoLock::acquire(&git_dir)?;
+    let (repo_root, git_dir) = match inspect::resolve_repo_paths(search_dir) {
+        Ok(paths) => paths,
+        Err(_) if cancel.is_cancelled() => {
+            return Ok(PrepareOutcome::Cancelled(search_dir.to_path_buf()));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let lock = match RepoLock::acquire(&git_dir) {
+        Ok(lock) => lock,
+        Err(_) if cancel.is_cancelled() => return Ok(PrepareOutcome::Cancelled(repo_root)),
+        Err(err) => return Err(err.into()),
+    };
     if abort_if_pre_cancelled && cancel.is_cancelled() {
         return Ok(PrepareOutcome::Cancelled(repo_root));
     }
     on_locked(&lock, &repo_root, &git_dir);
     // Construct the guard before `started()` so a panic during startup or inspection still calls
     // `finished(false)` while `lock` is held.
-    let resolver_guard = ResolverGuard::new(resolver);
+    let mut resolver_guard = ResolverGuard::new(resolver);
     resolver.started(&repo_root, cancel);
 
-    let snapshot = inspect_repo(options, repo_root, git_dir, no_optional_locks)?;
+    let snapshot = match inspect_repo(options, repo_root.clone(), git_dir, no_optional_locks) {
+        Ok(snapshot) => snapshot,
+        Err(_) if cancel.is_cancelled() => {
+            resolver_guard.finish_ignored();
+            return Ok(PrepareOutcome::Cancelled(repo_root));
+        }
+        Err(err) => return Err(err.into()),
+    };
     let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
     let is_merged = snapshot.status.unmerged.is_empty();
     let nothing_staged = snapshot.status.staged.is_empty();
@@ -379,16 +396,26 @@ pub fn run(
     cancel: &CancelToken,
 ) -> Result<RunOutcome, EngineError> {
     let started = Instant::now();
-    let PrepareOutcome::Ready(prepared) = prepare_run(
+    let prepared = match prepare_run(
         options,
         resolver,
         cancel,
         false,
         false,
         |lock, repo_root, git_dir| report_interrupted_runs(lock, repo_root, git_dir, sink),
-    )?
-    else {
-        unreachable!("run() does not pre-cancel in prepare_run")
+    )? {
+        PrepareOutcome::Ready(prepared) => prepared,
+        PrepareOutcome::Cancelled(_) => {
+            let duration = started.elapsed();
+            sink.on_event(Event::Completed {
+                status: RunStatus::Cancelled,
+                duration,
+            });
+            return Ok(RunOutcome {
+                duration,
+                ..RunOutcome::new(RunStatus::Cancelled)
+            });
+        }
     };
     let PreparedRun {
         lock,
@@ -417,9 +444,41 @@ pub fn run(
     // shutting down resolver workers while `RepoLock` is still held and before `session.abandon()`
     // rolls back the working tree.
     let mut resolver_guard = resolver_guard;
-    let mut outcome = run
-        .execute(&mut session, &mut resolver_guard)
-        .map_err(|error| {
+    let mut outcome = match run.work(&mut session, &mut resolver_guard) {
+        Ok(Work {
+            stop,
+            results,
+            targeted,
+            mut plan,
+            mut inputs_results,
+        }) => {
+            let outcome = run
+                .end(
+                    &mut session,
+                    stop,
+                    &targeted,
+                    results,
+                    plan.as_mut(),
+                    &mut inputs_results,
+                )
+                .map_err(|error| {
+                    resolver_guard.finish_ignored();
+                    let rollback = session.abandon();
+                    if let Some(backup_ref) = session.take_discarded_backup_ref() {
+                        sink.on_event(Event::BackupDiscarded {
+                            backup_ref: &backup_ref,
+                        });
+                    }
+                    with_rollback(error, rollback)
+                })?;
+            if let Some(mut plan) = plan
+                && outcome.status == RunStatus::Success
+            {
+                plan.record(options, &session, &outcome.task_results);
+            }
+            outcome
+        }
+        Err(error) => {
             resolver_guard.finish_ignored();
             let rollback = session.abandon();
             if let Some(backup_ref) = session.take_discarded_backup_ref() {
@@ -427,8 +486,13 @@ pub fn run(
                     backup_ref: &backup_ref,
                 });
             }
-            with_rollback(error, rollback)
-        })?;
+            if rollback.is_ok() && cancel.is_cancelled() {
+                RunOutcome::new(RunStatus::Cancelled)
+            } else {
+                return Err(with_rollback(error, rollback));
+            }
+        }
+    };
     if let Some(backup_ref) = session.take_discarded_backup_ref() {
         sink.on_event(Event::BackupDiscarded {
             backup_ref: &backup_ref,
@@ -613,34 +677,6 @@ impl Stop {
 }
 
 impl Run<'_> {
-    fn execute(
-        &self,
-        session: &mut GitSession,
-        resolver_guard: &mut ResolverGuard<'_>,
-    ) -> Result<RunOutcome, EngineError> {
-        let Work {
-            stop,
-            results,
-            targeted,
-            mut plan,
-            mut inputs_results,
-        } = self.work(session, resolver_guard)?;
-        let outcome = self.end(
-            session,
-            stop,
-            &targeted,
-            results,
-            plan.as_mut(),
-            &mut inputs_results,
-        )?;
-        if let Some(mut plan) = plan
-            && outcome.status == RunStatus::Success
-        {
-            plan.record(self.options, session, &outcome.task_results);
-        }
-        Ok(outcome)
-    }
-
     /// Find the tasks, hide what they must not see, and run them.
     fn work(
         &self,

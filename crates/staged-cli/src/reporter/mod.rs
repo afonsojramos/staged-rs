@@ -256,9 +256,9 @@ impl Reporter {
         }
     }
 
-    pub fn emit_cancelled(&self, mode: &str) {
+    pub fn emit_cancelled(&self, mode: &str, selection: SelectionKind, diff_base: Option<&str>) {
         if let Self::Json(reporter) = self {
-            reporter.print_cancelled(mode);
+            reporter.print_cancelled(mode, selection, diff_base);
         }
     }
 
@@ -311,9 +311,15 @@ pub fn emit_error(format: OutputFormat, mode: &str, message: &str, warnings: &Wa
     }
 }
 
-pub fn emit_cancelled(format: OutputFormat, mode: &str, warnings: &WarningSink) {
+pub fn emit_cancelled(
+    format: OutputFormat,
+    mode: &str,
+    selection: SelectionKind,
+    diff_base: Option<&str>,
+    warnings: &WarningSink,
+) {
     if format == OutputFormat::Json {
-        json::print_cancelled(mode, &warnings.snapshot());
+        json::print_cancelled(mode, selection, diff_base, &warnings.snapshot());
     }
 }
 

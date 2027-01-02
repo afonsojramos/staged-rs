@@ -461,6 +461,19 @@ pub struct LoadOptions {
 /// Names the JSON schema for editors.
 pub(super) const SCHEMA_KEY: &str = "$schema";
 
+/// Top-level keys starting with `$` (other than `$schema`) are reserved for future staged options.
+pub(super) fn reserved_top_level_key_error(key: &str) -> Option<String> {
+    if key.starts_with('$') && key != SCHEMA_KEY {
+        Some(format!(
+            "unknown top-level option `{key}`: top-level keys starting with `$` are reserved for \
+             staged options (only `{SCHEMA_KEY}` is currently supported; use `./{key}` or `[$]...` \
+             for a literal glob)"
+        ))
+    } else {
+        None
+    }
+}
+
 /// What `finalize_loaded_config` and the JavaScript bridge warn about.
 pub const GIT_ADD_WARNING: &str = "⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index.";
 

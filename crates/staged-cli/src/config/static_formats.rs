@@ -12,7 +12,8 @@ use staged_core::{CommandSpec, FilePatterns, StaticRule, StaticRules};
 
 use super::{
     ConfigError, GIT_ADD_WARNING, LoadOptions, MigrationRule, MigrationSource, RULE_WITHOUT_NAME,
-    SCHEMA_KEY, StaticConfig, fix_braces, is_manifest, read, select_named_rule,
+    SCHEMA_KEY, StaticConfig, fix_braces, is_manifest, read, reserved_top_level_key_error,
+    select_named_rule,
 };
 
 #[derive(Clone, Deserialize)]
@@ -233,6 +234,9 @@ impl<'de> Deserialize<'de> for OrderedRules {
                     if key == SCHEMA_KEY {
                         map.next_value::<IgnoredAny>()?;
                         continue;
+                    }
+                    if let Some(message) = reserved_top_level_key_error(&key) {
+                        return Err(serde::de::Error::custom(message));
                     }
                     let body = map
                         .next_value()

@@ -16,8 +16,11 @@ use crate::config::{
 use crate::js_text::PackageTypeCache;
 use crate::reporter::{self, OutputFormat, WarningSink};
 
-pub const SCHEMA_URL: &str =
-    "https://raw.githubusercontent.com/afonsojramos/staged-rs/main/schema.json";
+pub const SCHEMA_URL: &str = concat!(
+    "https://raw.githubusercontent.com/afonsojramos/staged-rs/staged-cli-v",
+    env!("CARGO_PKG_VERSION"),
+    "/schema.json"
+);
 
 const STAGED_CONFIG_FILES: &[&str] = &[
     ".stagedrc.json",

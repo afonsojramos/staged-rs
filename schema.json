@@ -5,7 +5,8 @@
   "description": "Configuration for staged-rs (named rules and lint-staged 17 glob-keyed rules).",
   "type": "object",
   "propertyNames": {
-    "minLength": 1
+    "minLength": 1,
+    "pattern": "^(\\$schema|[^$].*)$"
   },
   "anyOf": [
     {

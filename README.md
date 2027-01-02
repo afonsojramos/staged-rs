@@ -90,11 +90,11 @@ Generate `staged.json` from an existing `lint-staged` config or detected project
 staged init
 ```
 
-Or create `staged.json` directly (with editor validation via [`schema.json`](schema.json)):
+Or create `staged.json` directly (with editor validation via [`schema.json`](schema.json), bundled at `./node_modules/staged-rs/schema.json` in the npm package, or pinned per release by `staged init`):
 
 ```json
 {
-	"$schema": "https://raw.githubusercontent.com/afonsojramos/staged-rs/main/schema.json",
+	"$schema": "./node_modules/staged-rs/schema.json",
 	"lint": { "files": "*.{ts,tsx}", "fix": "oxlint --fix", "check": "oxlint" },
 	"format": { "files": "*.{ts,tsx,json,md}", "fix": "oxfmt", "check": "oxfmt --check" },
 	"types": { "files": "*.{ts,tsx}", "check": "tsc --noEmit", "passFiles": false }
@@ -217,6 +217,8 @@ inputs = ["src", "tsconfig.json", "pnpm-lock.yaml"]
 | `inputs` | A glob or a list of globs for everything that decides the result of `check`. See [Skip rules that already passed](#skip-rules-that-already-passed). |
 
 `fix` and `check` accept a command, or a list of commands that run one after another. Commands in a nested list run in parallel: `["a", ["b", "c"], "d"]`.
+
+Top-level keys starting with `$` are reserved for `staged` metadata and future options (only `$schema` is currently supported). To match a root-level glob starting with `$`, prefix it with `./` or `[$]`.
 
 ### Order
 
@@ -456,7 +458,7 @@ Pass `--format json` to emit one JSON document on stdout with empty stderr acros
 - **`dry-run`**: includes `status` (`ok`), `selection`, optional `diffBase`, `repoRoot`, `files`, `impureConfig`, `impureConfigs`, `cacheUnavailable`, `warnings`, and `tasks` (each with `taskIndex`, `label`, `access`, `files`, `commands`, `waitsFor`, `cacheStatus`, and optional `cacheUnusableReason`).
 - **`init`**: includes `status` (`ok`), `dryRun`, `path`, `source`, `config`, and optional `warnings`.
 - **`clear-cache`**: includes `status` (`ok`) and `cleared`.
-- **Errors and cancellation**: emit `status: "error"` (with `error`, `warnings`, and any captured `recovery` or `interruptedBackups`) or `status: "cancelled"` (with `warnings`).
+- **Errors and cancellation**: errors emit `status: "error"` (with `error`, `warnings`, and any captured `recovery` or `interruptedBackups`); cancelled `run` invocations always use the `run` shape (`status: "cancelled"`), and cancelled `dry-run` invocations emit `status: "cancelled"` with `warnings`.
 
 ## Embedding `staged-core`
 

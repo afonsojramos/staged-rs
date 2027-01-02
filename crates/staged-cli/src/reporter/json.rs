@@ -126,14 +126,32 @@ impl JsonReporter {
         emit_json(&payload);
     }
 
-    pub fn print_cancelled(&self, mode: &str) {
+    pub fn print_cancelled(&self, mode: &str, selection: SelectionKind, diff_base: Option<&str>) {
         let events = self
             .events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut warnings = self.warnings.snapshot();
         warnings.extend(events.extra_warnings.iter().cloned());
-        print_cancelled(mode, &warnings);
+        if mode == "run" {
+            let payload = JsonRunReport {
+                schema_version: SCHEMA_VERSION,
+                mode: "run",
+                status: "cancelled",
+                duration_ms: duration_ms(events.run_duration.unwrap_or(Duration::ZERO)),
+                selection: selection.as_str(),
+                diff_base: diff_base.map(str::to_owned),
+                modified_files: Vec::new(),
+                warnings,
+                tasks: Vec::new(),
+                recovery: events.recovery.clone(),
+                interrupted_backups: events.interrupted_backups.clone(),
+                error: events.resolver_error.clone(),
+            };
+            emit_json(&payload);
+        } else {
+            print_cancelled(mode, selection, diff_base, &warnings);
+        }
     }
 
     pub fn print_plan(
@@ -146,7 +164,7 @@ impl JsonReporter {
         let payload = JsonPlanReport {
             schema_version: SCHEMA_VERSION,
             mode: "dry-run",
-            status: if plan.cancelled { "cancelled" } else { "ok" },
+            status: "ok",
             selection: selection.as_str(),
             diff_base: diff_base.map(str::to_owned),
             repo_root: plan.repo_root.display().to_string(),
@@ -265,14 +283,37 @@ pub fn print_clear_cache(cleared: bool) {
     emit_json(&payload);
 }
 
-pub fn print_cancelled(mode: &str, warnings: &[String]) {
-    let payload = JsonCancelledReport {
-        schema_version: SCHEMA_VERSION,
-        mode,
-        status: "cancelled",
-        warnings,
-    };
-    emit_json(&payload);
+pub fn print_cancelled(
+    mode: &str,
+    selection: SelectionKind,
+    diff_base: Option<&str>,
+    warnings: &[String],
+) {
+    if mode == "run" {
+        let payload = JsonRunReport {
+            schema_version: SCHEMA_VERSION,
+            mode: "run",
+            status: "cancelled",
+            duration_ms: 0,
+            selection: selection.as_str(),
+            diff_base: diff_base.map(str::to_owned),
+            modified_files: Vec::new(),
+            warnings: warnings.to_vec(),
+            tasks: Vec::new(),
+            recovery: None,
+            interrupted_backups: Vec::new(),
+            error: None,
+        };
+        emit_json(&payload);
+    } else {
+        let payload = JsonCancelledReport {
+            schema_version: SCHEMA_VERSION,
+            mode,
+            status: "cancelled",
+            warnings,
+        };
+        emit_json(&payload);
+    }
 }
 
 pub fn print_init<T: Serialize>(

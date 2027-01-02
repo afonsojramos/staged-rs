@@ -2728,7 +2728,10 @@ fn on_cancel_fires_on_sibling_fail_fast_abort_and_exposes_rich_metadata() {
         vec!["*.txt".to_owned(), "!ignored.txt".to_owned()],
     )
     .unwrap();
-    assert_eq!(inputs.dir(), repo.root.as_path());
+    assert_eq!(
+        fs::canonicalize(inputs.dir()).unwrap(),
+        fs::canonicalize(&repo.root).unwrap()
+    );
     assert_eq!(inputs.include_patterns().collect::<Vec<_>>(), ["*.txt"]);
     assert_eq!(
         inputs.exclude_patterns().collect::<Vec<_>>(),

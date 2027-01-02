@@ -12,7 +12,7 @@ use std::thread;
 use super::inspect::Status;
 use super::session::GitSession;
 use super::settle::apply_executable_bit;
-use super::vault::{create_symlink_exact, remove_worktree_deleted_safe};
+use super::vault::{create_symlink_exact, remove_worktree_deleted_safe_path};
 use super::{Git, GitError, join_scoped};
 use crate::hash::{Sha256, hash_bytes, hash_reader};
 
@@ -33,7 +33,7 @@ impl TaskChanges {
     }
 
     /// Combine a filtered `unstaged` list with any index changes, without duplicates.
-    pub fn paths_with_unstaged(&self, unstaged: &[String]) -> Vec<String> {
+    pub(crate) fn paths_with_unstaged(&self, unstaged: &[String]) -> Vec<String> {
         let unstaged_set: HashSet<&String> = unstaged.iter().collect();
         let staged = self
             .index
@@ -43,7 +43,7 @@ impl TaskChanges {
     }
 
     /// Every tracked file that is not as it was.
-    pub fn files(&self) -> Vec<String> {
+    pub(crate) fn files(&self) -> Vec<String> {
         [self.unstaged.as_slice(), &self.self_staged].concat()
     }
 }
@@ -55,6 +55,16 @@ struct IndexChange {
 
 /// `(length, SHA-256, executable)` of a file's content.
 pub(super) type Fingerprint = (u64, [u8; 32], bool);
+
+/// On-disk state of a watched non-UTF-8 path, distinguishing regular files, symlinks, missing
+/// entries, and unreadable paths so type swaps or read errors never pass as "unchanged".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RawFileState {
+    File(Fingerprint),
+    Symlink(Fingerprint),
+    Missing,
+    Unreadable,
+}
 
 /// Index stage entries parsed from `git ls-files --stage -z`, keyed by repo-relative path.
 /// Used as a fallback baseline when an unmerged index cannot form a tree with `git write-tree`.
@@ -98,7 +108,7 @@ pub(super) enum SavedEntry {
 
 impl SavedEntry {
     /// Capture both the recoverable entry and its deterministic fingerprint in a single pass.
-    fn capture(path: &Path, spill_dir: &Path) -> Option<(Self, Option<Fingerprint>)> {
+    pub(super) fn capture(path: &Path, spill_dir: &Path) -> Option<(Self, Option<Fingerprint>)> {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == ErrorKind::NotFound => return Some((Self::Deleted, None)),
@@ -176,10 +186,14 @@ impl SavedEntry {
     }
 
     pub(super) fn restore_to(&self, repo_root: &Path, rel: &str) -> std::io::Result<()> {
-        let abs = repo_root.join(rel);
+        self.restore_to_path(repo_root, Path::new(rel))
+    }
+
+    pub(super) fn restore_to_path(&self, repo_root: &Path, rel_path: &Path) -> std::io::Result<()> {
+        let abs = repo_root.join(rel_path);
         match self {
             Self::Deleted => {
-                remove_worktree_deleted_safe(repo_root, rel);
+                remove_worktree_deleted_safe_path(repo_root, rel_path);
                 Ok(())
             }
             Self::InlineFile { bytes, executable } => {
@@ -259,6 +273,14 @@ struct WatchedPath {
     kind: WatchedKind,
 }
 
+/// Concurrent save to a watched non-UTF-8 tracked path observed after backup and before an
+/// impure resolver runs, together with recoverable content so rollback preserves it.
+#[derive(Debug, Clone)]
+pub(super) struct PreResolveRawSave {
+    pub(super) state: RawFileState,
+    pub(super) content: SavedEntry,
+}
+
 /// What to compare with after code of a resolver ran.
 #[derive(Debug)]
 pub(super) struct ResolverWatch {
@@ -266,7 +288,14 @@ pub(super) struct ResolverWatch {
     /// pre-existing unhidden unstaged edits, and (when `changes_count` is true) any other
     /// pre-existing dirty paths. Each watched path is fingerprinted at most once.
     watched: HashMap<String, WatchedPath>,
-    /// Whether `worktree_changes()` succeeded when capturing `watched`.
+    /// Pre-resolve on-disk state of every watched dirty non-UTF-8 path captured right before
+    /// `resolve()` runs, so concurrent saves before `resolve()` are neither blamed on the
+    /// resolver nor reverted during rollback.
+    raw_baseline: HashMap<Vec<u8>, RawFileState>,
+    /// Concurrent pre-resolve saves observed on watched dirty non-UTF-8 paths between backup and
+    /// `watch_resolver()`, with recoverable content for rollback.
+    raw_saves: HashMap<Vec<u8>, PreResolveRawSave>,
+    /// Whether `worktree_changes_utf8_only()` succeeded when capturing `watched`.
     dirty_snapshot_available: bool,
     /// Pre-resolve index baseline captured when staged changes count or when hidden files need
     /// merge detection for resolver self-staging (`git add`).
@@ -324,6 +353,15 @@ impl GitSession {
                     .flatten()
             })
         };
+        // Adopt the pre-resolve raw baseline captured right before `resolve()` (after
+        // `edits_changed_by_resolver()` verified the resolver did not modify watched raw paths)
+        // so concurrent saves before `resolve()` stay preserved while post-task checks still catch
+        // any task mutation.
+        if let Some(watch) = self.baseline.resolver.as_ref() {
+            self.baseline
+                .non_utf8_fingerprints
+                .clone_from(&watch.raw_baseline);
+        }
         let before = self.worktree_changes()?;
         let mut map = HashMap::with_capacity(before.len());
         let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
@@ -391,7 +429,9 @@ impl GitSession {
         let spill_dir = self
             .backup()
             .map_or(&self.snapshot.git_dir, |backup| &backup.run_dir);
-        let dirty_now = self.worktree_changes().ok();
+        // Collect UTF-8 worktree changes without failing on concurrent saves to non-UTF-8 paths
+        // so sibling UTF-8 saves (for example saved during `BackupCreated`) are never lost.
+        let dirty_now = self.worktree_changes_utf8_only().ok();
         let dirty_snapshot_available = dirty_now.is_some();
         let mut watched: HashMap<String, WatchedPath> = HashMap::new();
 
@@ -431,7 +471,7 @@ impl GitSession {
             .any(|path| !hidden.contains(path.as_str()));
         if has_unhidden_edits
             && let Some(backup) = self.backup()
-            && let Ok(changed_since_backup) = changed_files(
+            && let Ok(changed_since_backup) = list_changed_utf8_paths(
                 &self.git.with_index(&backup.backup_index),
                 &["-c", "core.hooksPath=/dev/null"],
             )
@@ -441,6 +481,27 @@ impl GitSession {
                     record_save(&path, false);
                 }
             }
+        }
+        // Capture concurrent pre-resolve saves on watched dirty non-UTF-8 paths (including
+        // recreated pre-run deletions) so they are neither falsely blamed on the resolver nor
+        // overwritten during rollback.
+        let mut raw_baseline = HashMap::with_capacity(self.baseline.non_utf8_fingerprints.len());
+        let mut raw_saves = HashMap::new();
+        for (raw_path, initial_state) in &self.baseline.non_utf8_fingerprints {
+            let current_state = raw_file_state(&self.snapshot.repo_root, raw_path);
+            if !matches_raw_state(initial_state, &current_state)
+                && let Some(abs) = raw_repo_path(&self.snapshot.repo_root, raw_path)
+                && let Some((content, _)) = SavedEntry::capture(&abs, spill_dir)
+            {
+                raw_saves.insert(
+                    raw_path.clone(),
+                    PreResolveRawSave {
+                        state: current_state.clone(),
+                        content,
+                    },
+                );
+            }
+            raw_baseline.insert(raw_path.clone(), current_state);
         }
         // Catch tracked files that were deleted on disk before the run and recreated prior to
         // `resolve()` (even when recreated with content identical to the index).
@@ -504,6 +565,8 @@ impl GitSession {
             };
         self.baseline.resolver = Some(ResolverWatch {
             watched,
+            raw_baseline,
+            raw_saves,
             dirty_snapshot_available,
             pre_resolve_index_tree,
             pre_resolve_index_entries,
@@ -578,6 +641,15 @@ impl GitSession {
             .collect()
     }
 
+    /// Clone all concurrent pre-resolve saves captured on watched non-UTF-8 paths before an impure
+    /// resolver ran.
+    pub(super) fn pre_resolve_raw_saves(&self) -> HashMap<Vec<u8>, PreResolveRawSave> {
+        let Some(watch) = self.baseline.resolver.as_ref() else {
+            return HashMap::new();
+        };
+        watch.raw_saves.clone()
+    }
+
     /// Restore any pre-resolve saves whose on-disk content was modified or deleted before tasks
     /// started (for example by an impure resolver under `--no-stash`).
     pub(crate) fn restore_clobbered_pre_resolve_saves(&self) -> Result<(), GitError> {
@@ -589,6 +661,16 @@ impl GitSession {
                 && file_fingerprint(&self.snapshot.repo_root.join(path)) != entry.fingerprint
             {
                 content.restore_to(&self.snapshot.repo_root, path)?;
+            }
+        }
+        for (raw_path, save) in &watch.raw_saves {
+            if !matches_raw_state(
+                &save.state,
+                &raw_file_state(&self.snapshot.repo_root, raw_path),
+            ) && let Some(rel) = raw_rel_path(raw_path)
+            {
+                save.content
+                    .restore_to_path(&self.snapshot.repo_root, rel)?;
             }
         }
         Ok(())
@@ -613,8 +695,35 @@ impl GitSession {
             })
             .map(|(path, _)| path.clone())
             .collect();
+        for (raw_path, expected) in &watch.raw_baseline {
+            let actual = raw_file_state(&self.snapshot.repo_root, raw_path);
+            if !matches_raw_state(expected, &actual) {
+                changed.push(String::from_utf8_lossy(raw_path).into_owned());
+            }
+        }
         changed.sort();
         changed
+    }
+
+    /// Like [`Self::worktree_changes`], but skips non-UTF-8 paths instead of erroring so
+    /// [`Self::watch_resolver`] captures concurrent UTF-8 saves even if a non-UTF-8 path also
+    /// changed after backup.
+    fn worktree_changes_utf8_only(&self) -> Result<Vec<String>, GitError> {
+        let mut changes = Vec::new();
+        let compared = self.edit_index(&self.git, |git| {
+            changes = list_changed_utf8_paths(git, &[])?;
+            Ok(())
+        });
+        if self.discarded_index().is_none() {
+            return compared.map(|()| changes);
+        }
+        match self.backup() {
+            Some(backup) if backup.base_index.exists() => {
+                let no_hooks = ["-c", "core.hooksPath=/dev/null"];
+                list_changed_utf8_paths(&self.git.with_index(&backup.base_index), &no_hooks)
+            }
+            _ => Ok(Vec::new()),
+        }
     }
 
     /// Tracked files that differ from the index. Submodules are left out, as in inspection, and
@@ -625,7 +734,12 @@ impl GitSession {
     fn worktree_changes(&self) -> Result<Vec<String>, GitError> {
         let mut changes = Vec::new();
         let compared = self.edit_index(&self.git, |git| {
-            changes = changed_files(git, &[])?;
+            changes = changed_files_filtered(
+                git,
+                &[],
+                &self.snapshot.repo_root,
+                &self.baseline.non_utf8_fingerprints,
+            )?;
             Ok(())
         });
         if self.discarded_index().is_none() {
@@ -637,7 +751,12 @@ impl GitSession {
             Some(backup) if backup.base_index.exists() => {
                 // No hook of the user has to know about this copy.
                 let no_hooks = ["-c", "core.hooksPath=/dev/null"];
-                changed_files(&self.git.with_index(&backup.base_index), &no_hooks)
+                changed_files_filtered(
+                    &self.git.with_index(&backup.base_index),
+                    &no_hooks,
+                    &self.snapshot.repo_root,
+                    &self.baseline.non_utf8_fingerprints,
+                )
             }
             _ => Ok(Vec::new()),
         }
@@ -657,10 +776,26 @@ impl GitSession {
         Ok(changes)
     }
 
+    /// Verify every watched pre-existing dirty non-UTF-8 file independently of whether it still
+    /// appears in `git diff` (for example, a task that wrote index content back over a dirty
+    /// non-UTF-8 file disappears from `git diff` yet still erased the user's edit).
+    fn verify_watched_non_utf8(&self) -> Result<(), GitError> {
+        for (raw_path, expected) in &self.baseline.non_utf8_fingerprints {
+            let actual = raw_file_state(&self.snapshot.repo_root, raw_path);
+            if !matches_raw_state(expected, &actual) {
+                let err = String::from_utf8(raw_path.clone())
+                    .expect_err("watched non-UTF-8 path must contain invalid UTF-8");
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
     fn compare(&self) -> Result<TaskChanges, GitError> {
         let Some(before) = self.baseline.fingerprints.as_ref() else {
             return Ok(TaskChanges::default());
         };
+        self.verify_watched_non_utf8()?;
         let (differ_from_index, index_changes) = thread::scope(|scope| {
             let index_changes = scope.spawn(|| self.index_changes());
             (self.worktree_changes(), join_scoped(index_changes))
@@ -810,8 +945,15 @@ impl GitSession {
     }
 }
 
-/// Tracked files on disk that differ from the index of `git`.
-fn changed_files(git: &Git, options: &[&str]) -> Result<Vec<String>, GitError> {
+/// Tracked files on disk that differ from the index of `git`, ignoring pre-existing untouched
+/// unrelated non-UTF-8 unstaged paths while still returning [`GitError::InvalidUtf8`] if a task
+/// created or mutated any non-UTF-8 path.
+fn changed_files_filtered(
+    git: &Git,
+    options: &[&str],
+    repo_root: &Path,
+    ignored_non_utf8: &HashMap<Vec<u8>, RawFileState>,
+) -> Result<Vec<String>, GitError> {
     let diff = [
         "diff",
         "--name-only",
@@ -820,10 +962,107 @@ fn changed_files(git: &Git, options: &[&str]) -> Result<Vec<String>, GitError> {
         "--ignore-submodules=all",
     ];
     let raw = git.run(&[options, &diff].concat())?;
-    raw.split(|&b| b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8(s.to_vec()).map_err(GitError::from))
-        .collect()
+    let mut out = Vec::new();
+    for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        match String::from_utf8(entry.to_vec()) {
+            Ok(path) => out.push(path),
+            Err(err) => {
+                if let Some(expected_state) = ignored_non_utf8.get(entry) {
+                    let actual_state = raw_file_state(repo_root, entry);
+                    if matches_raw_state(expected_state, &actual_state) {
+                        continue;
+                    }
+                }
+                return Err(err.into());
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Like [`changed_files_filtered`], returning only valid UTF-8 tracked paths that differ from
+/// the index without failing on modified non-UTF-8 paths.
+fn list_changed_utf8_paths(git: &Git, options: &[&str]) -> Result<Vec<String>, GitError> {
+    let diff = [
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--ignore-submodules=all",
+    ];
+    let raw = git.run(&[options, &diff].concat())?;
+    let mut out = Vec::new();
+    for entry in raw.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        if let Ok(path) = String::from_utf8(entry.to_vec()) {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+pub(super) fn capture_non_utf8_states(
+    repo_root: &Path,
+    paths: &[Vec<u8>],
+) -> HashMap<Vec<u8>, RawFileState> {
+    let mut map = HashMap::with_capacity(paths.len());
+    for raw_path in paths {
+        map.insert(raw_path.clone(), raw_file_state(repo_root, raw_path));
+    }
+    map
+}
+
+pub(super) fn matches_raw_state(expected: &RawFileState, actual: &RawFileState) -> bool {
+    match (expected, actual) {
+        (RawFileState::File(a), RawFileState::File(b))
+        | (RawFileState::Symlink(a), RawFileState::Symlink(b)) => a == b,
+        (RawFileState::Missing, RawFileState::Missing) => true,
+        // Never treat a type swap or unreadable path as unchanged.
+        _ => false,
+    }
+}
+
+pub(super) fn raw_file_state(repo_root: &Path, raw_rel: &[u8]) -> RawFileState {
+    let Some(abs) = raw_repo_path(repo_root, raw_rel) else {
+        return RawFileState::Unreadable;
+    };
+    let meta = match fs::symlink_metadata(&abs) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return RawFileState::Missing,
+        Err(_) => return RawFileState::Unreadable,
+    };
+    if meta.file_type().is_symlink() {
+        match fs::read_link(&abs) {
+            Ok(target) => {
+                let bytes = target.as_os_str().as_encoded_bytes();
+                RawFileState::Symlink((bytes.len() as u64, hash_bytes(bytes), false))
+            }
+            Err(_) => RawFileState::Unreadable,
+        }
+    } else if meta.file_type().is_file() {
+        match fs::File::open(&abs).and_then(hash_reader) {
+            Ok((len, sha256)) => RawFileState::File((len, sha256, is_executable(&meta))),
+            Err(_) => RawFileState::Unreadable,
+        }
+    } else {
+        RawFileState::Unreadable
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::unnecessary_wraps)]
+pub(super) fn raw_rel_path(raw_rel: &[u8]) -> Option<&Path> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    Some(Path::new(OsStr::from_bytes(raw_rel)))
+}
+
+#[cfg(not(unix))]
+pub(super) fn raw_rel_path(_raw_rel: &[u8]) -> Option<&Path> {
+    None
+}
+
+pub(super) fn raw_repo_path(repo_root: &Path, raw_rel: &[u8]) -> Option<PathBuf> {
+    raw_rel_path(raw_rel).map(|rel| repo_root.join(rel))
 }
 
 /// Deterministic streaming fingerprint (`(len, sha256, executable)`) of a file or symlink

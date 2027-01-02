@@ -46,7 +46,7 @@ use crate::resolver::{CommandSpec, ResolvedTask, TaskAction};
 
 /// File name of the store inside `git_dir`.
 const STORE_FILE_NAME: &str = "staged-cache";
-const STORE_HEADER: &str = "staged-cache 3";
+const STORE_HEADER: &str = "staged-cache 4";
 /// Hex length of a SHA-256 digest stored in [`STORE_FILE_NAME`].
 const DIGEST_HEX_LEN: usize = 64;
 /// How long a recorded pass counts.
@@ -60,8 +60,21 @@ const MAX_ENTRIES: usize = 512;
 /// Two writes closer together than this can leave the same file times, because the kernel takes
 /// them from a clock that ticks every few milliseconds.
 const CLOCK_TICK: Duration = Duration::from_millis(20);
-/// Environment variables that commonly change what a tool does or which version runs.
-const ENV_KEYS: [&str; 4] = ["PATH", "NODE_ENV", "NODE_OPTIONS", "CI"];
+/// Environment variables that commonly change what a tool does or which toolchain version runs.
+const ENV_KEYS: [&str; 12] = [
+    "PATH",
+    "NODE_ENV",
+    "NODE_OPTIONS",
+    "CI",
+    "RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "RUSTUP_TOOLCHAIN",
+    "VIRTUAL_ENV",
+    "PYTHONPATH",
+    "UV_PYTHON",
+    "GOFLAGS",
+    "GOEXPERIMENT",
+];
 /// Color settings only change how output looks, and differ between a terminal and an IDE.
 const COLOR_KEYS: [&str; 3] = ["FORCE_COLOR", "NO_COLOR", "NODE_DISABLE_COLORS"];
 /// Entries in a `node_modules` directory that package managers rewrite on every install.

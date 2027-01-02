@@ -83,13 +83,14 @@ export function build(binaries) {
 			description: 'Run linters, formatters, and other tasks on staged files. A fast, native alternative to lint-staged',
 			keywords: ['lint-staged', 'staged', 'pre-commit', 'git', 'hooks', 'lint', 'format'],
 			bin: { staged: 'bin/staged.js' },
-			files: ['bin'],
+			files: ['bin', 'schema.json'],
 			engines: { node: '>=20' },
 			optionalDependencies,
 		},
 		readFileSync(join(HERE, 'README.md'), 'utf8'),
 	);
 	cpSync(join(HERE, 'bin'), join(directory, 'bin'), { recursive: true });
+	cpSync(join(ROOT, 'schema.json'), join(directory, 'schema.json'));
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

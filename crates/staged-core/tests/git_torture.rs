@@ -42,6 +42,14 @@ struct TempRepo {
 
 impl TempRepo {
     fn new(label: &str) -> Self {
+        Self::new_with_init_args(label, &["init", "-b", "main"])
+    }
+
+    fn new_sha256(label: &str) -> Self {
+        Self::new_with_init_args(label, &["init", "--object-format=sha256", "-b", "main"])
+    }
+
+    fn new_with_init_args(label: &str, init_args: &[&str]) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "staged-torture-{label}-{}-{id}",
@@ -65,7 +73,7 @@ impl TempRepo {
         };
 
         let repo = Self { dir };
-        repo.git(&["init", "-b", "main"]);
+        repo.git(init_args);
         repo.git(&["config", "user.name", "Test User"]);
         repo.git(&["config", "user.email", "test@example.com"]);
         repo.git(&["config", "commit.gpgsign", "false"]);
@@ -192,11 +200,10 @@ impl CommandResolver for CallbackResolver {
         if matched.is_empty() {
             return Ok(Vec::new());
         }
-        let steps = vec![vec![TaskAction::Callback {
-            title: "replace".to_owned(),
-            callback: Arc::clone(&self.callback),
-            cwd: None,
-        }]];
+        let steps = vec![vec![TaskAction::callback(
+            "replace",
+            Arc::clone(&self.callback),
+        )]];
         let files = matched.into_iter().map(|f| f.repo_path.clone()).collect();
         Ok(vec![ResolvedTask::new(self.pattern, steps, files)])
     }
@@ -1308,10 +1315,7 @@ fn diff_mode_continue_on_error_and_hide_partially_staged_parity() {
     )]);
     let diff_opts = repo
         .options()
-        .with_selection(FileSelection::Diff {
-            range: "HEAD~1..HEAD".to_owned(),
-            diff_filter: None,
-        })
+        .with_selection(FileSelection::diff("HEAD~1..HEAD"))
         .with_relative(true);
     let diff_res =
         staged_core::run(&diff_opts, &diff_rules, &NoopEventSink, &CancelToken::new()).unwrap();
@@ -1783,7 +1787,7 @@ fn hide_all_preserves_untracked_save_between_backup_and_hide_and_partial_hide_fa
     )
     .expect_err("expected concurrent modification error");
     assert!(
-        matches!(err, EngineError::Git(GitError::ConcurrentModification { ref path }) if path == "draft"),
+        matches!(err, EngineError::Git(GitError::ConcurrentModification { ref path, .. }) if path == "draft"),
         "unexpected error: {err:?}"
     );
     assert_eq!(repo.read("draft"), "updated\n");
@@ -2063,7 +2067,7 @@ fn a_panic_in_the_event_sink_brings_hidden_edits_back() {
     struct PanicWhenHidden;
     impl EventSink for PanicWhenHidden {
         fn on_event(&self, event: Event<'_>) {
-            if let Event::UnstagedHidden { file_count } = event {
+            if let Event::UnstagedHidden { file_count, .. } = event {
                 panic!("{file_count} hidden");
             }
         }
@@ -2368,7 +2372,7 @@ fn refusing_symlink_obstructed_hide_preserves_outside_file() {
     assert!(
         matches!(
             err,
-            EngineError::Git(GitError::UnsafeHideObstruction { ref path, ref obstruction })
+            EngineError::Git(GitError::UnsafeHideObstruction { ref path, ref obstruction, .. })
                 if path == "sub/x" && obstruction == "sub"
         ),
         "unexpected error: {err:?}"
@@ -2813,14 +2817,8 @@ fn fail_on_changes_sees_what_a_task_stages() {
         "echo new > new.md && git add new.md",
     ] {
         for (backup, selection) in [
-            (
-                BackupMode::StashAndRevert,
-                FileSelection::Staged { diff_filter: None },
-            ),
-            (
-                BackupMode::None,
-                FileSelection::Staged { diff_filter: None },
-            ),
+            (BackupMode::StashAndRevert, FileSelection::staged()),
+            (BackupMode::None, FileSelection::staged()),
             (BackupMode::None, FileSelection::All),
         ] {
             let repo = TempRepo::new("staged-change");
@@ -2969,8 +2967,10 @@ impl EventSink for EndReport {
                 self.cancel.iter().for_each(CancelToken::cancel);
                 return;
             }
-            Event::RollbackStarted { reason } => format!("{reason:?} started"),
-            Event::RollbackFinished { preserved_recovery } => {
+            Event::RollbackStarted { reason, .. } => format!("{reason:?} started"),
+            Event::RollbackFinished {
+                preserved_recovery, ..
+            } => {
                 format!("finished, patch: {preserved_recovery}")
             }
             Event::MergeConflict { .. } => "conflict".to_owned(),
@@ -3433,7 +3433,10 @@ fn a_failed_rollback_does_not_replace_the_first_error() {
     let script = "echo task >> b.ts; git add b.ts; echo more >> b.ts; echo other > .git/index.lock";
     let error = run_on_a(&repo, script, RunOptions::default()).expect_err("the index is locked");
     let message = error.to_string();
-    let EngineError::RollbackFailed { error, rollback } = error else {
+    let EngineError::RollbackFailed {
+        error, rollback, ..
+    } = error
+    else {
         panic!("{message}");
     };
     assert!(
@@ -3506,7 +3509,10 @@ fn non_utf8_modified_file_surfaces_invalid_utf8_instead_of_silently_skipping() {
     let err = run_on_a(&repo, script, RunOptions::default())
         .expect_err("non-UTF-8 modified tracked file must not be silently dropped");
     let message = err.to_string();
-    let EngineError::RollbackFailed { error, rollback } = &err else {
+    let EngineError::RollbackFailed {
+        error, rollback, ..
+    } = &err
+    else {
         panic!("expected RollbackFailed with ChangesUnknown, got: {message}");
     };
     assert!(
@@ -3532,4 +3538,953 @@ fn non_utf8_modified_file_surfaces_invalid_utf8_instead_of_silently_skipping() {
     );
     let backups = repo.git(&["for-each-ref", "refs/staged-backup"]);
     assert_eq!(backups.lines().count(), 1, "backup ref must be retained");
+}
+
+#[test]
+fn broken_git_config_surfaces_command_failed_instead_of_not_a_repo() {
+    let repo = TempRepo::new("broken-git-config");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    // Corrupt `.git/config` so `git rev-parse` fails with a config parse error instead of
+    // "not a git repository".
+    fs::write(repo.git_dir().join("config"), "[broken\n").unwrap();
+
+    let rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd("true")])]);
+    let err = staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new())
+        .expect_err("corrupt .git/config must fail");
+    assert!(
+        matches!(err, EngineError::Git(GitError::CommandFailed { .. })),
+        "expected GitError::CommandFailed for broken .git/config, got: {err:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unrelated_unstaged_non_utf8_tracked_file_does_not_fail_run() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let repo = TempRepo::new("unrelated-non-utf8");
+    let bad_name = OsStr::from_bytes(b"unrelated-\xff.txt");
+    let bad_path = repo.dir.join(bad_name);
+    fs::write(&bad_path, "base\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+
+    // Leave an unrelated unstaged modification on the non-UTF-8 file, while staging `a.ts`.
+    fs::write(&bad_path, "unstaged-user-edit\n").unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    let outcome = run_on_a(&repo, "printf 'formatted\\n' > a.ts", RunOptions::default())
+        .expect("unrelated unstaged non-UTF-8 file must not fail run");
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(repo.git_index_content("a.ts"), "formatted\n");
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "unstaged-user-edit\n"
+    );
+    repo.assert_no_leftover_artifacts();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dirty_non_utf8_file_survives_task_failure_cancellation_deletion_and_crash_recovery() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let bad_name = OsStr::from_bytes(b"dirty-\xff.txt");
+
+    // 1. Failing task leaves dirty non-UTF-8 file untouched -> clean rollback with zero errors.
+    let repo = TempRepo::new("dirty-non-utf8-untouched-fail");
+    let bad_path = repo.dir.join(bad_name);
+    fs::write(&bad_path, "base\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    fs::write(&bad_path, "precious-user-bytes\n").unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    let outcome = run_on_a(
+        &repo,
+        "printf 'mutated\\n' > a.ts; exit 1",
+        RunOptions::default(),
+    )
+    .expect("untouched dirty non-UTF-8 file must not produce rollback error");
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "precious-user-bytes\n"
+    );
+    assert_eq!(repo.read("a.ts"), "staged\n");
+    repo.assert_no_leftover_artifacts();
+
+    // 2. Failing task OVERWRITES dirty non-UTF-8 file -> rollback restores original user bytes.
+    let outcome2 = run_on_a(
+        &repo,
+        "LC_ALL=C sh -c 'for f in dirty-*; do printf \"clobbered\\n\" > \"$f\"; done'; exit 1",
+        RunOptions::default(),
+    )
+    .expect("overwritten dirty non-UTF-8 file must be restored from backup");
+    assert_eq!(outcome2.status, RunStatus::TaskFailed);
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "precious-user-bytes\n"
+    );
+    repo.assert_no_leftover_artifacts();
+
+    // 3. Cancelled task overwrites dirty non-UTF-8 file -> rollback restores original user bytes.
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let bad_for_thread = bad_path.clone();
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(
+            "LC_ALL=C sh -c 'for f in dirty-*; do printf \"cancelled-clobber\\n\" > \"$f\"; done'; sleep 10",
+        )],
+    )]);
+    let watcher = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if fs::read_to_string(&bad_for_thread).ok().as_deref() == Some("cancelled-clobber\n") {
+                trigger.cancel();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        trigger.cancel();
+    });
+    let outcome3 = staged_core::run(&repo.options(), &rules, &NoopEventSink, &cancel)
+        .expect("cancelled run must restore dirty non-UTF-8 file");
+    watcher.join().unwrap();
+    assert_eq!(outcome3.status, RunStatus::Cancelled);
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "precious-user-bytes\n"
+    );
+    repo.assert_no_leftover_artifacts();
+
+    // 4. Pre-existing deleted non-UTF-8 file recreated by a failing task is removed on rollback.
+    fs::remove_file(&bad_path).unwrap();
+    let outcome4 = run_on_a(
+        &repo,
+        "LC_ALL=C sh -c 'printf \"recreated\\n\" > \"$(printf \"dirty-\\377.txt\")\"'; exit 1",
+        RunOptions::default(),
+    )
+    .expect("recreated deleted non-UTF-8 file must be removed cleanly on rollback");
+    assert_eq!(outcome4.status, RunStatus::TaskFailed);
+    assert!(!bad_path.exists());
+    repo.assert_no_leftover_artifacts();
+
+    // 5. Interrupted (leftover) run whose backup recorded `visible_raw` reports damaged non-UTF-8
+    //    edits and preserves the backup ref on the next run.
+    fs::write(&bad_path, "precious-crash-bytes\n").unwrap();
+    let saved_run_dir: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let saved_copy = Arc::clone(&saved_run_dir);
+    let git_dir_clone = repo.git_dir();
+    let bad_clone = bad_path.clone();
+    // Simulate a run that backed up `dirty-\xff.txt` then crashed after the file was overwritten
+    // by copying the run_dir & pinning a backup ref while the backup is live.
+    let sink = move |event: Event<'_>| {
+        if let Event::BackupCreated { backup_ref, .. } = event {
+            let id = backup_ref.strip_prefix("refs/staged-backup/").unwrap();
+            let src_dir = git_dir_clone.join(format!("staged-run-{id}"));
+            let cloned_id = format!("{id}dead");
+            let dst_dir = git_dir_clone.join(format!("staged-run-{cloned_id}"));
+            fs::create_dir_all(&dst_dir).unwrap();
+            let commit = String::from_utf8_lossy(
+                &Command::new("git")
+                    .current_dir(git_dir_clone.parent().unwrap())
+                    .args(["rev-parse", backup_ref])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_owned();
+            let cloned_ref = format!("refs/staged-backup/{cloned_id}");
+            assert!(
+                Command::new("git")
+                    .current_dir(git_dir_clone.parent().unwrap())
+                    .args(["update-ref", "--no-deref", &cloned_ref, &commit])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            fs::copy(src_dir.join("backup.index"), dst_dir.join("backup.index")).unwrap();
+            let state = fs::read_to_string(src_dir.join("state")).unwrap();
+            fs::write(
+                dst_dir.join("state"),
+                state.replace(backup_ref, &cloned_ref),
+            )
+            .unwrap();
+            *saved_copy.lock().unwrap() = Some(dst_dir);
+            // Overwrite the dirty non-UTF-8 file after the snapshot was taken.
+            let _ = &bad_clone;
+        }
+    };
+    let noop_rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd("true")])]);
+    let ok = staged_core::run(&repo.options(), &noop_rules, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(ok.status, RunStatus::Success);
+    assert!(saved_run_dir.lock().unwrap().is_some());
+
+    // Simulate damage left behind by the crashed run, then run staged again to trigger recovery.
+    fs::write(&bad_path, "damaged-after-crash\n").unwrap();
+    let found_interrupted: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let found_copy = Arc::clone(&found_interrupted);
+    let rec_sink = move |event: Event<'_>| {
+        if let Event::InterruptedRunFound { backup, .. } = event {
+            found_copy.lock().unwrap().push(backup.files.clone());
+        }
+    };
+    let _ = staged_core::run(&repo.options(), &noop_rules, &rec_sink, &CancelToken::new()).unwrap();
+    let reported = found_interrupted.lock().unwrap();
+    assert_eq!(reported.len(), 1, "expected interrupted run to be reported");
+    assert!(
+        reported[0].iter().any(|p| p.starts_with("dirty-")),
+        "expected damaged non-UTF-8 file in InterruptedRunFound: {:?}",
+        reported[0]
+    );
+    let refs = repo.git(&["for-each-ref", "refs/staged-backup"]);
+    assert_eq!(refs.lines().count(), 1, "crashed backup ref must be kept");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_overwrite_to_index_and_resolver_overwrite_fail_and_restore() {
+    use staged_core::{
+        BackupMode, ChangePolicy, CommandResolver, ResolveContext, ResolveError, ResolvedTask,
+        TaskAction,
+    };
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct ClobberingResolver {
+        bad_path: std::path::PathBuf,
+    }
+    impl CommandResolver for ClobberingResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            fs::write(&self.bad_path, "base\n").unwrap();
+            let files = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            Ok(vec![ResolvedTask::new(
+                "*.ts",
+                vec![vec![TaskAction::Command(sh_cmd("true"))]],
+                files,
+            )])
+        }
+    }
+
+    let repo = TempRepo::new("non-utf8-check-and-resolver");
+    let bad_name = OsStr::from_bytes(b"watch-\xff.txt");
+    let bad_path = repo.dir.join(bad_name);
+    fs::write(&bad_path, "base\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.write("sibling.ts", "clean\n");
+    repo.commit_all("init");
+
+    fs::write(&bad_path, "user-edit\n").unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    // 1. Under `--check` (both with backup and `--no-stash`), a task that overwrites the dirty
+    //    non-UTF-8 file with its index content ("base\n") disappears from `git diff`, yet MUST
+    //    still fail instead of reporting success. With backup enabled, user bytes are restored.
+    let overwrite_to_index =
+        "LC_ALL=C sh -c 'for f in watch-*; do printf \"base\\n\" > \"$f\"; done'";
+    let err = run_on_a(
+        &repo,
+        overwrite_to_index,
+        RunOptions::default().with_change_policy(ChangePolicy::FailOnAny),
+    )
+    .expect_err("task erasing dirty non-UTF-8 edit back to index content must fail");
+    assert!(
+        matches!(err, EngineError::Git(GitError::InvalidUtf8(_))),
+        "expected InvalidUtf8, got: {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "user-edit\n",
+        "rollback must restore dirty non-UTF-8 bytes after --check failure"
+    );
+    repo.assert_no_leftover_artifacts();
+
+    let err_no_backup = run_on_a(
+        &repo,
+        overwrite_to_index,
+        RunOptions::default()
+            .with_change_policy(ChangePolicy::FailOnAny)
+            .with_backup(BackupMode::None),
+    )
+    .expect_err("task erasing dirty non-UTF-8 edit under --check --no-stash must still fail");
+    assert!(matches!(
+        err_no_backup,
+        EngineError::Git(GitError::InvalidUtf8(_))
+    ));
+    // Restore user-edit for part 2.
+    fs::write(&bad_path, "user-edit\n").unwrap();
+
+    // 2. Impure resolver overwriting the dirty non-UTF-8 file fails with `ChangedEdits`,
+    //    restores the non-UTF-8 bytes, AND does not lose concurrent saves on sibling UTF-8 files.
+    let sibling_path = repo.dir.join("sibling.ts");
+    let sink = move |event: Event<'_>| {
+        if matches!(event, Event::BackupCreated { .. }) {
+            // Concurrent user save on a UTF-8 file right after backup and before `watch_resolver`.
+            fs::write(&sibling_path, "concurrent-user-save\n").unwrap();
+        }
+    };
+    let err_resolver = staged_core::run(
+        &repo.options(),
+        &ClobberingResolver {
+            bad_path: bad_path.clone(),
+        },
+        &sink,
+        &CancelToken::new(),
+    )
+    .expect_err("impure resolver overwriting dirty non-UTF-8 file must fail");
+    assert!(
+        matches!(
+            err_resolver,
+            EngineError::Resolve(ResolveError::ChangedEdits(_))
+        ),
+        "expected ResolveError::ChangedEdits, got: {err_resolver:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "user-edit\n",
+        "dirty non-UTF-8 edit clobbered by resolver must be restored"
+    );
+    assert_eq!(
+        repo.read("sibling.ts"),
+        "concurrent-user-save\n",
+        "concurrent save on sibling UTF-8 file must not be lost when dirty non-UTF-8 file exists"
+    );
+    repo.assert_no_leftover_artifacts();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn concurrent_saves_to_raw_and_utf8_files_survive_no_op_resolver_and_rollback() {
+    use staged_core::{CommandResolver, ResolveContext, ResolveError, ResolvedTask, TaskAction};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct NoOpImpureResolver {
+        script: &'static str,
+    }
+    impl CommandResolver for NoOpImpureResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let files = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            Ok(vec![ResolvedTask::new(
+                "*.ts",
+                vec![vec![TaskAction::Command(sh_cmd(self.script))]],
+                files,
+            )])
+        }
+    }
+
+    let dirty_name = OsStr::from_bytes(b"raw-dirty-\xff.txt");
+    let gone_name = OsStr::from_bytes(b"raw-gone-\xff.txt");
+
+    // Part A: Saving dirty raw file, recreating deleted raw file, AND saving sibling UTF-8 file
+    // in `BackupCreated` with a no-op impure resolver must succeed and keep all 3 saves.
+    let repo = TempRepo::new("raw-utf8-pre-resolve-saves");
+    let dirty_path = repo.dir.join(dirty_name);
+    let gone_path = repo.dir.join(gone_name);
+    fs::write(&dirty_path, "base\n").unwrap();
+    fs::write(&gone_path, "base-gone\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.write("sibling.ts", "clean\n");
+    repo.commit_all("init");
+
+    fs::write(&dirty_path, "v1-dirty\n").unwrap();
+    fs::remove_file(&gone_path).unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    let d_cb = dirty_path.clone();
+    let g_cb = gone_path.clone();
+    let s_cb = repo.dir.join("sibling.ts");
+    let save_sink = move |event: Event<'_>| {
+        if matches!(event, Event::BackupCreated { .. }) {
+            fs::write(&d_cb, "v2-saved-after-backup\n").unwrap();
+            fs::write(&g_cb, "recreated-after-backup\n").unwrap();
+            fs::write(&s_cb, "sibling-saved-after-backup\n").unwrap();
+        }
+    };
+    let ok = staged_core::run(
+        &repo.options(),
+        &NoOpImpureResolver { script: "true" },
+        &save_sink,
+        &CancelToken::new(),
+    )
+    .expect("concurrent saves during BackupCreated must not fail no-op impure resolver");
+    assert_eq!(ok.status, RunStatus::Success);
+    assert_eq!(
+        fs::read_to_string(&dirty_path).unwrap(),
+        "v2-saved-after-backup\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&gone_path).unwrap(),
+        "recreated-after-backup\n"
+    );
+    assert_eq!(repo.read("sibling.ts"), "sibling-saved-after-backup\n");
+    repo.assert_no_leftover_artifacts();
+
+    // Part B: Same concurrent saves followed by a failing task that clobbers all 3 files ->
+    // rollback must preserve all 3 v2 saves (never rolling back to v1 or deleting recreated raw).
+    fs::write(&dirty_path, "v1-dirty\n").unwrap();
+    fs::remove_file(&gone_path).unwrap();
+    repo.write("sibling.ts", "clean\n");
+    let d_cb2 = dirty_path.clone();
+    let g_cb2 = gone_path.clone();
+    let s_cb2 = repo.dir.join("sibling.ts");
+    let save_sink2 = move |event: Event<'_>| {
+        if matches!(event, Event::BackupCreated { .. }) {
+            fs::write(&d_cb2, "v2-keep-on-rollback\n").unwrap();
+            fs::write(&g_cb2, "recreated-keep-on-rollback\n").unwrap();
+            fs::write(&s_cb2, "sibling-keep-on-rollback\n").unwrap();
+        }
+    };
+    let fail = staged_core::run(
+        &repo.options(),
+        &NoOpImpureResolver {
+            script: "LC_ALL=C sh -c 'for f in raw-*; do printf \"clobber\\n\" > \"$f\"; done; printf \"clobber\\n\" > sibling.ts'; exit 1",
+        },
+        &save_sink2,
+        &CancelToken::new(),
+    )
+    .expect("rollback with concurrent raw + UTF-8 saves must succeed cleanly");
+    assert_eq!(fail.status, RunStatus::TaskFailed);
+    assert_eq!(
+        fs::read_to_string(&dirty_path).unwrap(),
+        "v2-keep-on-rollback\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&gone_path).unwrap(),
+        "recreated-keep-on-rollback\n"
+    );
+    assert_eq!(repo.read("sibling.ts"), "sibling-keep-on-rollback\n");
+    repo.assert_no_leftover_artifacts();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dirty_non_utf8_with_lossy_and_broken_filter_keeps_exact_user_bytes_on_rollback() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TempRepo::new("non-utf8-lossy-filter");
+    let gate = repo.dir.join(".break-filter");
+    let clean_sh = repo.dir.join("clean.sh");
+    let smudge_sh = repo.dir.join("smudge.sh");
+    fs::write(
+        &clean_sh,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then exit 1; fi\ngrep -v '^OUTPUT:' || true\n",
+            gate.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &smudge_sh,
+        format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then exit 1; fi\ncat\n",
+            gate.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&clean_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&smudge_sh, fs::Permissions::from_mode(0o755)).unwrap();
+    repo.git(&[
+        "config",
+        "filter.nb.clean",
+        &format!("sh '{}'", clean_sh.display()),
+    ]);
+    repo.git(&[
+        "config",
+        "filter.nb.smudge",
+        &format!("sh '{}'", smudge_sh.display()),
+    ]);
+    repo.git(&["config", "filter.nb.required", "true"]);
+
+    repo.write(".gitattributes", "*.nb filter=nb\n");
+    let nb_name = OsStr::from_bytes(b"note-\xff.nb");
+    let nb_path = repo.dir.join(nb_name);
+    fs::write(&nb_path, "cell1\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+
+    // On-disk file has both code and notebook output that the clean filter strips.
+    let precious = "cell1\ncell2\nOUTPUT: precious-only-on-disk\n";
+    fs::write(&nb_path, precious).unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    // Part A: Failing task touches `note-\xff.nb` mtime (without modifying bytes) and breaks
+    // required clean + smudge filters. Rollback must leave the exact on-disk bytes untouched.
+    let touch_script = format!(
+        "LC_ALL=C sh -c 'for f in note-*; do touch \"$f\"; done; touch \"{}\"' ; exit 1",
+        gate.display()
+    );
+    let outcome_a = run_on_a(&repo, &touch_script, RunOptions::default())
+        .expect("touched unchanged raw file with broken filter must not fail rollback");
+    assert_eq!(outcome_a.status, RunStatus::TaskFailed);
+    assert_eq!(fs::read_to_string(&nb_path).unwrap(), precious);
+    let _ = fs::remove_file(&gate);
+    repo.assert_no_leftover_artifacts();
+
+    // Part B: Failing task OVERWRITES `note-\xff.nb` AND breaks required clean + smudge filters.
+    // Rollback must restore exact on-disk bytes (including stripped OUTPUT) from the raw copy.
+    let clobber_script = format!(
+        "LC_ALL=C sh -c 'for f in note-*; do printf \"clobbered\\n\" > \"$f\"; done; touch \"{}\"' ; exit 1",
+        gate.display()
+    );
+    let outcome_b = run_on_a(&repo, &clobber_script, RunOptions::default())
+        .expect("overwritten raw file with broken filter must restore from raw copy");
+    assert_eq!(outcome_b.status, RunStatus::TaskFailed);
+    assert_eq!(fs::read_to_string(&nb_path).unwrap(), precious);
+    let _ = fs::remove_file(&gate);
+    repo.assert_no_leftover_artifacts();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_file_symlink_type_swap_with_matching_bytes_fails_check_and_restores() {
+    use staged_core::ChangePolicy;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let repo = TempRepo::new("non-utf8-type-swap");
+    let swap_name = OsStr::from_bytes(b"swap-\xff.txt");
+    let swap_path = repo.dir.join(swap_name);
+    fs::write(&swap_path, "base\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+
+    // Direction 1: Dirty regular file containing "target" replaced by symlink -> "target".
+    fs::write(&swap_path, "target").unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    let to_symlink = "LC_ALL=C sh -c 'for f in swap-*; do rm \"$f\"; ln -s target \"$f\"; done'";
+    let err1 = run_on_a(
+        &repo,
+        to_symlink,
+        RunOptions::default().with_change_policy(ChangePolicy::FailOnAny),
+    )
+    .expect_err("file->symlink swap with identical bytes must fail --check");
+    assert!(matches!(err1, EngineError::Git(GitError::InvalidUtf8(_))));
+    let meta1 = fs::symlink_metadata(&swap_path).unwrap();
+    assert!(meta1.file_type().is_file(), "must restore regular file");
+    assert_eq!(fs::read_to_string(&swap_path).unwrap(), "target");
+    repo.assert_no_leftover_artifacts();
+
+    // Direction 2: Dirty symlink -> "target" replaced by regular file containing "target".
+    fs::remove_file(&swap_path).unwrap();
+    symlink("target", &swap_path).unwrap();
+    let to_file =
+        "LC_ALL=C sh -c 'for f in swap-*; do rm \"$f\"; printf \"target\" > \"$f\"; done'";
+    let err2 = run_on_a(
+        &repo,
+        to_file,
+        RunOptions::default().with_change_policy(ChangePolicy::FailOnAny),
+    )
+    .expect_err("symlink->file swap with identical bytes must fail --check");
+    assert!(matches!(err2, EngineError::Git(GitError::InvalidUtf8(_))));
+    let meta2 = fs::symlink_metadata(&swap_path).unwrap();
+    assert!(meta2.file_type().is_symlink(), "must restore symlink");
+    assert_eq!(fs::read_link(&swap_path).unwrap().to_str(), Some("target"));
+    repo.assert_no_leftover_artifacts();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rollback_restores_utf8_and_forced_ignored_non_utf8_intent_to_add_entries_and_initial_commit() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    // 1. Initial commit (no HEAD) with staged UTF-8 file + unrelated non-UTF-8 intent-to-add.
+    let init_repo = TempRepo::new("initial-commit-raw-ita");
+    let init_raw = init_repo.dir.join(OsStr::from_bytes(b"init-ita-\xff.txt"));
+    fs::write(&init_raw, "draft\n").unwrap();
+    init_repo.write("a.ts", "hello\n");
+    init_repo.git(&["add", "a.ts"]);
+    assert!(
+        Command::new("git")
+            .current_dir(&init_repo.dir)
+            .arg("add")
+            .arg("-N")
+            .arg(OsStr::from_bytes(b"init-ita-\xff.txt"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let ok = run_on_a(&init_repo, "true", RunOptions::default())
+        .expect("initial commit with unrelated raw ITA entry must succeed");
+    assert_eq!(ok.status, RunStatus::Success);
+    init_repo.assert_no_leftover_artifacts();
+
+    // 2. Rollback restores both a regular UTF-8 ITA entry and a forced gitignored raw ITA entry.
+    let repo = TempRepo::new("rollback-forced-raw-ita");
+    repo.write(".gitignore", "ign-*\n");
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+    repo.write("normal-ita.txt", "utf8-ita\n");
+    repo.git(&["add", "-N", "normal-ita.txt"]);
+    let raw_ign = OsStr::from_bytes(b"ign-\xff.txt");
+    fs::write(repo.dir.join(raw_ign), "ignored-raw-ita\n").unwrap();
+    assert!(
+        Command::new("git")
+            .current_dir(&repo.dir)
+            .arg("add")
+            .arg("-f")
+            .arg("-N")
+            .arg(raw_ign)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let failed = run_on_a(&repo, "echo broken > a.ts; exit 1", RunOptions::default())
+        .expect("rollback with forced ignored raw ITA entry must succeed");
+    assert_eq!(failed.status, RunStatus::TaskFailed);
+    let raw_status = Command::new("git")
+        .current_dir(&repo.dir)
+        .args(["status", "--porcelain=v1", "-z"])
+        .output()
+        .unwrap()
+        .stdout;
+    let entries: Vec<&[u8]> = raw_status
+        .split(|&b| b == 0)
+        .filter(|e| !e.is_empty())
+        .collect();
+    assert!(
+        entries.contains(&b" A normal-ita.txt".as_slice()),
+        "normal ITA entry missing after rollback: {entries:?}"
+    );
+    assert!(
+        entries.contains(&b" A ign-\xff.txt".as_slice()),
+        "forced ignored raw ITA entry missing after rollback: {entries:?}"
+    );
+    repo.assert_no_leftover_artifacts();
+}
+
+#[test]
+fn sha256_repository_full_lifecycle_backup_merge_rollback_and_cache() {
+    let repo = TempRepo::new_sha256("sha256-lifecycle");
+    assert_eq!(
+        repo.git(&["rev-parse", "--show-object-format"]).trim(),
+        "sha256"
+    );
+
+    // 1. Initial commit (unborn HEAD): task formats staged file and stages the result.
+    repo.write("app.txt", "raw\n");
+    repo.git(&["add", "app.txt"]);
+    let fmt_resolver = staged_core::resolver_fn(|ctx| {
+        let files: Vec<String> = ctx
+            .matching_files(&FilePatterns::glob("*.txt"))?
+            .into_iter()
+            .map(|f| f.repo_path.clone())
+            .collect();
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cb = TaskAction::callback(
+            "fmt",
+            Arc::new(|paths: &[String], _cancel: &CancelToken| {
+                for p in paths {
+                    let s = fs::read_to_string(p).unwrap();
+                    fs::write(p, s.replace("raw", "FORMATTED")).unwrap();
+                }
+                CallbackResult::ok("")
+            }),
+        );
+        Ok(vec![ResolvedTask::with_access(
+            "fmt",
+            vec![vec![cb]],
+            files,
+            Access::Writes,
+        )])
+    });
+    let init_outcome = staged_core::run(
+        &repo.options(),
+        &fmt_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(init_outcome.status, RunStatus::Success, "{init_outcome:?}");
+    assert_eq!(repo.git_index_content("app.txt"), "FORMATTED\n");
+    repo.assert_no_leftover_artifacts();
+    repo.git(&["commit", "-m", "initial sha256"]);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]).trim().len(), 64);
+
+    // 2. Partial staging 3-way clean merge.
+    repo.write("app.txt", "line1\nline2\nline3\nline4\nline5\n");
+    repo.git(&["add", "app.txt"]);
+    repo.git(&["commit", "-m", "five lines"]);
+
+    repo.write("app.txt", "raw\nline2\nline3\nline4\nline5\n");
+    repo.git(&["add", "app.txt"]);
+    repo.write("app.txt", "raw\nline2\nline3\nline4\nUNSTAGED\n");
+
+    let merge_outcome = staged_core::run(
+        &repo.options(),
+        &fmt_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        merge_outcome.status,
+        RunStatus::Success,
+        "{merge_outcome:?}"
+    );
+    assert_eq!(
+        repo.git_index_content("app.txt"),
+        "FORMATTED\nline2\nline3\nline4\nline5\n"
+    );
+    assert_eq!(
+        repo.read("app.txt"),
+        "FORMATTED\nline2\nline3\nline4\nUNSTAGED\n"
+    );
+    repo.assert_no_leftover_artifacts();
+
+    // 3. Task failure rollback preserves both index and unstaged edits.
+    let fail_resolver = staged_core::resolver_fn(|ctx| {
+        let files: Vec<String> = ctx
+            .matching_files(&FilePatterns::glob("*.txt"))?
+            .into_iter()
+            .map(|f| f.repo_path.clone())
+            .collect();
+        let cb = TaskAction::callback(
+            "mutate-and-fail",
+            Arc::new(|paths: &[String], _cancel: &CancelToken| {
+                for p in paths {
+                    fs::write(p, "CORRUPTED\n").unwrap();
+                }
+                CallbackResult::failed("boom")
+            }),
+        );
+        Ok(vec![ResolvedTask::with_access(
+            "fail",
+            vec![vec![cb]],
+            files,
+            Access::Writes,
+        )])
+    });
+    let fail_outcome = staged_core::run(
+        &repo.options(),
+        &fail_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(fail_outcome.status, RunStatus::TaskFailed);
+    assert_eq!(
+        repo.git_index_content("app.txt"),
+        "FORMATTED\nline2\nline3\nline4\nline5\n"
+    );
+    assert_eq!(
+        repo.read("app.txt"),
+        "FORMATTED\nline2\nline3\nline4\nUNSTAGED\n"
+    );
+    repo.assert_no_leftover_artifacts();
+
+    // 4. Merge conflict writes recovery patch and rolls back cleanly.
+    repo.write("app.txt", "raw\nline2\nline3\nline4\nline5\n");
+    repo.git(&["add", "app.txt"]);
+    repo.write("app.txt", "USER_CONFLICT\nline2\nline3\nline4\nline5\n");
+    let conflict_outcome = staged_core::run(
+        &repo.options(),
+        &fmt_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(conflict_outcome.status, RunStatus::MergeConflict);
+    let recovery = conflict_outcome
+        .recovery
+        .expect("expected conflict recovery");
+    assert!(recovery.restored);
+    assert!(recovery.patch_path.as_deref().is_some_and(Path::is_file));
+    assert_eq!(
+        repo.git_index_content("app.txt"),
+        "raw\nline2\nline3\nline4\nline5\n"
+    );
+    assert_eq!(
+        repo.read("app.txt"),
+        "USER_CONFLICT\nline2\nline3\nline4\nline5\n"
+    );
+
+    // 5. CacheMode::Inputs and CacheMode::All work with 32-byte SHA-256 index checksums.
+    repo.write("app.txt", "clean\n");
+    repo.git(&["add", "app.txt"]);
+    let check_rule = StaticRule::named(
+        "check",
+        FilePatterns::glob("*.txt"),
+        vec![vec![
+            CommandSpec::new("git", vec!["--version".to_owned()]).with_append_files(false),
+        ]],
+        Access::Reads,
+        vec!["*.txt".to_owned()],
+    );
+    let check_rules = StaticRules::new(vec![check_rule]);
+    let first = staged_core::run(
+        &repo.options().with_cache(staged_core::CacheMode::All),
+        &check_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(first.status, RunStatus::Success);
+    assert!(!first.task_results[0].cached);
+
+    let second = staged_core::run(
+        &repo.options().with_cache(staged_core::CacheMode::All),
+        &check_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(second.status, RunStatus::Success);
+    assert!(
+        second.task_results[0].cached,
+        "second run in SHA-256 repo should hit cache"
+    );
+
+    repo.write("app.txt", "changed\n");
+    repo.git(&["add", "app.txt"]);
+    let third = staged_core::run(
+        &repo.options().with_cache(staged_core::CacheMode::Inputs),
+        &check_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(third.status, RunStatus::Success);
+    assert!(
+        !third.task_results[0].cached,
+        "content change in SHA-256 repo must invalidate cache"
+    );
+}
+
+#[test]
+fn case_only_rename_preserves_staging_and_rollback() {
+    let repo = TempRepo::new("case-only-rename");
+    repo.write("foo.txt", "raw\n");
+    repo.write("bar.txt", "original\n");
+    repo.git(&["add", "foo.txt", "bar.txt"]);
+    repo.git(&["commit", "-m", "init"]);
+
+    // Two-step rename works identically on case-sensitive (Linux) and case-insensitive (macOS/Windows) filesystems.
+    repo.git(&["mv", "foo.txt", "foo.tmp"]);
+    repo.git(&["mv", "foo.tmp", "Foo.txt"]);
+
+    let fmt_resolver = staged_core::resolver_fn(|ctx| {
+        let files: Vec<String> = ctx
+            .matching_files(&FilePatterns::glob("*.txt"))?
+            .into_iter()
+            .map(|f| f.repo_path.clone())
+            .collect();
+        let cb = TaskAction::callback(
+            "fmt",
+            Arc::new(|paths: &[String], _cancel: &CancelToken| {
+                for p in paths {
+                    let s = fs::read_to_string(p).unwrap();
+                    fs::write(p, s.replace("raw", "FORMATTED")).unwrap();
+                }
+                CallbackResult::ok("")
+            }),
+        );
+        Ok(vec![ResolvedTask::with_access(
+            "fmt",
+            vec![vec![cb]],
+            files,
+            Access::Writes,
+        )])
+    });
+    let ok_outcome = staged_core::run(
+        &repo.options(),
+        &fmt_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(ok_outcome.status, RunStatus::Success, "{ok_outcome:?}");
+    let ls_out = repo.git(&["ls-files"]);
+    let listed: Vec<&str> = ls_out.lines().collect();
+    assert!(
+        listed.contains(&"Foo.txt") && !listed.contains(&"foo.txt"),
+        "expected Foo.txt in index after case-only rename, got {listed:?}"
+    );
+    assert_eq!(repo.git_index_content("Foo.txt"), "FORMATTED\n");
+    assert_eq!(repo.read("Foo.txt"), "FORMATTED\n");
+    repo.assert_no_leftover_artifacts();
+    repo.git(&["commit", "-m", "rename foo"]);
+
+    // Failure rollback must preserve a staged case-only rename in both index and worktree.
+    repo.git(&["mv", "bar.txt", "bar.tmp"]);
+    repo.git(&["mv", "bar.tmp", "Bar.txt"]);
+    let fail_resolver = staged_core::resolver_fn(|ctx| {
+        let files: Vec<String> = ctx
+            .matching_files(&FilePatterns::glob("*.txt"))?
+            .into_iter()
+            .map(|f| f.repo_path.clone())
+            .collect();
+        let cb = TaskAction::callback(
+            "fail",
+            Arc::new(|paths: &[String], _cancel: &CancelToken| {
+                for p in paths {
+                    fs::write(p, "DIRTY\n").unwrap();
+                }
+                CallbackResult::failed("fail")
+            }),
+        );
+        Ok(vec![ResolvedTask::with_access(
+            "fail",
+            vec![vec![cb]],
+            files,
+            Access::Writes,
+        )])
+    });
+    let fail_outcome = staged_core::run(
+        &repo.options(),
+        &fail_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(fail_outcome.status, RunStatus::TaskFailed);
+    let ls_after_out = repo.git(&["ls-files"]);
+    let listed_after: Vec<&str> = ls_after_out.lines().collect();
+    assert!(
+        listed_after.contains(&"Bar.txt") && !listed_after.contains(&"bar.txt"),
+        "rollback must preserve staged case-only rename Bar.txt, got {listed_after:?}"
+    );
+    assert_eq!(repo.git_index_content("Bar.txt"), "original\n");
+    assert_eq!(repo.read("Bar.txt"), "original\n");
+    repo.assert_no_leftover_artifacts();
 }

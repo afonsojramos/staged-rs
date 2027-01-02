@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
-use std::io::{BufReader, Read};
+use std::io::{self, BufReader, ErrorKind, Read};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -12,7 +12,8 @@ use staged_core::{CommandSpec, FilePatterns, StaticRule, StaticRules};
 
 use super::{
     ConfigError, GIT_ADD_WARNING, LoadOptions, MigrationRule, MigrationSource, RULE_WITHOUT_NAME,
-    SCHEMA_KEY, StaticConfig, fix_braces, is_manifest, read, select_named_rule,
+    SCHEMA_KEY, StaticConfig, fix_braces, is_manifest, read, reserved_top_level_key_error,
+    select_named_rule,
 };
 
 #[derive(Clone, Deserialize)]
@@ -234,6 +235,9 @@ impl<'de> Deserialize<'de> for OrderedRules {
                         map.next_value::<IgnoredAny>()?;
                         continue;
                     }
+                    if let Some(message) = reserved_top_level_key_error(&key) {
+                        return Err(serde::de::Error::custom(message));
+                    }
                     let body = map
                         .next_value()
                         .map_err(|error| name_rule::<A::Error>(&key, error))?;
@@ -269,13 +273,73 @@ fn name_rule<E: serde::de::Error>(rule: &str, error: E) -> E {
     }
 }
 
+const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// Streaming reader that strips an optional leading UTF-8 BOM across arbitrarily split short
+/// reads without ever waiting past the first non-BOM byte (so open pipes never block).
+struct BomStrippingReader<R> {
+    inner: R,
+    prefix: [u8; 3],
+    pos: usize,
+    len: usize,
+    checked: bool,
+}
+
+impl<R> BomStrippingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            prefix: [0; 3],
+            pos: 0,
+            len: 0,
+            checked: false,
+        }
+    }
+}
+
+impl<R: Read> Read for BomStrippingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if !self.checked {
+            while self.len < UTF8_BOM.len() {
+                match self.inner.read(&mut self.prefix[self.len..=self.len]) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let idx = self.len;
+                        self.len += 1;
+                        if self.prefix[idx] != UTF8_BOM[idx] {
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::Interrupted => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            if self.len == UTF8_BOM.len() && self.prefix == UTF8_BOM {
+                self.pos = 0;
+                self.len = 0;
+            }
+            self.checked = true;
+        }
+        if self.pos < self.len {
+            let n = (self.len - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// Read one JSON object, up to the end of the line that closes it. As with lint-staged, whoever
 /// writes the line can keep the pipe open.
 pub(super) fn parse_stdin(
     stdin: impl Read,
     options: &LoadOptions,
 ) -> Result<StaticConfig, ConfigError> {
-    let mut stdin = BufReader::new(stdin);
+    let mut stdin = BufReader::new(BomStrippingReader::new(stdin));
     let mut json = serde_json::Deserializer::from_reader(&mut stdin);
     let ordered =
         OrderedRules::deserialize(&mut json).map_err(|err| ConfigError::Stdin(err.to_string()))?;

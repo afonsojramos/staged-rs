@@ -336,11 +336,10 @@ fn windows_batched_partial_merge_handles_short_and_overlong_prefixed_paths() {
     impl CommandResolver for DeepResolver {
         fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
             let matched = ctx.matching_files(&FilePatterns::glob("*.ts"))?;
-            let steps = vec![vec![TaskAction::Callback {
-                title: "deep-fmt".to_owned(),
-                callback: Arc::new(ReplaceCallback),
-                cwd: None,
-            }]];
+            let steps = vec![vec![TaskAction::callback(
+                "deep-fmt",
+                Arc::new(ReplaceCallback),
+            )]];
             let files = matched.into_iter().map(|f| f.repo_path.clone()).collect();
             Ok(vec![ResolvedTask::new("*.ts", steps, files)])
         }
@@ -462,7 +461,7 @@ fn windows_batched_partial_merge_handles_short_and_overlong_prefixed_paths() {
 fn windows_process_tree_resumes_repeated_spawns_cleanly() {
     use std::time::Duration;
 
-    use staged_core::{ProcessOutput, ProcessTree};
+    use staged_core::__private::{ProcessOutput, ProcessTree};
 
     let started = Instant::now();
     for iter in 0..20 {
@@ -484,4 +483,187 @@ fn windows_process_tree_resumes_repeated_spawns_cleanly() {
         "windows ProcessTree spawn+attach+resume x20 elapsed: {:?}",
         started.elapsed()
     );
+}
+
+#[test]
+fn windows_cmd_shim_chunks_250_files_within_cmd_exe_limit() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let repo = WinRepo::new("cmd-chunk-250");
+    let count_log = repo.path().join("node_modules/.bin/chunk-count.log");
+    repo.write(
+        "node_modules/.bin/count-files.mjs",
+        &format!(
+            "import fs from 'node:fs';\n\
+             const args = process.argv.slice(2);\n\
+             fs.appendFileSync({:?}, args.join('\\n') + '\\n');\n",
+            count_log.to_string_lossy()
+        ),
+    );
+    repo.write(
+        "node_modules/.bin/count-files.cmd",
+        "@ECHO OFF\r\nnode \"%~dp0\\count-files.mjs\" %*\r\n",
+    );
+    repo.write(".gitignore", "node_modules/\n");
+    repo.write("init.txt", "base\n");
+    repo.git(&["add", ".gitignore", "init.txt"]);
+    repo.git(&["commit", "-m", "init"]);
+
+    for i in 0..250 {
+        repo.write(
+            &format!("src/components/long_component_name_{i:04} (a&b).ts"),
+            &format!("export const n = {i};\n"),
+        );
+    }
+    repo.git(&["add", "src"]);
+
+    // Use the default Windows `DEFAULT_MAX_ARG_LENGTH` (no override!) to verify real `.cmd`
+    // invocations chunk safely below cmd.exe's 8,191-character limit even with `&` and spaces.
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![CommandSpec::new("count-files", vec![])],
+    )]);
+    let outcome =
+        staged_core::run(&repo.options(), &rules, &NoopEventSink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success, "{outcome:?}");
+    assert!(
+        outcome.task_results[0].outputs.len() > 1,
+        "expected multiple chunks for 250 files through .cmd shim, got {}",
+        outcome.task_results[0].outputs.len()
+    );
+    let recorded: Vec<String> = fs::read_to_string(&count_log)
+        .expect("chunk-count.log")
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(recorded.len(), 250);
+}
+
+#[test]
+fn windows_crash_recovery_child() {
+    struct SignalAndSleep(PathBuf);
+    impl TaskCallback for SignalAndSleep {
+        fn run(&self, _files: &[String], _cancel: &CancelToken) -> CallbackResult {
+            let tmp = self.0.with_extension("tmp");
+            fs::write(&tmp, "ready").expect("write ready tmp");
+            fs::rename(&tmp, &self.0).expect("publish ready file");
+            thread::sleep(Duration::from_secs(30));
+            CallbackResult::ok("")
+        }
+    }
+    struct CrashResolver(PathBuf);
+    impl CommandResolver for CrashResolver {
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            let files: Vec<String> = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            Ok(vec![ResolvedTask::new(
+                "crash-task",
+                vec![vec![TaskAction::callback(
+                    "sleep",
+                    Arc::new(SignalAndSleep(self.0.clone())),
+                )]],
+                files,
+            )])
+        }
+    }
+
+    let Ok(repo_dir) = std::env::var("STAGED_WIN_CRASH_REPO") else {
+        return;
+    };
+    let ready_file = PathBuf::from(std::env::var("STAGED_WIN_CRASH_READY").expect("ready path"));
+
+    let options = RunOptions::new(&repo_dir).with_hide(staged_core::HideMode::All);
+    let _ = staged_core::run(
+        &options,
+        &CrashResolver(ready_file),
+        &NoopEventSink,
+        &CancelToken::new(),
+    );
+}
+
+#[test]
+fn windows_crash_recovery_restores_hidden_tracked_and_untracked_files() {
+    let repo = WinRepo::new("crash-recovery");
+    repo.write("a.txt", "base\n");
+    repo.write("other.txt", "base\n");
+    repo.git(&["add", "a.txt", "other.txt"]);
+    repo.git(&["commit", "-m", "init"]);
+
+    // Partially staged `a.txt`, unstaged `other.txt`, and untracked `notes.txt`.
+    repo.write("a.txt", "staged\n");
+    repo.git(&["add", "a.txt"]);
+    repo.write("a.txt", "staged\nunstaged\n");
+    repo.write("other.txt", "other-unstaged\n");
+    repo.write("notes.txt", "untracked-secret\n");
+
+    let ready_file = std::env::temp_dir().join(format!(
+        "staged-win-crash-ready-{}.flag",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&ready_file);
+
+    let exe = std::env::current_exe().expect("current test binary");
+    let mut child = Command::new(exe)
+        .args(["--exact", "windows_crash_recovery_child", "--nocapture"])
+        .env("STAGED_WIN_CRASH_REPO", repo.path())
+        .env("STAGED_WIN_CRASH_READY", &ready_file)
+        .spawn()
+        .expect("spawn crash child");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready_file.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "crash child did not enter task phase within 15s"
+        );
+        assert!(
+            child.try_wait().expect("poll child").is_none(),
+            "crash child exited before signaling readiness"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    // Confirm edits and untracked file were actually hidden before hard-killing the child.
+    assert_eq!(repo.read("a.txt"), "staged\n");
+    assert_eq!(repo.read("other.txt"), "base\n");
+    assert!(
+        !repo.path().join("notes.txt").exists(),
+        "untracked file should be hidden in vault while child task runs"
+    );
+
+    // Hard-kill with TerminateProcess (Windows equivalent of SIGKILL).
+    child.kill().expect("terminate crash child");
+    let _ = child.wait();
+    let _ = fs::remove_file(&ready_file);
+
+    // Next run must automatically recover both hidden tracked edits and the vaulted untracked file.
+    let restored_files = std::sync::Mutex::new(Vec::<String>::new());
+    let sink = |event: staged_core::Event<'_>| {
+        if let staged_core::Event::InterruptedRunRestored { files, .. } = event {
+            restored_files.lock().unwrap().extend(files.iter().cloned());
+        }
+    };
+    let outcome = staged_core::run(
+        &repo.options(),
+        &StaticRules::new(Vec::new()),
+        &sink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::NoMatchingTasks, "{outcome:?}");
+    let restored = restored_files.into_inner().unwrap();
+    assert!(
+        restored.iter().any(|f| f == "a.txt") && restored.iter().any(|f| f == "other.txt"),
+        "expected InterruptedRunRestored to list hidden tracked files, got {restored:?}"
+    );
+    assert_eq!(repo.index("a.txt"), "staged\n");
+    assert_eq!(repo.read("a.txt"), "staged\nunstaged\n");
+    assert_eq!(repo.read("other.txt"), "other-unstaged\n");
+    assert_eq!(repo.read("notes.txt"), "untracked-secret\n");
 }

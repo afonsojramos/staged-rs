@@ -263,7 +263,8 @@ mod tests {
                 fs::write(dir.join("second.txt"), "second-secret\n").unwrap();
 
                 let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
-                let snap = inspect_staged(repo_root, git_dir, &dir, None, true, false).unwrap();
+                let snap =
+                    inspect_staged(repo_root, git_dir, &dir, None, true, true, false).unwrap();
                 let lock = RepoLock::acquire(&snap.git_dir).unwrap();
                 let options = RunOptions::new(&dir)
                     .with_backup(backup_mode)
@@ -336,7 +337,7 @@ mod tests {
         fs::write(dir.join("sub/only.txt"), "precious\n").unwrap();
 
         let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
-        let snap = inspect_staged(repo_root, git_dir, &dir, None, true, false).unwrap();
+        let snap = inspect_staged(repo_root, git_dir, &dir, None, true, true, false).unwrap();
         let lock = RepoLock::acquire(&snap.git_dir).unwrap();
         let options = RunOptions::new(&dir)
             .with_backup(BackupMode::None)
@@ -398,7 +399,8 @@ mod tests {
                 fs::write(dir.join("second.txt"), "second-secret\n").unwrap();
 
                 let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
-                let snap = inspect_staged(repo_root, git_dir, &dir, None, true, false).unwrap();
+                let snap =
+                    inspect_staged(repo_root, git_dir, &dir, None, true, true, false).unwrap();
                 let lock = RepoLock::acquire(&snap.git_dir).unwrap();
                 let options = RunOptions::new(&dir)
                     .with_backup(backup_mode)

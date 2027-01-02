@@ -116,7 +116,12 @@ pub(super) fn prune_empty_parents(mut dir: Option<&Path>, stop_at: &Path) {
 /// inside `repo_root` is a real directory (never following a symlink outside the repository) and
 /// the leaf itself is not a directory.
 pub(crate) fn remove_worktree_deleted_safe(repo_root: &Path, rel: &str) {
-    let rel_path = Path::new(rel);
+    remove_worktree_deleted_safe_path(repo_root, Path::new(rel));
+}
+
+/// Same as [`remove_worktree_deleted_safe`], accepting any OS-encoded relative [`Path`] (including
+/// non-UTF-8 Unix paths).
+pub(crate) fn remove_worktree_deleted_safe_path(repo_root: &Path, rel_path: &Path) {
     let mut cur = repo_root.to_path_buf();
     let comps: Vec<Component<'_>> = rel_path.components().collect();
     for (idx, comp) in comps.iter().enumerate() {
@@ -364,6 +369,7 @@ fn remove_entry_checked(path: &Path) -> std::io::Result<()> {
             if let Ok(meta) = fs::symlink_metadata(path) {
                 let mut perms = meta.permissions();
                 if perms.readonly() && !meta.file_type().is_symlink() {
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(path, perms);
                     return fs::remove_file(path);
@@ -387,6 +393,7 @@ pub(super) fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
                 #[cfg(windows)]
                 if meta.permissions().readonly() && !meta.file_type().is_symlink() {
                     let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(path, perms);
                 }

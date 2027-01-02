@@ -90,13 +90,13 @@ Generate `staged.json` from an existing `lint-staged` config or detected project
 staged init
 ```
 
-Or create `staged.json` directly (with editor validation via [`schema.json`](schema.json)):
+Or create `staged.json` directly (with editor validation via [`schema.json`](schema.json), bundled at `./node_modules/staged-rs/schema.json` in the npm package, or pinned per release by `staged init`):
 
 ```json
 {
-	"$schema": "https://raw.githubusercontent.com/afonsojramos/staged-rs/main/schema.json",
-	"format": { "files": "*.{ts,tsx,json,md}", "fix": "oxfmt", "check": "oxfmt --check" },
+	"$schema": "./node_modules/staged-rs/schema.json",
 	"lint": { "files": "*.{ts,tsx}", "fix": "oxlint --fix", "check": "oxlint" },
+	"format": { "files": "*.{ts,tsx,json,md}", "fix": "oxfmt", "check": "oxfmt --check" },
 	"types": { "files": "*.{ts,tsx}", "check": "tsc --noEmit", "passFiles": false }
 }
 ```
@@ -191,15 +191,15 @@ cargo run --release --example vs_lint_staged -p staged-core
 A config is a set of named rules. This one is `staged.toml`:
 
 ```toml
-[format]
-files = "*.{ts,tsx,json,md}"
-fix = "oxfmt"
-check = "oxfmt --check"
-
 [lint]
 files = ["*.{ts,tsx}", "!*.gen.ts"]
 fix = "oxlint --fix"
 check = "oxlint"
+
+[format]
+files = "*.{ts,tsx,json,md}"
+fix = "oxfmt"
+check = "oxfmt --check"
 
 [types]
 files = "*.{ts,tsx}"
@@ -217,6 +217,8 @@ inputs = ["src", "tsconfig.json", "pnpm-lock.yaml"]
 | `inputs` | A glob or a list of globs for everything that decides the result of `check`. See [Skip rules that already passed](#skip-rules-that-already-passed). |
 
 `fix` and `check` accept a command, or a list of commands that run one after another. Commands in a nested list run in parallel: `["a", ["b", "c"], "d"]`.
+
+Top-level keys starting with `$` are reserved for `staged` metadata and future options (only `$schema` is currently supported). To match a root-level glob starting with `$`, prefix it with `./` or `[$]`.
 
 ### Order
 
@@ -239,7 +241,7 @@ A `check` with `inputs` is skipped when it already passed and nothing that decid
 - The names of the matched files, unless `passFiles` is `false`
 - The command and the program that it starts
 - The last installation in `node_modules`, from the config's directory up to the repository root
-- `PATH`, `NODE_ENV`, `NODE_OPTIONS`, and `CI`
+- `PATH`, `NODE_ENV`, `NODE_OPTIONS`, `CI`, `RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `VIRTUAL_ENV`, `PYTHONPATH`, `UV_PYTHON`, `GOFLAGS`, and `GOEXPERIMENT`
 - Whether the run uses `--check`
 
 List everything else that the command reads, such as its config and the lockfile. A file that you leave out can change without the rule running again. Entries in `inputs` are globs like in `files`, with these additions:
@@ -434,9 +436,29 @@ Local Git hooks do not run on commits created with `--no-verify`, edits made in 
 | `-r, --relative` | Pass file paths relative to `--cwd` (or each monorepo config's directory) instead of absolute paths. |
 | `--revert` / `--no-revert` | Roll back on error or conflict (default: enabled, or disabled under `--fail-on-changes` without `--check`). |
 | `-v, --verbose` | Show task stdout and stderr even when tasks succeed. |
-| `--max-arg-length <BYTES>` | Override command-line argument chunking threshold (default: 128 KB Unix, 24 KB Windows). |
+| `--max-arg-length <BYTES>` | Override command-line argument chunking threshold (default: 128 KiB Unix, 4 KiB Windows; pass `0` or `Infinity` to disable chunking). |
 
-As in `lint-staged`, `--no-` in front of a flag turns it off again, and the last flag counts. `--all --no-all` is the same as neither.
+As in `lint-staged`, `--no-` in front of a flag turns it off again, and the last flag counts. `--all --no-all` is the same as neither. Global flags (`--format`, `--quiet`, `--no-quiet`, and `--cwd`) work either before or after `staged init`.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | All matching tasks passed, no files were selected, or no tasks matched. |
+| `1` | A task failed, `--check` or `--fail-on-changes` detected tracked edits, tasks left an empty commit without `--allow-empty`, a partial-staging merge conflicted, or config or Git setup failed. |
+| `2` | Invalid CLI arguments, incompatible flag combinations (for example `--all` with `staged init`), empty `--only` or `--skip` selectors, or invalid `--diff-base` syntax. |
+| `130` | Interrupted by `SIGINT`, `SIGTERM`, or `SIGHUP` (index and working tree restored when rollback is enabled; task changes stay on disk under `--no-revert` or without a backup, such as `--all` or `--diff`). |
+
+### JSON output (`schemaVersion: 1`)
+
+Pass `--format json` to emit one JSON document on stdout with empty stderr across every mode (`run`, `dry-run`, `init`, and `clear-cache`):
+
+- **Common fields**: `schemaVersion` (`1`), `mode`, `status`, and `warnings` (on `run`, `dry-run`, `error`, `cancelled`, and when non-empty on `init`).
+- **`run`**: includes `status` (`success`, `no_staged_files`, `no_matching_tasks`, `task_failed`, `failed_on_changes`, `empty_commit`, `merge_conflict`, or `cancelled`), `durationMs`, `selection` (`staged`, `all`, or `diff`), optional `diffBase`, `modifiedFiles`, `tasks` (each with `taskIndex`, `label`, `access`, `files`, `success`, `cancelled`, `cached`, `durationMs`, `spawnError`, and `commands` containing `command`, `exitCode`, `durationMs`, `truncated`, `stdout`, and `stderr`), optional `recovery`, optional `interruptedBackups`, and optional `error`.
+- **`dry-run`**: includes `status` (`ok`), `selection`, optional `diffBase`, `repoRoot`, `files`, `impureConfig`, `impureConfigs`, `cacheUnavailable`, `warnings`, and `tasks` (each with `taskIndex`, `label`, `access`, `files`, `commands`, `waitsFor`, `cacheStatus`, and optional `cacheUnusableReason`).
+- **`init`**: includes `status` (`ok`), `dryRun`, `path`, `source`, `config`, and optional `warnings`.
+- **`clear-cache`**: includes `status` (`ok`) and `cleared`.
+- **Errors and cancellation**: errors emit `status: "error"` (with `error`, `warnings`, and any captured `recovery` or `interruptedBackups`); cancelled `run` invocations always use the `run` shape (`status: "cancelled"`), and cancelled `dry-run` invocations emit `status: "cancelled"` with `warnings`.
 
 ## Embedding `staged-core`
 
@@ -524,6 +546,13 @@ mise run test    # run unit, Git torture, concurrency, CLI, and Windows tests
 ```
 
 [`fuzz/`](fuzz/README.md) compares `staged` with `lint-staged` and `picomatch` on random repositories and globs.
+
+## Stability, MSRV, and security
+
+- **MSRV**: Rust `1.89` (Edition 2024), checked in CI on Linux and Windows. Raising the MSRV is a minor version bump.
+- **Independent crate versions**: `staged-core` and `staged-cli` (and the `staged-rs` npm package, which tracks `staged-cli`) are versioned independently so CLI-only changes do not churn `staged-core` embedders.
+- **SemVer**: Public enums, error types, and event payloads in `staged-core` are marked `#[non_exhaustive]`. Anything under `staged_core::__private` is workspace-internal and excluded from SemVer guarantees.
+- **Security**: See [SECURITY.md](SECURITY.md) for vulnerability reporting and trust boundaries.
 
 ## License
 

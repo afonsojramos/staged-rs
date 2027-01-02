@@ -1361,9 +1361,12 @@ fn schema_json_is_valid_and_matches_cli_parser_cases() {
         r#"{"lint":{"files":"*","check":[["","lint"]]}}"#,
         r#"{"lint":{"files":"*","check":"lint","inputs":["*","!(a|b)"," !","!\uFEFF","!!(a|b)"]}}"#,
         r#"{"files":{"files":"*.ts","fix":"fmt"},"fix":{"files":"*.rs","fix":"rustfmt"}}"#,
+        r#"{"./$id.tsx":"echo ok","[$]route.tsx":"echo ok"}"#,
     ];
     let invalid_cases = [
         r#"{"$schema":"https://example.net/s.json"}"#,
+        r#"{"$extends":"./base.json","*.ts":"echo ok"}"#,
+        r#"{"$options":{"concurrency":4},"*.ts":"echo ok"}"#,
         r#"{"files":"*.ts","fix":"fmt"}"#,
         r#"{"lint":{"files":"*","fix":"fmt","inputs":["*"]}}"#,
         r#"{"lint":{"files":"*","fix":null,"check":null}}"#,
@@ -1404,7 +1407,7 @@ const root = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
 const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
 const KNOWN = new Set([
   '$schema', '$id', 'title', 'description', 'default', '$defs',
-  '$ref', 'type', 'minProperties', 'required', 'properties', 'additionalProperties',
+  '$ref', 'type', 'minProperties', 'propertyNames', 'required', 'properties', 'additionalProperties',
   'minItems', 'maxItems', 'items', 'contains', 'minLength', 'pattern',
   'allOf', 'anyOf', 'oneOf', 'not', 'if', 'then', 'else',
 ]);
@@ -1438,6 +1441,7 @@ function validate(schema, v) {
   if (v !== null && typeof v === 'object' && !Array.isArray(v)) {
     const keys = Object.keys(v);
     if ('minProperties' in schema && keys.length < schema.minProperties) return false;
+    if ('propertyNames' in schema && !keys.every((k) => validate(schema.propertyNames, k))) return false;
     if ('required' in schema && !schema.required.every((k) => Object.prototype.hasOwnProperty.call(v, k))) return false;
     const props = schema.properties || {};
     for (const [k, sub] of Object.entries(props)) {
@@ -1473,6 +1477,10 @@ for (const raw of cases.invalid) {
     console.error('schema.json accepted invalid case: ' + raw);
     process.exit(1);
   }
+}
+if (validate(root, { '': 'echo hi' })) {
+  console.error('schema.json accepted empty rule key');
+  process.exit(1);
 }
 ";
         let payload = serde_json::json!({
@@ -4065,4 +4073,922 @@ exit 2
     );
 
     let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn pre_1_0_cli_hardening_regressions() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    // 1. Global flags after `init`, JS lint-before-format ordering, and `.stagedrc.json` shadowing warning.
+    let init_repo = temp_repo("p10-init");
+    fs::write(
+        init_repo.join("package.json"),
+        r#"{ "devDependencies": { "oxfmt": "^0.1.0", "oxlint": "^0.1.0" } }"#,
+    )
+    .unwrap();
+    fs::write(init_repo.join(".stagedrc.json"), r#"{ "*.ts": "true" }"#).unwrap();
+
+    let preview = Command::new(bin)
+        .current_dir(&init_repo)
+        .args(["init", "--dry-run", "--format", "json", "--from-tools"])
+        .output()
+        .unwrap();
+    assert!(
+        preview.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&preview.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&preview.stderr), "");
+    let preview_str = String::from_utf8_lossy(&preview.stdout);
+    let lint_pos = preview_str.find("\"lint\"").expect("lint rule present");
+    let fmt_pos = preview_str.find("\"format\"").expect("format rule present");
+    assert!(
+        lint_pos < fmt_pos,
+        "expected lint before format in generated staged.json:\n{preview_str}"
+    );
+
+    let forced = Command::new(bin)
+        .current_dir(&init_repo)
+        .args(["init", "--force", "--from-tools", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+    let forced_json: serde_json::Value = serde_json::from_slice(&forced.stdout).unwrap();
+    assert!(
+        forced_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains(".stagedrc.json")),
+        "expected .stagedrc.json precedence warning: {forced_json}"
+    );
+    let _ = fs::remove_dir_all(&init_repo);
+
+    // 2. UTF-8 BOM config files (JSON, YAML, TOML, package.json, and stdin) parse cleanly.
+    let bom_repo = temp_repo("p10-bom");
+    fs::write(bom_repo.join("a.txt"), "hello\n").unwrap();
+    run_git(&bom_repo, &["add", "a.txt"]);
+    for (name, body) in [
+        ("bom.json", "\u{feff}{\"*.txt\": \"true\"}"),
+        ("bom.yaml", "\u{feff}'*.txt': 'true'\n"),
+        ("bom.toml", "\u{feff}\"*.txt\" = \"true\"\n"),
+        (
+            "package.json",
+            "\u{feff}{\"name\":\"demo\",\"staged\":{\"*.txt\":\"true\"}}",
+        ),
+    ] {
+        fs::write(bom_repo.join(name), body).unwrap();
+        let out = Command::new(bin)
+            .current_dir(&bom_repo)
+            .args(["--config", name, "--dry-run", "--format", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "BOM config {name} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["files"], serde_json::json!(["a.txt"]));
+        assert!(
+            json.get("stagedFiles").is_none(),
+            "dry-run JSON should expose `files`, not `stagedFiles`: {json}"
+        );
+    }
+    let mut stdin_child = Command::new(bin)
+        .current_dir(&bom_repo)
+        .args(["--config", "-", "--dry-run"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    stdin_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all("\u{feff}{\"*.txt\":\"true\"}\n".as_bytes())
+        .unwrap();
+    let stdin_out = stdin_child.wait_with_output().unwrap();
+    assert!(
+        stdin_out.status.success(),
+        "BOM stdin failed: {}",
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+
+    // 3. `--diff-base` syntax errors return exit code 2, missing ref returns exit code 1.
+    for bad in ["main..HEAD", "--evil"] {
+        let out = Command::new(bin)
+            .current_dir(&bom_repo)
+            .args(["--diff-base", bad])
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for bad `--diff-base {bad}`, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let missing_ref = Command::new(bin)
+        .current_dir(&bom_repo)
+        .args(["--diff-base", "no-such-branch-xyz"])
+        .output()
+        .unwrap();
+    assert_eq!(missing_ref.status.code(), Some(1));
+
+    // 4. `--only` / `--skip` typo warnings, `--check --all` / `--check --diff` warning suppression,
+    //    `--max-arg-length Infinity` / `0`, JSON task metadata (`access`, `files`, `truncated`),
+    //    and selection-aware empty messages (`no changed files found.`).
+    fs::write(
+        bom_repo.join("staged.json"),
+        r#"{
+  "lint": { "files": "*.txt", "check": "sh -c 'echo count=$#' sh" },
+  "fmt": { "files": "*.txt", "fix": "sh -c 'true' sh", "check": "sh -c 'true' sh" }
+}"#,
+    )
+    .unwrap();
+    run_git(&bom_repo, &["add", "staged.json"]);
+    run_git(&bom_repo, &["commit", "-m", "add config"]);
+
+    // `--check --all` suppresses spurious backup data-loss warning and reports rich JSON fields.
+    let check_all = Command::new(bin)
+        .current_dir(&bom_repo)
+        .args([
+            "--check",
+            "--all",
+            "--format",
+            "json",
+            "--max-arg-length",
+            "Infinity",
+        ])
+        .output()
+        .unwrap();
+    assert!(check_all.status.success());
+    let ca_json: serde_json::Value = serde_json::from_slice(&check_all.stdout).unwrap();
+    assert!(
+        ca_json["warnings"].as_array().unwrap().is_empty(),
+        "expected no backup warning on --check --all: {ca_json}"
+    );
+    assert_eq!(ca_json["tasks"][0]["access"], "check");
+    assert_eq!(ca_json["tasks"][0]["files"], serde_json::json!(["a.txt"]));
+    assert_eq!(ca_json["tasks"][0]["commands"][0]["truncated"], false);
+
+    // Unmatched `--only` / `--skip` selector warns clearly.
+    let typo = Command::new(bin)
+        .current_dir(&bom_repo)
+        .args([
+            "--all", "--only", "lint", "--skip", "typoo", "--format", "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(typo.status.success());
+    let typo_json: serde_json::Value = serde_json::from_slice(&typo.stdout).unwrap();
+    assert!(
+        typo_json["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("typoo")),
+        "expected unmatched --skip warning: {typo_json}"
+    );
+
+    // Empty diff prints `no changed files found.` instead of `no staged files found.`.
+    let empty_diff = Command::new(bin)
+        .current_dir(&bom_repo)
+        .args(["--check", "--diff", "HEAD..HEAD"])
+        .output()
+        .unwrap();
+    assert!(empty_diff.status.success());
+    let ed_err = String::from_utf8_lossy(&empty_diff.stderr);
+    assert!(
+        ed_err.contains("no changed files found."),
+        "expected selection-aware message: {ed_err}"
+    );
+    assert!(
+        !ed_err.contains("Skipping backup"),
+        "expected no backup warning on --check --diff: {ed_err}"
+    );
+
+    // 5. Relative `GIT_DIR=../.git` + `GIT_WORK_TREE=..` from a subdirectory succeeds.
+    let sub = bom_repo.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("s.txt"), "hi\n").unwrap();
+    run_git(&bom_repo, &["add", "sub/s.txt"]);
+    let rel_git = Command::new(bin)
+        .current_dir(&sub)
+        .env("GIT_DIR", "../.git")
+        .env("GIT_WORK_TREE", "..")
+        .args(["--check", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        rel_git.status.success(),
+        "relative GIT_DIR/GIT_WORK_TREE failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&rel_git.stdout),
+        String::from_utf8_lossy(&rel_git.stderr)
+    );
+    let rg_json: serde_json::Value = serde_json::from_slice(&rel_git.stdout).unwrap();
+    assert_eq!(rg_json["status"], "success");
+
+    // 6. GitHub reporter: fail-fast cancelled sibling emits NO `::error` annotation, and dry-run
+    //    prints `waits for:`.
+    let gh_repo = temp_repo("p10-github");
+    fs::write(
+        gh_repo.join("staged.json"),
+        r#"{
+  "fast-fail": { "files": "*.a", "check": "sh -c 'sleep 0.1; echo real-err >&2; exit 1'" },
+  "slow-sibling": { "files": "*.b", "check": "sh -c 'sleep 10'" },
+  "fixer": { "files": "*.c", "fix": "sh -c 'true'" },
+  "checker": { "files": "*.c", "check": "sh -c 'true'" }
+}"#,
+    )
+    .unwrap();
+    fs::write(gh_repo.join("one.a"), "a\n").unwrap();
+    fs::write(gh_repo.join("two.b"), "b\n").unwrap();
+    fs::write(gh_repo.join("three.c"), "c\n").unwrap();
+    run_git(
+        &gh_repo,
+        &["add", "staged.json", "one.a", "two.b", "three.c"],
+    );
+
+    let gh_dry = Command::new(bin)
+        .current_dir(&gh_repo)
+        .args(["--dry-run", "--format", "github", "--only", "fixer,checker"])
+        .output()
+        .unwrap();
+    assert!(gh_dry.status.success());
+    let gh_dry_out = String::from_utf8_lossy(&gh_dry.stdout);
+    assert!(
+        gh_dry_out.contains("waits for: fixer"),
+        "expected waits for in github plan:\n{gh_dry_out}"
+    );
+
+    let gh_fail = Command::new(bin)
+        .current_dir(&gh_repo)
+        .args([
+            "--format",
+            "github",
+            "--concurrent",
+            "2",
+            "--only",
+            "fast-fail,slow-sibling",
+        ])
+        .output()
+        .unwrap();
+    assert!(!gh_fail.status.success());
+    let gh_out = String::from_utf8_lossy(&gh_fail.stdout);
+    let error_lines: Vec<&str> = gh_out
+        .lines()
+        .filter(|line| line.starts_with("::error "))
+        .collect();
+    assert_eq!(
+        error_lines.len(),
+        1,
+        "expected exactly 1 ::error annotation (not for cancelled sibling):\n{gh_out}"
+    );
+    assert!(error_lines[0].contains("real-err"), "{error_lines:?}");
+
+    let _ = fs::remove_dir_all(&bom_repo);
+    let _ = fs::remove_dir_all(&gh_repo);
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_r1_cli_regressions() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    // 1. P2 #6: Relative `GIT_DIR=.git GIT_WORK_TREE=.` with `--cwd sub --diff-base=HEAD`
+    //    succeeds, and relative `GIT_DIR=../.git GIT_WORK_TREE=..` from a subdirectory succeeds
+    //    for a configured `git status` task (both default and with `--repo-root ..`).
+    let git_env_repo = temp_repo("r1-rel-git-env");
+    fs::create_dir_all(git_env_repo.join("sub")).unwrap();
+    fs::write(
+        git_env_repo.join("staged.json"),
+        r#"{ "git-check": { "files": "*.txt", "check": "git status --short", "passFiles": false } }"#,
+    )
+    .unwrap();
+    fs::write(git_env_repo.join("sub/a.txt"), "one\n").unwrap();
+    run_git(&git_env_repo, &["add", "staged.json", "sub/a.txt"]);
+    run_git(&git_env_repo, &["commit", "-q", "-m", "init"]);
+    fs::write(git_env_repo.join("sub/a.txt"), "two\n").unwrap();
+    run_git(&git_env_repo, &["add", "sub/a.txt"]);
+
+    let cwd_probe = Command::new(bin)
+        .current_dir(&git_env_repo)
+        .env("GIT_DIR", ".git")
+        .env("GIT_WORK_TREE", ".")
+        .args([
+            "--dry-run",
+            "--cwd",
+            "sub",
+            "--diff-base=HEAD",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cwd_probe.status.success(),
+        "GIT_DIR=.git GIT_WORK_TREE=. with --cwd sub failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cwd_probe.stdout),
+        String::from_utf8_lossy(&cwd_probe.stderr)
+    );
+
+    for extra in [&[][..], &["--repo-root", ".."][..]] {
+        let task_run = Command::new(bin)
+            .current_dir(git_env_repo.join("sub"))
+            .env("GIT_DIR", "../.git")
+            .env("GIT_WORK_TREE", "..")
+            .args(["--check", "--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            task_run.status.success(),
+            "relative GIT_DIR=../.git GIT_WORK_TREE=.. with {extra:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&task_run.stdout),
+            String::from_utf8_lossy(&task_run.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&task_run.stdout).unwrap();
+        assert_eq!(v["status"], "success");
+    }
+    let _ = fs::remove_dir_all(&git_env_repo);
+
+    // 2. P2 #7: Root-relative `GIT_INDEX_FILE=.git/index` from a subdirectory still discovers a
+    //    tracked nested config that also matches `.gitignore`.
+    let idx_repo = temp_repo("r1-rel-index-file");
+    fs::create_dir_all(idx_repo.join("packages/pkg")).unwrap();
+    fs::write(idx_repo.join(".gitignore"), "packages/pkg/staged.json\n").unwrap();
+    fs::write(
+        idx_repo.join("packages/pkg/staged.json"),
+        r#"{ "pkg-rule": { "files": "*.txt", "check": "true" } }"#,
+    )
+    .unwrap();
+    fs::write(idx_repo.join("packages/pkg/a.txt"), "hi\n").unwrap();
+    run_git(&idx_repo, &["add", ".gitignore", "packages/pkg/a.txt"]);
+    run_git(&idx_repo, &["add", "-f", "packages/pkg/staged.json"]);
+
+    let idx_out = Command::new(bin)
+        .current_dir(idx_repo.join("packages/pkg"))
+        .env("GIT_INDEX_FILE", ".git/index")
+        .args(["--dry-run", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        idx_out.status.success(),
+        "root-relative GIT_INDEX_FILE discovery failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&idx_out.stdout),
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    let idx_json: serde_json::Value = serde_json::from_slice(&idx_out.stdout).unwrap();
+    assert_eq!(
+        idx_json["tasks"].as_array().unwrap().len(),
+        1,
+        "expected tracked gitignored nested config to be discovered: {idx_json}"
+    );
+    assert_eq!(idx_json["tasks"][0]["label"], "pkg-rule");
+    let _ = fs::remove_dir_all(&idx_repo);
+
+    // 3. P2 #8: Merge conflict followed by a broken checkout filter emits JSON error with
+    //    `recovery.restored == false`, `recovery.patchPath`, `recovery.conflictedFiles`, and
+    //    `recovery.backupRef`.
+    let flt_repo = temp_repo("r1-json-conflict-restore-fail");
+    let gate_file = flt_repo.join(".break-smudge");
+    let smudge_script = flt_repo.join("smudge.sh");
+    write_executable(
+        &smudge_script,
+        &format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then echo 'smudge broken' >&2; exit 1; fi\ncat\n",
+            gate_file.display()
+        ),
+    );
+    run_git(&flt_repo, &["config", "filter.fragile.clean", "cat"]);
+    run_git(&flt_repo, &["config", "filter.fragile.required", "true"]);
+    run_git(
+        &flt_repo,
+        &[
+            "config",
+            "filter.fragile.smudge",
+            &format!("sh '{}'", smudge_script.display()),
+        ],
+    );
+    fs::write(flt_repo.join(".gitattributes"), "*.flt filter=fragile\n").unwrap();
+    fs::write(flt_repo.join("a.txt"), "line1\n").unwrap();
+    fs::write(flt_repo.join("b.flt"), "clean-flt\n").unwrap();
+    fs::write(
+        flt_repo.join("staged.json"),
+        format!(
+            r#"{{ "edit": {{ "files": "*.txt", "fix": "sh -c 'printf \"task-edit\\n\" > a.txt; printf \"dirty-flt\\n\" > b.flt; touch \"{}\"'", "passFiles": false }} }}"#,
+            gate_file.display()
+        ),
+    )
+    .unwrap();
+    run_git(&flt_repo, &["add", "-A"]);
+    run_git(&flt_repo, &["commit", "-q", "-m", "init"]);
+
+    // Partially stage `a.txt` with overlapping staged and unstaged edits; `b.flt` is unmodified
+    // until the task dirties it and breaks its smudge filter so merge conflict happens first and
+    // rollback then fails restoring `b.flt`.
+    fs::write(flt_repo.join("a.txt"), "staged-edit\n").unwrap();
+    run_git(&flt_repo, &["add", "a.txt"]);
+    fs::write(flt_repo.join("a.txt"), "unstaged-conflict\n").unwrap();
+
+    let flt_out = Command::new(bin)
+        .current_dir(&flt_repo)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(flt_out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&flt_out.stderr), "");
+    let flt_json: serde_json::Value = serde_json::from_slice(&flt_out.stdout).unwrap();
+    assert_eq!(flt_json["status"], "error", "{flt_json}");
+    let rec = &flt_json["recovery"];
+    assert_eq!(
+        rec["restored"], false,
+        "failed rollback must not claim restored=true: {flt_json}"
+    );
+    assert_eq!(rec["conflictedFiles"], serde_json::json!(["a.txt"]));
+    let patch_path = rec["patchPath"]
+        .as_str()
+        .expect("patchPath must be present");
+    assert!(
+        std::path::Path::new(patch_path).is_file(),
+        "patch must exist on disk"
+    );
+    let backup_ref = rec["backupRef"]
+        .as_str()
+        .expect("backupRef must be preserved on failed rollback");
+    assert!(
+        backup_ref.starts_with("refs/staged-backup/"),
+        "unexpected backupRef: {flt_json}"
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&flt_repo)
+            .args(["rev-parse", "--verify", backup_ref])
+            .status()
+            .unwrap()
+            .success(),
+        "advertised backupRef {backup_ref} must resolve in Git"
+    );
+    let _ = fs::remove_dir_all(&flt_repo);
+
+    // 3b. P2 #6: Merge conflict where worktree restores succeed, `read-tree` + `diff-index` both
+    //     fail (discarding the backup ref with a CommandFailed error) must report `backupRef: null`
+    //     instead of advertising a deleted ref.
+    let idx_fail_repo = temp_repo("r2-json-conflict-discarded-backup");
+    let break_index_gate = idx_fail_repo.join(".break-index-restore");
+    let fake_bin = idx_fail_repo.join(".fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let real_git = String::from_utf8_lossy(
+        &Command::new("sh")
+            .args(["-c", "command -v git"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_owned();
+    write_executable(
+        &fake_bin.join("git"),
+        &format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then\n  for arg in \"$@\"; do\n    case \"$arg\" in\n      read-tree|diff-index) echo 'simulated index cmd failure' >&2; exit 1 ;;\n    esac\n  done\nfi\nexec '{}' \"$@\"\n",
+            break_index_gate.display(),
+            real_git
+        ),
+    );
+    fs::write(idx_fail_repo.join("a.txt"), "line1\n").unwrap();
+    fs::write(
+        idx_fail_repo.join("staged.json"),
+        format!(
+            r#"{{ "edit": {{ "files": "*.txt", "fix": "sh -c 'printf \"task-edit\\n\" > a.txt; touch \"{}\"'", "passFiles": false }} }}"#,
+            break_index_gate.display()
+        ),
+    )
+    .unwrap();
+    run_git(&idx_fail_repo, &["add", "a.txt", "staged.json"]);
+    run_git(&idx_fail_repo, &["commit", "-q", "-m", "init"]);
+    fs::write(idx_fail_repo.join("a.txt"), "staged-edit\n").unwrap();
+    run_git(&idx_fail_repo, &["add", "a.txt"]);
+    fs::write(idx_fail_repo.join("a.txt"), "unstaged-conflict\n").unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let idx_fail_out = Command::new(bin)
+        .current_dir(&idx_fail_repo)
+        .env("PATH", &path_env)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(idx_fail_out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&idx_fail_out.stderr), "");
+    let idx_fail_json: serde_json::Value = serde_json::from_slice(&idx_fail_out.stdout).unwrap();
+    assert_eq!(idx_fail_json["status"], "error", "{idx_fail_json}");
+    let rec2 = &idx_fail_json["recovery"];
+    assert_eq!(rec2["restored"], false, "{idx_fail_json}");
+    assert_eq!(rec2["conflictedFiles"], serde_json::json!(["a.txt"]));
+    assert!(rec2["patchPath"].as_str().is_some());
+    assert!(
+        rec2["backupRef"].is_null(),
+        "discarded backup ref must NOT be advertised in JSON error recovery: {idx_fail_json}"
+    );
+    let _ = fs::remove_file(&break_index_gate);
+    assert_eq!(
+        run_git(&idx_fail_repo, &["for-each-ref", "refs/staged-backup"]).trim(),
+        "",
+        "backup ref should have been discarded"
+    );
+    let _ = fs::remove_dir_all(&idx_fail_repo);
+
+    // 4. P2 #9: Nested parallel step in ONE rule emits only 1 `::error` in `--format github`,
+    //    while an independent signal death (`kill -9 $$`) still emits `::error`.
+    let par_repo = temp_repo("r1-github-parallel-step");
+    fs::write(
+        par_repo.join("staged.json"),
+        r#"{ "*.txt": [["sh -c 'sleep 0.1; echo step-boom >&2; exit 1'", "sh -c 'sleep 10'"]] }"#,
+    )
+    .unwrap();
+    fs::write(par_repo.join("a.txt"), "hi\n").unwrap();
+    run_git(&par_repo, &["add", "staged.json", "a.txt"]);
+
+    let par_out = Command::new(bin)
+        .current_dir(&par_repo)
+        .args(["--format", "github", "--concurrent", "2"])
+        .output()
+        .unwrap();
+    assert_eq!(par_out.status.code(), Some(1));
+    let par_stdout = String::from_utf8_lossy(&par_out.stdout);
+    let par_errors: Vec<&str> = par_stdout
+        .lines()
+        .filter(|line| line.starts_with("::error "))
+        .collect();
+    assert_eq!(
+        par_errors.len(),
+        1,
+        "expected only 1 ::error for nested parallel step:\n{par_stdout}"
+    );
+    assert!(par_errors[0].contains("step-boom"), "{par_errors:?}");
+    assert!(
+        par_stdout.contains("(cancelled, "),
+        "expected cancelled sibling group:\n{par_stdout}"
+    );
+
+    fs::write(
+        par_repo.join("staged.json"),
+        r#"{ "*.txt": "sh -c 'kill -9 $$'" }"#,
+    )
+    .unwrap();
+    run_git(&par_repo, &["add", "staged.json"]);
+    let sig_out = Command::new(bin)
+        .current_dir(&par_repo)
+        .args(["--format", "github"])
+        .output()
+        .unwrap();
+    assert_eq!(sig_out.status.code(), Some(1));
+    let sig_stdout = String::from_utf8_lossy(&sig_out.stdout);
+    let sig_errors: Vec<&str> = sig_stdout
+        .lines()
+        .filter(|line| line.starts_with("::error "))
+        .collect();
+    assert_eq!(
+        sig_errors.len(),
+        1,
+        "independent signal death must still emit ::error:\n{sig_stdout}"
+    );
+    assert!(sig_stdout.contains("(killed, "), "{sig_stdout}");
+    let _ = fs::remove_dir_all(&par_repo);
+
+    // 5. P3 #12: Split UTF-8 BOM over stdin pipe reaches `--diff-base` validation (exit 2).
+    let stdin_repo = temp_repo("r1-split-bom-stdin");
+    let mut child = Command::new(bin)
+        .current_dir(&stdin_repo)
+        .args(["--config", "-", "--diff-base=bad..ref", "--format", "json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(&[0xEF]).unwrap();
+    pipe.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    pipe.write_all(&[0xBB, 0xBF]).unwrap();
+    pipe.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    pipe.write_all(b"{\"*.txt\": \"true\"}\n").unwrap();
+    pipe.flush().unwrap();
+    drop(pipe);
+    let stdin_out = child.wait_with_output().unwrap();
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(2),
+        "split BOM stdin should reach diff-base validation (exit 2):\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&stdin_out.stdout),
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let _ = fs::remove_dir_all(&stdin_repo);
+
+    // 6. P3 #13: `--quiet` and `--no-quiet` on opposite sides of `init` honor the last flag.
+    let quiet_repo = temp_repo("r1-quiet-init-order");
+    fs::write(
+        quiet_repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    let unquiet = Command::new(bin)
+        .current_dir(&quiet_repo)
+        .args(["--quiet", "init", "--no-quiet", "--dry-run", "--from-tools"])
+        .output()
+        .unwrap();
+    assert!(unquiet.status.success());
+    assert!(
+        !unquiet.stderr.is_empty(),
+        "expected stderr preview header when --no-quiet follows --quiet"
+    );
+
+    let quieted = Command::new(bin)
+        .current_dir(&quiet_repo)
+        .args(["--no-quiet", "init", "--quiet", "--dry-run", "--from-tools"])
+        .output()
+        .unwrap();
+    assert!(quieted.status.success());
+    assert!(
+        quieted.stderr.is_empty(),
+        "expected empty stderr when --quiet follows --no-quiet: {}",
+        String::from_utf8_lossy(&quieted.stderr)
+    );
+    let _ = fs::remove_dir_all(&quiet_repo);
+}
+
+#[test]
+fn pre_1_0_gap_fixes_reserved_dollar_keys_versioned_schema_diff_base_init_and_json_cancel() {
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    // 1. Reserved `$`-prefixed top-level keys are rejected across JSON, TOML, YAML, and JS.
+    let repo = temp_repo("gap-reserved-dollar");
+    fs::write(repo.join("a.ts"), "export const a = 1;\n").unwrap();
+    run_git(&repo, &["add", "a.ts"]);
+
+    let configs: &[(&str, &str)] = &[
+        (
+            "bad.json",
+            r#"{ "$extends": "./base.json", "*.ts": "true" }"#,
+        ),
+        ("bad.toml", "\"$options\" = \"true\"\n\"*.ts\" = \"true\"\n"),
+        ("bad.yaml", "$extends: ./base.yaml\n\"*.ts\": \"true\"\n"),
+        (
+            "bad.mjs",
+            "export default { $extends: './base.mjs', '*.ts': 'true' };\n",
+        ),
+    ];
+    for (name, body) in configs {
+        let path = repo.join(name);
+        fs::write(&path, body).unwrap();
+        let out = Command::new(bin)
+            .current_dir(&repo)
+            .args(["--config", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "expected {name} to fail");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("reserved") && stderr.contains("$schema"),
+            "expected reserved-key error for {name}, got:\n{stderr}"
+        );
+    }
+
+    // Dynamic JS config (Node.js bridge) also rejects reserved `$`-prefixed keys.
+    if Command::new("node").arg("--version").output().is_ok() {
+        let dyn_path = repo.join("bad-dynamic.mjs");
+        fs::write(
+            &dyn_path,
+            "export default { $options: { concurrency: 2 }, '*.ts': (files) => `true ${files.join(' ')}` };\n",
+        )
+        .unwrap();
+        let out = Command::new(bin)
+            .current_dir(&repo)
+            .args(["--config", dyn_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("reserved") && stderr.contains("$schema"),
+            "expected reserved-key error from Node bridge, got:\n{stderr}"
+        );
+    }
+
+    // 2. `staged init` emits a release-tag-pinned `$schema` URL matching CARGO_PKG_VERSION.
+    let init_repo = temp_repo("gap-versioned-schema");
+    fs::write(init_repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let init_out = Command::new(bin)
+        .current_dir(&init_repo)
+        .args(["init", "--dry-run", "--from-tools", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        init_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_json: serde_json::Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    let expected_schema = format!(
+        "https://raw.githubusercontent.com/afonsojramos/staged-rs/staged-cli-v{}/schema.json",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(init_json["config"]["$schema"], expected_schema);
+
+    // 3. `staged --diff-base init` fails with exit 2 instead of treating `init` as a Git ref,
+    //    while `staged --diff-base=init` still targets a literal ref named `init`.
+    run_git(&repo, &["commit", "-m", "initial"]);
+    let db_init = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--diff-base", "init"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        db_init.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&db_init.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&db_init.stderr)
+            .contains("flag `--diff-base` cannot be used with `staged init`")
+    );
+
+    let db_init_json = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--diff-base", "init", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(db_init_json.status.code(), Some(2));
+    assert_eq!(db_init_json.stderr, b"");
+    let db_json: serde_json::Value = serde_json::from_slice(&db_init_json.stdout).unwrap();
+    assert_eq!(db_json["mode"], "init");
+    assert_eq!(db_json["status"], "error");
+
+    let db_eq_init = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--diff-base=init"])
+        .output()
+        .unwrap();
+    let db_eq_stderr = String::from_utf8_lossy(&db_eq_init.stderr);
+    assert_eq!(db_eq_init.status.code(), Some(1), "stderr: {db_eq_stderr}");
+    assert!(
+        db_eq_stderr.contains("diff base `init` does not resolve to a commit"),
+        "expected diff-base ref resolution error for `--diff-base=init`, got:\n{db_eq_stderr}"
+    );
+
+    // 4. Parse-error JSON flag and mode detection: missing option values must not swallow
+    //    `--format`, `--` stops option scanning, and negated/clustered flags report `mode: "run"`.
+    for argv in [
+        &["--config", "--format=json"][..],
+        &["--config", "--format", "json"][..],
+        &["-c", "init", "--format=json", "--bogus"][..],
+        &["-qc", "init", "--format=json", "--bogus"][..],
+        &["--dry-run", "--no-dry-run", "--format=json", "--bogus"][..],
+    ] {
+        let out = Command::new(bin)
+            .current_dir(&repo)
+            .args(argv)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "argv={argv:?}");
+        assert_eq!(
+            out.stderr,
+            b"",
+            "expected empty stderr for JSON parse error {argv:?}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "expected valid JSON on stdout for {argv:?} ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(err_json["mode"], "run", "argv={argv:?}");
+        assert_eq!(err_json["status"], "error", "argv={argv:?}");
+    }
+
+    let after_dd = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--config", "--", "--format=json"])
+        .output()
+        .unwrap();
+    assert_eq!(after_dd.status.code(), Some(2));
+    assert_eq!(
+        after_dd.stdout,
+        b"",
+        "expected no JSON stdout when `--format=json` follows `--`: {}",
+        String::from_utf8_lossy(&after_dd.stdout)
+    );
+    assert_ne!(after_dd.stderr, b"");
+
+    // 5. Monomorphic `--format json` cancellation on `mode: "run"` while producer holds stdin
+    //    open (zero EOF race and deterministic handler-readiness synchronization via >pipe-buf
+    //    leading JSON whitespace).
+    #[cfg(unix)]
+    {
+        use std::io::{Read as _, Write as _};
+        use std::process::Stdio;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let mut child = Command::new(bin)
+            .current_dir(&repo)
+            .args(["--config", "-", "--all", "--format", "json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout_pipe = child.stdout.take().unwrap();
+        let mut stderr_pipe = child.stderr.take().unwrap();
+
+        let (drained_tx, drained_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            // 256 KiB exceeds the 64 KiB kernel pipe buffer on Linux and macOS, so `write_all`
+            // cannot complete until `staged` has installed its signal handler and started reading
+            // `-c -`. Keep `stdin` open until `release_rx` fires so EOF cannot race SIGINT.
+            let spaces = vec![b' '; 256 * 1024];
+            let _ = stdin.write_all(&spaces);
+            let _ = stdin.flush();
+            let _ = drained_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+            drop(stdin);
+        });
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+
+        drained_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("staged did not start reading stdin within 10s");
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        unsafe {
+            libc::kill(pid, libc::SIGINT);
+        }
+
+        // Wait bounded time while keeping `stdin` open so `CancellableFd` must wake on SIGINT.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = release_tx.send(());
+                let _ = writer.join();
+                panic!("staged did not exit promptly after SIGINT with open stdin pipe");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _ = release_tx.send(());
+        writer.join().unwrap();
+        let stdout = stdout_reader.join().unwrap();
+        let stderr = stderr_reader.join().unwrap();
+
+        assert_eq!(
+            status.code(),
+            Some(130),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        );
+        assert_eq!(stderr, b"");
+        let cancel_json: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(cancel_json["schemaVersion"], 1);
+        assert_eq!(cancel_json["mode"], "run");
+        assert_eq!(cancel_json["status"], "cancelled");
+        assert_eq!(cancel_json["selection"], "all");
+        assert!(cancel_json["durationMs"].is_u64());
+        assert!(cancel_json["modifiedFiles"].is_array());
+        assert!(cancel_json["tasks"].is_array());
+        assert!(cancel_json["warnings"].is_array());
+    }
+
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&init_repo);
 }

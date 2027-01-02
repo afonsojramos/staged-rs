@@ -29,69 +29,109 @@ use crate::CancelToken;
 /// Overwrite the listed files with their content in the index.
 const CHECK_OUT: &[&str] = &["checkout-index", "-f", "-z", "--stdin"];
 
+/// Error returned when a Git plumbing command, lock, backup, index, or restore operation fails.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum GitError {
+    /// Failed to spawn the `git` executable (or read its pipes).
     Spawn(std::io::Error),
+    /// The working directory is not inside a Git working tree (or is a bare repository).
     NotARepo,
+    /// Another `staged` process currently holds `<git_dir>/staged.lock`.
     AlreadyLocked(PathBuf),
+    /// A fallback lock marker file already exists on a filesystem without OS file locks.
     LockMarkerExists(PathBuf),
+    /// Could not open or create the per-worktree run lock file.
+    #[non_exhaustive]
     LockUnavailable {
+        /// Path of the lock file that could not be opened.
         path: PathBuf,
+        /// Underlying OS I/O error.
         source: std::io::Error,
     },
+    /// Git deleted the temporary commit index (`GIT_INDEX_FILE`) mid-run, aborting the commit.
     IndexDiscarded(PathBuf),
+    /// Could not write updated entries back into Git's temporary commit index.
+    #[non_exhaustive]
     IndexNotWritten {
+        /// Path of the index file that could not be updated.
         path: PathBuf,
+        /// Underlying OS I/O error.
         source: std::io::Error,
     },
     /// A task changed the index, and something kept it locked during the rollback.
+    #[non_exhaustive]
     IndexNotRestored {
+        /// Path to the lock file blocking index restoration.
         lock: PathBuf,
         /// Tree of the index before the run.
         index_tree: String,
         /// Files whose index entry differs from that tree. Resetting the whole index instead could
         /// undo what another Git command commits in the meantime.
         paths: Vec<String>,
+        /// Underlying Git error encountered while restoring the index.
         source: Box<Self>,
     },
     /// Git could not write these files during the rollback, for example because of a broken filter.
+    #[non_exhaustive]
     FilesNotRestored {
         /// Tree of the working tree before the run.
         tree: String,
+        /// Repo-relative paths that could not be checked out from `tree`.
         paths: Vec<String>,
+        /// Underlying Git error.
         source: Box<Self>,
     },
     /// Git could not tell during the rollback whether the tasks changed these files, for example
     /// because of a broken filter. They are as the tasks left them.
+    #[non_exhaustive]
     ChangesUnknown {
         /// Tree of the working tree before the run.
         tree: String,
         /// Empty when it can be any file that the user had not changed.
         paths: Vec<String>,
+        /// Underlying Git error.
         source: Box<Self>,
     },
-    /// The next run tries again.
+    /// Vaulted untracked files could not be moved back to disk; the next run tries again.
+    #[non_exhaustive]
     UntrackedNotRestored {
+        /// Vault directory holding the preserved untracked files.
         vault: PathBuf,
+        /// Repo-relative paths still stored in `vault`.
         paths: Vec<String>,
+        /// Underlying OS I/O error.
         source: std::io::Error,
     },
     /// More than one part of a rollback failed.
     Several(Vec<Self>),
+    /// Repository contains unresolved merge conflict entries in the index.
     UnmergedEntries(Vec<String>),
+    /// Hiding a tracked file would overwrite a directory or symlink obstruction on disk.
+    #[non_exhaustive]
     UnsafeHideObstruction {
+        /// Tracked repo-relative path being hidden.
         path: String,
+        /// Obstructing path on disk.
         obstruction: String,
     },
+    /// An untracked file changed concurrently between backup and hiding.
+    #[non_exhaustive]
     ConcurrentModification {
+        /// Repo-relative path whose content changed before hiding completed.
         path: String,
     },
+    /// A `git` subprocess exited with a non-zero status or signal.
+    #[non_exhaustive]
     CommandFailed {
+        /// Space-joined `git` subcommand arguments.
         cmd: String,
+        /// Process exit code, or `None` if terminated by a signal.
         code: Option<i32>,
+        /// Captured standard error text from `git`.
         stderr: String,
     },
+    /// `git` produced non-UTF-8 bytes in a path or object name that the engine needed to process.
     InvalidUtf8(std::string::FromUtf8Error),
 }
 
@@ -273,6 +313,9 @@ fn lines(errors: &[GitError]) -> String {
 pub(crate) struct Git {
     cwd: PathBuf,
     index_file: Option<PathBuf>,
+    explicit_git_dir: Option<PathBuf>,
+    explicit_work_tree: Option<PathBuf>,
+    c_locale: bool,
     no_optional_locks: bool,
     #[cfg(any(unix, windows))]
     shield: Option<Arc<shield::Shield>>,
@@ -283,9 +326,36 @@ impl Git {
         Self {
             cwd: cwd.into(),
             index_file: None,
+            explicit_git_dir: None,
+            explicit_work_tree: None,
+            c_locale: false,
             no_optional_locks: false,
             #[cfg(any(unix, windows))]
             shield: None,
+        }
+    }
+
+    /// Construct a [`Git`] handle rooted at `repo_root`, pinning absolute `GIT_DIR` and
+    /// `GIT_WORK_TREE` whenever either variable was inherited from the process environment so
+    /// relative values (for example `GIT_DIR=../.git GIT_WORK_TREE=..` from a subdirectory) keep
+    /// resolving accurately after `current_dir` moves to `repo_root`.
+    pub(crate) fn for_repo(repo_root: impl Into<PathBuf>, git_dir: &Path) -> Self {
+        let repo_root = repo_root.into();
+        let has_git_env = std::env::var_os("GIT_DIR").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("GIT_WORK_TREE").is_some_and(|v| !v.is_empty());
+        Self {
+            explicit_git_dir: has_git_env.then(|| git_dir.to_path_buf()),
+            explicit_work_tree: has_git_env.then(|| repo_root.clone()),
+            ..Self::new(repo_root)
+        }
+    }
+
+    /// Force `LC_ALL=C` on this command so Git's stderr messages are deterministic across locales.
+    #[must_use]
+    pub(crate) fn with_c_locale(&self) -> Self {
+        Self {
+            c_locale: true,
+            ..self.clone()
         }
     }
 
@@ -338,6 +408,27 @@ impl Git {
             cmd.arg("--no-optional-locks");
         }
         cmd.args(args);
+        if self.c_locale {
+            cmd.env("LC_ALL", "C");
+        }
+        if let Some(ref git_dir) = self.explicit_git_dir {
+            cmd.env("GIT_DIR", git_dir);
+        } else if let Some(val) = std::env::var_os("GIT_DIR")
+            && !val.is_empty()
+            && Path::new(&val).is_relative()
+            && let Ok(abs) = std::path::absolute(&val)
+        {
+            cmd.env("GIT_DIR", abs);
+        }
+        if let Some(ref work_tree) = self.explicit_work_tree {
+            cmd.env("GIT_WORK_TREE", work_tree);
+        } else if let Some(val) = std::env::var_os("GIT_WORK_TREE")
+            && !val.is_empty()
+            && Path::new(&val).is_relative()
+            && let Ok(abs) = std::path::absolute(&val)
+        {
+            cmd.env("GIT_WORK_TREE", abs);
+        }
         if let Some(ref idx) = self.index_file {
             cmd.env("GIT_INDEX_FILE", idx);
         }
@@ -541,6 +632,16 @@ pub(crate) fn encode_nul_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> 
     let mut buf = Vec::new();
     for p in paths {
         buf.extend_from_slice(p.as_bytes());
+        buf.push(0);
+    }
+    buf
+}
+
+/// Encode raw repo-relative byte paths as a NUL-separated byte buffer for `-z --stdin`.
+pub(crate) fn encode_nul_raw_paths<'a>(paths: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for p in paths {
+        buf.extend_from_slice(p);
         buf.push(0);
     }
     buf

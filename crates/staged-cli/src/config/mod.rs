@@ -1,11 +1,13 @@
 mod js_validation;
 mod static_formats;
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use staged_core::{Access, CancelToken, StaticRules};
 
@@ -22,17 +24,29 @@ use self::static_formats::{
     parse_manifest_for_migration, parse_package_manifest, parse_stdin,
 };
 
+#[derive(Debug, Default)]
+struct RuleFilterState {
+    evaluated: AtomicBool,
+    matched_only: Mutex<HashSet<usize>>,
+    matched_skip: Mutex<HashSet<usize>>,
+}
+
 /// Rule filter parsed from `--only` and `--skip`, supporting brace-aware comma lists and
 /// scope-qualified selectors (`<dir>: <rule>`).
 #[derive(Debug, Clone, Default)]
 pub struct RuleFilter {
     only: Vec<String>,
     skip: Vec<String>,
+    state: Arc<RuleFilterState>,
 }
 
 impl RuleFilter {
     pub fn new(only: Vec<String>, skip: Vec<String>) -> Self {
-        Self { only, skip }
+        Self {
+            only,
+            skip,
+            state: Arc::new(RuleFilterState::default()),
+        }
     }
 
     /// Parse repeatable CLI filter arguments into rule selectors, splitting on commas only
@@ -54,23 +68,72 @@ impl RuleFilter {
     /// Whether a rule `rule_name` belonging to optional repo-relative `scope_dir` (e.g.
     /// `Some("packages/web")` or `None` for the root/explicit config) should run.
     pub fn matches(&self, scope_dir: Option<&str>, rule_name: &str) -> bool {
-        if !self.only.is_empty()
-            && !self
-                .only
-                .iter()
-                .any(|selector| selector_matches(scope_dir, rule_name, selector))
-        {
-            return false;
+        self.state.evaluated.store(true, Ordering::Release);
+        let mut only_hit = self.only.is_empty();
+        if !self.only.is_empty() {
+            let mut matched = self
+                .state
+                .matched_only
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, selector) in self.only.iter().enumerate() {
+                if selector_matches(scope_dir, rule_name, selector) {
+                    matched.insert(idx);
+                    only_hit = true;
+                }
+            }
         }
-        if !self.skip.is_empty()
-            && self
-                .skip
-                .iter()
-                .any(|selector| selector_matches(scope_dir, rule_name, selector))
-        {
-            return false;
+        let mut skip_hit = false;
+        if !self.skip.is_empty() {
+            let mut matched = self
+                .state
+                .matched_skip
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, selector) in self.skip.iter().enumerate() {
+                if selector_matches(scope_dir, rule_name, selector) {
+                    matched.insert(idx);
+                    skip_hit = true;
+                }
+            }
         }
-        true
+        only_hit && !skip_hit
+    }
+
+    /// Emit warnings for any `--only` or `--skip` selectors that did not match any configured rule
+    /// once rules have been inspected.
+    pub fn warn_unmatched(&self, warnings: &WarningSink) {
+        if !self.state.evaluated.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.only.is_empty() {
+            let matched = self
+                .state
+                .matched_only
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, selector) in self.only.iter().enumerate() {
+                if !matched.contains(&idx) {
+                    warnings.emit(format_args!(
+                        "⚠ `--only` selector `{selector}` did not match any configured rule."
+                    ));
+                }
+            }
+        }
+        if !self.skip.is_empty() {
+            let matched = self
+                .state
+                .matched_skip
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for (idx, selector) in self.skip.iter().enumerate() {
+                if !matched.contains(&idx) {
+                    warnings.emit(format_args!(
+                        "⚠ `--skip` selector `{selector}` did not match any configured rule."
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -398,6 +461,19 @@ pub struct LoadOptions {
 /// Names the JSON schema for editors.
 pub(super) const SCHEMA_KEY: &str = "$schema";
 
+/// Top-level keys starting with `$` (other than `$schema`) are reserved for future staged options.
+pub(super) fn reserved_top_level_key_error(key: &str) -> Option<String> {
+    if key.starts_with('$') && key != SCHEMA_KEY {
+        Some(format!(
+            "unknown top-level option `{key}`: top-level keys starting with `$` are reserved for \
+             staged options (only `{SCHEMA_KEY}` is currently supported; use `./{key}` or `[$]...` \
+             for a literal glob)"
+        ))
+    } else {
+        None
+    }
+}
+
 /// What `finalize_loaded_config` and the JavaScript bridge warn about.
 pub const GIT_ADD_WARNING: &str = "⚠ Some of your tasks use `git add` command. Please remove it from the config since all modifications made by tasks will be automatically added to the git commit index.";
 
@@ -535,13 +611,161 @@ pub fn load_explicit_config(
     options: &LoadOptions,
 ) -> Result<Option<StaticConfig>, ConfigError> {
     if path == Path::new("-") {
-        parse_stdin(std::io::stdin().lock(), options).map(Some)
+        parse_explicit_stdin(options).map(Some)
     } else if is_js_config_path(path) {
         let text = read(path).unwrap_or_default();
         parse_javascript(path, &text, options).transpose()
     } else {
         parse_file(path, options).map(Some)
     }
+}
+
+#[cfg(not(unix))]
+fn parse_explicit_stdin(options: &LoadOptions) -> Result<StaticConfig, ConfigError> {
+    parse_stdin(std::io::stdin().lock(), options)
+}
+
+#[cfg(unix)]
+fn parse_explicit_stdin(options: &LoadOptions) -> Result<StaticConfig, ConfigError> {
+    use std::os::fd::AsRawFd as _;
+
+    let stdin = std::io::stdin().lock();
+    parse_cancellable_fd(stdin.as_raw_fd(), options)
+}
+
+/// Read JSON config from a raw Unix file descriptor using `poll(2)` + a self-pipe wired to
+/// `options.cancel.on_cancel`, so cancellation wakes a blocked `-c -` reader immediately even
+/// while the producer keeps the pipe open.
+#[cfg(unix)]
+fn parse_cancellable_fd(
+    fd: std::os::fd::RawFd,
+    options: &LoadOptions,
+) -> Result<StaticConfig, ConfigError> {
+    use std::io::{self, Read};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    struct CancellableFd<'a> {
+        fd: std::os::fd::RawFd,
+        wake_read: OwnedFd,
+        // Drop `_guard` BEFORE `_wake_write` so the cancel callback is revoked before closing
+        // the write end of the wake pipe.
+        _guard: staged_core::CancelGuard,
+        _wake_write: Arc<Mutex<Option<OwnedFd>>>,
+        cancel: &'a CancelToken,
+    }
+
+    impl Read for CancellableFd<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                if self.cancel.is_cancelled() {
+                    return Err(io::Error::other(
+                        "cancelled while reading config from stdin",
+                    ));
+                }
+                let mut fds = [
+                    libc::pollfd {
+                        fd: self.fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: self.wake_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: `fds` points to 2 valid `pollfd` structs for the duration of `poll`.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if self.cancel.is_cancelled()
+                    || (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0
+                {
+                    return Err(io::Error::other(
+                        "cancelled while reading config from stdin",
+                    ));
+                }
+                if fds[0].revents != 0 {
+                    // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.
+                    let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    return usize::try_from(n).map_err(|_| io::Error::other("negative read count"));
+                }
+            }
+        }
+    }
+
+    let mut pipe_fds = [0 as libc::c_int; 2];
+    // SAFETY: `pipe_fds` is a valid 2-element array for `libc::pipe`.
+    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+        return Err(ConfigError::Stdin(io::Error::last_os_error().to_string()));
+    }
+    // SAFETY: `pipe(2)` succeeded and returned two newly owned file descriptors.
+    let (wake_read, wake_write_fd) = unsafe {
+        (
+            OwnedFd::from_raw_fd(pipe_fds[0]),
+            OwnedFd::from_raw_fd(pipe_fds[1]),
+        )
+    };
+    for owned in [&wake_read, &wake_write_fd] {
+        // SAFETY: Setting FD_CLOEXEC on a valid owned fd is always safe.
+        unsafe {
+            let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    // SAFETY: Setting O_NONBLOCK on the wake write fd guarantees `on_cancel` never blocks.
+    unsafe {
+        let flags = libc::fcntl(wake_write_fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(
+                wake_write_fd.as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            );
+        }
+    }
+
+    let wake_write = Arc::new(Mutex::new(Some(wake_write_fd)));
+    let wake_for_cb = Arc::clone(&wake_write);
+    let guard = options.cancel.on_cancel(move || {
+        if let Some(fd) = wake_for_cb
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            let byte = 1u8;
+            // SAFETY: writing one byte to a valid non-blocking owned pipe fd.
+            unsafe {
+                let _ = libc::write(fd.as_raw_fd(), (&raw const byte).cast(), 1);
+            }
+        }
+    });
+
+    let reader = CancellableFd {
+        fd,
+        wake_read,
+        _guard: guard,
+        _wake_write: wake_write,
+        cancel: &options.cancel,
+    };
+    parse_stdin(reader, options)
 }
 
 /// A config that does not need Node.js.
@@ -568,13 +792,15 @@ impl From<LoadedJsConfig> for LoadedConfig {
     }
 }
 
-/// Like Node.js, this replaces what is not UTF-8.
+/// Like Node.js, this replaces invalid UTF-8 sequences and strips a leading UTF-8 BOM so
+/// Windows-authored JSON, YAML, and TOML config files parse cleanly.
 pub(super) fn read(path: &Path) -> Result<String, ConfigError> {
     let bytes = fs::read(path).map_err(|error| ConfigError::Io {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
 }
 
 pub fn is_manifest(name: impl AsRef<OsStr>) -> bool {
@@ -936,10 +1162,36 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
                 self.0.read(buffer)
             }
         }
+        /// An open pipe that delivers one byte per read to test split UTF-8 BOM stripping.
+        struct OneByteOpen<'a>(&'a [u8]);
+        impl Read for OneByteOpen<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.is_empty(), "would wait forever");
+                if buffer.is_empty() {
+                    return Ok(0);
+                }
+                buffer[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
 
         let json = b"{\n  \"*.ts\": [\"a\", \"b\"],\n  \"*.md\": \"c {}\"\n}\n";
         let config = parse_stdin(Open(json), &options(false)).ok().unwrap();
         assert_eq!(describe(&config).len(), 2);
+
+        // A UTF-8 BOM split across 1-byte reads on an open pipe must strip cleanly without
+        // blocking past the closing newline.
+        let bom_json = b"\xEF\xBB\xBF{\"*.ts\": \"a\"}\n";
+        let config = parse_stdin(OneByteOpen(bom_json), &options(false))
+            .ok()
+            .unwrap();
+        assert_eq!(describe(&config).len(), 1);
+        let non_bom_one_byte = b"{\"*.ts\": \"a\"}\n";
+        let config = parse_stdin(OneByteOpen(non_bom_one_byte), &options(false))
+            .ok()
+            .unwrap();
+        assert_eq!(describe(&config).len(), 1);
 
         for (text, message) in [
             ("{ \"*.ts\": \"a\"", "EOF while parsing an object"),
@@ -974,5 +1226,37 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
         assert_eq!(parsed.rules.rules[0].steps[0][0].title, "lint");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_stdin_wakes_immediately_while_pipe_stays_open() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::time::{Duration, Instant};
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+
+        let opts = options(false);
+        let cancel = opts.cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel.cancel();
+        });
+
+        let started = Instant::now();
+        let result = parse_cancellable_fd(read_fd.as_raw_fd(), &opts);
+        let elapsed = started.elapsed();
+        trigger.join().unwrap();
+        // Keep `write_fd` open until after `parse_cancellable_fd` returns so EOF never raced.
+        drop(write_fd);
+        assert!(result.is_err(), "cancelled stdin read must return Err");
+        assert!(opts.cancel.is_cancelled());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancellable stdin took {elapsed:?} to wake on cancel"
+        );
     }
 }

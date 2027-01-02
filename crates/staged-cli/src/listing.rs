@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 
-use staged_core::relative_slash_path;
+use staged_core::__private::relative_slash_path;
 
 use crate::config::{CANDIDATE_FILES, ConfigError, ConfigFile, Content, LoadOptions};
 use crate::git;

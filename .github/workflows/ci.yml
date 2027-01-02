@@ -44,6 +44,59 @@ jobs:
       - name: Package list staged-cli
         run: cargo package --locked --no-verify --list -p staged-cli
 
+  semver:
+    name: SemVer check (staged-core)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Determine SemVer check mode
+        id: mode
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_REF" == release-please--* ]]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "release_type=" >> "$GITHUB_OUTPUT"
+            echo "baseline_rev=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          breaking_title='^[a-z]+(\([^)]+\))?!:'
+          if [[ "$PR_TITLE" =~ $breaking_title ]] || printf '%s\n' "$PR_BODY" | grep -qE '^BREAKING CHANGE:'; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping strict SemVer check because this PR declares a breaking change." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-core/Cargo.toml | head -n 1)"
+          if [[ "$version" == 0.* ]]; then
+            release_type="patch"
+          else
+            release_type="minor"
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "release_type=${release_type}" >> "$GITHUB_OUTPUT"
+          echo "baseline_rev=${BASE_SHA}" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.mode.outputs.skip != 'true'
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.mode.outputs.skip != 'true'
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
+        if: steps.mode.outputs.skip != 'true'
+        with:
+          package: staged-core
+          release-type: ${{ steps.mode.outputs.release_type }}
+          baseline-rev: ${{ steps.mode.outputs.baseline_rev }}
+          rust-toolchain: manual
+
   msrv:
     name: MSRV 1.89.0 (${{ matrix.os }})
     strategy:
@@ -80,14 +133,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: 1.100.0
+          components: rustfmt, clippy
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Clippy (macOS / Windows)
+        if: runner.os != 'Linux'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Windows native PATH tests (without Git usr/bin)
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p staged-core --test windows_platform
       - name: Add Git usr/bin to PATH on Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -96,6 +157,16 @@ jobs:
         run: cargo test --workspace
       - name: Build release CLI
         run: cargo build --release -p staged-cli
+      - name: Dogfood staged on this repository
+        if: runner.os == 'Linux'
+        env:
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            target/release/staged --check --diff-base --format github
+          else
+            target/release/staged --check --all --format github
+          fi
       - name: Test release guard script
         if: runner.os == 'Linux'
         run: node --test .github/scripts/release-please-guard.test.mjs

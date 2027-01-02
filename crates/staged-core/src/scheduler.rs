@@ -1,29 +1,40 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::CancelToken;
 use crate::access::Access;
 use crate::cache::inputs::{InputsCache, NoDigest};
 use crate::events::Event;
 use crate::exec::{CommandOutput, ExecContext, ExecOutcome, command_cwd, execute_command_spec};
 use crate::git::inspect::{StagedFile, relative_slash_path};
 use crate::resolver::{CallbackResult, ResolvedTask, TaskAction};
+use crate::{CancelInner, CancelToken};
 
+/// Execution summary for one resolved task.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct TaskResult {
+    /// Zero-based index of the task in declaration order.
     pub task_index: usize,
+    /// Display label (rule name or glob key) of the task.
     pub label: String,
+    /// Declared or inferred file access mode of the task.
+    pub access: Access,
+    /// Repo-relative paths (forward-slash normalized) matched by this task.
+    pub files: Vec<String>,
+    /// `true` if every command/callback step succeeded (or the task was skipped from cache).
     pub success: bool,
+    /// `true` if the task stopped because of caller cancellation or a fail-fast sibling abort.
     pub cancelled: bool,
     /// The task did not run: it already passed in exactly this state (`RunOptions::cache`).
     pub cached: bool,
+    /// Spawn or panic error message if a command failed to start.
     pub spawn_error: Option<String>,
+    /// Captured outputs from each executed command chunk or callback step.
     pub outputs: Vec<CommandOutput>,
+    /// Elapsed wall-clock duration of the task.
     pub duration: Duration,
 }
 
@@ -46,6 +57,8 @@ pub(crate) fn cached_result(task_index: usize, task: &ResolvedTask) -> TaskResul
     TaskResult {
         task_index,
         label: task.label.clone(),
+        access: task.access,
+        files: task.files.clone(),
         success: true,
         cancelled: false,
         cached: true,
@@ -137,7 +150,7 @@ pub(crate) fn plan_order(tasks: &[ResolvedTask]) -> Vec<DagNode> {
 struct InFlightGuard<'a> {
     state: &'a Mutex<SchedulerState>,
     cv: &'a Condvar,
-    abort: &'a AtomicBool,
+    abort: &'a CancelInner,
     inputs: Option<&'a InputsCache<'a>>,
     is_writer: bool,
     armed: bool,
@@ -146,7 +159,8 @@ struct InFlightGuard<'a> {
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.abort.store(true, Ordering::Release);
+            // Avoid resuming a listener panic while already unwinding, which would abort the host.
+            self.abort.trigger_catching_panics();
             if let Some(cache) = self.inputs {
                 if self.is_writer {
                     cache.end_writer();
@@ -273,7 +287,7 @@ pub(crate) fn run_tasks(
                         loop {
                             if cancel.is_cancelled()
                                 || (!continue_on_error
-                                    && (guard.failed || abort_ref.load(Ordering::Acquire)))
+                                    && (guard.failed || abort_ref.is_triggered()))
                             {
                                 return;
                             }
@@ -337,7 +351,7 @@ pub(crate) fn run_tasks(
                     let mut in_flight_guard = InFlightGuard {
                         state: state_ref,
                         cv: cv_ref,
-                        abort: abort_ref,
+                        abort: abort_ref.as_ref(),
                         inputs,
                         is_writer,
                         armed: true,
@@ -403,6 +417,8 @@ pub(crate) fn run_tasks(
                     sink.on_event(Event::CommandSkipped {
                         task_index,
                         command: action.title(),
+                        chunk_index: 0,
+                        chunk_total: 1,
                     });
                 }
             }
@@ -591,6 +607,8 @@ impl TaskRun<'_> {
                             sink.on_event(Event::CommandSkipped {
                                 task_index,
                                 command: action.title(),
+                                chunk_index: 0,
+                                chunk_total: 1,
                             });
                         }
                     }
@@ -604,16 +622,19 @@ impl TaskRun<'_> {
             task_index,
             label: &task.label,
             success,
+            cancelled: was_cancelled,
             duration,
         });
 
         if !success && !was_cancelled && !continue_on_error {
-            exec.abort.store(true, Ordering::Release);
+            exec.abort.trigger_catching_panics();
         }
 
         TaskResult {
             task_index,
             label: task.label.clone(),
+            access: task.access,
+            files: dedup_repo_paths.into_iter().map(str::to_owned).collect(),
             success,
             cancelled: was_cancelled,
             cached: false,
@@ -654,7 +675,7 @@ fn run_action(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
             ExecOutcome::Failed(_) | ExecOutcome::SpawnError { .. }
         )
     {
-        ctx.exec.abort.store(true, Ordering::Release);
+        ctx.exec.abort.trigger_catching_panics();
     }
     outcome
 }
@@ -684,6 +705,8 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
                 exec.sink.on_event(Event::CommandSkipped {
                     task_index: ctx.task_index,
                     command: title,
+                    chunk_index: 0,
+                    chunk_total: 1,
                 });
                 return ExecOutcome::Cancelled(Vec::new());
             }
@@ -713,27 +736,33 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
             });
             let duration = started.elapsed();
             let caller_cancelled = exec.cancel.is_cancelled();
-            let aborted = !ctx.continue_on_error && exec.abort.load(Ordering::Acquire);
+            let aborted = !ctx.continue_on_error && exec.abort.is_triggered();
             let cancelled = caller_cancelled || (!result.success && aborted);
             let exit_code = if cancelled {
                 None
             } else {
                 Some(i32::from(!result.success))
             };
-            let stdout = result.output.into_bytes();
+            let (stdout, truncated) = crate::exec::truncate_output(result.output.into_bytes());
             exec.sink.on_event(Event::CommandFinished {
                 task_index: ctx.task_index,
                 command: title,
+                chunk_index: 0,
+                chunk_total: 1,
                 exit_code,
+                cancelled,
                 stdout: &stdout,
                 stderr: &[],
+                truncated,
                 duration,
             });
             let output = CommandOutput {
                 command: title.clone(),
                 exit_code,
+                cancelled,
                 stdout,
                 stderr: Vec::new(),
+                truncated,
                 duration,
             };
             if caller_cancelled {

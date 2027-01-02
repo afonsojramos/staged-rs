@@ -105,8 +105,39 @@ impl Inputs {
     /// `patterns` are relative to `dir`, and mean the same as in
     /// [`FilePatterns::list`](crate::FilePatterns::list), with one addition: a pattern that
     /// matches a directory stands for everything in it.
+    ///
+    /// ```
+    /// use std::path::Path;
+    /// use staged_core::Inputs;
+    ///
+    /// let inputs = Inputs::new(
+    ///     Path::new("/repo"),
+    ///     Path::new("/repo"),
+    ///     vec!["src".into(), "tsconfig.json".into(), "!src/generated".into()],
+    /// )?;
+    /// assert!(inputs.covers("src/app.ts"));
+    /// assert!(inputs.covers("tsconfig.json"));
+    /// assert!(!inputs.covers("src/generated/types.ts"));
+    /// # Ok::<(), staged_core::ResolveError>(())
+    /// ```
     pub fn new(repo_root: &Path, dir: &Path, patterns: Vec<String>) -> Result<Self, ResolveError> {
         Self::parse(repo_root, dir, patterns, IGNORES_CASE)
+    }
+
+    /// Directory that the input patterns are relative to.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Inclusion patterns as originally supplied, in declaration order.
+    pub fn include_patterns(&self) -> impl Iterator<Item = &str> {
+        self.include.iter().map(|pattern| pattern.text.as_str())
+    }
+
+    /// Exclusion patterns as originally supplied (including their leading `!`), in declaration
+    /// order.
+    pub fn exclude_patterns(&self) -> impl Iterator<Item = &str> {
+        self.exclude.iter().map(|pattern| pattern.text.as_str())
     }
 
     fn parse(
@@ -153,7 +184,7 @@ impl Inputs {
     }
 
     /// Whether a change to this file, relative to the repository root, can change the result.
-    pub(crate) fn covers(&self, path: &str) -> bool {
+    pub fn covers(&self, path: &str) -> bool {
         self.include.iter().any(|pattern| pattern.kind.covers(path)) && !self.excludes(path)
     }
 

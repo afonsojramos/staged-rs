@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - npm/**
+      - schema.json
       - .github/workflows/npm.yml
       # The pull request of a release.
       - .release-please-manifest.json
@@ -137,3 +138,51 @@ jobs:
         run: |
           docker run --rm --volume "$PWD:/repo" --workdir /repo "$IMAGE" \
             sh -c 'apk add --quiet git && node npm/test.mjs "$0"' "$BINARY"
+
+  package-managers:
+    name: Test package manager (${{ matrix.label }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: node-20-npm
+            node: "20"
+            manager: npm
+          - label: pnpm
+            node: "24"
+            manager: pnpm
+          - label: yarn
+            node: "24"
+            manager: yarn
+          - label: yarn-pnp
+            node: "24"
+            manager: yarn-pnp
+          - label: bun
+            node: "24"
+            manager: bun
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-x64
+          path: npm/linux-x64
+      - name: Install package manager
+        if: matrix.manager != 'npm'
+        run: |
+          case "${{ matrix.manager }}" in
+            pnpm) npm install --global pnpm@10 ;;
+            yarn) npm install --global yarn@1 ;;
+            yarn-pnp) npm install --global @yarnpkg/cli-dist@4 ;;
+            bun) npm install --global bun@1 ;;
+          esac
+      - name: Install staged-rs and make commits
+        run: node npm/test.mjs npm/linux-x64/staged "${{ matrix.manager }}"

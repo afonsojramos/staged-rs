@@ -8,7 +8,7 @@
 npm install --save-dev staged-rs
 ```
 
-The binaries are for Linux, macOS, and Windows, on x64 and arm64. The package has no install script and requires Node.js 20 or later (dynamic TypeScript configs with runtime code require Node.js 22.6 or later; data-only `.ts` configs run without Node.js). On other systems, use `cargo install staged-cli`.
+The binaries are for Linux, macOS, and Windows, on x64 and arm64. The package has no install script and requires Node.js 20 or later (dynamic TypeScript configs with runtime code require Node.js 22.6 or later; data-only `.ts` configs run without Node.js). On Linux distributions with glibc older than 2.28 or without an FHS dynamic linker (such as NixOS without `nix-ld`), install the static musl binary with `npm install --save-dev --libc=musl staged-rs` (or `pnpm add --libc=musl -D staged-rs`). On other systems, use `cargo install staged-cli`.
 
 ## Use
 
@@ -18,12 +18,13 @@ Generate `staged.json` from an existing `lint-staged` config or detected project
 npx staged-rs init
 ```
 
-Or create `staged.json` directly:
+Or create `staged.json` directly (editor schema is bundled at `node_modules/staged-rs/schema.json`):
 
 ```json
 {
-	"format": { "files": "*.{ts,tsx,json,md}", "fix": "oxfmt", "check": "oxfmt --check" },
-	"lint": { "files": "*.{ts,tsx}", "fix": "oxlint --fix", "check": "oxlint" }
+	"$schema": "./node_modules/staged-rs/schema.json",
+	"lint": { "files": "*.{ts,tsx}", "fix": "oxlint --fix", "check": "oxlint" },
+	"format": { "files": "*.{ts,tsx,json,md}", "fix": "oxfmt", "check": "oxfmt --check" }
 }
 ```
 

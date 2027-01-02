@@ -126,6 +126,18 @@ fn parse_concurrent(raw: &str) -> Result<ConcurrentArg, String> {
     }
 }
 
+/// Parse `--max-arg-length`: accepts non-negative integers (`0` disables chunking) and `Infinity`
+/// (case-insensitive, matching `lint-staged`, also mapped to `0` to disable chunking).
+fn parse_max_arg_length(raw: &str) -> Result<usize, String> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("infinity") {
+        return Ok(0);
+    }
+    trimmed
+        .parse::<usize>()
+        .map_err(|_| format!("expected a non-negative integer or `Infinity`, got `{raw}`"))
+}
+
 #[derive(Debug, Subcommand)]
 enum SubCommand {
     /// Generate a `staged.json` by migrating an existing `lint-staged` config or detecting tools.
@@ -149,7 +161,7 @@ struct Cli {
     config: Option<PathBuf>,
 
     /// Run in this directory: only check files in it, and run all commands there.
-    #[arg(long = "cwd")]
+    #[arg(long = "cwd", global = true)]
     cwd: Option<PathBuf>,
 
     /// Optional explicit Git repository root.
@@ -316,11 +328,17 @@ struct Cli {
     verbose: bool,
 
     /// Output format (`text`, `json`, or `github`).
-    #[arg(long = "format", value_enum, default_value_t = OutputFormat::Text)]
+    #[arg(
+        long = "format",
+        value_enum,
+        global = true,
+        default_value_t = OutputFormat::Text
+    )]
     format: OutputFormat,
 
-    /// Maximum command-line length (bytes) before chunking file arguments.
-    #[arg(long = "max-arg-length")]
+    /// Maximum command-line length (bytes) before chunking file arguments (`0` or `Infinity`
+    /// disables chunking).
+    #[arg(long = "max-arg-length", value_parser = parse_max_arg_length)]
     max_arg_length: Option<usize>,
 
     #[command(flatten)]
@@ -350,7 +368,7 @@ struct Negated {
     no_hide_unstaged: bool,
     #[arg(long, hide = true)]
     no_hide_all: bool,
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, overrides_with = "quiet")]
     no_quiet: bool,
     #[arg(long, hide = true)]
     no_relative: bool,
@@ -358,32 +376,157 @@ struct Negated {
     no_verbose: bool,
 }
 
+/// Whether `arg` is a CLI flag expecting its value in the next argv token (including clustered
+/// short flags ending in a value-taking short option such as `-qc` or `-dp`).
+fn takes_separate_value(arg: &str) -> bool {
+    if matches!(
+        arg,
+        "-c" | "--config"
+            | "--cwd"
+            | "--repo-root"
+            | "-p"
+            | "--concurrent"
+            | "--concurrency"
+            | "--diff"
+            | "--diff-filter"
+            | "--only"
+            | "--skip"
+            | "--format"
+            | "--max-arg-length"
+            | "--dir"
+    ) {
+        return true;
+    }
+    if let Some(cluster) = arg.strip_prefix('-')
+        && !cluster.starts_with('-')
+        && cluster.len() > 1
+    {
+        let mut chars = cluster.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                'a' | 'd' | 'q' | 'r' | 'v' => {}
+                'c' | 'p' => return chars.peek().is_none(),
+                _ => return false,
+            }
+        }
+    }
+    false
+}
+
+/// Normalize raw argv before clap parsing so `--diff-base init` never greedily swallows the
+/// `init` subcommand as a Git ref (pass `--diff-base=init` to target a branch literally named
+/// `init`).
+fn parse_cli_from<I, T>(raw_args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    let raw: Vec<std::ffi::OsString> = raw_args.into_iter().map(Into::into).collect();
+    let mut normalized = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    let mut after_double_dash = false;
+    let mut expect_value = false;
+    while i < raw.len() {
+        let arg = &raw[i];
+        if i == 0 || after_double_dash {
+            normalized.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            expect_value = false;
+            normalized.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if expect_value {
+            expect_value = false;
+            let looks_like_flag = arg.to_str().is_some_and(|s| s != "-" && s.starts_with('-'));
+            if !looks_like_flag {
+                normalized.push(arg.clone());
+                i += 1;
+                continue;
+            }
+        }
+        if arg == "--diff-base" && raw.get(i + 1).is_some_and(|next| next == "init") {
+            normalized.push(std::ffi::OsString::from("--diff-base="));
+            i += 1;
+            continue;
+        }
+        if let Some(s) = arg.to_str()
+            && takes_separate_value(s)
+        {
+            expect_value = true;
+        }
+        normalized.push(arg.clone());
+        i += 1;
+    }
+    Cli::try_parse_from(normalized)
+}
+
 /// Inspect raw CLI arguments before clap exits on a parse error so `--format json` invocations
 /// still emit a structured JSON error report on stdout with empty stderr.
-fn raw_args_request_json() -> (bool, &'static str) {
+fn raw_args_request_json_from<I, T>(raw_args: I) -> (bool, &'static str)
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
     let mut format_is_json = false;
-    let mut mode = "run";
-    let mut args = std::env::args_os().skip(1).peekable();
+    let mut is_init = false;
+    let mut is_clear_cache = false;
+    let mut is_dry_run = false;
+    let mut args = raw_args.into_iter().map(Into::into).skip(1).peekable();
+    let mut expect_value = false;
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
         if s == "--" {
             break;
         }
+        if expect_value {
+            expect_value = false;
+            // Clap only consumes the next token as a value when it is not another flag
+            // (exact `-` is allowed as a value, for example `-c -`).
+            if s == "-" || !s.starts_with('-') {
+                continue;
+            }
+        }
         if s == "init" {
-            mode = "init";
-        } else if s == "--clear-cache" && mode == "run" {
-            mode = "clear-cache";
-        } else if (s == "--dry-run" || s == "--explain") && mode == "run" {
-            mode = "dry-run";
+            is_init = true;
+        } else if s == "--clear-cache" {
+            is_clear_cache = true;
+        } else if s == "--dry-run" || s == "--explain" {
+            is_dry_run = true;
+        } else if s == "--no-dry-run" {
+            is_dry_run = false;
         } else if let Some(val) = s.strip_prefix("--format=") {
             format_is_json = val.eq_ignore_ascii_case("json");
-        } else if s == "--format"
-            && let Some(next) = args.peek()
-        {
-            format_is_json = next.to_string_lossy().eq_ignore_ascii_case("json");
+        } else if s == "--format" {
+            if let Some(next) = args.peek() {
+                let next_s = next.to_string_lossy();
+                if next_s == "-" || !next_s.starts_with('-') {
+                    format_is_json = next_s.eq_ignore_ascii_case("json");
+                }
+            }
+            expect_value = true;
+        } else if takes_separate_value(&s) {
+            expect_value = true;
         }
     }
+    let mode = if is_init {
+        "init"
+    } else if is_clear_cache {
+        "clear-cache"
+    } else if is_dry_run {
+        "dry-run"
+    } else {
+        "run"
+    };
     (format_is_json, mode)
+}
+
+fn raw_args_request_json() -> (bool, &'static str) {
+    raw_args_request_json_from(std::env::args_os())
 }
 
 /// Parent flags that apply only to task runs and must be rejected when invoking `staged init`.
@@ -455,8 +598,34 @@ fn incompatible_init_flag(cli: &Cli) -> Option<&'static str> {
     }
 }
 
+impl Cli {
+    fn effective_quiet(&self) -> bool {
+        if let Some(SubCommand::Init(args)) = &self.command {
+            if args.quiet {
+                return true;
+            }
+            if args.no_quiet {
+                return false;
+            }
+        }
+        self.quiet
+    }
+
+    fn effective_dry_run(&self) -> bool {
+        if let Some(SubCommand::Init(args)) = &self.command {
+            if args.dry_run {
+                return true;
+            }
+            if args.no_dry_run {
+                return false;
+            }
+        }
+        self.dry_run
+    }
+}
+
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let cli = match parse_cli_from(std::env::args_os()) {
         Ok(cli) => cli,
         Err(err) => {
             if !err.use_stderr() {
@@ -475,7 +644,9 @@ fn main() -> ExitCode {
             err.exit();
         }
     };
-    let warnings = Arc::new(WarningSink::new(cli.format, cli.quiet));
+    let effective_quiet = cli.effective_quiet();
+    let effective_dry_run = cli.effective_dry_run();
+    let warnings = Arc::new(WarningSink::new(cli.format, effective_quiet));
     if let Some(SubCommand::Init(args)) = &cli.command {
         if let Some(flag) = incompatible_init_flag(&cli) {
             reporter::emit_error(
@@ -489,8 +660,8 @@ fn main() -> ExitCode {
         return init::run(
             args,
             cli.cwd.as_deref(),
-            cli.dry_run,
-            cli.quiet,
+            effective_dry_run,
+            effective_quiet,
             cli.format,
             &warnings,
         );
@@ -502,6 +673,18 @@ fn main() -> ExitCode {
     } else {
         "run"
     };
+    let initial_selection_kind = if cli.all {
+        reporter::SelectionKind::All
+    } else if cli.diff.is_some() || cli.diff_base.is_some() {
+        reporter::SelectionKind::Diff
+    } else {
+        reporter::SelectionKind::Staged
+    };
+    let initial_diff_base = cli
+        .diff_base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let only = match RuleFilter::parse_list(&cli.only) {
         Ok(list) => list,
@@ -573,7 +756,13 @@ fn main() -> ExitCode {
             Ok(config) => config,
             Err(err) => {
                 if cancel.is_cancelled() {
-                    reporter::emit_cancelled(cli.format, mode, &warnings);
+                    reporter::emit_cancelled(
+                        cli.format,
+                        mode,
+                        initial_selection_kind,
+                        initial_diff_base,
+                        &warnings,
+                    );
                     return ExitCode::from(130);
                 }
                 reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
@@ -583,7 +772,13 @@ fn main() -> ExitCode {
         None => None,
     };
     if cancel.is_cancelled() {
-        reporter::emit_cancelled(cli.format, mode, &warnings);
+        reporter::emit_cancelled(
+            cli.format,
+            mode,
+            initial_selection_kind,
+            initial_diff_base,
+            &warnings,
+        );
         return ExitCode::from(130);
     }
     // Any other config that the user names is a program.
@@ -620,11 +815,18 @@ fn main() -> ExitCode {
                 Ok(resolved) => Some(resolved),
                 Err(err) => {
                     if cancel.is_cancelled() {
-                        reporter::emit_cancelled(cli.format, mode, &warnings);
+                        reporter::emit_cancelled(
+                            cli.format,
+                            mode,
+                            initial_selection_kind,
+                            initial_diff_base,
+                            &warnings,
+                        );
                         return ExitCode::from(130);
                     }
-                    reporter::emit_error(cli.format, mode, &err, &warnings);
-                    return ExitCode::from(1);
+                    let code = if err.is_usage() { 2 } else { 1 };
+                    reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
+                    return ExitCode::from(code);
                 }
             }
         }
@@ -661,7 +863,7 @@ fn main() -> ExitCode {
         colors_enabled()
     };
 
-    if !cli.dry_run && !stash {
+    if !cli.dry_run && !stash && !(cli.check && !cli.no_stash && (cli.all || has_diff)) {
         let reason = if cli.diff.is_some() {
             "--diff"
         } else if resolved_diff_base.is_some() {
@@ -690,11 +892,11 @@ fn main() -> ExitCode {
         .as_ref()
         .map(|resolved| resolved.base_ref.clone());
     let selection = if cli.all {
-        FileSelection::All
+        FileSelection::all()
     } else if let Some(range) = cli.diff {
-        FileSelection::Diff {
-            range,
-            diff_filter: cli.diff_filter,
+        match cli.diff_filter {
+            Some(filter) => FileSelection::diff_with_filter(range, filter),
+            None => FileSelection::diff(range),
         }
     } else if let Some(resolved) = resolved_diff_base {
         if cli.debug && !cli.quiet && cli.format == OutputFormat::Text {
@@ -704,14 +906,20 @@ fn main() -> ExitCode {
                 resolved.range
             );
         }
-        FileSelection::Diff {
-            range: resolved.range,
-            diff_filter: cli.diff_filter,
+        match cli.diff_filter {
+            Some(filter) => FileSelection::diff_with_filter(resolved.range, filter),
+            None => FileSelection::diff(resolved.range),
         }
     } else {
-        FileSelection::Staged {
-            diff_filter: cli.diff_filter,
+        match cli.diff_filter {
+            Some(filter) => FileSelection::staged_with_filter(filter),
+            None => FileSelection::staged(),
         }
+    };
+    let selection_kind = match &selection {
+        FileSelection::All => reporter::SelectionKind::All,
+        FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
+        _ => reporter::SelectionKind::Staged,
     };
     let backup = if !stash {
         BackupMode::None
@@ -784,6 +992,7 @@ fn main() -> ExitCode {
     let reporter = Reporter::new(
         ReporterOptions {
             format: cli.format,
+            selection: selection_kind,
             verbose: cli.verbose,
             quiet: cli.quiet,
             debug: cli.debug,
@@ -803,7 +1012,7 @@ fn main() -> ExitCode {
             path,
             options.relative,
             load,
-            filter,
+            filter.clone(),
         ))
     } else {
         CliResolver::Discovered(DiscoveredConfigResolver::new(
@@ -811,24 +1020,18 @@ fn main() -> ExitCode {
             load,
             options.cwd.clone(),
             explicit_cwd,
-            filter,
+            filter.clone(),
         ))
-    };
-    let selection_kind = match &options.selection {
-        FileSelection::All => reporter::SelectionKind::All,
-        FileSelection::Diff { .. } => reporter::SelectionKind::Diff,
-        _ => reporter::SelectionKind::Staged,
     };
 
     if cli.dry_run {
         return match staged_core::plan(&options, resolver.as_resolver(), &cancel) {
             Ok(plan) => {
                 if plan.cancelled {
-                    if cli.format == OutputFormat::Json {
-                        reporter.emit_plan(&plan, selection_kind, diff_base_ref.as_deref(), &[]);
-                    }
+                    reporter.emit_cancelled(mode, selection_kind, diff_base_ref.as_deref());
                     return ExitCode::from(130);
                 }
+                filter.warn_unmatched(&warnings);
                 let impure_configs = if plan.impure_config {
                     resolver.impure_config_paths(&plan.repo_root)
                 } else {
@@ -843,7 +1046,11 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(err) => {
-                reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
+                if cancel.is_cancelled() {
+                    reporter.emit_cancelled(mode, selection_kind, diff_base_ref.as_deref());
+                    return ExitCode::from(130);
+                }
+                reporter.emit_error(mode, &err.to_string());
                 ExitCode::from(1)
             }
         };
@@ -853,6 +1060,9 @@ fn main() -> ExitCode {
     reporter.flush();
     match result {
         Ok(outcome) => {
+            if outcome.status != RunStatus::Cancelled {
+                filter.warn_unmatched(&warnings);
+            }
             reporter.finish_run(
                 &outcome,
                 selection_kind,
@@ -869,26 +1079,42 @@ fn main() -> ExitCode {
             }
         }
         Err(err) => {
-            reporter::emit_error(cli.format, mode, &err.to_string(), &warnings);
+            reporter.emit_error(mode, &err.to_string());
             ExitCode::from(1)
         }
     }
 }
 
-/// Node.js's color rules, which lint-staged follows: `FORCE_COLOR` decides first (empty, `1`,
-/// `true`, `2`, and `3` turn colors on, any other value off), then `NO_COLOR`,
-/// `NODE_DISABLE_COLORS`, and `TERM=dumb` turn them off, else colors follow whether stdout is a
-/// terminal.
+/// Color rules following `FORCE_COLOR` and `no-color.org`: `FORCE_COLOR` decides first (empty, `1`,
+/// `true`, `2`, and `3` turn colors on, any other value off), then a non-empty `NO_COLOR`,
+/// `NODE_DISABLE_COLORS`, and `TERM=dumb` turn them off, else colors follow whether stderr is a
+/// terminal (where text output is written).
 fn colors_enabled() -> bool {
-    if let Some(force) = std::env::var_os("FORCE_COLOR") {
+    colors_enabled_with(
+        std::env::var_os("FORCE_COLOR").as_deref(),
+        std::env::var_os("NO_COLOR").as_deref(),
+        std::env::var_os("NODE_DISABLE_COLORS").as_deref(),
+        std::env::var_os("TERM").as_deref(),
+        std::io::stderr().is_terminal(),
+    )
+}
+
+fn colors_enabled_with(
+    force_color: Option<&std::ffi::OsStr>,
+    no_color: Option<&std::ffi::OsStr>,
+    node_disable_colors: Option<&std::ffi::OsStr>,
+    term: Option<&std::ffi::OsStr>,
+    stderr_is_tty: bool,
+) -> bool {
+    if let Some(force) = force_color {
         return ["", "1", "true", "2", "3"]
             .iter()
             .any(|value| force == *value);
     }
-    let disabled = std::env::var_os("NO_COLOR").is_some()
-        || std::env::var_os("NODE_DISABLE_COLORS").is_some()
-        || std::env::var_os("TERM").is_some_and(|term| term == "dumb");
-    !disabled && std::io::stdout().is_terminal()
+    let disabled = no_color.is_some_and(|v| !v.is_empty())
+        || node_disable_colors.is_some_and(|v| !v.is_empty())
+        || term.is_some_and(|t| t == "dumb");
+    !disabled && stderr_is_tty
 }
 
 #[cfg(test)]
@@ -961,5 +1187,140 @@ mod tests {
         assert!(qualified.matches(Some("packages/web"), "lint"));
         assert!(!qualified.matches(Some("packages/api"), "lint"));
         assert!(!qualified.matches(None, "lint"));
+    }
+
+    #[test]
+    fn colors_global_flags_and_max_arg_length_parsing() {
+        use std::ffi::OsStr;
+
+        // Empty `NO_COLOR=""` must not disable color on a TTY per no-color.org.
+        assert!(colors_enabled_with(
+            None,
+            Some(OsStr::new("")),
+            None,
+            None,
+            true
+        ));
+        assert!(!colors_enabled_with(
+            None,
+            Some(OsStr::new("1")),
+            None,
+            None,
+            true
+        ));
+        assert!(colors_enabled_with(
+            Some(OsStr::new("1")),
+            Some(OsStr::new("1")),
+            None,
+            None,
+            false
+        ));
+        assert!(!colors_enabled_with(
+            None,
+            None,
+            None,
+            Some(OsStr::new("dumb")),
+            true
+        ));
+        assert!(!colors_enabled_with(None, None, None, None, false));
+
+        // `--max-arg-length` accepts `0` and `Infinity` (both disable chunking).
+        assert_eq!(parse_max_arg_length("0").unwrap(), 0);
+        assert_eq!(parse_max_arg_length("Infinity").unwrap(), 0);
+        assert_eq!(parse_max_arg_length("infinity").unwrap(), 0);
+        assert_eq!(parse_max_arg_length("4096").unwrap(), 4096);
+        assert!(parse_max_arg_length("-1").is_err());
+
+        // Global flags work after the `init` subcommand.
+        let cli = Cli::try_parse_from([
+            "staged",
+            "init",
+            "--dry-run",
+            "--format",
+            "json",
+            "--quiet",
+            "--cwd",
+            "sub",
+        ])
+        .unwrap();
+        assert_eq!(cli.format, OutputFormat::Json);
+        assert!(cli.effective_quiet());
+        assert_eq!(cli.cwd, Some(PathBuf::from("sub")));
+        assert!(matches!(cli.command, Some(SubCommand::Init(ref a)) if a.dry_run));
+
+        // `--quiet` / `--no-quiet` across root and subcommand scopes always honor the last flag.
+        let cases: &[(&[&str], bool)] = &[
+            (&["staged", "--quiet", "init", "--no-quiet"], false),
+            (&["staged", "-q", "init", "--no-quiet"], false),
+            (&["staged", "--no-quiet", "init", "--quiet"], true),
+            (&["staged", "--no-quiet", "init", "-q"], true),
+            (&["staged", "init", "--quiet", "--no-quiet"], false),
+            (&["staged", "init", "--no-quiet", "--quiet"], true),
+            (&["staged", "--quiet", "--no-quiet", "init"], false),
+            (&["staged", "--no-quiet", "--quiet", "init"], true),
+            (&["staged", "--quiet", "init"], true),
+            (&["staged", "--quiet", "init", "--no-quiet", "-q"], true),
+            (&["staged", "--cwd=-q", "init"], false),
+        ];
+        for (argv, expected_quiet) in cases {
+            let parsed = parse_cli_from(*argv).unwrap();
+            assert_eq!(parsed.effective_quiet(), *expected_quiet, "argv = {argv:?}");
+        }
+
+        // `--diff-base init` yields the `init` subcommand (for `incompatible_init_flag`),
+        // whereas `--diff-base=init` and `--diff-base origin/main` keep their ref values.
+        let db_init = parse_cli_from(["staged", "--diff-base", "init"]).unwrap();
+        assert!(db_init.diff_base.is_some());
+        assert!(matches!(db_init.command, Some(SubCommand::Init(_))));
+        assert_eq!(incompatible_init_flag(&db_init), Some("--diff-base"));
+
+        let db_eq_init = parse_cli_from(["staged", "--diff-base=init"]).unwrap();
+        assert_eq!(db_eq_init.diff_base.as_deref(), Some("init"));
+        assert!(db_eq_init.command.is_none());
+
+        let db_main = parse_cli_from(["staged", "--diff-base", "origin/main"]).unwrap();
+        assert_eq!(db_main.diff_base.as_deref(), Some("origin/main"));
+        assert!(db_main.command.is_none());
+
+        // `raw_args_request_json_from` handles missing option values, `--`, negated flags,
+        // `-c -`, and clustered short options (`-qc init`).
+        assert_eq!(
+            raw_args_request_json_from(["staged", "--config", "--format=json"]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "--config", "--format", "json"]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "--config", "--", "--format=json"]),
+            (false, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "--config", "-", "--format=json", "--bogus"]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "-c", "init", "--format=json", "--bogus"]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "-qc", "init", "--format=json", "--bogus"]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from([
+                "staged",
+                "--dry-run",
+                "--no-dry-run",
+                "--format=json",
+                "--bogus"
+            ]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "--diff-base", "init", "--format", "json"]),
+            (true, "init")
+        );
     }
 }

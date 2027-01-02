@@ -1,6 +1,6 @@
 // Installs the packages from a registry on this machine and makes commits with them.
 //
-// Usage: node npm/test.mjs <binary> [npm | pnpm | yarn | bun]
+// Usage: node npm/test.mjs <binary> [npm | pnpm | yarn | yarn-pnp | bun]
 //
 // `<binary>` is `staged` for this machine. The other machines get an empty file.
 
@@ -11,6 +11,7 @@ import { once } from 'node:events';
 import {
 	chmodSync,
 	cpSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -28,7 +29,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { DIST, TARGETS, VERSION, binaryName, build } from './build.mjs';
 
 const [binary, manager = 'npm'] = process.argv.slice(2);
-const isMusl = process.platform === 'linux' && !process.report.getReport().header.glibcVersionRuntime;
+const isYarnPnp = manager === 'yarn-pnp';
+const isMusl =
+	process.platform === 'linux' && !process.report?.getReport?.()?.header?.glibcVersionRuntime;
 const isWindows = process.platform === 'win32';
 const system = isWindows ? 'windows' : process.platform;
 const machine = `${system}-${process.arch}${isMusl ? '-musl' : ''}`;
@@ -44,6 +47,8 @@ const env = {
 	// Not an argument, because a shell would split a path with spaces.
 	NPM_CONFIG_PACK_DESTINATION: base,
 	YARN_CACHE_FOLDER: join(base, 'yarn-cache'),
+	YARN_ENABLE_GLOBAL_CACHE: 'false',
+	YARN_ENABLE_IMMUTABLE_INSTALLS: 'false',
 	pnpm_config_store_dir: join(base, 'pnpm-store'),
 	BUN_INSTALL_CACHE_DIR: join(base, 'bun-cache'),
 };
@@ -118,9 +123,18 @@ function git(cwd, ...args) {
 async function project(registry) {
 	const cwd = join(base, 'project');
 	mkdirSync(cwd);
-	writeFileSync(join(cwd, '.npmrc'), `registry=${registry}\n`);
 	writeFileSync(join(cwd, 'package.json'), '{ "name": "project", "private": true }\n');
-	writeFileSync(join(cwd, '.gitignore'), 'node_modules\n');
+	if (isYarnPnp) {
+		writeFileSync(join(cwd, 'yarn.lock'), '');
+		writeFileSync(
+			join(cwd, '.yarnrc.yml'),
+			`nodeLinker: pnp\nnpmRegistryServer: "${registry}"\nunsafeHttpWhitelist:\n  - 127.0.0.1\nenableGlobalCache: false\ncacheFolder: "./.yarn/cache"\nenableTelemetry: false\n`,
+		);
+		writeFileSync(join(cwd, '.gitignore'), '.yarn\n.pnp.*\n');
+	} else {
+		writeFileSync(join(cwd, '.npmrc'), `registry=${registry}\n`);
+		writeFileSync(join(cwd, '.gitignore'), 'node_modules\n');
+	}
 	writeFileSync(
 		join(cwd, 'task.cjs'),
 		`const fs = require('node:fs');
@@ -133,12 +147,16 @@ for (const file of process.argv.slice(2)) {
 `,
 	);
 	writeFileSync(join(cwd, '.lintstagedrc.json'), '{ "*.txt": "node task.cjs" }\n');
-	await manage(manager, [manager === 'npm' ? 'install' : 'add', '-D', 'staged-rs'], cwd);
+	const pmCommand = isYarnPnp ? 'yarn' : manager;
+	await manage(pmCommand, [pmCommand === 'npm' ? 'install' : 'add', '-D', 'staged-rs'], cwd);
 
 	writeFileSync(env.GIT_CONFIG_GLOBAL, '[user]\n\tname = test\n\temail = test@example.com\n');
 	git(cwd, 'init', '-q');
 	const hook = join(cwd, '.git/hooks/pre-commit');
-	writeFileSync(hook, '#!/bin/sh\nexec node_modules/.bin/staged\n');
+	writeFileSync(
+		hook,
+		isYarnPnp ? '#!/bin/sh\nexec yarn staged\n' : '#!/bin/sh\nexec node_modules/.bin/staged\n',
+	);
 	chmodSync(hook, 0o755);
 	return cwd;
 }
@@ -219,6 +237,99 @@ function checkRefusals(cwd) {
 	refuses(cwd, new RegExp(`staged-rs-${machine}: not installed`));
 }
 
+function checkLinuxFallbackSelection(cwd) {
+	const launcherPath = realpathSync(join(cwd, LAUNCHER));
+	const { selectCandidates } = createRequire(launcherPath)(launcherPath);
+
+	assert.deepEqual(
+		selectCandidates({
+			platform: 'linux',
+			arch: 'x64',
+			hasFile: (p) => p === '/lib64/ld-linux-x86-64.so.2',
+			glibcVersion: [2, 38],
+		}),
+		{ names: ['staged-rs-linux-x64', 'staged-rs-linux-x64-musl'], fallbackHint: null },
+	);
+
+	const oldGlibc = selectCandidates({
+		platform: 'linux',
+		arch: 'x64',
+		hasFile: (p) => p === '/lib64/ld-linux-x86-64.so.2',
+		glibcVersion: [2, 27],
+	});
+	assert.deepEqual(oldGlibc.names, ['staged-rs-linux-x64-musl']);
+	assert.match(oldGlibc.fallbackHint, /glibc >= 2\.28 \(found 2\.27\)/);
+	assert.match(oldGlibc.fallbackHint, /npm install --libc=musl staged-rs/);
+	assert.match(oldGlibc.fallbackHint, /pnpm add --libc=musl -D staged-rs/);
+
+	const missingLoader = selectCandidates({
+		platform: 'linux',
+		arch: 'arm64',
+		hasFile: () => false,
+		glibcVersion: [2, 38],
+	});
+	assert.deepEqual(missingLoader.names, ['staged-rs-linux-arm64-musl']);
+	assert.match(missingLoader.fallbackHint, /\/lib\/ld-linux-aarch64\.so\.1/);
+	assert.match(missingLoader.fallbackHint, /npm install --libc=musl staged-rs/);
+	assert.match(missingLoader.fallbackHint, /pnpm add --libc=musl -D staged-rs/);
+	assert.match(missingLoader.fallbackHint, /nix-ld/);
+
+	assert.deepEqual(
+		selectCandidates({
+			platform: 'linux',
+			arch: 'x64',
+			hasFile: (p) => p === '/lib64/ld-linux-x86-64.so.2' || p === '/lib/ld-musl-x86_64.so.1',
+			glibcVersion: null,
+		}),
+		{ names: ['staged-rs-linux-x64-musl', 'staged-rs-linux-x64'], fallbackHint: null },
+	);
+
+	// On Linux glibc hosts where only the glibc package was installed, simulate glibc < 2.28 and
+	// verify the real launcher prints the actionable `--libc=musl` remediation instead of generic text.
+	if (process.platform === 'linux' && !isMusl) {
+		const mockOldGlibc =
+			"Object.defineProperty(process, 'report', { value: { excludeNetwork: true, getReport: () => ({ header: { glibcVersionRuntime: '2.27' } }) }, configurable: true });";
+		const res = spawnSync(
+			process.execPath,
+			['--import', `data:text/javascript,${encodeURIComponent(mockOldGlibc)}`, LAUNCHER, '--version'],
+			{ cwd, env, encoding: 'utf8' },
+		);
+		assert.equal(res.status, 1, res.stderr);
+		assert.match(res.stderr, /staged-rs-linux-.*-musl: not installed/);
+		assert.match(res.stderr, /npm install --libc=musl staged-rs/);
+	}
+}
+
+async function checkLinuxMuslOverrideInstall(registry, pkgManager) {
+	const muslCwd = join(base, `project-musl-${pkgManager}`);
+	mkdirSync(muslCwd);
+	writeFileSync(join(muslCwd, '.npmrc'), `registry=${registry}\n`);
+	writeFileSync(
+		join(muslCwd, 'package.json'),
+		`{ "name": "project-musl-${pkgManager}", "private": true }\n`,
+	);
+	const args =
+		pkgManager === 'npm'
+			? ['install', '--libc=musl', '-D', 'staged-rs']
+			: ['add', '--libc=musl', '-D', 'staged-rs'];
+	await manage(pkgManager, args, muslCwd);
+	const muslPkg = `staged-rs-linux-${process.arch}-musl`;
+	if (pkgManager === 'npm') {
+		const installed = readdirSync(join(muslCwd, 'node_modules')).filter(
+			(name) => !name.startsWith('.'),
+		);
+		assert.deepEqual(installed, ['staged-rs', muslPkg]);
+	} else {
+		const launcherPath = realpathSync(join(muslCwd, LAUNCHER));
+		const resolved = createRequire(launcherPath).resolve(`${muslPkg}/package.json`);
+		assert.ok(resolved.endsWith(`${muslPkg}/package.json`), `expected ${muslPkg}, got ${resolved}`);
+		assert.throws(
+			() => createRequire(launcherPath).resolve(`staged-rs-linux-${process.arch}/package.json`),
+			'glibc package must not be installed when --libc=musl is requested',
+		);
+	}
+}
+
 const { registry, server } = await serve(await pack());
 try {
 	const cwd = await project(registry);
@@ -226,10 +337,26 @@ try {
 	if (manager === 'npm') {
 		const installed = readdirSync(join(cwd, 'node_modules')).filter((name) => !name.startsWith('.'));
 		assert.deepEqual(installed, ['staged-rs', `staged-rs-${machine}`]);
+		const bundledSchema = readFileSync(join(cwd, 'node_modules', 'staged-rs', 'schema.json'), 'utf8');
+		const rootSchema = readFileSync(join(import.meta.dirname, '..', 'schema.json'), 'utf8');
+		assert.equal(bundledSchema, rootSchema, 'bundled schema.json must match root schema.json');
 		await manage('npx', ['staged-rs', '--version'], cwd);
+		checkLinuxFallbackSelection(cwd);
+		if (process.platform === 'linux' && !isMusl) {
+			await checkLinuxMuslOverrideInstall(registry, 'npm');
+		}
+	} else if (manager === 'pnpm' && process.platform === 'linux' && !isMusl) {
+		await checkLinuxMuslOverrideInstall(registry, 'pnpm');
 	}
-	const version = execFileSync(process.execPath, [LAUNCHER, '--version'], { cwd, encoding: 'utf8' });
-	assert.equal(version.trim(), `staged ${VERSION}`);
+	if (isYarnPnp) {
+		assert.ok(existsSync(join(cwd, '.pnp.cjs')), 'Yarn PnP must generate .pnp.cjs');
+		assert.ok(!existsSync(join(cwd, 'node_modules')), 'Yarn PnP must not create node_modules');
+		const version = execFileSync('yarn', ['staged', '--version'], { cwd, env, encoding: 'utf8' });
+		assert.equal(version.trim(), `staged ${VERSION}`);
+	} else {
+		const version = execFileSync(process.execPath, [LAUNCHER, '--version'], { cwd, encoding: 'utf8' });
+		assert.equal(version.trim(), `staged ${VERSION}`);
+	}
 
 	change(cwd, 'fine');
 	const passed = git(cwd, 'commit', '-m', 'a');
@@ -240,7 +367,7 @@ try {
 	assert.equal(git(cwd, 'commit', '-m', 'b').status, 1);
 	assert.equal(git(cwd, 'show', 'HEAD:a.txt').stdout, 'FINE');
 
-	if (!isWindows) {
+	if (!isWindows && !isYarnPnp) {
 		for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 			for (const isForGroup of [false, true]) {
 				await interrupt(cwd, signal, isForGroup, '');

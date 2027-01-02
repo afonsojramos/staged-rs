@@ -6,9 +6,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::cache::Store;
 use crate::cache::plan::{CacheEnv, CachePlan, CachePlanMode, hidden_paths};
@@ -21,9 +20,10 @@ use crate::git::settle::{OnConflict, Settled, Staging};
 use crate::git::vault::UNTRACKED_VAULT_DIR_NAME;
 use crate::git::{Git, GitError};
 use crate::{
-    Access, BackupRef, CancelToken, CommandResolver, EngineError, Event, EventSink, FileSelection,
-    InterruptedBackup, NoopEventSink, RecoveryInfo, ResolveContext, ResolveError, ResolvedTask,
-    RollbackReason, RunOptions, RunOutcome, RunStatus, StagedFile, TaskResult, resolver, scheduler,
+    Access, BackupRef, CancelInner, CancelToken, CommandResolver, EngineError, Event, EventSink,
+    FileSelection, InterruptedBackup, NoopEventSink, RecoveryInfo, ResolveContext, ResolveError,
+    ResolvedTask, RollbackReason, RunOptions, RunOutcome, RunStatus, StagedFile, TaskResult,
+    resolver, scheduler,
 };
 
 /// Whether a planned task will be skipped by the cache during execution.
@@ -49,8 +49,11 @@ pub enum CacheStatus {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PlannedTask {
+    /// Zero-based index of the task in declaration order.
     pub task_index: usize,
+    /// Display label (rule name or glob key) of the task.
     pub label: String,
+    /// Declared or inferred file access mode (`Writes`, `Reads`, or `Unknown`).
     pub access: Access,
     /// Repo-relative paths (with forward slashes) matched by this rule.
     pub files: Vec<String>,
@@ -66,7 +69,9 @@ pub struct PlannedTask {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RunPlan {
+    /// Absolute path to the Git repository root.
     pub repo_root: PathBuf,
+    /// Files selected for this run (staged, `--all`, or `--diff`).
     pub staged_files: Vec<StagedFile>,
     /// True when the resolver needs to execute dynamic config code (skipped during dry-run).
     pub impure_config: bool,
@@ -74,6 +79,7 @@ pub struct RunPlan {
     pub cancelled: bool,
     /// Reason why `--cache` (`CacheMode::All`) cannot skip tasks without `inputs` on this repo.
     pub cache_unavailable: Option<String>,
+    /// Planned tasks in declaration order, annotated with dependency and cache status.
     pub tasks: Vec<PlannedTask>,
 }
 
@@ -167,18 +173,35 @@ fn prepare_run<'a>(
     let search_dir = options.repo_root.as_deref().unwrap_or(&options.cwd);
 
     // The lock comes first, so that nobody looks at a repository in which another run hides files.
-    let (repo_root, git_dir) = inspect::resolve_repo_paths(search_dir)?;
-    let lock = RepoLock::acquire(&git_dir)?;
+    let (repo_root, git_dir) = match inspect::resolve_repo_paths(search_dir) {
+        Ok(paths) => paths,
+        Err(_) if cancel.is_cancelled() => {
+            return Ok(PrepareOutcome::Cancelled(search_dir.to_path_buf()));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let lock = match RepoLock::acquire(&git_dir) {
+        Ok(lock) => lock,
+        Err(_) if cancel.is_cancelled() => return Ok(PrepareOutcome::Cancelled(repo_root)),
+        Err(err) => return Err(err.into()),
+    };
     if abort_if_pre_cancelled && cancel.is_cancelled() {
         return Ok(PrepareOutcome::Cancelled(repo_root));
     }
     on_locked(&lock, &repo_root, &git_dir);
     // Construct the guard before `started()` so a panic during startup or inspection still calls
     // `finished(false)` while `lock` is held.
-    let resolver_guard = ResolverGuard::new(resolver);
+    let mut resolver_guard = ResolverGuard::new(resolver);
     resolver.started(&repo_root, cancel);
 
-    let snapshot = inspect_repo(options, repo_root, git_dir, no_optional_locks)?;
+    let snapshot = match inspect_repo(options, repo_root.clone(), git_dir, no_optional_locks) {
+        Ok(snapshot) => snapshot,
+        Err(_) if cancel.is_cancelled() => {
+            resolver_guard.finish_ignored();
+            return Ok(PrepareOutcome::Cancelled(repo_root));
+        }
+        Err(err) => return Err(err.into()),
+    };
     let max_arg_length = options.max_arg_length.unwrap_or(DEFAULT_MAX_ARG_LENGTH);
     let is_merged = snapshot.status.unmerged.is_empty();
     let nothing_staged = snapshot.status.staged.is_empty();
@@ -232,7 +255,7 @@ pub fn plan(
         ));
     }
 
-    let mut git = Git::new(&snapshot.repo_root).with_no_optional_locks();
+    let mut git = Git::for_repo(&snapshot.repo_root, &snapshot.git_dir).with_no_optional_locks();
     if let Some(ref idx) = snapshot.explicit_index_env {
         git = git.with_index(idx);
     }
@@ -373,16 +396,26 @@ pub fn run(
     cancel: &CancelToken,
 ) -> Result<RunOutcome, EngineError> {
     let started = Instant::now();
-    let PrepareOutcome::Ready(prepared) = prepare_run(
+    let prepared = match prepare_run(
         options,
         resolver,
         cancel,
         false,
         false,
         |lock, repo_root, git_dir| report_interrupted_runs(lock, repo_root, git_dir, sink),
-    )?
-    else {
-        unreachable!("run() does not pre-cancel in prepare_run")
+    )? {
+        PrepareOutcome::Ready(prepared) => prepared,
+        PrepareOutcome::Cancelled(_) => {
+            let duration = started.elapsed();
+            sink.on_event(Event::Completed {
+                status: RunStatus::Cancelled,
+                duration,
+            });
+            return Ok(RunOutcome {
+                duration,
+                ..RunOutcome::new(RunStatus::Cancelled)
+            });
+        }
     };
     let PreparedRun {
         lock,
@@ -411,16 +444,66 @@ pub fn run(
     // shutting down resolver workers while `RepoLock` is still held and before `session.abandon()`
     // rolls back the working tree.
     let mut resolver_guard = resolver_guard;
-    let outcome = run
-        .execute(&mut session, &mut resolver_guard)
-        .map_err(|error| {
+    let mut outcome = match run.work(&mut session, &mut resolver_guard) {
+        Ok(Work {
+            stop,
+            results,
+            targeted,
+            mut plan,
+            mut inputs_results,
+        }) => {
+            let outcome = run
+                .end(
+                    &mut session,
+                    stop,
+                    &targeted,
+                    results,
+                    plan.as_mut(),
+                    &mut inputs_results,
+                )
+                .map_err(|error| {
+                    resolver_guard.finish_ignored();
+                    let rollback = session.abandon();
+                    if let Some(backup_ref) = session.take_discarded_backup_ref() {
+                        sink.on_event(Event::BackupDiscarded {
+                            backup_ref: &backup_ref,
+                        });
+                    }
+                    with_rollback(error, rollback)
+                })?;
+            if let Some(mut plan) = plan
+                && outcome.status == RunStatus::Success
+            {
+                plan.record(options, &session, &outcome.task_results);
+            }
+            outcome
+        }
+        Err(error) => {
             resolver_guard.finish_ignored();
-            with_rollback(error, session.abandon())
-        })?;
+            let rollback = session.abandon();
+            if let Some(backup_ref) = session.take_discarded_backup_ref() {
+                sink.on_event(Event::BackupDiscarded {
+                    backup_ref: &backup_ref,
+                });
+            }
+            if rollback.is_ok() && cancel.is_cancelled() {
+                RunOutcome::new(RunStatus::Cancelled)
+            } else {
+                return Err(with_rollback(error, rollback));
+            }
+        }
+    };
+    if let Some(backup_ref) = session.take_discarded_backup_ref() {
+        sink.on_event(Event::BackupDiscarded {
+            backup_ref: &backup_ref,
+        });
+    }
     resolver_guard.finish_ignored();
+    let duration = started.elapsed();
+    outcome.duration = duration;
     sink.on_event(Event::Completed {
         status: outcome.status,
-        duration: started.elapsed(),
+        duration,
     });
     Ok(outcome)
 }
@@ -433,11 +516,17 @@ fn inspect_repo(
     no_optional_locks: bool,
 ) -> Result<RepoSnapshot, GitError> {
     let cwd = &options.cwd;
+    let hide_all_unstaged = options.hide.hides_all_unstaged();
     let hide_all = options.hide.hides_untracked();
     let mut snapshot = match &options.selection {
-        FileSelection::All => {
-            inspect::inspect_all(repo_root, git_dir, cwd, hide_all, no_optional_locks)?
-        }
+        FileSelection::All => inspect::inspect_all(
+            repo_root,
+            git_dir,
+            cwd,
+            hide_all_unstaged,
+            hide_all,
+            no_optional_locks,
+        )?,
         FileSelection::Diff { range, diff_filter } => {
             let range = resolver::split_shell_words(range);
             inspect::inspect_diff(
@@ -446,6 +535,7 @@ fn inspect_repo(
                 cwd,
                 &range,
                 diff_filter.as_deref().unwrap_or("ACMR"),
+                hide_all_unstaged,
                 hide_all,
                 no_optional_locks,
             )?
@@ -455,6 +545,7 @@ fn inspect_repo(
             git_dir,
             cwd,
             diff_filter.as_deref(),
+            hide_all_unstaged,
             hide_all,
             no_optional_locks,
         )?,
@@ -586,34 +677,6 @@ impl Stop {
 }
 
 impl Run<'_> {
-    fn execute(
-        &self,
-        session: &mut GitSession,
-        resolver_guard: &mut ResolverGuard<'_>,
-    ) -> Result<RunOutcome, EngineError> {
-        let Work {
-            stop,
-            results,
-            targeted,
-            mut plan,
-            mut inputs_results,
-        } = self.work(session, resolver_guard)?;
-        let outcome = self.end(
-            session,
-            stop,
-            &targeted,
-            results,
-            plan.as_mut(),
-            &mut inputs_results,
-        )?;
-        if let Some(mut plan) = plan
-            && outcome.status == RunStatus::Success
-        {
-            plan.record(self.options, session, &outcome.task_results);
-        }
-        Ok(outcome)
-    }
-
     /// Find the tasks, hide what they must not see, and run them.
     fn work(
         &self,
@@ -838,7 +901,7 @@ impl Run<'_> {
                 .iter()
                 .map(|file| (file.repo_path.as_str(), file))
                 .collect();
-            let abort = Arc::new(AtomicBool::new(false));
+            let abort = Arc::new(CancelInner::default());
             let index_lock = session.index_lock();
             let exec = ExecContext {
                 repo_root: &session.snapshot().repo_root,
@@ -1010,6 +1073,7 @@ impl Run<'_> {
             modified_files: ended.modified_files,
             recovery: ended.recovery,
             task_results,
+            duration: Duration::ZERO,
         })
     }
 
@@ -1107,7 +1171,13 @@ impl Run<'_> {
             } else {
                 OnConflict::Keep
             };
-            match session.settle(&changes, staging, on_conflict)? {
+            let settled = session.settle(&changes, staging, on_conflict);
+            if let Some(backup_ref) = session.take_discarded_backup_ref() {
+                sink.on_event(Event::BackupDiscarded {
+                    backup_ref: &backup_ref,
+                });
+            }
+            match settled? {
                 Settled::Done => {}
                 Settled::Empty => ended.refused = Some(RunStatus::EmptyCommit),
                 Settled::Conflict(recovery) => {
@@ -1132,11 +1202,20 @@ impl Run<'_> {
             if let Some(reason) = reason {
                 sink.on_event(Event::RollbackStarted { reason });
             }
-            if let Some(recovery) = session.undo()? {
+            let undone = session.undo();
+            if let Some(backup_ref) = session.take_discarded_backup_ref() {
+                sink.on_event(Event::BackupDiscarded {
+                    backup_ref: &backup_ref,
+                });
+            }
+            if let Some(recovery) = undone? {
                 sink.on_event(Event::MergeConflict {
                     recovery: &recovery,
                 });
                 ended.recovery = Some(recovery);
+            } else if let Some(recovery) = ended.recovery.as_mut() {
+                recovery.restored = true;
+                recovery.backup = None;
             }
             if reason.is_some() {
                 sink.on_event(Event::RollbackFinished {
@@ -1165,7 +1244,7 @@ fn report_interrupted_runs(
     git_dir: &Path,
     sink: &dyn EventSink,
 ) {
-    let mut git = Git::new(repo_root);
+    let mut git = Git::for_repo(repo_root, git_dir);
     if let (_, Some(index)) = inspect::resolve_index_file(git_dir, repo_root) {
         git = git.with_index(index);
     }

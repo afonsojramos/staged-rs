@@ -56,19 +56,24 @@ pub struct PreservedBackup {
     pub stash_compatible: bool,
 }
 
+/// Recovery information produced when restoring hidden unstaged edits conflicts with task
+/// modifications.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RecoveryInfo {
     /// Guaranteed to remain on disk when `Some` (never deleted before reporting).
     pub patch_path: Option<PathBuf>,
-    /// The run restores the original index and working tree, so nothing but the patch is left.
-    /// [`Event::MergeConflict`](crate::Event::MergeConflict) comes before that, and the run ends with
-    /// an error if it does not work. False when the run does not revert, and conflicted files keep the
-    /// task's version alongside [`Self::backup`].
+    /// True once the run has restored the original index and working tree, so only the patch is
+    /// left. During [`Event::MergeConflict`](crate::Event::MergeConflict) on a reverting run,
+    /// rollback has not completed yet, so `restored` stays `false` until rollback succeeds and
+    /// [`RunOutcome::recovery`](crate::RunOutcome::recovery) is returned. Also `false` when the
+    /// run does not revert, and conflicted files keep the task's version alongside
+    /// [`Self::backup`].
     pub restored: bool,
     /// Preserved backup directory and optional pinned ref. Always `None` when [`Self::restored`] is
     /// `true`.
     pub backup: Option<PreservedBackup>,
+    /// Repo-relative paths whose hidden unstaged edits conflicted with task changes.
     pub conflicted_files: Vec<String>,
 }
 
@@ -280,7 +285,9 @@ impl GitSession {
         });
         RecoveryInfo {
             patch_path: Some(patch),
-            restored: on_conflict == OnConflict::Stop,
+            // Set to `true` only after `session.undo()` succeeds so an error during rollback
+            // never reports a failed restore as completed.
+            restored: false,
             backup,
             conflicted_files: [conflicts.tracked, conflicts.untracked].concat(),
         }
@@ -494,7 +501,7 @@ mod tests {
         fs::write(dir.join("sub/third.txt"), "third\n").unwrap();
 
         let (repo_root, git_dir) = resolve_repo_paths(&dir).unwrap();
-        let snap = inspect_staged(repo_root, git_dir, &dir, None, true, false).unwrap();
+        let snap = inspect_staged(repo_root, git_dir, &dir, None, true, true, false).unwrap();
         let lock = RepoLock::acquire(&snap.git_dir).unwrap();
         let options = RunOptions::new(&dir).with_hide(HideMode::All);
         let mut session = GitSession::begin(snap, lock, &options, &CancelToken::new());

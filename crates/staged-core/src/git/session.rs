@@ -12,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::backup::BackupState;
-use super::changes::{Fingerprint, IndexEntries, ResolverWatch};
+use super::changes::{
+    Fingerprint, IndexEntries, RawFileState, ResolverWatch, capture_non_utf8_states,
+};
 use super::inspect::{RepoLock, RepoSnapshot, Status};
 use super::vault::VaultedFile;
 use super::{Git, GitError};
@@ -90,6 +92,10 @@ pub(super) struct PreTaskBaseline {
     /// Pre-task disk fingerprints so pre-existing unstaged edits on partially-staged files are not
     /// mistaken for task mutations.
     pub(super) fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
+    /// Pre-run disk state for unrelated non-UTF-8 unstaged tracked files captured before any
+    /// resolver or task runs, so untouched pre-existing edits do not fail `task_changes()`, while
+    /// resolver or task mutations (including overwriting back to index content) fail cleanly.
+    pub(super) non_utf8_fingerprints: HashMap<Vec<u8>, RawFileState>,
     /// `None` when no code of a resolver ran.
     pub(super) resolver: Option<ResolverWatch>,
     /// Tree of the index right before the tasks. `None` when nothing needs the comparison or when
@@ -119,6 +125,8 @@ pub(crate) struct GitSession {
     pub(super) commit_indexes: CommitIndexes,
     pub(super) phase: SessionPhase,
     pub(super) baseline: PreTaskBaseline,
+    /// Backup ref actually deleted by [`Self::discard_backup`], awaiting [`crate::Event::BackupDiscarded`].
+    pub(super) discarded_backup_ref: Option<String>,
 }
 
 impl GitSession {
@@ -128,7 +136,7 @@ impl GitSession {
         options: &RunOptions,
         cancel: &CancelToken,
     ) -> Self {
-        let mut git = Git::new(&snapshot.repo_root);
+        let mut git = Git::for_repo(&snapshot.repo_root, &snapshot.git_dir);
         if let Some(ref idx) = snapshot.explicit_index_env {
             git = git.with_index(idx);
         }
@@ -143,6 +151,10 @@ impl GitSession {
             backup: options.backup,
             include_untracked: options.hide.hides_untracked(),
         };
+        let non_utf8_fingerprints = capture_non_utf8_states(
+            &snapshot.repo_root,
+            &snapshot.status.ignored_non_utf8_unstaged,
+        );
         Self {
             git,
             cancel: cancel.clone(),
@@ -151,8 +163,17 @@ impl GitSession {
             policy,
             commit_indexes,
             phase: SessionPhase::Clean,
-            baseline: PreTaskBaseline::default(),
+            baseline: PreTaskBaseline {
+                non_utf8_fingerprints,
+                ..PreTaskBaseline::default()
+            },
+            discarded_backup_ref: None,
         }
+    }
+
+    /// Take the pinned backup ref deleted by [`Self::discard_backup`], if any.
+    pub(crate) fn take_discarded_backup_ref(&mut self) -> Option<String> {
+        self.discarded_backup_ref.take()
     }
 
     /// Whether this session created a backup that requires cleanup or rollback.
@@ -303,6 +324,7 @@ impl GitSession {
 
     /// Whether Git still has this index. After it has deleted the file, another Git process can create
     /// one with the same name.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
     fn is_there(&self, index: &Path) -> bool {
         #[cfg(unix)]
         if let Some((path, file)) = self

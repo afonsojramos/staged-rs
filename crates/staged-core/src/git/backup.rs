@@ -106,9 +106,11 @@ impl GitSession {
         let backup_index = run_dir.join("backup.index");
         fs::copy(&self.snapshot.index_file, &backup_index)?;
         let base_index = run_dir.join("base.index");
-        // The content of a file after `git add -N` is only on disk.
+        // The content of a file after `git add -N` is only on disk, and pre-existing unstaged
+        // edits to non-UTF-8 tracked files must also be captured in `backup.index` / tree `B`.
         let has_unstaged_edits = !self.snapshot.status.unstaged_tracked.is_empty()
-            || !self.snapshot.status.intent_to_add.is_empty();
+            || !self.snapshot.status.intent_to_add.is_empty()
+            || !self.snapshot.status.ignored_non_utf8_unstaged.is_empty();
         if has_unstaged_edits {
             fs::copy(&backup_index, &base_index)?;
         }
@@ -404,7 +406,9 @@ impl GitSession {
             .map(|path| (Vaulted::Back, path))
             .chain(untracked.into_iter().map(|path| (Vaulted::Hidden, path)))
             .collect();
-        if hidden.is_empty() && visible.is_empty() && untracked.is_empty() {
+        let visible_raw = self.snapshot.status.ignored_non_utf8_unstaged.clone();
+        if hidden.is_empty() && visible.is_empty() && visible_raw.is_empty() && untracked.is_empty()
+        {
             return Ok(());
         }
         Progress::Running(AtRisk {
@@ -413,6 +417,7 @@ impl GitSession {
             index_tree: backup.orig_index_tree.clone(),
             hidden,
             visible,
+            visible_raw,
             untracked,
             seen: false,
             reported: false,

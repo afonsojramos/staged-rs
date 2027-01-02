@@ -6,15 +6,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::backup::BackupState;
-use super::changes::{PreResolveSave, file_fingerprint};
+use super::changes::{
+    PreResolveSave, file_fingerprint, matches_raw_state, raw_file_state, raw_rel_path,
+};
 use super::restore::{Left, Restore, is_attributes, is_version_of, with_options};
 use super::session::{GitSession, SessionPhase};
 use super::settle::{Conflicts, OnConflict, RecoveryInfo};
 use super::vault::{
-    RestoreStatus, UNTRACKED_VAULT_DIR_NAME, remove_worktree_deleted_safe, restore_vaulted_force,
-    restore_vaulted_no_overwrite,
+    RestoreStatus, UNTRACKED_VAULT_DIR_NAME, remove_worktree_deleted_safe,
+    remove_worktree_deleted_safe_path, restore_vaulted_force, restore_vaulted_no_overwrite,
 };
-use super::{Git, GitError, encode_nul_paths};
+use super::{Git, GitError, encode_nul_raw_paths};
 
 impl GitSession {
     /// Whether a file on disk is what Git would check out from `tree`.
@@ -161,15 +163,44 @@ impl GitSession {
             // which may be gone (below).
             let restore = self.restore(backup);
             let mut to_restore: BTreeSet<String> = self.hidden_paths().iter().cloned().collect();
+            let mut raw_to_restore: BTreeSet<Vec<u8>> = BTreeSet::new();
             let mut unsure = Vec::new();
             let skip_attributes: HashSet<&str> =
                 preserved_saves.iter().map(String::as_str).collect();
+            let ignored_raw: HashSet<&[u8]> = self
+                .snapshot
+                .status
+                .ignored_non_utf8_unstaged
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
+            let deleted_raw: HashSet<&[u8]> = self
+                .snapshot
+                .status
+                .ignored_non_utf8_deleted
+                .iter()
+                .map(Vec::as_slice)
+                .collect();
             if undo_tasks {
                 match restore.changed(&skip_attributes) {
                     Ok(found) => {
                         to_restore.extend(found.files);
                         unsure = found.unsure;
-                        if let Some(source) = found.decode_error {
+                        let mut first_unknown_raw = None;
+                        for raw_path in found.raw_files {
+                            if ignored_raw.contains(raw_path.as_slice()) {
+                                if !deleted_raw.contains(raw_path.as_slice()) {
+                                    raw_to_restore.insert(raw_path);
+                                }
+                            } else {
+                                first_unknown_raw.get_or_insert(raw_path);
+                            }
+                        }
+                        if let Some(raw_path) = first_unknown_raw {
+                            let source = GitError::from(
+                                String::from_utf8(raw_path)
+                                    .expect_err("raw path must be invalid UTF-8"),
+                            );
                             errors.push(GitError::ChangesUnknown {
                                 tree: backup.orig_worktree_tree.clone(),
                                 paths: Vec::new(),
@@ -190,6 +221,16 @@ impl GitSession {
                         });
                     }
                 }
+                // Also restore any watched dirty non-UTF-8 file whose on-disk state diverged
+                // from its pre-run baseline even if `restore.changed` failed above.
+                for (raw_path, expected) in &self.baseline.non_utf8_fingerprints {
+                    if !deleted_raw.contains(raw_path.as_slice()) {
+                        let actual = raw_file_state(&self.snapshot.repo_root, raw_path);
+                        if !matches_raw_state(expected, &actual) {
+                            raw_to_restore.insert(raw_path.clone());
+                        }
+                    }
+                }
             }
             let deleted: HashSet<&String> = self.snapshot.status.worktree_deleted.iter().collect();
             to_restore.retain(|path| !deleted.contains(path) && !preserved_saves.contains(path));
@@ -203,9 +244,30 @@ impl GitSession {
 
             left = restore.first_try(to_restore, unsure);
 
+            if !raw_to_restore.is_empty() {
+                let raw_list: Vec<Vec<u8>> = raw_to_restore.into_iter().collect();
+                if let Err(source) = restore.restore_raw_from_backup(&raw_list) {
+                    errors.push(GitError::FilesNotRestored {
+                        tree: backup.orig_worktree_tree.clone(),
+                        paths: raw_list
+                            .iter()
+                            .map(|raw| String::from_utf8_lossy(raw).into_owned())
+                            .collect(),
+                        source: Box::new(source),
+                    });
+                }
+            }
+
             for del in &self.snapshot.status.worktree_deleted {
                 if !preserved_saves.contains(del) {
                     remove_worktree_deleted_safe(&self.snapshot.repo_root, del);
+                }
+            }
+            if undo_tasks {
+                for raw_del in &self.snapshot.status.ignored_non_utf8_deleted {
+                    if let Some(rel) = raw_rel_path(raw_del) {
+                        remove_worktree_deleted_safe_path(&self.snapshot.repo_root, rel);
+                    }
                 }
             }
             // A task brought these back, which no index shows now. Something else than the version
@@ -250,14 +312,22 @@ impl GitSession {
             // not on disk.
             && self.discarded_index().is_none()
             && index_error.is_none()
-            && !self.snapshot.status.intent_to_add.is_empty()
+            && (!self.snapshot.status.intent_to_add.is_empty()
+                || !self.snapshot.status.ignored_non_utf8_intent_to_add.is_empty())
         {
-            let stdin = encode_nul_paths(
+            let stdin = encode_nul_raw_paths(
                 self.snapshot
                     .status
                     .intent_to_add
                     .iter()
-                    .map(String::as_str),
+                    .map(String::as_bytes)
+                    .chain(
+                        self.snapshot
+                            .status
+                            .ignored_non_utf8_intent_to_add
+                            .iter()
+                            .map(Vec::as_slice),
+                    ),
             );
             let args = ["add", "-N", "--pathspec-from-file=-", "--pathspec-file-nul"];
             let _ = self.edit_index(&self.git, |git| git.run_locked(&args, &stdin, &self.lock));

@@ -176,11 +176,16 @@ pub enum Event<'a> {
         chunk_total: usize,
         /// Process exit code, or `None` if terminated by a signal / cancellation.
         exit_code: Option<i32>,
-        /// Captured standard output bytes (bounded to 16 MiB per stream).
+        /// `true` when this invocation was stopped by caller cancellation or fail-fast abort
+        /// (distinct from an independent crash such as `SIGSEGV`).
+        cancelled: bool,
+        /// Captured standard output bytes (bounded to 16 MiB per stream, plus a short truncation
+        /// notice when exceeded; applies to callbacks as well).
         stdout: &'a [u8],
-        /// Captured standard error bytes (bounded to 16 MiB per stream).
+        /// Captured standard error bytes (bounded to 16 MiB per stream, plus a short truncation
+        /// notice when exceeded).
         stderr: &'a [u8],
-        /// `true` when `stdout` or `stderr` exceeded the capture limit and was truncated.
+        /// `true` when `stdout` or `stderr` exceeded the 16 MiB capture limit and was truncated.
         truncated: bool,
         /// Elapsed execution time of this invocation.
         duration: Duration,

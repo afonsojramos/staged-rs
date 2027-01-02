@@ -87,6 +87,12 @@ pub(crate) struct Status {
     /// Raw repo-relative byte paths of pre-existing unrelated unstaged tracked files whose names
     /// are not valid UTF-8 and will neither be staged nor hidden by this run.
     pub ignored_non_utf8_unstaged: Vec<Vec<u8>>,
+    /// Subset of [`Self::ignored_non_utf8_unstaged`] that were deleted in the working tree (` D`)
+    /// before the run started.
+    pub ignored_non_utf8_deleted: Vec<Vec<u8>>,
+    /// Subset of [`Self::ignored_non_utf8_unstaged`] that were intent-to-add (` A`) before the
+    /// run started.
+    pub ignored_non_utf8_intent_to_add: Vec<Vec<u8>>,
 }
 
 impl Status {
@@ -735,6 +741,13 @@ fn parse_porcelain_z(
                 if is_unstaged_only && !hide_all_unstaged {
                     if matches!(y, b'M' | b'T' | b'D' | b'A') {
                         status.ignored_non_utf8_unstaged.push(raw_path.to_vec());
+                        if y == b'D' {
+                            status.ignored_non_utf8_deleted.push(raw_path.to_vec());
+                        } else if y == b'A' {
+                            status
+                                .ignored_non_utf8_intent_to_add
+                                .push(raw_path.to_vec());
+                        }
                     }
                     continue;
                 }

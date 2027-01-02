@@ -626,7 +626,7 @@ impl TaskRun<'_> {
         });
 
         if !success && !was_cancelled && !continue_on_error {
-            exec.abort.trigger();
+            exec.abort.trigger_catching_panics();
         }
 
         TaskResult {
@@ -674,7 +674,7 @@ fn run_action(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
             ExecOutcome::Failed(_) | ExecOutcome::SpawnError { .. }
         )
     {
-        ctx.exec.abort.trigger();
+        ctx.exec.abort.trigger_catching_panics();
     }
     outcome
 }
@@ -742,24 +742,26 @@ fn run_action_inner(action: &TaskAction, ctx: &StepContext<'_>) -> ExecOutcome {
             } else {
                 Some(i32::from(!result.success))
             };
-            let stdout = result.output.into_bytes();
+            let (stdout, truncated) = crate::exec::truncate_output(result.output.into_bytes());
             exec.sink.on_event(Event::CommandFinished {
                 task_index: ctx.task_index,
                 command: title,
                 chunk_index: 0,
                 chunk_total: 1,
                 exit_code,
+                cancelled,
                 stdout: &stdout,
                 stderr: &[],
-                truncated: false,
+                truncated,
                 duration,
             });
             let output = CommandOutput {
                 command: title.clone(),
                 exit_code,
+                cancelled,
                 stdout,
                 stderr: Vec::new(),
-                truncated: false,
+                truncated,
                 duration,
             };
             if caller_cancelled {

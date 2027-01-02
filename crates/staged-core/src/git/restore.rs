@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 
 use super::CHECK_OUT;
 use super::inspect::RepoLock;
-use super::{Git, GitError, copy_index, encode_nul_paths};
+use super::{Git, GitError, copy_index, encode_nul_paths, encode_nul_raw_paths};
 use crate::parallel;
 
 const DIFF: &[&str] = &["diff", "--name-only", "-z"];
@@ -51,9 +51,10 @@ impl Left {
 pub(crate) struct ChangedFiles {
     pub files: BTreeSet<String>,
     pub unsure: Vec<String>,
-    /// First non-UTF-8 path decoding error encountered, if any. Valid UTF-8 paths are still
-    /// returned so rollback restores unrelated tracked files before reporting the failure.
-    pub decode_error: Option<GitError>,
+    /// Non-UTF-8 tracked paths that differ from the backup working tree. Pre-existing dirty
+    /// non-UTF-8 paths are restored from `backup.index` directly; unexpected non-UTF-8 mutations
+    /// surface as `ChangesUnknown(InvalidUtf8)`.
+    pub raw_files: Vec<Vec<u8>>,
 }
 
 impl Restore<'_> {
@@ -64,20 +65,21 @@ impl Restore<'_> {
         &self,
         skip_attributes: &HashSet<&str>,
     ) -> Result<ChangedFiles, GitError> {
-        let (mut changed, all, decode_error) =
-            if let Ok((paths, decode_err)) = list(&self.git, &[], DIFF) {
+        let (mut changed, all, raw_files) =
+            if let Ok((paths, raw_paths)) = list(&self.git, &[], DIFF) {
                 let changed: BTreeSet<String> = paths.into_iter().collect();
-                (changed.clone(), changed, decode_err)
+                (changed.clone(), changed, raw_paths)
             } else {
                 // Without filters, the answer is right for every file that has none.
                 let copy = self.with_copied_index()?;
                 let off = self.filters_off();
-                let (changed_paths, err1) = list(&copy, off, DIFF)?;
+                let (changed_paths, raw1) = list(&copy, off, DIFF)?;
                 let changed: BTreeSet<String> = changed_paths.into_iter().collect();
                 // Unlike `git diff`, this also lists a file that has exactly the content in Git.
-                let (touched, err2) = list(&self.git, off, &["diff-files", "--name-only", "-z"])?;
+                let (touched, raw2) = list(&self.git, off, &["diff-files", "--name-only", "-z"])?;
                 let all = touched.into_iter().chain(changed.iter().cloned()).collect();
-                (changed, all, err1.or(err2))
+                let raw_set: BTreeSet<Vec<u8>> = raw1.into_iter().chain(raw2).collect();
+                (changed, all, raw_set.into_iter().collect())
             };
         // They decide which files have a filter.
         let attributes: Vec<String> = changed
@@ -91,8 +93,19 @@ impl Restore<'_> {
         Ok(ChangedFiles {
             files: changed,
             unsure: unsure.into_iter().collect(),
-            decode_error,
+            raw_files,
         })
+    }
+
+    /// Restore non-UTF-8 tracked paths directly from `backup.index` using NUL-delimited raw bytes.
+    pub(crate) fn restore_raw_from_backup(&self, raw_paths: &[Vec<u8>]) -> Result<(), GitError> {
+        if raw_paths.is_empty() {
+            return Ok(());
+        }
+        let stdin = encode_nul_raw_paths(raw_paths.iter().map(Vec::as_slice));
+        self.git
+            .run_locked(CHECK_OUT, &stdin, self.lock)
+            .or_else(|_| self.git.run_locked(CHECK_OUT, &stdin, self.lock))
     }
 
     pub(crate) fn first_try(&self, files: BTreeSet<String>, mut unsure: Vec<String>) -> Left {
@@ -262,19 +275,17 @@ fn list(
     git: &Git,
     options: &[String],
     args: &[&str],
-) -> Result<(Vec<String>, Option<GitError>), GitError> {
+) -> Result<(Vec<String>, Vec<Vec<u8>>), GitError> {
     let raw = git.run(&with_options(options, args))?;
     let mut paths = Vec::new();
-    let mut decode_error = None;
+    let mut raw_paths = Vec::new();
     for path in raw.split(|&byte| byte == 0).filter(|path| !path.is_empty()) {
         match String::from_utf8(path.to_vec()) {
             Ok(valid) => paths.push(valid),
-            Err(err) => {
-                decode_error.get_or_insert_with(|| GitError::from(err));
-            }
+            Err(_) => raw_paths.push(path.to_vec()),
         }
     }
-    Ok((paths, decode_error))
+    Ok((paths, raw_paths))
 }
 
 pub(super) fn with_options<'a>(options: &'a [String], args: &[&'a str]) -> Vec<&'a str> {

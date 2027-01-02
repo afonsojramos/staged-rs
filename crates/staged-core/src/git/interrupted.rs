@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::backup::{BACKUP_REF_PREFIX, RUN_DIR_PREFIX};
+use super::changes::raw_repo_path;
 use super::hide::check_tracked_hide_safe;
 use super::inspect::RepoLock;
 use super::merge::{checkout_prefix_arg, exceeds_prefixed_path_limit};
@@ -57,6 +58,8 @@ pub(crate) struct AtRisk {
     pub hidden: Vec<String>,
     /// Tracked files whose edits the tasks can see, and overwrite.
     pub visible: Vec<String>,
+    /// Non-UTF-8 tracked files whose unstaged edits the tasks can see and overwrite.
+    pub visible_raw: Vec<Vec<u8>>,
     /// Hidden untracked files, in vault order.
     pub untracked: Vec<(Vaulted, String)>,
     /// A later run found every edit on disk once.
@@ -105,6 +108,9 @@ impl Progress {
                 for path in &run.visible {
                     field("v", path);
                 }
+                for path in &run.visible_raw {
+                    field("V", &encode_hex(path));
+                }
                 for (vaulted, path) in &run.untracked {
                     let tag = match vaulted {
                         Vaulted::Hidden => "u",
@@ -143,6 +149,7 @@ impl Progress {
                     match tag {
                         "h" => run.hidden.push(path.to_owned()),
                         "v" => run.visible.push(path.to_owned()),
+                        "V" => run.visible_raw.push(decode_hex(path)?),
                         "u" => run.untracked.push((Vaulted::Hidden, path.to_owned())),
                         "b" => run.untracked.push((Vaulted::Back, path.to_owned())),
                         "c" => run.untracked.push((Vaulted::Changed, path.to_owned())),
@@ -322,11 +329,19 @@ impl Recovery<'_> {
         };
 
         let Ok(mut outcome) = self.restore(&mut run) else {
+            let mut files = run.hidden;
+            files.extend(
+                run.visible_raw
+                    .into_iter()
+                    .map(|raw| String::from_utf8_lossy(&raw).into_owned()),
+            );
             let untracked = run.untracked.into_iter().map(|(_, path)| path).collect();
-            return found.push(kept(&run.index_tree, run.hidden, untracked));
+            return found.push(kept(&run.index_tree, files, untracked));
         };
         let incomplete = !outcome.missing.is_empty() || !outcome.vaulted.is_empty();
-        let changed = !outcome.changed.is_empty() || !outcome.changed_untracked.is_empty();
+        let changed = !outcome.changed.is_empty()
+            || !outcome.changed_raw.is_empty()
+            || !outcome.changed_untracked.is_empty();
         let restored = !outcome.restored.is_empty();
         if restored {
             outcome.restored.sort();
@@ -335,9 +350,16 @@ impl Recovery<'_> {
             });
         }
         if incomplete || changed {
+            let mut changed_files = [outcome.missing.as_slice(), &outcome.changed].concat();
+            changed_files.extend(
+                outcome
+                    .changed_raw
+                    .iter()
+                    .map(|raw| String::from_utf8_lossy(raw).into_owned()),
+            );
             found.push(kept(
                 &run.index_tree,
-                [outcome.missing.as_slice(), &outcome.changed].concat(),
+                changed_files,
                 [outcome.vaulted.as_slice(), &outcome.changed_untracked].concat(),
             ));
         }
@@ -352,6 +374,8 @@ impl Recovery<'_> {
             // Either a task damaged these edits, or the user went on editing. Mention it once.
             run.reported = true;
             run.visible.retain(|path| !outcome.changed.contains(path));
+            run.visible_raw
+                .retain(|path| !outcome.changed_raw.contains(path));
             for (vaulted, path) in &mut run.untracked {
                 if outcome.changed_untracked.contains(path) {
                     *vaulted = Vaulted::Changed;
@@ -427,7 +451,7 @@ impl Recovery<'_> {
     /// Put back what is safe to put back, and compare the rest with the backup.
     fn restore(&self, run: &mut AtRisk) -> Result<Outcome, GitError> {
         let mut outcome = Outcome::default();
-        if !run.hidden.is_empty() || !run.visible.is_empty() {
+        if !run.hidden.is_empty() || !run.visible.is_empty() || !run.visible_raw.is_empty() {
             let backup_index = self.run_dir.join("backup.index");
             // Git takes a missing index for an empty one, and every file for a deleted one.
             fs::metadata(&backup_index)?;
@@ -443,6 +467,15 @@ impl Recovery<'_> {
                 }
             };
             outcome.changed = run.visible.iter().filter(lost).cloned().collect();
+            let lost_raw = |raw: &&Vec<u8>| {
+                if in_backup.contains(raw.as_slice()) {
+                    differs.contains(raw.as_slice())
+                } else {
+                    raw_repo_path(self.repo_root, raw)
+                        .is_none_or(|abs| fs::symlink_metadata(abs).is_ok())
+                }
+            };
+            outcome.changed_raw = run.visible_raw.iter().filter(lost_raw).cloned().collect();
             let missing: Vec<&String> = run.hidden.iter().filter(lost).collect();
             if !missing.is_empty() {
                 let (edited, deleted): (Vec<&String>, Vec<&String>) = missing
@@ -558,8 +591,38 @@ struct Outcome {
     vaulted: Vec<String>,
     /// Files whose edits were on disk and that differ from the backup now.
     changed: Vec<String>,
+    /// Non-UTF-8 files whose edits were on disk and that differ from the backup now.
+    changed_raw: Vec<Vec<u8>>,
     /// The same for untracked files.
     changed_untracked: Vec<String>,
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn decode_hex(text: &str) -> Option<Vec<u8>> {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
+        out.push((nibble(hi)? << 4) | nibble(lo)?);
+    }
+    Some(out)
 }
 
 /// Tracked files on disk that differ from the index of `git`, or from `tree`.
@@ -623,6 +686,7 @@ mod tests {
             index_tree: "abc".into(),
             hidden: vec!["h one".into(), "two\nlines".into()],
             visible: vec!["v".into()],
+            visible_raw: vec![b"bad-\xff.txt".to_vec()],
             untracked: vec![
                 (Vaulted::Hidden, "ü".into()),
                 (Vaulted::Back, "b".into()),

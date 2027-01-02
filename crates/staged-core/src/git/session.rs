@@ -12,7 +12,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::backup::BackupState;
-use super::changes::{Fingerprint, IndexEntries, ResolverWatch};
+use super::changes::{
+    Fingerprint, IndexEntries, RawFileState, ResolverWatch, capture_non_utf8_states,
+};
 use super::inspect::{RepoLock, RepoSnapshot, Status};
 use super::vault::VaultedFile;
 use super::{Git, GitError};
@@ -90,10 +92,10 @@ pub(super) struct PreTaskBaseline {
     /// Pre-task disk fingerprints so pre-existing unstaged edits on partially-staged files are not
     /// mistaken for task mutations.
     pub(super) fingerprints: Option<HashMap<String, Option<Fingerprint>>>,
-    /// Pre-task disk fingerprints for unrelated non-UTF-8 unstaged tracked files so untouched
-    /// pre-existing edits do not fail `task_changes()`, while task mutations to them still fail
-    /// with [`GitError::InvalidUtf8`].
-    pub(super) non_utf8_fingerprints: HashMap<Vec<u8>, Option<Fingerprint>>,
+    /// Pre-run disk state for unrelated non-UTF-8 unstaged tracked files captured before any
+    /// resolver or task runs, so untouched pre-existing edits do not fail `task_changes()`, while
+    /// resolver or task mutations (including overwriting back to index content) fail cleanly.
+    pub(super) non_utf8_fingerprints: HashMap<Vec<u8>, RawFileState>,
     /// `None` when no code of a resolver ran.
     pub(super) resolver: Option<ResolverWatch>,
     /// Tree of the index right before the tasks. `None` when nothing needs the comparison or when
@@ -147,6 +149,10 @@ impl GitSession {
             backup: options.backup,
             include_untracked: options.hide.hides_untracked(),
         };
+        let non_utf8_fingerprints = capture_non_utf8_states(
+            &snapshot.repo_root,
+            &snapshot.status.ignored_non_utf8_unstaged,
+        );
         Self {
             git,
             cancel: cancel.clone(),
@@ -155,7 +161,10 @@ impl GitSession {
             policy,
             commit_indexes,
             phase: SessionPhase::Clean,
-            baseline: PreTaskBaseline::default(),
+            baseline: PreTaskBaseline {
+                non_utf8_fingerprints,
+                ..PreTaskBaseline::default()
+            },
         }
     }
 

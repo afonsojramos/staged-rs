@@ -59,12 +59,13 @@ pub mod __private {
 }
 
 type CancelCallback = Box<dyn FnOnce() + Send>;
+type CallbackSlot = Arc<Mutex<Option<CancelCallback>>>;
 
 #[derive(Default)]
 pub(crate) struct CancelInner {
     signals: AtomicU32,
     next_id: AtomicU64,
-    listeners: Mutex<Vec<(u64, CancelCallback)>>,
+    listeners: Mutex<Vec<(u64, CallbackSlot)>>,
 }
 
 impl fmt::Debug for CancelInner {
@@ -76,20 +77,44 @@ impl fmt::Debug for CancelInner {
 }
 
 impl CancelInner {
+    /// Increment the signal counter and, on the first signal, notify every registered listener.
+    /// Each listener is isolated so a panic in one does not prevent later listeners from running;
+    /// if any listener panicked, the first panic payload is resumed after all listeners finish.
     pub(crate) fn trigger(&self) {
+        if let Some(payload) = self.trigger_inner() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// Notify all listeners without unwinding out of internal fail-fast dispatch (for example,
+    /// scheduler worker threads aborting siblings).
+    pub(crate) fn trigger_catching_panics(&self) {
+        let _ = self.trigger_inner();
+    }
+
+    fn trigger_inner(&self) -> Option<Box<dyn std::any::Any + Send>> {
         let prev = self.signals.fetch_add(1, Ordering::AcqRel);
-        if prev == 0 {
-            let callbacks = {
-                let mut guard = self
-                    .listeners
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                std::mem::take(&mut *guard)
-            };
-            for (_, cb) in callbacks {
-                cb();
+        if prev != 0 {
+            return None;
+        }
+        let callbacks = {
+            let mut guard = self
+                .listeners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        let mut first_panic: Option<Box<dyn std::any::Any + Send>> = None;
+        for (_, slot) in callbacks {
+            let maybe_cb = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(cb) = maybe_cb
+                && let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(cb))
+                && first_panic.is_none()
+            {
+                first_panic = Some(payload);
             }
         }
+        first_panic
     }
 
     pub(crate) fn is_triggered(&self) -> bool {
@@ -100,29 +125,35 @@ impl CancelInner {
         self.signals.load(Ordering::Acquire)
     }
 
-    /// Register `callback` if not already triggered; returns `Ok(id)` when registered or
-    /// `Err(callback)` when already triggered so the caller can invoke it without holding the lock.
-    fn register(&self, callback: CancelCallback) -> Result<u64, CancelCallback> {
+    /// Register `slot` if not already triggered; returns `Ok(id)` when registered or `Err(slot)`
+    /// when already triggered so the caller can claim and invoke it without holding the lock.
+    fn register(&self, slot: CallbackSlot) -> Result<u64, CallbackSlot> {
         let mut guard = self
             .listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.signals.load(Ordering::Acquire) > 0 {
-            return Err(callback);
+            return Err(slot);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        guard.push((id, callback));
+        guard.push((id, slot));
         Ok(id)
     }
 
     fn unregister(&self, id: u64) {
-        let mut guard = self
-            .listeners
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(pos) = guard.iter().position(|(entry_id, _)| *entry_id == id) {
-            let _ = guard.swap_remove(pos);
-        }
+        // Move the removed slot out before releasing `listeners` so dropping any captured state
+        // (such as another `CancelGuard`) never re-enters this mutex while it is locked.
+        let removed = {
+            let mut guard = self
+                .listeners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard
+                .iter()
+                .position(|(entry_id, _)| *entry_id == id)
+                .map(|pos| guard.swap_remove(pos))
+        };
+        drop(removed);
     }
 }
 
@@ -132,13 +163,14 @@ impl CancelInner {
 #[must_use = "dropping a CancelGuard unregisters the cancellation callback; keep it alive or call disarm()"]
 pub struct CancelGuard {
     registrations: Vec<(Arc<CancelInner>, u64)>,
+    slot: Option<CallbackSlot>,
 }
 
 impl fmt::Debug for CancelGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CancelGuard")
-            .field("active", &!self.registrations.is_empty())
-            .finish()
+            .field("active", &self.slot.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -146,14 +178,23 @@ impl CancelGuard {
     /// Keep the callback registered even after this guard is dropped.
     pub fn disarm(mut self) {
         self.registrations.clear();
+        self.slot = None;
     }
 }
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
+        // Revoke the callback from its shared slot first (dropping the closure outside the lock)
+        // so an in-flight `trigger()` that already drained `listeners` cannot still invoke it if
+        // this guard is dropped before the callback starts.
+        let taken = self
+            .slot
+            .take()
+            .and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take());
         for (inner, id) in self.registrations.drain(..) {
             inner.unregister(id);
         }
+        drop(taken);
     }
 }
 
@@ -208,65 +249,48 @@ impl CancelToken {
     /// [`Self::cancel`] or fail-fast abort).
     ///
     /// If the token is already cancelled, `callback` runs immediately before returning an inert
-    /// [`CancelGuard`]. Dropping the returned guard unregisters the callback if it has not yet
-    /// run. Callbacks must not call [`Self::on_cancel`] on the same token.
+    /// [`CancelGuard`]. Dropping the returned guard revokes and unregisters the callback if it has
+    /// not yet started. Callbacks must not call [`Self::on_cancel`] on the same token.
     pub fn on_cancel(&self, callback: impl FnOnce() + Send + 'static) -> CancelGuard {
-        let Some(abort) = &self.abort else {
-            return match self.caller.register(Box::new(callback)) {
-                Ok(id) => CancelGuard {
-                    registrations: vec![(Arc::clone(&self.caller), id)],
-                },
-                Err(cb) => {
-                    cb();
-                    CancelGuard {
-                        registrations: Vec::new(),
-                    }
-                }
-            };
-        };
-
-        if self.is_cancelled() {
-            callback();
-            return CancelGuard {
-                registrations: Vec::new(),
-            };
-        }
-
-        let shared: Arc<Mutex<Option<CancelCallback>>> =
-            Arc::new(Mutex::new(Some(Box::new(callback))));
-        let fire_once = |slot: &Arc<Mutex<Option<CancelCallback>>>| {
+        let slot: CallbackSlot = Arc::new(Mutex::new(Some(Box::new(callback))));
+        let invoke_now = |slot: &CallbackSlot| {
             let maybe_cb = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(cb) = maybe_cb {
                 cb();
             }
         };
 
-        let mut registrations = Vec::with_capacity(2);
-        let s1 = Arc::clone(&shared);
-        match self.caller.register(Box::new(move || fire_once(&s1))) {
+        let mut registrations = Vec::with_capacity(if self.abort.is_some() { 2 } else { 1 });
+        match self.caller.register(Arc::clone(&slot)) {
             Ok(id) => registrations.push((Arc::clone(&self.caller), id)),
-            Err(cb) => {
-                cb();
+            Err(slot) => {
+                invoke_now(&slot);
                 return CancelGuard {
                     registrations: Vec::new(),
+                    slot: None,
                 };
             }
         }
-        let s2 = Arc::clone(&shared);
-        match abort.register(Box::new(move || fire_once(&s2))) {
-            Ok(id) => registrations.push((Arc::clone(abort), id)),
-            Err(cb) => {
-                for (inner, id) in registrations {
-                    inner.unregister(id);
+        if let Some(abort) = &self.abort {
+            match abort.register(Arc::clone(&slot)) {
+                Ok(id) => registrations.push((Arc::clone(abort), id)),
+                Err(slot) => {
+                    for (inner, id) in registrations {
+                        inner.unregister(id);
+                    }
+                    invoke_now(&slot);
+                    return CancelGuard {
+                        registrations: Vec::new(),
+                        slot: None,
+                    };
                 }
-                cb();
-                return CancelGuard {
-                    registrations: Vec::new(),
-                };
             }
         }
 
-        CancelGuard { registrations }
+        CancelGuard {
+            registrations,
+            slot: Some(slot),
+        }
     }
 
     pub(crate) fn signals(&self) -> u32 {
@@ -851,5 +875,114 @@ mod tests {
         abort.trigger();
         caller.cancel();
         assert_eq!(view_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn on_cancel_guard_drop_inside_captured_guard_does_not_deadlock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let token = CancelToken::new();
+            let guard_a = token.on_cancel(|| {});
+            let guard_b = token.on_cancel(move || drop(guard_a));
+            drop(guard_b);
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "dropping a CancelGuard that owns another CancelGuard deadlocked"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn on_cancel_dropping_guard_while_earlier_listener_blocks_prevents_callback() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for use_abort_view in [false, true] {
+            let caller = CancelToken::new();
+            let abort = Arc::new(CancelInner::default());
+            let token = if use_abort_view {
+                caller.with_abort(Arc::clone(&abort))
+            } else {
+                caller.clone()
+            };
+
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let _guard_a = token.on_cancel(move || {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+
+            let b_ran = Arc::new(AtomicUsize::new(0));
+            let b_ran_cb = Arc::clone(&b_ran);
+            let guard_b = token.on_cancel(move || {
+                b_ran_cb.fetch_add(1, Ordering::SeqCst);
+            });
+
+            let trigger_thread = std::thread::spawn(move || {
+                if use_abort_view {
+                    abort.trigger();
+                } else {
+                    caller.cancel();
+                }
+            });
+
+            entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first listener did not start");
+            drop(guard_b);
+            let _ = release_tx.send(());
+            trigger_thread.join().unwrap();
+
+            assert_eq!(
+                b_ran.load(Ordering::SeqCst),
+                0,
+                "use_abort_view={use_abort_view}: dropped guard's pending callback must not run"
+            );
+        }
+    }
+
+    #[test]
+    fn on_cancel_panicking_listener_still_notifies_later_listeners() {
+        use std::sync::atomic::AtomicBool;
+
+        let token = CancelToken::new();
+        let _panicker = token.on_cancel(|| panic!("listener boom"));
+        let waiter_woke = Arc::new(AtomicBool::new(false));
+        let w = Arc::clone(&waiter_woke);
+        let _waiter = token.on_cancel(move || {
+            w.store(true, Ordering::SeqCst);
+        });
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            token.cancel();
+        }))
+        .is_err();
+        assert!(panicked, "first listener panic should propagate to caller");
+        assert!(
+            waiter_woke.load(Ordering::SeqCst),
+            "later listener must still run when an earlier listener panics"
+        );
+
+        // `trigger_catching_panics` notifies every listener without unwinding the scheduler.
+        let inner = Arc::new(CancelInner::default());
+        let token2 = CancelToken {
+            caller: Arc::clone(&inner),
+            abort: None,
+        };
+        let _panicker2 = token2.on_cancel(|| panic!("scheduler listener boom"));
+        let waiter_woke2 = Arc::new(AtomicBool::new(false));
+        let w2 = Arc::clone(&waiter_woke2);
+        let _waiter2 = token2.on_cancel(move || {
+            w2.store(true, Ordering::SeqCst);
+        });
+        inner.trigger_catching_panics();
+        assert!(waiter_woke2.load(Ordering::SeqCst));
     }
 }

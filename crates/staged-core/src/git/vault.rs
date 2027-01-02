@@ -116,7 +116,12 @@ pub(super) fn prune_empty_parents(mut dir: Option<&Path>, stop_at: &Path) {
 /// inside `repo_root` is a real directory (never following a symlink outside the repository) and
 /// the leaf itself is not a directory.
 pub(crate) fn remove_worktree_deleted_safe(repo_root: &Path, rel: &str) {
-    let rel_path = Path::new(rel);
+    remove_worktree_deleted_safe_path(repo_root, Path::new(rel));
+}
+
+/// Same as [`remove_worktree_deleted_safe`], accepting any OS-encoded relative [`Path`] (including
+/// non-UTF-8 Unix paths).
+pub(crate) fn remove_worktree_deleted_safe_path(repo_root: &Path, rel_path: &Path) {
     let mut cur = repo_root.to_path_buf();
     let comps: Vec<Component<'_>> = rel_path.components().collect();
     for (idx, comp) in comps.iter().enumerate() {

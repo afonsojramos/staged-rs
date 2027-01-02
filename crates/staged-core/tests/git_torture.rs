@@ -3581,3 +3581,285 @@ fn unrelated_unstaged_non_utf8_tracked_file_does_not_fail_run() {
     );
     repo.assert_no_leftover_artifacts();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dirty_non_utf8_file_survives_task_failure_cancellation_deletion_and_crash_recovery() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let bad_name = OsStr::from_bytes(b"dirty-\xff.txt");
+
+    // 1. Failing task leaves dirty non-UTF-8 file untouched -> clean rollback with zero errors.
+    let repo = TempRepo::new("dirty-non-utf8-untouched-fail");
+    let bad_path = repo.dir.join(bad_name);
+    fs::write(&bad_path, "base\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.commit_all("init");
+    fs::write(&bad_path, "precious-user-bytes\n").unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    let outcome = run_on_a(
+        &repo,
+        "printf 'mutated\\n' > a.ts; exit 1",
+        RunOptions::default(),
+    )
+    .expect("untouched dirty non-UTF-8 file must not produce rollback error");
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "precious-user-bytes\n"
+    );
+    assert_eq!(repo.read("a.ts"), "staged\n");
+    repo.assert_no_leftover_artifacts();
+
+    // 2. Failing task OVERWRITES dirty non-UTF-8 file -> rollback restores original user bytes.
+    let outcome2 = run_on_a(
+        &repo,
+        "LC_ALL=C sh -c 'for f in dirty-*; do printf \"clobbered\\n\" > \"$f\"; done'; exit 1",
+        RunOptions::default(),
+    )
+    .expect("overwritten dirty non-UTF-8 file must be restored from backup");
+    assert_eq!(outcome2.status, RunStatus::TaskFailed);
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "precious-user-bytes\n"
+    );
+    repo.assert_no_leftover_artifacts();
+
+    // 3. Cancelled task overwrites dirty non-UTF-8 file -> rollback restores original user bytes.
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    let bad_for_thread = bad_path.clone();
+    let rules = StaticRules::new(vec![StaticRule::new(
+        "*.ts",
+        vec![sh_cmd(
+            "LC_ALL=C sh -c 'for f in dirty-*; do printf \"cancelled-clobber\\n\" > \"$f\"; done'; sleep 10",
+        )],
+    )]);
+    let watcher = std::thread::spawn(move || {
+        for _ in 0..200 {
+            if fs::read_to_string(&bad_for_thread).ok().as_deref() == Some("cancelled-clobber\n") {
+                trigger.cancel();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        trigger.cancel();
+    });
+    let outcome3 = staged_core::run(&repo.options(), &rules, &NoopEventSink, &cancel)
+        .expect("cancelled run must restore dirty non-UTF-8 file");
+    watcher.join().unwrap();
+    assert_eq!(outcome3.status, RunStatus::Cancelled);
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "precious-user-bytes\n"
+    );
+    repo.assert_no_leftover_artifacts();
+
+    // 4. Pre-existing deleted non-UTF-8 file recreated by a failing task is removed on rollback.
+    fs::remove_file(&bad_path).unwrap();
+    let outcome4 = run_on_a(
+        &repo,
+        "LC_ALL=C sh -c 'printf \"recreated\\n\" > \"$(printf \"dirty-\\377.txt\")\"'; exit 1",
+        RunOptions::default(),
+    )
+    .expect("recreated deleted non-UTF-8 file must be removed cleanly on rollback");
+    assert_eq!(outcome4.status, RunStatus::TaskFailed);
+    assert!(!bad_path.exists());
+    repo.assert_no_leftover_artifacts();
+
+    // 5. Interrupted (leftover) run whose backup recorded `visible_raw` reports damaged non-UTF-8
+    //    edits and preserves the backup ref on the next run.
+    fs::write(&bad_path, "precious-crash-bytes\n").unwrap();
+    let saved_run_dir: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::new(Mutex::new(None));
+    let saved_copy = Arc::clone(&saved_run_dir);
+    let git_dir_clone = repo.git_dir();
+    let bad_clone = bad_path.clone();
+    // Simulate a run that backed up `dirty-\xff.txt` then crashed after the file was overwritten
+    // by copying the run_dir & pinning a backup ref while the backup is live.
+    let sink = move |event: Event<'_>| {
+        if let Event::BackupCreated { backup_ref, .. } = event {
+            let id = backup_ref.strip_prefix("refs/staged-backup/").unwrap();
+            let src_dir = git_dir_clone.join(format!("staged-run-{id}"));
+            let cloned_id = format!("{id}dead");
+            let dst_dir = git_dir_clone.join(format!("staged-run-{cloned_id}"));
+            fs::create_dir_all(&dst_dir).unwrap();
+            let commit = String::from_utf8_lossy(
+                &Command::new("git")
+                    .current_dir(git_dir_clone.parent().unwrap())
+                    .args(["rev-parse", backup_ref])
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .trim()
+            .to_owned();
+            let cloned_ref = format!("refs/staged-backup/{cloned_id}");
+            assert!(
+                Command::new("git")
+                    .current_dir(git_dir_clone.parent().unwrap())
+                    .args(["update-ref", "--no-deref", &cloned_ref, &commit])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            fs::copy(src_dir.join("backup.index"), dst_dir.join("backup.index")).unwrap();
+            let state = fs::read_to_string(src_dir.join("state")).unwrap();
+            fs::write(
+                dst_dir.join("state"),
+                state.replace(backup_ref, &cloned_ref),
+            )
+            .unwrap();
+            *saved_copy.lock().unwrap() = Some(dst_dir);
+            // Overwrite the dirty non-UTF-8 file after the snapshot was taken.
+            let _ = &bad_clone;
+        }
+    };
+    let noop_rules = StaticRules::new(vec![StaticRule::new("*.ts", vec![sh_cmd("true")])]);
+    let ok = staged_core::run(&repo.options(), &noop_rules, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(ok.status, RunStatus::Success);
+    assert!(saved_run_dir.lock().unwrap().is_some());
+
+    // Simulate damage left behind by the crashed run, then run staged again to trigger recovery.
+    fs::write(&bad_path, "damaged-after-crash\n").unwrap();
+    let found_interrupted: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let found_copy = Arc::clone(&found_interrupted);
+    let rec_sink = move |event: Event<'_>| {
+        if let Event::InterruptedRunFound { backup, .. } = event {
+            found_copy.lock().unwrap().push(backup.files.clone());
+        }
+    };
+    let _ = staged_core::run(&repo.options(), &noop_rules, &rec_sink, &CancelToken::new()).unwrap();
+    let reported = found_interrupted.lock().unwrap();
+    assert_eq!(reported.len(), 1, "expected interrupted run to be reported");
+    assert!(
+        reported[0].iter().any(|p| p.starts_with("dirty-")),
+        "expected damaged non-UTF-8 file in InterruptedRunFound: {:?}",
+        reported[0]
+    );
+    let refs = repo.git(&["for-each-ref", "refs/staged-backup"]);
+    assert_eq!(refs.lines().count(), 1, "crashed backup ref must be kept");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_overwrite_to_index_and_resolver_overwrite_fail_and_restore() {
+    use staged_core::{
+        BackupMode, ChangePolicy, CommandResolver, ResolveContext, ResolveError, ResolvedTask,
+        TaskAction,
+    };
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    struct ClobberingResolver {
+        bad_path: std::path::PathBuf,
+    }
+    impl CommandResolver for ClobberingResolver {
+        fn is_pure(&self) -> bool {
+            false
+        }
+        fn resolve(&self, ctx: &ResolveContext<'_>) -> Result<Vec<ResolvedTask>, ResolveError> {
+            fs::write(&self.bad_path, "base\n").unwrap();
+            let files = ctx
+                .staged_files
+                .iter()
+                .map(|f| f.repo_path.clone())
+                .collect();
+            Ok(vec![ResolvedTask::new(
+                "*.ts",
+                vec![vec![TaskAction::Command(sh_cmd("true"))]],
+                files,
+            )])
+        }
+    }
+
+    let repo = TempRepo::new("non-utf8-check-and-resolver");
+    let bad_name = OsStr::from_bytes(b"watch-\xff.txt");
+    let bad_path = repo.dir.join(bad_name);
+    fs::write(&bad_path, "base\n").unwrap();
+    repo.write("a.ts", "base\n");
+    repo.write("sibling.ts", "clean\n");
+    repo.commit_all("init");
+
+    fs::write(&bad_path, "user-edit\n").unwrap();
+    repo.write("a.ts", "staged\n");
+    repo.git(&["add", "a.ts"]);
+
+    // 1. Under `--check` (both with backup and `--no-stash`), a task that overwrites the dirty
+    //    non-UTF-8 file with its index content ("base\n") disappears from `git diff`, yet MUST
+    //    still fail instead of reporting success. With backup enabled, user bytes are restored.
+    let overwrite_to_index =
+        "LC_ALL=C sh -c 'for f in watch-*; do printf \"base\\n\" > \"$f\"; done'";
+    let err = run_on_a(
+        &repo,
+        overwrite_to_index,
+        RunOptions::default().with_change_policy(ChangePolicy::FailOnAny),
+    )
+    .expect_err("task erasing dirty non-UTF-8 edit back to index content must fail");
+    assert!(
+        matches!(err, EngineError::Git(GitError::InvalidUtf8(_))),
+        "expected InvalidUtf8, got: {err:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "user-edit\n",
+        "rollback must restore dirty non-UTF-8 bytes after --check failure"
+    );
+    repo.assert_no_leftover_artifacts();
+
+    let err_no_backup = run_on_a(
+        &repo,
+        overwrite_to_index,
+        RunOptions::default()
+            .with_change_policy(ChangePolicy::FailOnAny)
+            .with_backup(BackupMode::None),
+    )
+    .expect_err("task erasing dirty non-UTF-8 edit under --check --no-stash must still fail");
+    assert!(matches!(
+        err_no_backup,
+        EngineError::Git(GitError::InvalidUtf8(_))
+    ));
+    // Restore user-edit for part 2.
+    fs::write(&bad_path, "user-edit\n").unwrap();
+
+    // 2. Impure resolver overwriting the dirty non-UTF-8 file fails with `ChangedEdits`,
+    //    restores the non-UTF-8 bytes, AND does not lose concurrent saves on sibling UTF-8 files.
+    let sibling_path = repo.dir.join("sibling.ts");
+    let sink = move |event: Event<'_>| {
+        if matches!(event, Event::BackupCreated { .. }) {
+            // Concurrent user save on a UTF-8 file right after backup and before `watch_resolver`.
+            fs::write(&sibling_path, "concurrent-user-save\n").unwrap();
+        }
+    };
+    let err_resolver = staged_core::run(
+        &repo.options(),
+        &ClobberingResolver {
+            bad_path: bad_path.clone(),
+        },
+        &sink,
+        &CancelToken::new(),
+    )
+    .expect_err("impure resolver overwriting dirty non-UTF-8 file must fail");
+    assert!(
+        matches!(
+            err_resolver,
+            EngineError::Resolve(ResolveError::ChangedEdits(_))
+        ),
+        "expected ResolveError::ChangedEdits, got: {err_resolver:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(&bad_path).unwrap(),
+        "user-edit\n",
+        "dirty non-UTF-8 edit clobbered by resolver must be restored"
+    );
+    assert_eq!(
+        repo.read("sibling.ts"),
+        "concurrent-user-save\n",
+        "concurrent save on sibling UTF-8 file must not be lost when dirty non-UTF-8 file exists"
+    );
+    repo.assert_no_leftover_artifacts();
+}

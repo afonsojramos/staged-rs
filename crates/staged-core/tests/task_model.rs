@@ -2849,3 +2849,116 @@ fn on_cancel_fires_on_sibling_fail_fast_abort_and_exposes_rich_metadata() {
     assert_eq!(*cmd_meta.lock().unwrap(), vec![(0, 1, true)]);
     assert!(meta_outcome.task_results[0].outputs[0].truncated);
 }
+
+#[test]
+fn callback_output_over_16_mib_is_truncated_with_notice_and_flag() {
+    use staged_core::resolver_fn;
+
+    let repo = Repo::new("callback-truncate-16m");
+    fs::write(repo.root.join("a.txt"), "hello\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let resolver = resolver_fn(|ctx: &ResolveContext<'_>| {
+        let files: Vec<String> = ctx
+            .staged_files
+            .iter()
+            .map(|f| f.repo_path.clone())
+            .collect();
+        let huge_cb = TaskAction::callback(
+            "huge-cb",
+            Arc::new(|_files: &[String], _cancel: &CancelToken| {
+                CallbackResult::ok("x".repeat(17 * 1024 * 1024))
+            }),
+        );
+        Ok(vec![ResolvedTask::new("cb", vec![vec![huge_cb]], files)])
+    });
+
+    let seen_truncated: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    let sink = |event: Event<'_>| {
+        if let Event::CommandFinished { truncated, .. } = event {
+            seen_truncated.lock().unwrap().push(truncated);
+        }
+    };
+
+    let outcome = staged_core::run(&repo.options(), &resolver, &sink, &CancelToken::new()).unwrap();
+    assert_eq!(outcome.status, RunStatus::Success);
+    assert_eq!(*seen_truncated.lock().unwrap(), vec![true]);
+    let cmd = &outcome.task_results[0].outputs[0];
+    assert!(cmd.truncated);
+    assert!(
+        cmd.stdout.len() <= 16 * 1024 * 1024 + 64,
+        "callback output was not capped: {} bytes",
+        cmd.stdout.len()
+    );
+    assert!(
+        String::from_utf8_lossy(&cmd.stdout).ends_with("\n... [output truncated at 16 MiB]\n"),
+        "missing truncation notice on callback output"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn parallel_step_sibling_sets_command_cancelled_while_independent_signal_death_does_not() {
+    let repo = Repo::new("cmd-cancelled-flag");
+    fs::write(repo.root.join("a.txt"), "hello\n").unwrap();
+    repo.git(&["add", "a.txt"]);
+
+    let mut fast_fail = sh("sleep 0.1; exit 1");
+    fast_fail.title = "fast-fail".into();
+    let mut slow_sib = sh("sleep 10");
+    slow_sib.title = "slow-sib".into();
+    let rules = StaticRules::new(vec![StaticRule::with_steps(
+        "*.txt",
+        vec![vec![fast_fail, slow_sib]],
+    )]);
+
+    let finished_cmds: Mutex<Vec<(String, Option<i32>, bool)>> = Mutex::new(Vec::new());
+    let sink = |event: Event<'_>| {
+        if let Event::CommandFinished {
+            command,
+            exit_code,
+            cancelled,
+            ..
+        } = event
+        {
+            finished_cmds
+                .lock()
+                .unwrap()
+                .push((command.to_owned(), exit_code, cancelled));
+        }
+    };
+
+    let outcome = staged_core::run(
+        &repo.options().with_concurrency(2),
+        &rules,
+        &sink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(outcome.status, RunStatus::TaskFailed);
+    let cmds = finished_cmds.lock().unwrap();
+    let fast = cmds.iter().find(|(c, _, _)| c == "fast-fail").unwrap();
+    let slow = cmds.iter().find(|(c, _, _)| c == "slow-sib").unwrap();
+    assert_eq!((fast.1, fast.2), (Some(1), false));
+    assert_eq!((slow.1, slow.2), (None, true));
+
+    // Independent signal death (`kill -9 $$`) must report `cancelled == false` and `exit_code == None`.
+    let mut self_kill = sh("kill -9 $$");
+    self_kill.title = "self-kill".into();
+    let rules2 = StaticRules::new(vec![StaticRule::new("*.txt", vec![self_kill])]);
+    let sig_cmds: Mutex<Vec<(Option<i32>, bool)>> = Mutex::new(Vec::new());
+    let sink2 = |event: Event<'_>| {
+        if let Event::CommandFinished {
+            exit_code,
+            cancelled,
+            ..
+        } = event
+        {
+            sig_cmds.lock().unwrap().push((exit_code, cancelled));
+        }
+    };
+    let outcome2 = staged_core::run(&repo.options(), &rules2, &sink2, &CancelToken::new()).unwrap();
+    assert_eq!(outcome2.status, RunStatus::TaskFailed);
+    assert_eq!(*sig_cmds.lock().unwrap(), vec![(None, false)]);
+    assert!(!outcome2.task_results[0].outputs[0].cancelled);
+}

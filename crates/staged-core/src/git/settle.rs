@@ -63,10 +63,12 @@ pub struct PreservedBackup {
 pub struct RecoveryInfo {
     /// Guaranteed to remain on disk when `Some` (never deleted before reporting).
     pub patch_path: Option<PathBuf>,
-    /// The run restores the original index and working tree, so nothing but the patch is left.
-    /// [`Event::MergeConflict`](crate::Event::MergeConflict) comes before that, and the run ends with
-    /// an error if it does not work. False when the run does not revert, and conflicted files keep the
-    /// task's version alongside [`Self::backup`].
+    /// True once the run has restored the original index and working tree, so only the patch is
+    /// left. During [`Event::MergeConflict`](crate::Event::MergeConflict) on a reverting run,
+    /// rollback has not completed yet, so `restored` stays `false` until rollback succeeds and
+    /// [`RunOutcome::recovery`](crate::RunOutcome::recovery) is returned. Also `false` when the
+    /// run does not revert, and conflicted files keep the task's version alongside
+    /// [`Self::backup`].
     pub restored: bool,
     /// Preserved backup directory and optional pinned ref. Always `None` when [`Self::restored`] is
     /// `true`.
@@ -283,7 +285,9 @@ impl GitSession {
         });
         RecoveryInfo {
             patch_path: Some(patch),
-            restored: on_conflict == OnConflict::Stop,
+            // Set to `true` only after `session.undo()` succeeds so an error during rollback
+            // never reports a failed restore as completed.
+            restored: false,
             backup,
             conflicted_files: [conflicts.tracked, conflicts.untracked].concat(),
         }

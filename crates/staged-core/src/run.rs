@@ -1154,6 +1154,9 @@ impl Run<'_> {
                     recovery: &recovery,
                 });
                 ended.recovery = Some(recovery);
+            } else if let Some(recovery) = ended.recovery.as_mut() {
+                recovery.restored = true;
+                recovery.backup = None;
             }
             if reason.is_some() {
                 sink.on_event(Event::RollbackFinished {

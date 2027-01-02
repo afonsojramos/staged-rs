@@ -413,9 +413,21 @@ impl Git {
         }
         if let Some(ref git_dir) = self.explicit_git_dir {
             cmd.env("GIT_DIR", git_dir);
+        } else if let Some(val) = std::env::var_os("GIT_DIR")
+            && !val.is_empty()
+            && Path::new(&val).is_relative()
+            && let Ok(abs) = std::path::absolute(&val)
+        {
+            cmd.env("GIT_DIR", abs);
         }
         if let Some(ref work_tree) = self.explicit_work_tree {
             cmd.env("GIT_WORK_TREE", work_tree);
+        } else if let Some(val) = std::env::var_os("GIT_WORK_TREE")
+            && !val.is_empty()
+            && Path::new(&val).is_relative()
+            && let Ok(abs) = std::path::absolute(&val)
+        {
+            cmd.env("GIT_WORK_TREE", abs);
         }
         if let Some(ref idx) = self.index_file {
             cmd.env("GIT_INDEX_FILE", idx);
@@ -620,6 +632,16 @@ pub(crate) fn encode_nul_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> 
     let mut buf = Vec::new();
     for p in paths {
         buf.extend_from_slice(p.as_bytes());
+        buf.push(0);
+    }
+    buf
+}
+
+/// Encode raw repo-relative byte paths as a NUL-separated byte buffer for `-z --stdin`.
+pub(crate) fn encode_nul_raw_paths<'a>(paths: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for p in paths {
+        buf.extend_from_slice(p);
         buf.push(0);
     }
     buf

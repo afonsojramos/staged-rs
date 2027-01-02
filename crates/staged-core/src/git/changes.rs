@@ -56,6 +56,15 @@ struct IndexChange {
 /// `(length, SHA-256, executable)` of a file's content.
 pub(super) type Fingerprint = (u64, [u8; 32], bool);
 
+/// On-disk state of a watched non-UTF-8 path, distinguishing a deleted/missing file from an
+/// unreadable path or unsupported file type so read errors never pass as "unchanged".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RawFileState {
+    Present(Fingerprint),
+    Missing,
+    Unreadable,
+}
+
 /// Index stage entries parsed from `git ls-files --stage -z`, keyed by repo-relative path.
 /// Used as a fallback baseline when an unmerged index cannot form a tree with `git write-tree`.
 pub(super) type IndexEntries = HashMap<String, Vec<(String, String, u8)>>;
@@ -324,14 +333,9 @@ impl GitSession {
                     .flatten()
             })
         };
-        let mut non_utf8 = HashMap::new();
-        for raw_path in &self.snapshot.status.ignored_non_utf8_unstaged {
-            let fp = raw_repo_path(&self.snapshot.repo_root, raw_path)
-                .and_then(|abs| file_fingerprint(&abs));
-            non_utf8.insert(raw_path.clone(), fp);
-        }
-        self.baseline.non_utf8_fingerprints = non_utf8;
-
+        // `self.baseline.non_utf8_fingerprints` was already captured in `GitSession::begin` before
+        // any backup or resolver code ran so impure resolver mutations to dirty non-UTF-8 files
+        // cannot mask themselves as pre-existing state.
         let before = self.worktree_changes()?;
         let mut map = HashMap::with_capacity(before.len());
         let hidden: HashSet<&str> = self.hidden_paths().iter().map(String::as_str).collect();
@@ -623,6 +627,12 @@ impl GitSession {
             })
             .map(|(path, _)| path.clone())
             .collect();
+        for (raw_path, expected) in &self.baseline.non_utf8_fingerprints {
+            let actual = raw_file_state(&self.snapshot.repo_root, raw_path);
+            if !matches_raw_state(expected, &actual) {
+                changed.push(String::from_utf8_lossy(raw_path).into_owned());
+            }
+        }
         changed.sort();
         changed
     }
@@ -677,10 +687,26 @@ impl GitSession {
         Ok(changes)
     }
 
+    /// Verify every watched pre-existing dirty non-UTF-8 file independently of whether it still
+    /// appears in `git diff` (for example, a task that wrote index content back over a dirty
+    /// non-UTF-8 file disappears from `git diff` yet still erased the user's edit).
+    fn verify_watched_non_utf8(&self) -> Result<(), GitError> {
+        for (raw_path, expected) in &self.baseline.non_utf8_fingerprints {
+            let actual = raw_file_state(&self.snapshot.repo_root, raw_path);
+            if !matches_raw_state(expected, &actual) {
+                let err = String::from_utf8(raw_path.clone())
+                    .expect_err("watched non-UTF-8 path must contain invalid UTF-8");
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+
     fn compare(&self) -> Result<TaskChanges, GitError> {
         let Some(before) = self.baseline.fingerprints.as_ref() else {
             return Ok(TaskChanges::default());
         };
+        self.verify_watched_non_utf8()?;
         let (differ_from_index, index_changes) = thread::scope(|scope| {
             let index_changes = scope.spawn(|| self.index_changes());
             (self.worktree_changes(), join_scoped(index_changes))
@@ -837,7 +863,7 @@ fn changed_files_filtered(
     git: &Git,
     options: &[&str],
     repo_root: &Path,
-    ignored_non_utf8: &HashMap<Vec<u8>, Option<Fingerprint>>,
+    ignored_non_utf8: &HashMap<Vec<u8>, RawFileState>,
 ) -> Result<Vec<String>, GitError> {
     let diff = [
         "diff",
@@ -852,10 +878,9 @@ fn changed_files_filtered(
         match String::from_utf8(entry.to_vec()) {
             Ok(path) => out.push(path),
             Err(err) => {
-                if let Some(expected_fp) = ignored_non_utf8.get(entry) {
-                    let current_fp =
-                        raw_repo_path(repo_root, entry).and_then(|abs| file_fingerprint(&abs));
-                    if &current_fp == expected_fp {
+                if let Some(expected_state) = ignored_non_utf8.get(entry) {
+                    let actual_state = raw_file_state(repo_root, entry);
+                    if matches_raw_state(expected_state, &actual_state) {
                         continue;
                     }
                 }
@@ -866,17 +891,68 @@ fn changed_files_filtered(
     Ok(out)
 }
 
+pub(super) fn capture_non_utf8_states(
+    repo_root: &Path,
+    paths: &[Vec<u8>],
+) -> HashMap<Vec<u8>, RawFileState> {
+    let mut map = HashMap::with_capacity(paths.len());
+    for raw_path in paths {
+        map.insert(raw_path.clone(), raw_file_state(repo_root, raw_path));
+    }
+    map
+}
+
+pub(super) fn matches_raw_state(expected: &RawFileState, actual: &RawFileState) -> bool {
+    match (expected, actual) {
+        (RawFileState::Present(a), RawFileState::Present(b)) => a == b,
+        (RawFileState::Missing, RawFileState::Missing) => true,
+        // Never treat an unreadable path as unchanged.
+        _ => false,
+    }
+}
+
+pub(super) fn raw_file_state(repo_root: &Path, raw_rel: &[u8]) -> RawFileState {
+    let Some(abs) = raw_repo_path(repo_root, raw_rel) else {
+        return RawFileState::Unreadable;
+    };
+    let meta = match fs::symlink_metadata(&abs) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return RawFileState::Missing,
+        Err(_) => return RawFileState::Unreadable,
+    };
+    if meta.file_type().is_symlink() {
+        match fs::read_link(&abs) {
+            Ok(target) => {
+                let bytes = target.as_os_str().as_encoded_bytes();
+                RawFileState::Present((bytes.len() as u64, hash_bytes(bytes), false))
+            }
+            Err(_) => RawFileState::Unreadable,
+        }
+    } else if meta.file_type().is_file() {
+        match fs::File::open(&abs).and_then(hash_reader) {
+            Ok((len, sha256)) => RawFileState::Present((len, sha256, is_executable(&meta))),
+            Err(_) => RawFileState::Unreadable,
+        }
+    } else {
+        RawFileState::Unreadable
+    }
+}
+
 #[cfg(unix)]
 #[allow(clippy::unnecessary_wraps)]
-fn raw_repo_path(repo_root: &Path, raw_rel: &[u8]) -> Option<PathBuf> {
+pub(super) fn raw_rel_path(raw_rel: &[u8]) -> Option<&Path> {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
-    Some(repo_root.join(OsStr::from_bytes(raw_rel)))
+    Some(Path::new(OsStr::from_bytes(raw_rel)))
 }
 
 #[cfg(not(unix))]
-fn raw_repo_path(_repo_root: &Path, _raw_rel: &[u8]) -> Option<PathBuf> {
+pub(super) fn raw_rel_path(_raw_rel: &[u8]) -> Option<&Path> {
     None
+}
+
+pub(super) fn raw_repo_path(repo_root: &Path, raw_rel: &[u8]) -> Option<PathBuf> {
+    raw_rel_path(raw_rel).map(|rel| repo_root.join(rel))
 }
 
 /// Deterministic streaming fingerprint (`(len, sha256, executable)`) of a file or symlink

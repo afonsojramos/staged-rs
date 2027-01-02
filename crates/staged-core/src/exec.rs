@@ -61,6 +61,21 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
     (buf, truncated)
 }
 
+/// Cap an in-memory byte buffer (such as [`crate::TaskCallback`] output) at
+/// [`MAX_CAPTURED_OUTPUT`] bytes, appending [`TRUNCATED_NOTICE_16MIB`] when truncated.
+pub(crate) fn truncate_output(mut bytes: Vec<u8>) -> (Vec<u8>, bool) {
+    if bytes.len() <= MAX_CAPTURED_OUTPUT {
+        return (bytes, false);
+    }
+    let mut end = MAX_CAPTURED_OUTPUT;
+    while end > 0 && (bytes[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    bytes.truncate(end);
+    bytes.extend_from_slice(TRUNCATED_NOTICE_16MIB);
+    (bytes, true)
+}
+
 fn read_pipe(mut reader: impl Read, max_output: Option<usize>) -> std::io::Result<(Vec<u8>, bool)> {
     if let Some(limit) = max_output {
         Ok(read_bounded(reader, limit))
@@ -102,9 +117,13 @@ pub struct CommandOutput {
     pub command: String,
     /// Process exit code, or `None` if terminated by a signal or cancellation.
     pub exit_code: Option<i32>,
-    /// Captured standard output bytes (bounded to 16 MiB).
+    /// `true` when this invocation was stopped by caller cancellation or fail-fast abort.
+    pub cancelled: bool,
+    /// Captured standard output bytes (bounded to 16 MiB, plus a short truncation notice when
+    /// exceeded; applies to callbacks as well).
     pub stdout: Vec<u8>,
-    /// Captured standard error bytes (bounded to 16 MiB).
+    /// Captured standard error bytes (bounded to 16 MiB, plus a short truncation notice when
+    /// exceeded).
     pub stderr: Vec<u8>,
     /// `true` when `stdout` or `stderr` exceeded the 16 MiB capture cap and was truncated.
     pub truncated: bool,
@@ -389,6 +408,7 @@ pub(crate) fn execute_command_spec(
                     chunk_index,
                     chunk_total,
                     exit_code,
+                    cancelled: false,
                     stdout: &stdout,
                     stderr: &stderr,
                     truncated,
@@ -398,6 +418,7 @@ pub(crate) fn execute_command_spec(
                 outputs.push(CommandOutput {
                     command: display.clone(),
                     exit_code,
+                    cancelled: false,
                     stdout,
                     stderr,
                     truncated,
@@ -429,6 +450,7 @@ pub(crate) fn execute_command_spec(
                     chunk_index,
                     chunk_total,
                     exit_code: None,
+                    cancelled: true,
                     stdout: &stdout,
                     stderr: &stderr,
                     truncated,
@@ -437,6 +459,7 @@ pub(crate) fn execute_command_spec(
                 outputs.push(CommandOutput {
                     command: display.clone(),
                     exit_code: None,
+                    cancelled: true,
                     stdout,
                     stderr,
                     truncated,
@@ -530,6 +553,22 @@ fn spawn_and_wait_cancellable(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+
+    // Pin inherited relative `GIT_DIR` / `GIT_WORK_TREE` against the process working directory
+    // before moving the child to `abs_cwd` (for example `repo_root` for `git` tasks or a monorepo
+    // package directory). Explicit overrides in `task_env` below take precedence.
+    for key in ["GIT_DIR", "GIT_WORK_TREE"] {
+        if let Some(val) = std::env::var_os(key)
+            && !val.is_empty()
+        {
+            let path = Path::new(&val);
+            if path.is_relative()
+                && let Ok(abs) = std::path::absolute(path)
+            {
+                cmd.env(key, abs);
+            }
+        }
+    }
 
     for (key, value) in task_env {
         if augmented_path.is_some() && is_env_key_eq(key, "PATH") {

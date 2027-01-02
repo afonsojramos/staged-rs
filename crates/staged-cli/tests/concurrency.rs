@@ -1744,7 +1744,9 @@ fn a_filter_can_ask_in_the_terminal() {
     // SAFETY: `setsid` and `ioctl` can run between `fork` and `exec`.
     unsafe {
         command.pre_exec(move || {
-            if libc::setsid() == -1 || libc::ioctl(terminal_fd, libc::TIOCSCTTY as _, 0) == -1 {
+            #[allow(clippy::useless_conversion)]
+            let tiocsctty = libc::TIOCSCTTY.into();
+            if libc::setsid() == -1 || libc::ioctl(terminal_fd, tiocsctty, 0) == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())

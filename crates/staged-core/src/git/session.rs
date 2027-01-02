@@ -324,6 +324,7 @@ impl GitSession {
 
     /// Whether Git still has this index. After it has deleted the file, another Git process can create
     /// one with the same name.
+    #[cfg_attr(not(unix), allow(clippy::unused_self))]
     fn is_there(&self, index: &Path) -> bool {
         #[cfg(unix)]
         if let Some((path, file)) = self

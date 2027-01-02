@@ -398,7 +398,7 @@ pub(crate) mod windows {
                 if module == 0 {
                     return None;
                 }
-                let addr = GetProcAddress(module, b"NtResumeProcess\0".as_ptr());
+                let addr = GetProcAddress(module, c"NtResumeProcess".as_ptr().cast::<u8>());
                 if addr.is_null() {
                     return None;
                 }
@@ -454,10 +454,10 @@ pub(crate) mod windows {
                     if entry.th32_owner_process_id == pid {
                         let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32_thread_id);
                         if thread != 0 {
-                            if ResumeThread(thread) != u32::MAX {
-                                resumed_any = true;
-                            } else {
+                            if ResumeThread(thread) == u32::MAX {
                                 last_err = Some(io::Error::last_os_error());
+                            } else {
+                                resumed_any = true;
                             }
                             CloseHandle(thread);
                         } else {

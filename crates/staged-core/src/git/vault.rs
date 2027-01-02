@@ -369,6 +369,7 @@ fn remove_entry_checked(path: &Path) -> std::io::Result<()> {
             if let Ok(meta) = fs::symlink_metadata(path) {
                 let mut perms = meta.permissions();
                 if perms.readonly() && !meta.file_type().is_symlink() {
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(path, perms);
                     return fs::remove_file(path);
@@ -392,6 +393,7 @@ pub(super) fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
                 #[cfg(windows)]
                 if meta.permissions().readonly() && !meta.file_type().is_symlink() {
                     let mut perms = meta.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
                     perms.set_readonly(false);
                     let _ = fs::set_permissions(path, perms);
                 }

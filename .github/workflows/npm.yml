@@ -155,6 +155,9 @@ jobs:
           - label: yarn
             node: "24"
             manager: yarn
+          - label: yarn-pnp
+            node: "24"
+            manager: yarn-pnp
           - label: bun
             node: "24"
             manager: bun
@@ -178,6 +181,7 @@ jobs:
           case "${{ matrix.manager }}" in
             pnpm) npm install --global pnpm@10 ;;
             yarn) npm install --global yarn@1 ;;
+            yarn-pnp) npm install --global @yarnpkg/cli-dist@4 ;;
             bun) npm install --global bun@1 ;;
           esac
       - name: Install staged-rs and make commits

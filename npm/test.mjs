@@ -1,6 +1,6 @@
 // Installs the packages from a registry on this machine and makes commits with them.
 //
-// Usage: node npm/test.mjs <binary> [npm | pnpm | yarn | bun]
+// Usage: node npm/test.mjs <binary> [npm | pnpm | yarn | yarn-pnp | bun]
 //
 // `<binary>` is `staged` for this machine. The other machines get an empty file.
 
@@ -11,6 +11,7 @@ import { once } from 'node:events';
 import {
 	chmodSync,
 	cpSync,
+	existsSync,
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
@@ -28,6 +29,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { DIST, TARGETS, VERSION, binaryName, build } from './build.mjs';
 
 const [binary, manager = 'npm'] = process.argv.slice(2);
+const isYarnPnp = manager === 'yarn-pnp';
 const isMusl =
 	process.platform === 'linux' && !process.report?.getReport?.()?.header?.glibcVersionRuntime;
 const isWindows = process.platform === 'win32';
@@ -45,6 +47,8 @@ const env = {
 	// Not an argument, because a shell would split a path with spaces.
 	NPM_CONFIG_PACK_DESTINATION: base,
 	YARN_CACHE_FOLDER: join(base, 'yarn-cache'),
+	YARN_ENABLE_GLOBAL_CACHE: 'false',
+	YARN_ENABLE_IMMUTABLE_INSTALLS: 'false',
 	pnpm_config_store_dir: join(base, 'pnpm-store'),
 	BUN_INSTALL_CACHE_DIR: join(base, 'bun-cache'),
 };
@@ -119,9 +123,18 @@ function git(cwd, ...args) {
 async function project(registry) {
 	const cwd = join(base, 'project');
 	mkdirSync(cwd);
-	writeFileSync(join(cwd, '.npmrc'), `registry=${registry}\n`);
 	writeFileSync(join(cwd, 'package.json'), '{ "name": "project", "private": true }\n');
-	writeFileSync(join(cwd, '.gitignore'), 'node_modules\n');
+	if (isYarnPnp) {
+		writeFileSync(join(cwd, 'yarn.lock'), '');
+		writeFileSync(
+			join(cwd, '.yarnrc.yml'),
+			`nodeLinker: pnp\nnpmRegistryServer: "${registry}"\nunsafeHttpWhitelist:\n  - 127.0.0.1\nenableGlobalCache: false\ncacheFolder: "./.yarn/cache"\nenableTelemetry: false\n`,
+		);
+		writeFileSync(join(cwd, '.gitignore'), '.yarn\n.pnp.*\n');
+	} else {
+		writeFileSync(join(cwd, '.npmrc'), `registry=${registry}\n`);
+		writeFileSync(join(cwd, '.gitignore'), 'node_modules\n');
+	}
 	writeFileSync(
 		join(cwd, 'task.cjs'),
 		`const fs = require('node:fs');
@@ -134,12 +147,16 @@ for (const file of process.argv.slice(2)) {
 `,
 	);
 	writeFileSync(join(cwd, '.lintstagedrc.json'), '{ "*.txt": "node task.cjs" }\n');
-	await manage(manager, [manager === 'npm' ? 'install' : 'add', '-D', 'staged-rs'], cwd);
+	const pmCommand = isYarnPnp ? 'yarn' : manager;
+	await manage(pmCommand, [pmCommand === 'npm' ? 'install' : 'add', '-D', 'staged-rs'], cwd);
 
 	writeFileSync(env.GIT_CONFIG_GLOBAL, '[user]\n\tname = test\n\temail = test@example.com\n');
 	git(cwd, 'init', '-q');
 	const hook = join(cwd, '.git/hooks/pre-commit');
-	writeFileSync(hook, '#!/bin/sh\nexec node_modules/.bin/staged\n');
+	writeFileSync(
+		hook,
+		isYarnPnp ? '#!/bin/sh\nexec yarn staged\n' : '#!/bin/sh\nexec node_modules/.bin/staged\n',
+	);
 	chmodSync(hook, 0o755);
 	return cwd;
 }
@@ -331,8 +348,15 @@ try {
 	} else if (manager === 'pnpm' && process.platform === 'linux' && !isMusl) {
 		await checkLinuxMuslOverrideInstall(registry, 'pnpm');
 	}
-	const version = execFileSync(process.execPath, [LAUNCHER, '--version'], { cwd, encoding: 'utf8' });
-	assert.equal(version.trim(), `staged ${VERSION}`);
+	if (isYarnPnp) {
+		assert.ok(existsSync(join(cwd, '.pnp.cjs')), 'Yarn PnP must generate .pnp.cjs');
+		assert.ok(!existsSync(join(cwd, 'node_modules')), 'Yarn PnP must not create node_modules');
+		const version = execFileSync('yarn', ['staged', '--version'], { cwd, env, encoding: 'utf8' });
+		assert.equal(version.trim(), `staged ${VERSION}`);
+	} else {
+		const version = execFileSync(process.execPath, [LAUNCHER, '--version'], { cwd, encoding: 'utf8' });
+		assert.equal(version.trim(), `staged ${VERSION}`);
+	}
 
 	change(cwd, 'fine');
 	const passed = git(cwd, 'commit', '-m', 'a');
@@ -343,7 +367,7 @@ try {
 	assert.equal(git(cwd, 'commit', '-m', 'b').status, 1);
 	assert.equal(git(cwd, 'show', 'HEAD:a.txt').stdout, 'FINE');
 
-	if (!isWindows) {
+	if (!isWindows && !isYarnPnp) {
 		for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 			for (const isForGroup of [false, true]) {
 				await interrupt(cwd, signal, isForGroup, '');

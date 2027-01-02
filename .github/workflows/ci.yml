@@ -44,6 +44,53 @@ jobs:
       - name: Package list staged-cli
         run: cargo package --locked --no-verify --list -p staged-cli
 
+  semver:
+    name: SemVer check (staged-core)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Determine SemVer check mode
+        id: mode
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$HEAD_REF" == release-please--* ]]; then
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "release_type=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$PR_TITLE" =~ ^[a-z]+(\([^)]+\))?!: ]] || grep -qE '^BREAKING CHANGE:' <<< "$PR_BODY"; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "Skipping strict SemVer check because this PR declares a breaking change." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/staged-core/Cargo.toml | head -n 1)"
+          if [[ "$version" == 0.* ]]; then
+            release_type="patch"
+          else
+            release_type="minor"
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "release_type=${release_type}" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        if: steps.mode.outputs.skip != 'true'
+        with:
+          toolchain: 1.100.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.mode.outputs.skip != 'true'
+      - uses: obi1kenobi/cargo-semver-checks-action@ca1782ea2c032f531b2c3fc696c447fa4962536d # v2.10
+        if: steps.mode.outputs.skip != 'true'
+        with:
+          package: staged-core
+          release-type: ${{ steps.mode.outputs.release_type }}
+          rust-toolchain: manual
+
   msrv:
     name: MSRV 1.89.0 (${{ matrix.os }})
     strategy:

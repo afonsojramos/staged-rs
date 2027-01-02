@@ -42,6 +42,14 @@ struct TempRepo {
 
 impl TempRepo {
     fn new(label: &str) -> Self {
+        Self::new_with_init_args(label, &["init", "-b", "main"])
+    }
+
+    fn new_sha256(label: &str) -> Self {
+        Self::new_with_init_args(label, &["init", "--object-format=sha256", "-b", "main"])
+    }
+
+    fn new_with_init_args(label: &str, init_args: &[&str]) -> Self {
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
             "staged-torture-{label}-{}-{id}",
@@ -65,7 +73,7 @@ impl TempRepo {
         };
 
         let repo = Self { dir };
-        repo.git(&["init", "-b", "main"]);
+        repo.git(init_args);
         repo.git(&["config", "user.name", "Test User"]);
         repo.git(&["config", "user.email", "test@example.com"]);
         repo.git(&["config", "commit.gpgsign", "false"]);
@@ -4180,5 +4188,303 @@ fn rollback_restores_utf8_and_forced_ignored_non_utf8_intent_to_add_entries_and_
         entries.contains(&b" A ign-\xff.txt".as_slice()),
         "forced ignored raw ITA entry missing after rollback: {entries:?}"
     );
+    repo.assert_no_leftover_artifacts();
+}
+
+#[test]
+fn sha256_repository_full_lifecycle_backup_merge_rollback_and_cache() {
+    let repo = TempRepo::new_sha256("sha256-lifecycle");
+    assert_eq!(
+        repo.git(&["rev-parse", "--show-object-format"]).trim(),
+        "sha256"
+    );
+
+    // 1. Initial commit (unborn HEAD): task formats staged file and stages the result.
+    repo.write("app.txt", "raw\n");
+    repo.git(&["add", "app.txt"]);
+    let fmt_resolver = staged_core::resolver_fn(|ctx| {
+        let files: Vec<String> = ctx
+            .matching_files(&FilePatterns::glob("*.txt"))?
+            .into_iter()
+            .map(|f| f.repo_path.clone())
+            .collect();
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cb = TaskAction::callback(
+            "fmt",
+            Arc::new(|paths: &[String], _cancel: &CancelToken| {
+                for p in paths {
+                    let s = fs::read_to_string(p).unwrap();
+                    fs::write(p, s.replace("raw", "FORMATTED")).unwrap();
+                }
+                CallbackResult::ok("")
+            }),
+        );
+        Ok(vec![ResolvedTask::with_access(
+            "fmt",
+            vec![vec![cb]],
+            files,
+            Access::Writes,
+        )])
+    });
+    let init_outcome = staged_core::run(
+        &repo.options(),
+        &fmt_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(init_outcome.status, RunStatus::Success, "{init_outcome:?}");
+    assert_eq!(repo.git_index_content("app.txt"), "FORMATTED\n");
+    repo.assert_no_leftover_artifacts();
+    repo.git(&["commit", "-m", "initial sha256"]);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]).trim().len(), 64);
+
+    // 2. Partial staging 3-way clean merge.
+    repo.write("app.txt", "line1\nline2\nline3\nline4\nline5\n");
+    repo.git(&["add", "app.txt"]);
+    repo.git(&["commit", "-m", "five lines"]);
+
+    repo.write("app.txt", "raw\nline2\nline3\nline4\nline5\n");
+    repo.git(&["add", "app.txt"]);
+    repo.write("app.txt", "raw\nline2\nline3\nline4\nUNSTAGED\n");
+
+    let merge_outcome = staged_core::run(
+        &repo.options(),
+        &fmt_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        merge_outcome.status,
+        RunStatus::Success,
+        "{merge_outcome:?}"
+    );
+    assert_eq!(
+        repo.git_index_content("app.txt"),
+        "FORMATTED\nline2\nline3\nline4\nline5\n"
+    );
+    assert_eq!(
+        repo.read("app.txt"),
+        "FORMATTED\nline2\nline3\nline4\nUNSTAGED\n"
+    );
+    repo.assert_no_leftover_artifacts();
+
+    // 3. Task failure rollback preserves both index and unstaged edits.
+    let fail_resolver = staged_core::resolver_fn(|ctx| {
+        let files: Vec<String> = ctx
+            .matching_files(&FilePatterns::glob("*.txt"))?
+            .into_iter()
+            .map(|f| f.repo_path.clone())
+            .collect();
+        let cb = TaskAction::callback(
+            "mutate-and-fail",
+            Arc::new(|paths: &[String], _cancel: &CancelToken| {
+                for p in paths {
+                    fs::write(p, "CORRUPTED\n").unwrap();
+                }
+                CallbackResult::failed("boom")
+            }),
+        );
+        Ok(vec![ResolvedTask::with_access(
+            "fail",
+            vec![vec![cb]],
+            files,
+            Access::Writes,
+        )])
+    });
+    let fail_outcome = staged_core::run(
+        &repo.options(),
+        &fail_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(fail_outcome.status, RunStatus::TaskFailed);
+    assert_eq!(
+        repo.git_index_content("app.txt"),
+        "FORMATTED\nline2\nline3\nline4\nline5\n"
+    );
+    assert_eq!(
+        repo.read("app.txt"),
+        "FORMATTED\nline2\nline3\nline4\nUNSTAGED\n"
+    );
+    repo.assert_no_leftover_artifacts();
+
+    // 4. Merge conflict writes recovery patch and rolls back cleanly.
+    repo.write("app.txt", "raw\nline2\nline3\nline4\nline5\n");
+    repo.git(&["add", "app.txt"]);
+    repo.write("app.txt", "USER_CONFLICT\nline2\nline3\nline4\nline5\n");
+    let conflict_outcome = staged_core::run(
+        &repo.options(),
+        &fmt_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(conflict_outcome.status, RunStatus::MergeConflict);
+    let recovery = conflict_outcome
+        .recovery
+        .expect("expected conflict recovery");
+    assert!(recovery.restored);
+    assert!(recovery.patch_path.as_deref().is_some_and(Path::is_file));
+    assert_eq!(
+        repo.git_index_content("app.txt"),
+        "raw\nline2\nline3\nline4\nline5\n"
+    );
+    assert_eq!(
+        repo.read("app.txt"),
+        "USER_CONFLICT\nline2\nline3\nline4\nline5\n"
+    );
+
+    // 5. CacheMode::Inputs and CacheMode::All work with 32-byte SHA-256 index checksums.
+    repo.write("app.txt", "clean\n");
+    repo.git(&["add", "app.txt"]);
+    let check_rule = StaticRule::named(
+        "check",
+        FilePatterns::glob("*.txt"),
+        vec![vec![
+            CommandSpec::new("git", vec!["--version".to_owned()]).with_append_files(false),
+        ]],
+        Access::Reads,
+        vec!["*.txt".to_owned()],
+    );
+    let check_rules = StaticRules::new(vec![check_rule]);
+    let first = staged_core::run(
+        &repo.options().with_cache(staged_core::CacheMode::All),
+        &check_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(first.status, RunStatus::Success);
+    assert!(!first.task_results[0].cached);
+
+    let second = staged_core::run(
+        &repo.options().with_cache(staged_core::CacheMode::All),
+        &check_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(second.status, RunStatus::Success);
+    assert!(
+        second.task_results[0].cached,
+        "second run in SHA-256 repo should hit cache"
+    );
+
+    repo.write("app.txt", "changed\n");
+    repo.git(&["add", "app.txt"]);
+    let third = staged_core::run(
+        &repo.options().with_cache(staged_core::CacheMode::Inputs),
+        &check_rules,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(third.status, RunStatus::Success);
+    assert!(
+        !third.task_results[0].cached,
+        "content change in SHA-256 repo must invalidate cache"
+    );
+}
+
+#[test]
+fn case_only_rename_preserves_staging_and_rollback() {
+    let repo = TempRepo::new("case-only-rename");
+    repo.write("foo.txt", "raw\n");
+    repo.write("bar.txt", "original\n");
+    repo.git(&["add", "foo.txt", "bar.txt"]);
+    repo.git(&["commit", "-m", "init"]);
+
+    // Two-step rename works identically on case-sensitive (Linux) and case-insensitive (macOS/Windows) filesystems.
+    repo.git(&["mv", "foo.txt", "foo.tmp"]);
+    repo.git(&["mv", "foo.tmp", "Foo.txt"]);
+
+    let fmt_resolver = staged_core::resolver_fn(|ctx| {
+        let files: Vec<String> = ctx
+            .matching_files(&FilePatterns::glob("*.txt"))?
+            .into_iter()
+            .map(|f| f.repo_path.clone())
+            .collect();
+        let cb = TaskAction::callback(
+            "fmt",
+            Arc::new(|paths: &[String], _cancel: &CancelToken| {
+                for p in paths {
+                    let s = fs::read_to_string(p).unwrap();
+                    fs::write(p, s.replace("raw", "FORMATTED")).unwrap();
+                }
+                CallbackResult::ok("")
+            }),
+        );
+        Ok(vec![ResolvedTask::with_access(
+            "fmt",
+            vec![vec![cb]],
+            files,
+            Access::Writes,
+        )])
+    });
+    let ok_outcome = staged_core::run(
+        &repo.options(),
+        &fmt_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(ok_outcome.status, RunStatus::Success, "{ok_outcome:?}");
+    let ls_out = repo.git(&["ls-files"]);
+    let listed: Vec<&str> = ls_out.lines().collect();
+    assert!(
+        listed.contains(&"Foo.txt") && !listed.contains(&"foo.txt"),
+        "expected Foo.txt in index after case-only rename, got {listed:?}"
+    );
+    assert_eq!(repo.git_index_content("Foo.txt"), "FORMATTED\n");
+    assert_eq!(repo.read("Foo.txt"), "FORMATTED\n");
+    repo.assert_no_leftover_artifacts();
+    repo.git(&["commit", "-m", "rename foo"]);
+
+    // Failure rollback must preserve a staged case-only rename in both index and worktree.
+    repo.git(&["mv", "bar.txt", "bar.tmp"]);
+    repo.git(&["mv", "bar.tmp", "Bar.txt"]);
+    let fail_resolver = staged_core::resolver_fn(|ctx| {
+        let files: Vec<String> = ctx
+            .matching_files(&FilePatterns::glob("*.txt"))?
+            .into_iter()
+            .map(|f| f.repo_path.clone())
+            .collect();
+        let cb = TaskAction::callback(
+            "fail",
+            Arc::new(|paths: &[String], _cancel: &CancelToken| {
+                for p in paths {
+                    fs::write(p, "DIRTY\n").unwrap();
+                }
+                CallbackResult::failed("fail")
+            }),
+        );
+        Ok(vec![ResolvedTask::with_access(
+            "fail",
+            vec![vec![cb]],
+            files,
+            Access::Writes,
+        )])
+    });
+    let fail_outcome = staged_core::run(
+        &repo.options(),
+        &fail_resolver,
+        &NoopEventSink,
+        &CancelToken::new(),
+    )
+    .unwrap();
+    assert_eq!(fail_outcome.status, RunStatus::TaskFailed);
+    let ls_after_out = repo.git(&["ls-files"]);
+    let listed_after: Vec<&str> = ls_after_out.lines().collect();
+    assert!(
+        listed_after.contains(&"Bar.txt") && !listed_after.contains(&"bar.txt"),
+        "rollback must preserve staged case-only rename Bar.txt, got {listed_after:?}"
+    );
+    assert_eq!(repo.git_index_content("Bar.txt"), "original\n");
+    assert_eq!(repo.read("Bar.txt"), "original\n");
     repo.assert_no_leftover_artifacts();
 }

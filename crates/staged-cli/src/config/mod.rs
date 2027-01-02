@@ -611,13 +611,161 @@ pub fn load_explicit_config(
     options: &LoadOptions,
 ) -> Result<Option<StaticConfig>, ConfigError> {
     if path == Path::new("-") {
-        parse_stdin(std::io::stdin().lock(), options).map(Some)
+        parse_explicit_stdin(options).map(Some)
     } else if is_js_config_path(path) {
         let text = read(path).unwrap_or_default();
         parse_javascript(path, &text, options).transpose()
     } else {
         parse_file(path, options).map(Some)
     }
+}
+
+#[cfg(not(unix))]
+fn parse_explicit_stdin(options: &LoadOptions) -> Result<StaticConfig, ConfigError> {
+    parse_stdin(std::io::stdin().lock(), options)
+}
+
+#[cfg(unix)]
+fn parse_explicit_stdin(options: &LoadOptions) -> Result<StaticConfig, ConfigError> {
+    use std::os::fd::AsRawFd as _;
+
+    let stdin = std::io::stdin().lock();
+    parse_cancellable_fd(stdin.as_raw_fd(), options)
+}
+
+/// Read JSON config from a raw Unix file descriptor using `poll(2)` + a self-pipe wired to
+/// `options.cancel.on_cancel`, so cancellation wakes a blocked `-c -` reader immediately even
+/// while the producer keeps the pipe open.
+#[cfg(unix)]
+fn parse_cancellable_fd(
+    fd: std::os::fd::RawFd,
+    options: &LoadOptions,
+) -> Result<StaticConfig, ConfigError> {
+    use std::io::{self, Read};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+    struct CancellableFd<'a> {
+        fd: std::os::fd::RawFd,
+        wake_read: OwnedFd,
+        // Drop `_guard` BEFORE `_wake_write` so the cancel callback is revoked before closing
+        // the write end of the wake pipe.
+        _guard: staged_core::CancelGuard,
+        _wake_write: Arc<Mutex<Option<OwnedFd>>>,
+        cancel: &'a CancelToken,
+    }
+
+    impl Read for CancellableFd<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            loop {
+                if self.cancel.is_cancelled() {
+                    return Err(io::Error::other(
+                        "cancelled while reading config from stdin",
+                    ));
+                }
+                let mut fds = [
+                    libc::pollfd {
+                        fd: self.fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: self.wake_read.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                // SAFETY: `fds` points to 2 valid `pollfd` structs for the duration of `poll`.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                if self.cancel.is_cancelled()
+                    || (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0
+                {
+                    return Err(io::Error::other(
+                        "cancelled while reading config from stdin",
+                    ));
+                }
+                if fds[0].revents != 0 {
+                    // SAFETY: `buf` is a valid writable byte slice of length `buf.len()`.
+                    let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+                    if n < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    return usize::try_from(n).map_err(|_| io::Error::other("negative read count"));
+                }
+            }
+        }
+    }
+
+    let mut pipe_fds = [0 as libc::c_int; 2];
+    // SAFETY: `pipe_fds` is a valid 2-element array for `libc::pipe`.
+    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+        return Err(ConfigError::Stdin(io::Error::last_os_error().to_string()));
+    }
+    // SAFETY: `pipe(2)` succeeded and returned two newly owned file descriptors.
+    let (wake_read, wake_write_fd) = unsafe {
+        (
+            OwnedFd::from_raw_fd(pipe_fds[0]),
+            OwnedFd::from_raw_fd(pipe_fds[1]),
+        )
+    };
+    for owned in [&wake_read, &wake_write_fd] {
+        // SAFETY: Setting FD_CLOEXEC on a valid owned fd is always safe.
+        unsafe {
+            let flags = libc::fcntl(owned.as_raw_fd(), libc::F_GETFD);
+            if flags >= 0 {
+                let _ = libc::fcntl(owned.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+    // SAFETY: Setting O_NONBLOCK on the wake write fd guarantees `on_cancel` never blocks.
+    unsafe {
+        let flags = libc::fcntl(wake_write_fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(
+                wake_write_fd.as_raw_fd(),
+                libc::F_SETFL,
+                flags | libc::O_NONBLOCK,
+            );
+        }
+    }
+
+    let wake_write = Arc::new(Mutex::new(Some(wake_write_fd)));
+    let wake_for_cb = Arc::clone(&wake_write);
+    let guard = options.cancel.on_cancel(move || {
+        if let Some(fd) = wake_for_cb
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            let byte = 1u8;
+            // SAFETY: writing one byte to a valid non-blocking owned pipe fd.
+            unsafe {
+                let _ = libc::write(fd.as_raw_fd(), (&raw const byte).cast(), 1);
+            }
+        }
+    });
+
+    let reader = CancellableFd {
+        fd,
+        wake_read,
+        _guard: guard,
+        _wake_write: wake_write,
+        cancel: &options.cancel,
+    };
+    parse_stdin(reader, options)
 }
 
 /// A config that does not need Node.js.
@@ -1078,5 +1226,37 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
         assert_eq!(parsed.rules.rules[0].steps[0][0].title, "lint");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellable_stdin_wakes_immediately_while_pipe_stays_open() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::time::{Duration, Instant};
+
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+
+        let opts = options(false);
+        let cancel = opts.cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel.cancel();
+        });
+
+        let started = Instant::now();
+        let result = parse_cancellable_fd(read_fd.as_raw_fd(), &opts);
+        let elapsed = started.elapsed();
+        trigger.join().unwrap();
+        // Keep `write_fd` open until after `parse_cancellable_fd` returns so EOF never raced.
+        drop(write_fd);
+        assert!(result.is_err(), "cancelled stdin read must return Err");
+        assert!(opts.cancel.is_cancelled());
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "cancellable stdin took {elapsed:?} to wake on cancel"
+        );
     }
 }

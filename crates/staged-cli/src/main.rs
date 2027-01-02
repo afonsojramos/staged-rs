@@ -376,9 +376,10 @@ struct Negated {
     no_verbose: bool,
 }
 
-/// Flags whose next argument token is always a flag value (not a subcommand or another flag).
+/// Whether `arg` is a CLI flag expecting its value in the next argv token (including clustered
+/// short flags ending in a value-taking short option such as `-qc` or `-dp`).
 fn takes_separate_value(arg: &str) -> bool {
-    matches!(
+    if matches!(
         arg,
         "-c" | "--config"
             | "--cwd"
@@ -393,7 +394,23 @@ fn takes_separate_value(arg: &str) -> bool {
             | "--format"
             | "--max-arg-length"
             | "--dir"
-    )
+    ) {
+        return true;
+    }
+    if let Some(cluster) = arg.strip_prefix('-')
+        && !cluster.starts_with('-')
+        && cluster.len() > 1
+    {
+        let mut chars = cluster.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                'a' | 'd' | 'q' | 'r' | 'v' => {}
+                'c' | 'p' => return chars.peek().is_none(),
+                _ => return false,
+            }
+        }
+    }
+    false
 }
 
 /// Normalize raw argv before clap parsing so `--diff-base init` never greedily swallows the
@@ -411,27 +428,26 @@ where
     let mut expect_value = false;
     while i < raw.len() {
         let arg = &raw[i];
-        if i == 0 {
-            normalized.push(arg.clone());
-            i += 1;
-            continue;
-        }
-        if after_double_dash {
-            normalized.push(arg.clone());
-            i += 1;
-            continue;
-        }
-        if expect_value {
-            expect_value = false;
+        if i == 0 || after_double_dash {
             normalized.push(arg.clone());
             i += 1;
             continue;
         }
         if arg == "--" {
             after_double_dash = true;
+            expect_value = false;
             normalized.push(arg.clone());
             i += 1;
             continue;
+        }
+        if expect_value {
+            expect_value = false;
+            let looks_like_flag = arg.to_str().is_some_and(|s| s != "-" && s.starts_with('-'));
+            if !looks_like_flag {
+                normalized.push(arg.clone());
+                i += 1;
+                continue;
+            }
         }
         if arg == "--diff-base" && raw.get(i + 1).is_some_and(|next| next == "init") {
             normalized.push(std::ffi::OsString::from("--diff-base="));
@@ -451,38 +467,66 @@ where
 
 /// Inspect raw CLI arguments before clap exits on a parse error so `--format json` invocations
 /// still emit a structured JSON error report on stdout with empty stderr.
-fn raw_args_request_json() -> (bool, &'static str) {
+fn raw_args_request_json_from<I, T>(raw_args: I) -> (bool, &'static str)
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
     let mut format_is_json = false;
-    let mut mode = "run";
-    let mut args = std::env::args_os().skip(1).peekable();
+    let mut is_init = false;
+    let mut is_clear_cache = false;
+    let mut is_dry_run = false;
+    let mut args = raw_args.into_iter().map(Into::into).skip(1).peekable();
     let mut expect_value = false;
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
-        if expect_value {
-            expect_value = false;
-            continue;
-        }
         if s == "--" {
             break;
         }
+        if expect_value {
+            expect_value = false;
+            // Clap only consumes the next token as a value when it is not another flag
+            // (exact `-` is allowed as a value, for example `-c -`).
+            if s == "-" || !s.starts_with('-') {
+                continue;
+            }
+        }
         if s == "init" {
-            mode = "init";
-        } else if s == "--clear-cache" && mode == "run" {
-            mode = "clear-cache";
-        } else if (s == "--dry-run" || s == "--explain") && mode == "run" {
-            mode = "dry-run";
+            is_init = true;
+        } else if s == "--clear-cache" {
+            is_clear_cache = true;
+        } else if s == "--dry-run" || s == "--explain" {
+            is_dry_run = true;
+        } else if s == "--no-dry-run" {
+            is_dry_run = false;
         } else if let Some(val) = s.strip_prefix("--format=") {
             format_is_json = val.eq_ignore_ascii_case("json");
         } else if s == "--format" {
             if let Some(next) = args.peek() {
-                format_is_json = next.to_string_lossy().eq_ignore_ascii_case("json");
+                let next_s = next.to_string_lossy();
+                if next_s == "-" || !next_s.starts_with('-') {
+                    format_is_json = next_s.eq_ignore_ascii_case("json");
+                }
             }
             expect_value = true;
         } else if takes_separate_value(&s) {
             expect_value = true;
         }
     }
+    let mode = if is_init {
+        "init"
+    } else if is_clear_cache {
+        "clear-cache"
+    } else if is_dry_run {
+        "dry-run"
+    } else {
+        "run"
+    };
     (format_is_json, mode)
+}
+
+fn raw_args_request_json() -> (bool, &'static str) {
+    raw_args_request_json_from(std::env::args_os())
 }
 
 /// Parent flags that apply only to task runs and must be rejected when invoking `staged init`.
@@ -1237,5 +1281,46 @@ mod tests {
         let db_main = parse_cli_from(["staged", "--diff-base", "origin/main"]).unwrap();
         assert_eq!(db_main.diff_base.as_deref(), Some("origin/main"));
         assert!(db_main.command.is_none());
+
+        // `raw_args_request_json_from` handles missing option values, `--`, negated flags,
+        // `-c -`, and clustered short options (`-qc init`).
+        assert_eq!(
+            raw_args_request_json_from(["staged", "--config", "--format=json"]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "--config", "--format", "json"]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "--config", "--", "--format=json"]),
+            (false, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "--config", "-", "--format=json", "--bogus"]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "-c", "init", "--format=json", "--bogus"]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "-qc", "init", "--format=json", "--bogus"]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from([
+                "staged",
+                "--dry-run",
+                "--no-dry-run",
+                "--format=json",
+                "--bogus"
+            ]),
+            (true, "run")
+        );
+        assert_eq!(
+            raw_args_request_json_from(["staged", "--diff-base", "init", "--format", "json"]),
+            (true, "init")
+        );
     }
 }

@@ -4851,11 +4851,60 @@ fn pre_1_0_gap_fixes_reserved_dollar_keys_versioned_schema_diff_base_init_and_js
         "expected diff-base ref resolution error for `--diff-base=init`, got:\n{db_eq_stderr}"
     );
 
-    // 4. Monomorphic `--format json` cancellation shape on `mode: "run"` (Ctrl+C during stdin wait).
+    // 4. Parse-error JSON flag and mode detection: missing option values must not swallow
+    //    `--format`, `--` stops option scanning, and negated/clustered flags report `mode: "run"`.
+    for argv in [
+        &["--config", "--format=json"][..],
+        &["--config", "--format", "json"][..],
+        &["-c", "init", "--format=json", "--bogus"][..],
+        &["-qc", "init", "--format=json", "--bogus"][..],
+        &["--dry-run", "--no-dry-run", "--format=json", "--bogus"][..],
+    ] {
+        let out = Command::new(bin)
+            .current_dir(&repo)
+            .args(argv)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "argv={argv:?}");
+        assert_eq!(
+            out.stderr,
+            b"",
+            "expected empty stderr for JSON parse error {argv:?}, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let err_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "expected valid JSON on stdout for {argv:?} ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        });
+        assert_eq!(err_json["mode"], "run", "argv={argv:?}");
+        assert_eq!(err_json["status"], "error", "argv={argv:?}");
+    }
+
+    let after_dd = Command::new(bin)
+        .current_dir(&repo)
+        .args(["--config", "--", "--format=json"])
+        .output()
+        .unwrap();
+    assert_eq!(after_dd.status.code(), Some(2));
+    assert_eq!(
+        after_dd.stdout,
+        b"",
+        "expected no JSON stdout when `--format=json` follows `--`: {}",
+        String::from_utf8_lossy(&after_dd.stdout)
+    );
+    assert_ne!(after_dd.stderr, b"");
+
+    // 5. Monomorphic `--format json` cancellation on `mode: "run"` while producer holds stdin
+    //    open (zero EOF race and deterministic handler-readiness synchronization via >pipe-buf
+    //    leading JSON whitespace).
     #[cfg(unix)]
     {
+        use std::io::{Read as _, Write as _};
         use std::process::Stdio;
-        use std::time::Duration;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
 
         let mut child = Command::new(bin)
             .current_dir(&repo)
@@ -4865,23 +4914,71 @@ fn pre_1_0_gap_fixes_reserved_dollar_keys_versioned_schema_diff_base_init_and_js
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let stdin_guard = child.stdin.take().unwrap();
-        std::thread::sleep(Duration::from_millis(120));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout_pipe = child.stdout.take().unwrap();
+        let mut stderr_pipe = child.stderr.take().unwrap();
+
+        let (drained_tx, drained_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            // 256 KiB exceeds the 64 KiB kernel pipe buffer on Linux and macOS, so `write_all`
+            // cannot complete until `staged` has installed its signal handler and started reading
+            // `-c -`. Keep `stdin` open until `release_rx` fires so EOF cannot race SIGINT.
+            let spaces = vec![b' '; 256 * 1024];
+            let _ = stdin.write_all(&spaces);
+            let _ = stdin.flush();
+            let _ = drained_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(15));
+            drop(stdin);
+        });
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buf);
+            buf
+        });
+
+        drained_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("staged did not start reading stdin within 10s");
         let pid = libc::pid_t::try_from(child.id()).unwrap();
         unsafe {
             libc::kill(pid, libc::SIGINT);
         }
-        drop(stdin_guard);
-        let out = child.wait_with_output().unwrap();
+
+        // Wait bounded time while keeping `stdin` open so `CancellableFd` must wake on SIGINT.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = release_tx.send(());
+                let _ = writer.join();
+                panic!("staged did not exit promptly after SIGINT with open stdin pipe");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let _ = release_tx.send(());
+        writer.join().unwrap();
+        let stdout = stdout_reader.join().unwrap();
+        let stderr = stderr_reader.join().unwrap();
+
         assert_eq!(
-            out.status.code(),
+            status.code(),
             Some(130),
             "stdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
         );
-        assert_eq!(out.stderr, b"");
-        let cancel_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(stderr, b"");
+        let cancel_json: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
         assert_eq!(cancel_json["schemaVersion"], 1);
         assert_eq!(cancel_json["mode"], "run");
         assert_eq!(cancel_json["status"], "cancelled");

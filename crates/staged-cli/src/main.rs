@@ -74,8 +74,8 @@ use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand};
 use staged_core::{
-    BackupMode, CacheMode, CancelToken, ChangePolicy, CommandResolver, FileSelection, HideMode,
-    RunOptions, RunStatus, StaticRules,
+    BackupMode, CacheMode, CancelToken, ChangePolicy, CommandResolver, EngineError, FileSelection,
+    GitError, HideMode, RunOptions, RunStatus, StaticRules,
 };
 
 use crate::config::{LoadOptions, RuleFilter, load_explicit_config};
@@ -307,12 +307,7 @@ struct Cli {
     no_stash: bool,
 
     /// Suppress console output.
-    #[arg(
-        short = 'q',
-        long = "quiet",
-        global = true,
-        overrides_with = "no_quiet"
-    )]
+    #[arg(short = 'q', long = "quiet", overrides_with = "no_quiet")]
     quiet: bool,
 
     /// Pass file paths relative to cwd instead of absolute paths.
@@ -373,7 +368,7 @@ struct Negated {
     no_hide_unstaged: bool,
     #[arg(long, hide = true)]
     no_hide_all: bool,
-    #[arg(long, hide = true, global = true)]
+    #[arg(long, hide = true, overrides_with = "quiet")]
     no_quiet: bool,
     #[arg(long, hide = true)]
     no_relative: bool,
@@ -478,6 +473,43 @@ fn incompatible_init_flag(cli: &Cli) -> Option<&'static str> {
     }
 }
 
+impl Cli {
+    fn effective_quiet(&self) -> bool {
+        if let Some(SubCommand::Init(args)) = &self.command {
+            if args.quiet {
+                return true;
+            }
+            if args.no_quiet {
+                return false;
+            }
+        }
+        self.quiet
+    }
+
+    fn effective_dry_run(&self) -> bool {
+        if let Some(SubCommand::Init(args)) = &self.command {
+            if args.dry_run {
+                return true;
+            }
+            if args.no_dry_run {
+                return false;
+            }
+        }
+        self.dry_run
+    }
+}
+
+fn backup_kept_on_error(err: &EngineError) -> bool {
+    !matches!(
+        err,
+        EngineError::Git(GitError::IndexNotRestored { .. })
+            | EngineError::RollbackFailed {
+                rollback: GitError::IndexNotRestored { .. },
+                ..
+            }
+    )
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -498,7 +530,9 @@ fn main() -> ExitCode {
             err.exit();
         }
     };
-    let warnings = Arc::new(WarningSink::new(cli.format, cli.quiet));
+    let effective_quiet = cli.effective_quiet();
+    let effective_dry_run = cli.effective_dry_run();
+    let warnings = Arc::new(WarningSink::new(cli.format, effective_quiet));
     if let Some(SubCommand::Init(args)) = &cli.command {
         if let Some(flag) = incompatible_init_flag(&cli) {
             reporter::emit_error(
@@ -512,8 +546,8 @@ fn main() -> ExitCode {
         return init::run(
             args,
             cli.cwd.as_deref(),
-            cli.dry_run,
-            cli.quiet,
+            effective_dry_run,
+            effective_quiet,
             cli.format,
             &warnings,
         );
@@ -897,7 +931,7 @@ fn main() -> ExitCode {
             }
         }
         Err(err) => {
-            reporter.emit_error(mode, &err.to_string());
+            reporter.emit_run_error(mode, &err.to_string(), backup_kept_on_error(&err));
             ExitCode::from(1)
         }
     }
@@ -1062,8 +1096,27 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cli.format, OutputFormat::Json);
-        assert!(cli.quiet);
+        assert!(cli.effective_quiet());
         assert_eq!(cli.cwd, Some(PathBuf::from("sub")));
         assert!(matches!(cli.command, Some(SubCommand::Init(ref a)) if a.dry_run));
+
+        // `--quiet` / `--no-quiet` across root and subcommand scopes always honor the last flag.
+        let cases: &[(&[&str], bool)] = &[
+            (&["staged", "--quiet", "init", "--no-quiet"], false),
+            (&["staged", "-q", "init", "--no-quiet"], false),
+            (&["staged", "--no-quiet", "init", "--quiet"], true),
+            (&["staged", "--no-quiet", "init", "-q"], true),
+            (&["staged", "init", "--quiet", "--no-quiet"], false),
+            (&["staged", "init", "--no-quiet", "--quiet"], true),
+            (&["staged", "--quiet", "--no-quiet", "init"], false),
+            (&["staged", "--no-quiet", "--quiet", "init"], true),
+            (&["staged", "--quiet", "init"], true),
+            (&["staged", "--quiet", "init", "--no-quiet", "-q"], true),
+            (&["staged", "--cwd=-q", "init"], false),
+        ];
+        for (argv, expected_quiet) in cases {
+            let parsed = Cli::try_parse_from(*argv).unwrap();
+            assert_eq!(parsed.effective_quiet(), *expected_quiet, "argv = {argv:?}");
+        }
     }
 }

@@ -145,9 +145,9 @@ impl SelectionKind {
 }
 
 pub(super) struct BufferedOutput {
-    pub task_index: usize,
     pub command: String,
     pub exit_code: Option<i32>,
+    pub cancelled: bool,
     pub duration: Duration,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
@@ -249,10 +249,14 @@ impl Reporter {
     }
 
     pub fn emit_error(&self, mode: &str, message: &str) {
+        self.emit_run_error(mode, message, true);
+    }
+
+    pub fn emit_run_error(&self, mode: &str, message: &str, backup_kept: bool) {
         match self {
             Self::Text(_) => say!("staged: {message}"),
             Self::Github(_) => github::emit_error("staged", message),
-            Self::Json(reporter) => reporter.print_error(mode, message),
+            Self::Json(reporter) => reporter.print_error(mode, message, backup_kept),
         }
     }
 
@@ -1004,9 +1008,9 @@ impl EventSink for TerminalReporter {
                 }
             }
             Event::CommandFinished {
-                task_index,
                 command,
                 exit_code,
+                cancelled,
                 stdout,
                 stderr,
                 duration,
@@ -1050,9 +1054,9 @@ impl EventSink for TerminalReporter {
                             // Buffer command bodies while parallel tasks run so output blocks do
                             // not interleave with progress lines; flushed cleanly on completion.
                             state.buffered.push(BufferedOutput {
-                                task_index,
                                 command: command.to_owned(),
                                 exit_code,
+                                cancelled,
                                 duration,
                                 stdout: stdout.to_vec(),
                                 stderr: stderr.to_vec(),

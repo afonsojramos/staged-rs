@@ -445,7 +445,7 @@ As in `lint-staged`, `--no-` in front of a flag turns it off again, and the last
 | `0` | All matching tasks passed, no files were selected, or no tasks matched. |
 | `1` | A task failed, `--check` or `--fail-on-changes` detected tracked edits, tasks left an empty commit without `--allow-empty`, a partial-staging merge conflicted, or config or Git setup failed. |
 | `2` | Invalid CLI arguments, incompatible flag combinations (for example `--all` with `staged init`), empty `--only` or `--skip` selectors, or invalid `--diff-base` syntax. |
-| `130` | Interrupted by `SIGINT`, `SIGTERM`, or `SIGHUP` (index and working tree restored). |
+| `130` | Interrupted by `SIGINT`, `SIGTERM`, or `SIGHUP` (index and working tree restored when rollback is enabled; task changes stay on disk under `--no-revert` or without a backup, such as `--all` or `--diff`). |
 
 ### JSON output (`schemaVersion: 1`)
 

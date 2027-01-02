@@ -389,9 +389,10 @@ fn command(root: &Path, args: &[&str]) -> Command {
         .current_dir(root)
         .env("GIT_LITERAL_PATHSPECS", "1")
         .args(["-c", "core.quotepath=false"]);
-    // Preserve relative Git path env vars (for example `GIT_DIR=../.git GIT_WORK_TREE=..` from a
-    // subdirectory) when `current_dir` changes to `root`.
-    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"] {
+    // Preserve relative `GIT_DIR` / `GIT_WORK_TREE` against the process directory when
+    // `current_dir` changes to `root`. Leave `GIT_INDEX_FILE` untouched so Git resolves a relative
+    // index from `root` (the worktree root), matching `staged-core`.
+    for key in ["GIT_DIR", "GIT_WORK_TREE"] {
         if let Some(val) = std::env::var_os(key)
             && !val.is_empty()
         {

@@ -67,6 +67,7 @@ const LINT_STAGED_CONFIG_FILES: &[&str] = &[
     "package.yml",
 ];
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Args)]
 pub struct InitArgs {
     /// Directory to inspect and write `staged.json` into (defaults to current directory).
@@ -74,8 +75,18 @@ pub struct InitArgs {
     pub dir: Option<PathBuf>,
 
     /// Print the generated `staged.json` to stdout without writing a file.
-    #[arg(long = "dry-run", alias = "explain")]
+    #[arg(long = "dry-run", alias = "explain", overrides_with = "no_dry_run")]
     pub dry_run: bool,
+
+    #[arg(long = "no-dry-run", hide = true, overrides_with = "dry_run")]
+    pub no_dry_run: bool,
+
+    /// Suppress console output.
+    #[arg(short = 'q', long = "quiet", overrides_with = "no_quiet")]
+    pub quiet: bool,
+
+    #[arg(long = "no-quiet", hide = true, overrides_with = "quiet")]
+    pub no_quiet: bool,
 
     /// Overwrite an existing `staged.json` or proceed when another `staged` config exists.
     #[arg(long = "force")]
@@ -184,12 +195,11 @@ fn emit_init_error(format: OutputFormat, message: &str, warnings: &WarningSink) 
 pub fn run(
     args: &InitArgs,
     fallback_cwd: Option<&Path>,
-    parent_dry_run: bool,
+    dry_run: bool,
     quiet: bool,
     format: OutputFormat,
     warnings: &WarningSink,
 ) -> ExitCode {
-    let dry_run = args.dry_run || parent_dry_run;
     let dir = match args.dir.as_deref().or(fallback_cwd) {
         Some(path) => path.to_path_buf(),
         None => match std::env::current_dir() {

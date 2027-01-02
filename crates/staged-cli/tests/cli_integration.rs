@@ -4352,3 +4352,298 @@ fn pre_1_0_cli_hardening_regressions() {
     let _ = fs::remove_dir_all(&bom_repo);
     let _ = fs::remove_dir_all(&gh_repo);
 }
+
+#[cfg(unix)]
+#[test]
+fn codex_r1_cli_regressions() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let bin = env!("CARGO_BIN_EXE_staged");
+
+    // 1. P2 #6: Relative `GIT_DIR=.git GIT_WORK_TREE=.` with `--cwd sub --diff-base=HEAD`
+    //    succeeds, and relative `GIT_DIR=../.git GIT_WORK_TREE=..` from a subdirectory succeeds
+    //    for a configured `git status` task (both default and with `--repo-root ..`).
+    let git_env_repo = temp_repo("r1-rel-git-env");
+    fs::create_dir_all(git_env_repo.join("sub")).unwrap();
+    fs::write(
+        git_env_repo.join("staged.json"),
+        r#"{ "git-check": { "files": "*.txt", "check": "git status --short", "passFiles": false } }"#,
+    )
+    .unwrap();
+    fs::write(git_env_repo.join("sub/a.txt"), "one\n").unwrap();
+    run_git(&git_env_repo, &["add", "staged.json", "sub/a.txt"]);
+    run_git(&git_env_repo, &["commit", "-q", "-m", "init"]);
+    fs::write(git_env_repo.join("sub/a.txt"), "two\n").unwrap();
+    run_git(&git_env_repo, &["add", "sub/a.txt"]);
+
+    let cwd_probe = Command::new(bin)
+        .current_dir(&git_env_repo)
+        .env("GIT_DIR", ".git")
+        .env("GIT_WORK_TREE", ".")
+        .args([
+            "--dry-run",
+            "--cwd",
+            "sub",
+            "--diff-base=HEAD",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cwd_probe.status.success(),
+        "GIT_DIR=.git GIT_WORK_TREE=. with --cwd sub failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cwd_probe.stdout),
+        String::from_utf8_lossy(&cwd_probe.stderr)
+    );
+
+    for extra in [&[][..], &["--repo-root", ".."][..]] {
+        let task_run = Command::new(bin)
+            .current_dir(git_env_repo.join("sub"))
+            .env("GIT_DIR", "../.git")
+            .env("GIT_WORK_TREE", "..")
+            .args(["--check", "--format", "json"])
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            task_run.status.success(),
+            "relative GIT_DIR=../.git GIT_WORK_TREE=.. with {extra:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&task_run.stdout),
+            String::from_utf8_lossy(&task_run.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&task_run.stdout).unwrap();
+        assert_eq!(v["status"], "success");
+    }
+    let _ = fs::remove_dir_all(&git_env_repo);
+
+    // 2. P2 #7: Root-relative `GIT_INDEX_FILE=.git/index` from a subdirectory still discovers a
+    //    tracked nested config that also matches `.gitignore`.
+    let idx_repo = temp_repo("r1-rel-index-file");
+    fs::create_dir_all(idx_repo.join("packages/pkg")).unwrap();
+    fs::write(idx_repo.join(".gitignore"), "packages/pkg/staged.json\n").unwrap();
+    fs::write(
+        idx_repo.join("packages/pkg/staged.json"),
+        r#"{ "pkg-rule": { "files": "*.txt", "check": "true" } }"#,
+    )
+    .unwrap();
+    fs::write(idx_repo.join("packages/pkg/a.txt"), "hi\n").unwrap();
+    run_git(&idx_repo, &["add", ".gitignore", "packages/pkg/a.txt"]);
+    run_git(&idx_repo, &["add", "-f", "packages/pkg/staged.json"]);
+
+    let idx_out = Command::new(bin)
+        .current_dir(idx_repo.join("packages/pkg"))
+        .env("GIT_INDEX_FILE", ".git/index")
+        .args(["--dry-run", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(
+        idx_out.status.success(),
+        "root-relative GIT_INDEX_FILE discovery failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&idx_out.stdout),
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    let idx_json: serde_json::Value = serde_json::from_slice(&idx_out.stdout).unwrap();
+    assert_eq!(
+        idx_json["tasks"].as_array().unwrap().len(),
+        1,
+        "expected tracked gitignored nested config to be discovered: {idx_json}"
+    );
+    assert_eq!(idx_json["tasks"][0]["label"], "pkg-rule");
+    let _ = fs::remove_dir_all(&idx_repo);
+
+    // 3. P2 #8: Merge conflict followed by a broken checkout filter emits JSON error with
+    //    `recovery.restored == false`, `recovery.patchPath`, `recovery.conflictedFiles`, and
+    //    `recovery.backupRef`.
+    let flt_repo = temp_repo("r1-json-conflict-restore-fail");
+    let gate_file = flt_repo.join(".break-smudge");
+    let smudge_script = flt_repo.join("smudge.sh");
+    write_executable(
+        &smudge_script,
+        &format!(
+            "#!/bin/sh\nif [ -f '{}' ]; then echo 'smudge broken' >&2; exit 1; fi\ncat\n",
+            gate_file.display()
+        ),
+    );
+    run_git(&flt_repo, &["config", "filter.fragile.clean", "cat"]);
+    run_git(&flt_repo, &["config", "filter.fragile.required", "true"]);
+    run_git(
+        &flt_repo,
+        &[
+            "config",
+            "filter.fragile.smudge",
+            &format!("sh '{}'", smudge_script.display()),
+        ],
+    );
+    fs::write(flt_repo.join(".gitattributes"), "*.flt filter=fragile\n").unwrap();
+    fs::write(flt_repo.join("a.txt"), "line1\n").unwrap();
+    fs::write(flt_repo.join("b.flt"), "clean-flt\n").unwrap();
+    fs::write(
+        flt_repo.join("staged.json"),
+        format!(
+            r#"{{ "edit": {{ "files": "*.txt", "fix": "sh -c 'printf \"task-edit\\n\" > a.txt; printf \"dirty-flt\\n\" > b.flt; touch \"{}\"'", "passFiles": false }} }}"#,
+            gate_file.display()
+        ),
+    )
+    .unwrap();
+    run_git(&flt_repo, &["add", "-A"]);
+    run_git(&flt_repo, &["commit", "-q", "-m", "init"]);
+
+    // Partially stage `a.txt` with overlapping staged and unstaged edits; `b.flt` is unmodified
+    // until the task dirties it and breaks its smudge filter so merge conflict happens first and
+    // rollback then fails restoring `b.flt`.
+    fs::write(flt_repo.join("a.txt"), "staged-edit\n").unwrap();
+    run_git(&flt_repo, &["add", "a.txt"]);
+    fs::write(flt_repo.join("a.txt"), "unstaged-conflict\n").unwrap();
+
+    let flt_out = Command::new(bin)
+        .current_dir(&flt_repo)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(flt_out.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&flt_out.stderr), "");
+    let flt_json: serde_json::Value = serde_json::from_slice(&flt_out.stdout).unwrap();
+    assert_eq!(flt_json["status"], "error", "{flt_json}");
+    let rec = &flt_json["recovery"];
+    assert_eq!(
+        rec["restored"], false,
+        "failed rollback must not claim restored=true: {flt_json}"
+    );
+    assert_eq!(rec["conflictedFiles"], serde_json::json!(["a.txt"]));
+    let patch_path = rec["patchPath"]
+        .as_str()
+        .expect("patchPath must be present");
+    assert!(
+        std::path::Path::new(patch_path).is_file(),
+        "patch must exist on disk"
+    );
+    assert!(
+        rec["backupRef"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("refs/staged-backup/")),
+        "backupRef must be preserved on failed rollback: {flt_json}"
+    );
+    let _ = fs::remove_dir_all(&flt_repo);
+
+    // 4. P2 #9: Nested parallel step in ONE rule emits only 1 `::error` in `--format github`,
+    //    while an independent signal death (`kill -9 $$`) still emits `::error`.
+    let par_repo = temp_repo("r1-github-parallel-step");
+    fs::write(
+        par_repo.join("staged.json"),
+        r#"{ "*.txt": [["sh -c 'sleep 0.1; echo step-boom >&2; exit 1'", "sh -c 'sleep 10'"]] }"#,
+    )
+    .unwrap();
+    fs::write(par_repo.join("a.txt"), "hi\n").unwrap();
+    run_git(&par_repo, &["add", "staged.json", "a.txt"]);
+
+    let par_out = Command::new(bin)
+        .current_dir(&par_repo)
+        .args(["--format", "github", "--concurrent", "2"])
+        .output()
+        .unwrap();
+    assert_eq!(par_out.status.code(), Some(1));
+    let par_stdout = String::from_utf8_lossy(&par_out.stdout);
+    let par_errors: Vec<&str> = par_stdout
+        .lines()
+        .filter(|line| line.starts_with("::error "))
+        .collect();
+    assert_eq!(
+        par_errors.len(),
+        1,
+        "expected only 1 ::error for nested parallel step:\n{par_stdout}"
+    );
+    assert!(par_errors[0].contains("step-boom"), "{par_errors:?}");
+    assert!(
+        par_stdout.contains("(cancelled, "),
+        "expected cancelled sibling group:\n{par_stdout}"
+    );
+
+    fs::write(
+        par_repo.join("staged.json"),
+        r#"{ "*.txt": "sh -c 'kill -9 $$'" }"#,
+    )
+    .unwrap();
+    run_git(&par_repo, &["add", "staged.json"]);
+    let sig_out = Command::new(bin)
+        .current_dir(&par_repo)
+        .args(["--format", "github"])
+        .output()
+        .unwrap();
+    assert_eq!(sig_out.status.code(), Some(1));
+    let sig_stdout = String::from_utf8_lossy(&sig_out.stdout);
+    let sig_errors: Vec<&str> = sig_stdout
+        .lines()
+        .filter(|line| line.starts_with("::error "))
+        .collect();
+    assert_eq!(
+        sig_errors.len(),
+        1,
+        "independent signal death must still emit ::error:\n{sig_stdout}"
+    );
+    assert!(sig_stdout.contains("(killed, "), "{sig_stdout}");
+    let _ = fs::remove_dir_all(&par_repo);
+
+    // 5. P3 #12: Split UTF-8 BOM over stdin pipe reaches `--diff-base` validation (exit 2).
+    let stdin_repo = temp_repo("r1-split-bom-stdin");
+    let mut child = Command::new(bin)
+        .current_dir(&stdin_repo)
+        .args(["--config", "-", "--diff-base=bad..ref", "--format", "json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = child.stdin.take().unwrap();
+    pipe.write_all(&[0xEF]).unwrap();
+    pipe.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    pipe.write_all(&[0xBB, 0xBF]).unwrap();
+    pipe.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    pipe.write_all(b"{\"*.txt\": \"true\"}\n").unwrap();
+    pipe.flush().unwrap();
+    drop(pipe);
+    let stdin_out = child.wait_with_output().unwrap();
+    assert_eq!(
+        stdin_out.status.code(),
+        Some(2),
+        "split BOM stdin should reach diff-base validation (exit 2):\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&stdin_out.stdout),
+        String::from_utf8_lossy(&stdin_out.stderr)
+    );
+    let _ = fs::remove_dir_all(&stdin_repo);
+
+    // 6. P3 #13: `--quiet` and `--no-quiet` on opposite sides of `init` honor the last flag.
+    let quiet_repo = temp_repo("r1-quiet-init-order");
+    fs::write(
+        quiet_repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    let unquiet = Command::new(bin)
+        .current_dir(&quiet_repo)
+        .args(["--quiet", "init", "--no-quiet", "--dry-run", "--from-tools"])
+        .output()
+        .unwrap();
+    assert!(unquiet.status.success());
+    assert!(
+        !unquiet.stderr.is_empty(),
+        "expected stderr preview header when --no-quiet follows --quiet"
+    );
+
+    let quieted = Command::new(bin)
+        .current_dir(&quiet_repo)
+        .args(["--no-quiet", "init", "--quiet", "--dry-run", "--from-tools"])
+        .output()
+        .unwrap();
+    assert!(quieted.status.success());
+    assert!(
+        quieted.stderr.is_empty(),
+        "expected empty stderr when --quiet follows --no-quiet: {}",
+        String::from_utf8_lossy(&quieted.stderr)
+    );
+    let _ = fs::remove_dir_all(&quiet_repo);
+}

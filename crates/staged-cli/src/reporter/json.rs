@@ -16,6 +16,8 @@ struct JsonEvents {
     extra_warnings: Vec<String>,
     interrupted_backups: Vec<JsonInterruptedBackup>,
     recovery: Option<JsonRecovery>,
+    backup_ref: Option<String>,
+    rollback_finished: bool,
     resolver_error: Option<String>,
     run_duration: Option<Duration>,
 }
@@ -98,20 +100,27 @@ impl JsonReporter {
         emit_json(&payload);
     }
 
-    pub fn print_error(&self, mode: &str, error: &str) {
+    pub fn print_error(&self, mode: &str, error: &str, backup_kept: bool) {
         let events = self
             .events
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut warnings = self.warnings.snapshot();
         warnings.extend(events.extra_warnings.iter().cloned());
+        let recovery = events.recovery.clone().map(|mut rec| {
+            rec.restored = rec.restored && events.rollback_finished;
+            if !events.rollback_finished && backup_kept && rec.backup_ref.is_none() {
+                rec.backup_ref.clone_from(&events.backup_ref);
+            }
+            rec
+        });
         let payload = JsonErrorReport {
             schema_version: SCHEMA_VERSION,
             mode,
             status: "error",
             error,
             warnings: &warnings,
-            recovery: events.recovery.as_ref(),
+            recovery: recovery.as_ref(),
             interrupted_backups: &events.interrupted_backups,
         };
         emit_json(&payload);
@@ -207,8 +216,14 @@ impl EventSink for JsonReporter {
                     .interrupted_backups
                     .push(JsonInterruptedBackup::from(backup));
             }
+            Event::BackupCreated { backup_ref, .. } => {
+                events.backup_ref = Some(backup_ref.to_owned());
+            }
             Event::MergeConflict { recovery, .. } => {
                 events.recovery = Some(JsonRecovery::from(recovery));
+            }
+            Event::RollbackFinished { .. } => {
+                events.rollback_finished = true;
             }
             Event::ResolverFailed { error, .. } => {
                 events.resolver_error = Some(match error {

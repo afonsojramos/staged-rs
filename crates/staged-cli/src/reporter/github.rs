@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,7 +38,6 @@ fn unique_stop_token(body: &str) -> String {
 pub struct GithubReporter {
     pub(super) options: ReporterOptions,
     buffered: Mutex<Vec<BufferedOutput>>,
-    cancelled_tasks: Mutex<HashSet<usize>>,
 }
 
 impl GithubReporter {
@@ -47,7 +45,6 @@ impl GithubReporter {
         Self {
             options,
             buffered: Mutex::new(Vec::new()),
-            cancelled_tasks: Mutex::new(HashSet::new()),
         }
     }
 
@@ -56,11 +53,7 @@ impl GithubReporter {
             .buffered
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let cancelled = self
-            .cancelled_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        flush_github_buffered(&mut buffered, &cancelled);
+        flush_github_buffered(&mut buffered);
     }
 }
 
@@ -108,13 +101,11 @@ pub fn emit_failed_on_changes(modified_files: &[String], check_mode: bool) {
     }
 }
 
-fn flush_github_buffered(buffered: &mut Vec<BufferedOutput>, cancelled_tasks: &HashSet<usize>) {
+fn flush_github_buffered(buffered: &mut Vec<BufferedOutput>) {
     for entry in buffered.drain(..) {
         let failed = entry.exit_code != Some(0);
-        let cancelled_sibling =
-            entry.exit_code.is_none() && cancelled_tasks.contains(&entry.task_index);
         let ms = entry.duration.as_millis();
-        let group_title = if cancelled_sibling {
+        let group_title = if entry.cancelled {
             format!("✖ `{}` (cancelled, {ms}ms)", entry.command)
         } else if failed {
             if let Some(code) = entry.exit_code {
@@ -139,7 +130,7 @@ fn flush_github_buffered(buffered: &mut Vec<BufferedOutput>, cancelled_tasks: &H
         emit_quoted_block(&combined);
         say_out!("::endgroup::");
 
-        if failed && !cancelled_sibling {
+        if failed && !entry.cancelled {
             let summary = summarize_failure(&entry);
             emit_error(&format!("staged: {}", entry.command), &summary);
         }
@@ -243,9 +234,9 @@ impl EventSink for GithubReporter {
                 }
             }
             Event::CommandFinished {
-                task_index,
                 command,
                 exit_code,
+                cancelled,
                 stdout,
                 stderr,
                 duration,
@@ -257,9 +248,9 @@ impl EventSink for GithubReporter {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(BufferedOutput {
-                            task_index,
                             command: command.to_owned(),
                             exit_code,
+                            cancelled,
                             duration,
                             stdout: stdout.to_vec(),
                             stderr: stderr.to_vec(),
@@ -273,19 +264,12 @@ impl EventSink for GithubReporter {
                 );
             }
             Event::TaskFinished {
-                task_index,
                 label,
                 success,
                 cancelled,
                 duration,
                 ..
             } => {
-                if cancelled {
-                    self.cancelled_tasks
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert(task_index);
-                }
                 if show_info {
                     let ms = duration.as_millis();
                     let label = sanitize_single_line(label);

@@ -1001,10 +1001,36 @@ inputs = ["src/**/*.ts", "tsconfig.json"]
                 self.0.read(buffer)
             }
         }
+        /// An open pipe that delivers one byte per read to test split UTF-8 BOM stripping.
+        struct OneByteOpen<'a>(&'a [u8]);
+        impl Read for OneByteOpen<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.is_empty(), "would wait forever");
+                if buffer.is_empty() {
+                    return Ok(0);
+                }
+                buffer[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
 
         let json = b"{\n  \"*.ts\": [\"a\", \"b\"],\n  \"*.md\": \"c {}\"\n}\n";
         let config = parse_stdin(Open(json), &options(false)).ok().unwrap();
         assert_eq!(describe(&config).len(), 2);
+
+        // A UTF-8 BOM split across 1-byte reads on an open pipe must strip cleanly without
+        // blocking past the closing newline.
+        let bom_json = b"\xEF\xBB\xBF{\"*.ts\": \"a\"}\n";
+        let config = parse_stdin(OneByteOpen(bom_json), &options(false))
+            .ok()
+            .unwrap();
+        assert_eq!(describe(&config).len(), 1);
+        let non_bom_one_byte = b"{\"*.ts\": \"a\"}\n";
+        let config = parse_stdin(OneByteOpen(non_bom_one_byte), &options(false))
+            .ok()
+            .unwrap();
+        assert_eq!(describe(&config).len(), 1);
 
         for (text, message) in [
             ("{ \"*.ts\": \"a\"", "EOF while parsing an object"),

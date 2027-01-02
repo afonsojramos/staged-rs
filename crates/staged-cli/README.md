@@ -79,18 +79,19 @@ export default {
 };
 ```
 
-See the root [README](../../README.md#configuration) for every option.
+See the [staged-rs README](https://github.com/afonsojramos/staged-rs#configuration) for every option.
 
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | All matching tasks passed, no files were staged, or no tasks matched. |
-| `1` | A task failed, `--check` or `--fail-on-changes` detected tracked edits, tasks left an empty commit without `--allow-empty`, a partial-staging merge conflicted, or config/Git setup failed. |
+| `0` | All matching tasks passed, no files were selected, or no tasks matched. |
+| `1` | A task failed, `--check` or `--fail-on-changes` detected tracked edits, tasks left an empty commit without `--allow-empty`, a partial-staging merge conflicted, or config or Git setup failed. |
+| `2` | Invalid CLI flags, incompatible flag combinations (for example `--all` with `staged init`), empty `--only` or `--skip` filters, or invalid `--diff-base` syntax. |
 | `130` | Interrupted by `SIGINT`, `SIGTERM`, or `SIGHUP` (index and working tree restored). |
 
-Run `staged --help` or see the root [README](../../README.md#cli-reference) for the complete flag reference.
+Run `staged --help` or see the [CLI reference](https://github.com/afonsojramos/staged-rs#cli-reference) for the complete flag and JSON output reference.
 
 ## License
 
-Licensed under the [MIT License](../../LICENSE).
+Licensed under the [MIT License](https://github.com/afonsojramos/staged-rs/blob/main/LICENSE).

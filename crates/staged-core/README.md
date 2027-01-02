@@ -47,23 +47,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | Type | Purpose |
 | --- | --- |
 | `run` / `plan` / `clear_cache` | Entry points to execute tasks safely inside a worktree lock, preview matched files and task order without running tasks or modifying the index or working tree, or delete the worktree's cache file. |
-| `RunOptions` | Configures `cwd`, `repo_root`, `selection` (`FileSelection`), `backup` (`BackupMode`), `hide` (`HideMode`), `change_policy` (`ChangePolicy`), `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `cache`, `max_arg_length`, and typed `task_env` (`Vec<(OsString, Option<OsString>)>`). Construct with `RunOptions::new` and chain `with_*`, `with_env`, and `without_env` builders. |
+| `RunOptions` | Configures `cwd`, `repo_root`, `selection` (`FileSelection::staged`, `FileSelection::all`, `FileSelection::diff`), `backup` (`BackupMode`), `hide` (`HideMode`), `change_policy` (`ChangePolicy`), `allow_empty`, `continue_on_error`, `relative`, `concurrency`, `cache`, `max_arg_length`, and typed `task_env` (`Vec<(OsString, Option<OsString>)>`). Construct with `RunOptions::new` and chain `with_*`, `with_env`, and `without_env` builders. |
 | `RunPlan` / `PlannedTask` / `CacheStatus` | Non-destructive, cancellable dry-run output returned by `plan(&options, resolver, &cancel)`, including matched files, dependency indices, commands, `cancelled`, `cache_unavailable`, and per-task cache status (`Hit`, `Recheck`, `PendingHide`, `Unusable(String)`, or `Miss`). |
 | `CommandResolver` / `resolver_fn` | Extension point that maps staged files to `ResolvedTask` values (or wrap a closure with `resolver_fn` / `FnResolver::impure`). Override `is_pure()` or `is_pure_for()` to return `false` for side-effecting resolvers so they run only after unstaged edits are hidden. `started(repo_root, cancel)` is for resolvers that begin to read files early, and `finished()` is guaranteed to run before rollback or lock release whenever `started()` ran. `ResolveContext::new` builds a test context, including a `CancelToken`. |
 | `StaticRules` / `StaticRule` | Built-in pure resolver for rules with sequential steps and nested parallel steps. `StaticRule::new` makes a `lint-staged` rule; `StaticRule::named` and `with_*` builders configure explicit `access` and `inputs`. |
-| `ResolvedTask` / `Access` / `Inputs` | A task (construct with `ResolvedTask::new` or `ResolvedTask::with_access`, and chain `.with_inputs(...)`), whether it reads or writes its files (which decides what waits for what), and the files that decide the result of one that reads. |
+| `ResolvedTask` / `Access` / `Inputs` | A task (construct with `ResolvedTask::new` or `ResolvedTask::with_access`, and chain `.with_inputs(...)`), whether it reads or writes its files (which decides what waits for what), and `Inputs` (`dir()`, `include_patterns()`, `exclude_patterns()`, `covers()`) declaring the files that decide the result of a read-only check. |
 | `CacheMode` | Which tasks to skip because they already passed: none, those with inputs (the default), or all. |
 | `TaskAction` / `TaskCallback` | Either `TaskAction::command(CommandSpec)` (spawned process) or `TaskAction::callback(title, Arc::new(|files, cancel| ...))` (in-process host callback; closures implement `TaskCallback` directly). |
 | `FilePatterns` | Globs that select files, matched like `picomatch` does in `lint-staged`: `!pattern`, extglobs, brace expansion, and dotfiles. |
-| `ProcessTree` / `ProcessOutput` | Process-group / Windows Job Object handle with `collect_output` for safe scoped pipe draining, bounded output capture, and cancellable process-tree teardown. |
-| `Event` / `EventSink` / `InterruptedBackup` | Non-exhaustive structured lifecycle events (`RepoInspected`, `BackupCreated`, `TaskQueued`, `CommandStarted`, `CommandFinished`, `CommandSkipped`, `TaskFinished`, `MergeConflict`, `InterruptedRunFound`, `Completed`, and others) and `#[non_exhaustive]` `RollbackReason`. Closures `Fn(Event<'_>) + Send + Sync` implement `EventSink` directly. |
-| `CancelToken` | Thread-safe cancellation flag wired to process-group / Windows Job Object teardown and passed to `run()`, `plan()`, resolvers, and callbacks. |
-| `RunOutcome` / `RecoveryInfo` / `PreservedBackup` / `BackupRef` | Final `#[non_exhaustive]` `RunStatus`, modified file list, per-task outputs, and typed recovery details (`patch_path`, `restored`, and `backup: Option<PreservedBackup>` with `BackupRef` command helpers) when a merge conflict occurs. |
+| `Event` / `EventSink` / `InterruptedBackup` | Non-exhaustive structured lifecycle events (`RepoInspected`, `BackupCreated`, `TaskQueued`, `CommandStarted`, `CommandFinished` with `chunk_index`/`chunk_total`/`truncated`, `CommandSkipped`, `TaskFinished` with `cancelled`, `MergeConflict`, `InterruptedRunFound`, `Completed`, and others) and `#[non_exhaustive]` `RollbackReason`. Closures `Fn(Event<'_>) + Send + Sync` implement `EventSink` directly. |
+| `CancelToken` / `CancelGuard` | Thread-safe cancellation token wired to process-group and Windows Job Object teardown and passed to `run()`, `plan()`, resolvers, and callbacks. Register event-driven cancellation hooks with `CancelToken::on_cancel`, which also fires on sibling fail-fast abort inside `TaskCallback`. |
+| `RunOutcome` / `TaskResult` / `CommandOutput` / `RecoveryInfo` | Final `#[non_exhaustive]` `RunStatus`, `duration`, `modified_files`, per-task `TaskResult` (`access`, `files`, `outputs` with `CommandOutput::truncated`), and typed recovery details (`patch_path`, `restored`, and `backup: Option<PreservedBackup>` with `BackupRef` command helpers) when a merge conflict occurs. |
 
-## Git requirements
+## Requirements and stability
 
-Requires Git `2.32.0` or later on `PATH`. See [`docs/architecture.md`](../../docs/architecture.md) for the state machine and concurrency invariants.
+- Git `2.32.0` or later on `PATH`.
+- Rust MSRV `1.89` (Edition 2024), tested in CI on Linux and Windows.
+- `staged-core` is versioned independently from `staged-cli` and keeps zero external runtime dependencies.
+
+See [docs/architecture.md](https://github.com/afonsojramos/staged-rs/blob/main/docs/architecture.md) for the state machine and concurrency invariants.
 
 ## License
 
-Licensed under the [MIT License](../../LICENSE).
+Licensed under the [MIT License](https://github.com/afonsojramos/staged-rs/blob/main/LICENSE).

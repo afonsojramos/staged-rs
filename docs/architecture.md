@@ -25,7 +25,7 @@ Before inspecting Git state, a run acquires an exclusive OS file lock (`flock` o
 
 ### 2. Inspection and pure-resolver fast path
 
-`git/inspect.rs` reads the Git index and working tree via `git status --porcelain=v1 -z`. `--diff` and `--diff-filter` take the list of files from `git diff --raw -z`, and `--all` takes it from `git ls-files -z`. Everything after that is the same: `staged` hides unstaged changes, stages fixes, and makes a backup when `stash` is on. The one exception is a file that has no staged change, and whose unstaged changes are not hidden. With `--diff` or `--all`, tasks can fix it, but `staged` does not stage it, and takes it out of the index again when a task ran `git add` on it.
+`git/inspect.rs` reads the Git index and working tree via `git status --porcelain=v1 -z`. `--diff` and `--diff-filter` take the list of files from `git diff --raw -z`, and `--all` takes it from `git ls-files -z`. Everything after that is the same: `staged` hides unstaged changes, stages fixes, and makes a backup when `RunOptions::backup` is `BackupMode::StashOnly` or `BackupMode::StashAndRevert`. The one exception is a file that has no staged change, and whose unstaged changes are not hidden. With `--diff` or `--all`, tasks can fix it, but `staged` does not stage it, and takes it out of the index again when a task ran `git add` on it.
 
 - `git status`, the staged modes (`git diff --cached --raw`), and `HEAD` are read in parallel. `git status` lists untracked files only for `--hide-all`, because finding them walks every directory.
 - Authoritative Git index modes filter out submodules (`160000`) and symlinks (`120000`), even when `core.symlinks=false` on Windows or when a symlink is deleted in the working tree (`AD`/`MD`).
@@ -42,11 +42,11 @@ Instead of touching `refs/stash`, `staged-core` builds two tree objects using an
 
 Both trees are built in parallel because they use separate index files. The ref is written, and anything is hidden, only after both succeed.
 
-When `stash` is enabled, `staged-core` writes a stash-compatible merge commit (parent 1 = `HEAD`, parent 2 = `O`, tree = `B` when `HEAD` exists) and pins it at a private ref `refs/staged-backup/<id>`. When `--no-stash` is passed and partially staged files still need hiding, `staged-core` builds `backup.index`, `O`, and `B` without writing any ref.
+When `RunOptions::backup` enables backups (`BackupMode::StashOnly` or `BackupMode::StashAndRevert`), `staged-core` writes a stash-compatible merge commit (parent 1 = `HEAD`, parent 2 = `O`, tree = `B` when `HEAD` exists) and pins it at a private ref `refs/staged-backup/<id>`. When `BackupMode::None` (`--no-stash`) is passed and partially staged files still need hiding, `staged-core` builds `backup.index`, `O`, and `B` without writing any ref.
 
 ### 4. Hiding unstaged edits
 
-When `hide_partially_staged` or `hide_unstaged` is active, `GitSession` records the hidden state inside its `SessionPhase::BackedUp` phase before mutating the working tree, then runs:
+When `RunOptions::hide` is `HideMode::PartiallyStaged`, `HideMode::Unstaged`, or `HideMode::All`, `GitSession` records the hidden state inside its `SessionPhase::BackedUp` phase before mutating the working tree, then runs:
 
 ```sh
 git checkout-index -f -z --stdin
@@ -61,9 +61,9 @@ If `checkout-index` fails partway through, `abandon` observes the recorded hidde
 - A task has an `Access`. Tasks with `Writes` that match the same file run one after another, in declaration order. A task with `Reads` waits for every writer of its files and inputs, wherever it is declared. Writers never wait for readers, so there is no cycle. A `check` rule therefore sees the content that is committed.
 - A `lint-staged` rule does not declare its access. `Access::guess` (`access.rs`) looks for the signs of a fixer in the command: options such as `--fix`, script names such as `format`, and known formatters. A match makes it a writer, so two fixers cannot overwrite each other's changes, which `lint-staged` allows. Everything else is `Unknown` and waits for nothing, because users split checks into rules to run them in parallel.
 - Inside a single task, steps run sequentially; actions inside a nested array step (`["a", ["b", "c"], "d"]`) run concurrently.
-- Commands whose arguments exceed `max_arg_length` (128 KB on Unix, 24 KB on Windows) are chunked automatically.
-- `git` commands always execute with `repo_root` as their working directory so repository-relative pathspecs match `lint-staged`.
-- Each spawned process runs in its own Unix process group (`setpgid(0, 0)`) or Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), owned by `ProcessTree`. `ProcessTree::collect_output` owns scoped `stdin`/`stdout`/`stderr` pipe threads, bounded output draining, polling, and drop-before-join process-tree teardown for task commands, cancellable Git commands, the Windows signal shield, and CLI helpers. Cancellation or abort kills the entire process tree, including grandchildren that inherited stdout/stderr pipes.
+- Commands whose arguments exceed `max_arg_length` (128 KiB on Unix, 4 KiB on Windows; `0` disables chunking) are chunked automatically. On Windows, `execute_command_spec` resolves the executable before chunking and accounts for `cmd.exe` shim expansion and batch metacharacter escaping when running `.cmd` or `.bat` shims.
+- `git` commands always execute with `repo_root` as their working directory so repository-relative pathspecs match `lint-staged`, pinning inherited relative `GIT_DIR` and `GIT_WORK_TREE` values to absolute paths first.
+- Each spawned process runs in its own Unix process group (`setpgid(0, 0)`) or Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), owned by the workspace-internal `staged_core::__private::ProcessTree`. `ProcessTree::collect_output` owns scoped `stdin`/`stdout`/`stderr` pipe threads, bounded output draining (16 MiB per stream, reported via `CommandOutput::truncated`), polling, and drop-before-join process-tree teardown for task commands, cancellable Git commands, the Windows signal shield, and CLI helpers. Cancellation or fail-fast abort fires registered `CancelToken::on_cancel` callbacks and kills the entire process tree, including grandchildren that inherited stdout/stderr pipes.
 - `RunOptions::task_env` stores `(OsString, Option<OsString>)` overrides (`Some("")` sets an empty value, `None` unsets). Explicit `PATH` overrides are preserved beneath prepended `node_modules/.bin` entries and used to resolve bare executables both at spawn time and during cache program hashing.
 
 ### 6. Staging and batched parallel 3-way merge
@@ -173,14 +173,14 @@ A run records the tasks that passed in `<git-dir>/staged-cache`, and a later run
 - Content is compared, not file times, so a branch switch and back does not matter.
 - `inputs.rs` normalizes `(repo_root, dir)` lexically (and strips Windows verbatim prefixes), then splits every pattern into a fixed directory at the start and a glob below it, relative to the repository root (handling parent-of-repo configs cleanly without escaping or misclassifying sibling paths). The result depends only on the text of the pattern, because a file can be missing on disk while it is staged. A name such as `[id].ts` counts as a name and as a glob. On Windows and macOS, entries ignore case and exceptions do not. A pattern that cannot be split, such as `{a/b,c}/*.ts`, is an error, because a guess leads to a wrong skip.
 - Git lists the tracked, untracked, and ignored files. It does not look into ignored directories, so the engine searches those that a pattern reaches. Listed entries are checked against pure pattern predicates first (`covers`, `reaches_into`, and name-only searches) so unrelated files never pay an `lstat` syscall while any potentially relevant file replaced with a symlink to a directory is still caught.
-- With `fail_on_changes`, passes count only when no tracked file and no index entry changed. `Run::end_with` records `inputs` results once `task_changes()` has run (reusing the computed diff without a second `git diff --name-only`) and skips recording on cancellation so rollback stays signal-shielded.
+- With `ChangePolicy::FailOnUnstaged` or `ChangePolicy::FailOnAny`, passes count only when no tracked file (and under `FailOnAny`, no index entry) changed. `Run::end_with` records `inputs` results once `task_changes()` has run (reusing the computed diff without a second `git diff --name-only`) and skips recording on cancellation so rollback stays signal-shielded.
 - When it is not certain which files a pattern selects (or when a task with `inputs` uses a `TaskAction::Callback`), there is no digest. The task runs, and `Event::InputsUnusable` says why.
 
 ### Tasks that do not
 
-With `CacheMode::All` (`--cache`), `cache.rs` also remembers the other tasks, by the state of the whole repository:
+With `CacheMode::All` (`--cache`), `cache.rs` (store format `staged-cache 4`) also remembers the other tasks, by the state of the whole repository:
 
-- The digest covers the index, the metadata of every visible file on disk, `HEAD`, all refs, the Git configuration, and `info/attributes`. It also covers the command, the program file, the `node_modules` install state, `PATH`, `NODE_ENV`, `NODE_OPTIONS`, `CI`, `task_env`, and the argument limit.
+- The digest covers the index, the metadata of every visible file on disk, `HEAD`, all refs, the Git configuration, and `info/attributes`. It also covers the command, the program file, the `node_modules` install state, `PATH`, `NODE_ENV`, `NODE_OPTIONS`, `CI`, `RUSTFLAGS`, `CARGO_BUILD_RUSTFLAGS`, `RUSTUP_TOOLCHAIN`, `VIRTUAL_ENV`, `PYTHONPATH`, `UV_PYTHON`, `GOFLAGS`, `GOEXPERIMENT`, `task_env`, and the argument limit.
 - `git status` is not enough to find changed files. It does not report `assume-unchanged` files, or differences that a filter or `core.fileMode=false` hides. The digest therefore includes the size, times, and mode of files that Git calls unmodified.
 - Tasks are skipped only when every task that has to run is a `Reads` task. Any other can change what a skipped task depends on.
 - A pass is recorded only when a second digest after the tasks equals the first. A task that changes files, or runs next to one that does, saw content that the digest does not describe.
